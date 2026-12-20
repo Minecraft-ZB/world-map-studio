@@ -1,0 +1,2343 @@
+/**
+ * World Map Studio — 6-Stage Pure Procedural Generation Pipeline & Dirty-Stage Cache
+ *
+ * Pure TypeScript, zero DOM / React dependencies, 100% deterministic.
+ *
+ * Pipeline stages (DAG with domain-separated PRNG forks & LRU stage caching):
+ *   Stage 1 · Mesh        (depends on: seed, width, height, cellCount)
+ *   Stage 2 · Topography  (depends on: Stage 1, template, seaLevel, roughness, cell elevation overrides)
+ *   Stage 3 · Hydrology & Biomes (depends on: Stage 2, moisture, cell biome overrides)
+ *   Stage 4 · Realms      (depends on: Stage 3, realmCount, realmCells overrides, doc.layers.realms)
+ *   Stage 5 · Civilization (generateDocument only: settlements, terrain-weighted A* routes, regions)
+ *   Stage 6 · Labels & RenderScene (immutable RenderScene with monotonically increasing revision)
+ *
+ * Domain Separation Guarantee:
+ *   Changing `realmCount` or `settlementDensity` NEVER alters Stages 1-3 (mesh, coastlines, lakes, rivers, biomes).
+ */
+
+import type {
+  FeatureSymbolKind,
+  MeshData,
+  RenderScene,
+  RenderedBiomeCell,
+  RenderedCoastline,
+  RenderedFeatureSymbol,
+  RenderedLabel,
+  RenderedRealm,
+  RenderedRiver,
+} from '../schema/engine-contract';
+import {
+  CURRENT_SCHEMA_VERSION,
+  DOCUMENT_FORMAT,
+  createDefaultCoordinateSystem,
+  createDefaultGeneratorParams,
+  createDefaultLayerVisibility,
+  createEmptyOverrides,
+  type BiomeId,
+  type CellOverride,
+  type GeneratorParams,
+  type MapDocumentV1,
+  type RealmEntity,
+  type RealmGeometry,
+  type RealmType,
+  type RegionEntity,
+  type RegionKind,
+  type RouteEntity,
+  type SettlementEntity,
+  type SettlementKind,
+  type ThemeId,
+  type Vec2,
+} from '../schema/types';
+import {
+  assembleMultiPolygon,
+  chaikinSmoothClosed,
+  chaikinSmoothOpen,
+  clamp,
+  clamp01,
+  closeRing,
+  computeBBox,
+  dist,
+  distSq,
+  extractBoundaryRings,
+  pointInPolygonWithHoles,
+  polygonArea,
+  stripClosingDuplicate,
+  vertexKey,
+} from './geometry';
+import { MinHeap } from './heap';
+import { buildMesh } from './mesh';
+import {
+  generateRealmName,
+  generateRegionName,
+  generateRiverName,
+  generateRouteName,
+  generateSettlementName,
+  generateWorldTitle,
+} from './names';
+import { createElevationField, createSimplex2D, fbm2D } from './noise';
+import { findTerrainPath, type PathfindingTerrain } from './pathfinding';
+import { createPrng } from './prng';
+import { REALM_COLOR_PALETTE, darkenHexColor, deepClone } from './utils';
+
+/* -------------------------------------------------------------------------- */
+/* Internal Stage Data Structures & LRU Cache                                 */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_TIMESTAMP = '2026-01-01T00:00:00Z';
+const MAX_CACHE_ENTRIES = 6;
+
+class LruCache<K, V> {
+  private readonly map = new Map<K, V>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = MAX_CACHE_ENTRIES) {
+    this.maxEntries = maxEntries;
+  }
+
+  get(key: K): V | undefined {
+    const val = this.map.get(key);
+    if (val !== undefined) {
+      this.map.delete(key);
+      this.map.set(key, val);
+    }
+    return val;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) {
+        this.map.delete(oldest);
+      }
+    }
+    this.map.set(key, value);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+export interface HydrologyStageData {
+  readonly mesh: MeshData;
+  readonly seaLevel: number;
+  readonly elevation: Float64Array;
+  readonly filledElevation: Float64Array;
+  readonly downhill: Int32Array;
+  readonly flux: Float64Array;
+  readonly isLand: Uint8Array;
+  readonly isOcean: Uint8Array;
+  readonly isLake: Uint8Array;
+  readonly isShallow: Uint8Array;
+  readonly temperature: Float64Array;
+  readonly moisture: Float64Array;
+  readonly biomes: readonly BiomeId[];
+  readonly landmasses: readonly RenderedCoastline[];
+  readonly lakes: readonly RenderedCoastline[];
+  readonly shallowWaterPolygons: readonly Vec2[][];
+  readonly rivers: readonly RenderedRiver[];
+  readonly featureSymbols: readonly RenderedFeatureSymbol[];
+  readonly landCellCount: number;
+}
+
+interface ProceduralRealmStageData {
+  /** Procedural realm index (-1 for unclaimed/water, 0..actualCount-1 for realm_i). */
+  readonly cellRealmIdx: Int32Array;
+  readonly capitalCells: Int32Array;
+  readonly actualCount: number;
+}
+
+interface ResolvedRealmsCacheEntry {
+  readonly cellRealmIds: readonly (string | null)[];
+  readonly renderedRealms: readonly RenderedRealm[];
+}
+
+const meshCache = new LruCache<string, MeshData>(6);
+const baseElevationCache = new LruCache<string, Float64Array>(6);
+const hydroCache = new LruCache<string, HydrologyStageData>(6);
+const proceduralRealmCache = new LruCache<string, ProceduralRealmStageData>(6);
+const resolvedRealmCache = new LruCache<string, ResolvedRealmsCacheEntry>(6);
+
+let sceneRevisionCounter = 0;
+
+/**
+ * Clears all internal stage caches (useful for cold-start benchmarks or memory cleanup).
+ */
+export function clearEngineCaches(): void {
+  meshCache.clear();
+  baseElevationCache.clear();
+  hydroCache.clear();
+  proceduralRealmCache.clear();
+  resolvedRealmCache.clear();
+}
+
+function fingerprintRealmState(
+  realmCells: Record<string, string | null>,
+  realms: readonly RealmEntity[],
+): string {
+  const rcKeys = Object.keys(realmCells);
+  rcKeys.sort();
+  let acc = `rc=${rcKeys.length}:`;
+  for (let i = 0; i < rcKeys.length; i++) {
+    const k = rcKeys[i];
+    acc += `${k}=${realmCells[k] ?? ''};`;
+  }
+  acc += `|r=${realms.length}:`;
+  for (let i = 0; i < realms.length; i++) {
+    const r = realms[i];
+    acc += `${r.id},${r.name},${r.type},${r.color},${r.borderColor ?? ''},${r.capitalId ?? ''},${r.locked ? '1' : '0'},${r.labelAnchor[0].toFixed(1)},${r.labelAnchor[1].toFixed(1)},${r.source};`;
+  }
+  return acc;
+}
+
+function fingerprintCellOverrides(cells: Record<string, CellOverride>): string {
+  const keys = Object.keys(cells);
+  if (keys.length === 0) return 'none';
+  keys.sort();
+  let acc = `${keys.length}:`;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const ov = cells[k];
+    acc += `${k}=${ov.elevation ?? ''},${ov.elevationDelta ?? ''},${ov.biome ?? ''};`;
+  }
+  return acc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 1: Mesh (Cached)                                                     */
+/* -------------------------------------------------------------------------- */
+
+export function getOrBuildMesh(
+  width: number,
+  height: number,
+  cellCount: number,
+  seed: string,
+): MeshData {
+  const key = `${seed}|${width}|${height}|${Math.round(cellCount)}`;
+  const cached = meshCache.get(key);
+  if (cached) return cached;
+  const mesh = buildMesh(width, height, cellCount, seed);
+  meshCache.set(key, mesh);
+  return mesh;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 2 & 3: Topography, Coastlines, Priority-Flood Rivers & Biomes        */
+/* -------------------------------------------------------------------------- */
+
+function getOrBuildBaseElevation(
+  mesh: MeshData,
+  seed: string,
+  template: GeneratorParams['template'],
+  roughness: number,
+): Float64Array {
+  const key = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${template}|${roughness.toFixed(4)}`;
+  const cached = baseElevationCache.get(key);
+  if (cached) return cached;
+
+  const rng = createPrng(seed).fork('elevation');
+  const field = createElevationField(rng, template, roughness);
+  const base = new Float64Array(mesh.cellCount);
+  const invW = 1 / mesh.width;
+  const invH = 1 / mesh.height;
+
+  for (let i = 0; i < mesh.cellCount; i++) {
+    const nx = mesh.points[i * 2] * invW;
+    const ny = mesh.points[i * 2 + 1] * invH;
+    base[i] = field.sample(nx, ny);
+  }
+
+  baseElevationCache.set(key, base);
+  return base;
+}
+
+function classifyBiome(
+  isLand: boolean,
+  isLake: boolean,
+  isShallow: boolean,
+  elevation: number,
+  seaLevel: number,
+  temperature: number,
+  moisture: number,
+): BiomeId {
+  if (isLake) return 'lake';
+  if (!isLand) return isShallow ? 'shallow_sea' : 'ocean';
+
+  const aboveSea =
+    seaLevel < 0.99 ? (elevation - seaLevel) / (1 - seaLevel) : 0;
+
+  if (aboveSea > 0.78 || (aboveSea > 0.64 && temperature < 0.25)) {
+    return 'snow';
+  }
+  if (aboveSea > 0.56) {
+    return 'mountain';
+  }
+  if (temperature < 0.19) {
+    return moisture > 0.58 ? 'snow' : 'tundra';
+  }
+  if (temperature < 0.37) {
+    return moisture > 0.36 ? 'taiga' : 'tundra';
+  }
+  if (temperature < 0.68) {
+    if (moisture > 0.76 && aboveSea < 0.18) return 'wetland';
+    if (moisture < 0.28) return 'desert';
+    if (moisture < 0.5) return 'grassland';
+    return 'temperate_forest';
+  }
+  // Warm / tropical
+  if (moisture < 0.3) return 'desert';
+  if (moisture > 0.8 && aboveSea < 0.15) return 'wetland';
+  if (moisture < 0.56) return 'savanna';
+  return 'tropical_forest';
+}
+
+export function getOrBuildHydrologyStage(
+  doc: MapDocumentV1,
+): HydrologyStageData {
+  const { width, height } = doc.coordinateSystem;
+  const { seed, params } = doc.generator;
+  const mesh = getOrBuildMesh(width, height, params.cellCount, seed);
+  const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
+  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${params.template}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+
+  const cached = hydroCache.get(hydroKey);
+  if (cached) return cached;
+
+  const baseElevation = getOrBuildBaseElevation(
+    mesh,
+    seed,
+    params.template,
+    params.roughness,
+  );
+  const n = mesh.cellCount;
+  const seaLevel = clamp01(params.seaLevel);
+
+  // Apply sparse cell elevation overrides
+  const elevation = new Float64Array(baseElevation);
+  const cellOverrides = doc.overrides.cells;
+  for (const key of Object.keys(cellOverrides)) {
+    const cid = Number(key);
+    if (!Number.isInteger(cid) || cid < 0 || cid >= n) continue;
+    const ov = cellOverrides[key];
+    if (!ov) continue;
+    let e = elevation[cid];
+    if (ov.elevation !== undefined) {
+      e = ov.elevation;
+    }
+    if (ov.elevationDelta !== undefined) {
+      e += ov.elevationDelta;
+    }
+    elevation[cid] = clamp01(e);
+  }
+
+  // Classify water vs land: BFS from boundary water cells marks true Ocean;
+  // enclosed water pockets become inland Lakes.
+  const isWater = new Uint8Array(n);
+  const isOcean = new Uint8Array(n);
+  const isLake = new Uint8Array(n);
+  const isLand = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  let qHead = 0;
+  let qTail = 0;
+
+  for (let i = 0; i < n; i++) {
+    // At seaLevel === 0 treat all cells as land; at seaLevel === 1 treat all as water
+    const water = seaLevel >= 1 ? true : seaLevel <= 0 ? false : elevation[i] < seaLevel;
+    if (water) {
+      isWater[i] = 1;
+      if (mesh.cellIsBoundary[i] === 1) {
+        isOcean[i] = 1;
+        queue[qTail++] = i;
+      }
+    } else {
+      isLand[i] = 1;
+    }
+  }
+
+  while (qHead < qTail) {
+    const u = queue[qHead++];
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (isWater[nb] === 1 && isOcean[nb] === 0) {
+        isOcean[nb] = 1;
+        queue[qTail++] = nb;
+      }
+    }
+  }
+
+  let landCellCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (isWater[i] === 1 && isOcean[i] === 0) {
+      isLake[i] = 1;
+    }
+    if (isLand[i] === 1) {
+      landCellCount++;
+    }
+  }
+
+  // Shallow sea detection: ocean cells within 2 hops of land (or high seafloor)
+  const isShallow = new Uint8Array(n);
+  const waterDistFromLand = new Int32Array(n).fill(999);
+  qHead = 0;
+  qTail = 0;
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 1) {
+      waterDistFromLand[i] = 0;
+      queue[qTail++] = i;
+    }
+  }
+  while (qHead < qTail) {
+    const u = queue[qHead++];
+    const d = waterDistFromLand[u];
+    if (d >= 2) continue;
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (isOcean[nb] === 1 && waterDistFromLand[nb] > d + 1) {
+        waterDistFromLand[nb] = d + 1;
+        isShallow[nb] = 1;
+        queue[qTail++] = nb;
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (isOcean[i] === 1 && seaLevel > 0.1 && elevation[i] >= seaLevel - 0.065) {
+      isShallow[i] = 1;
+    }
+  }
+
+  // Extract smooth closed coastlines: landmasses, lakes, and coastal shallow shelf
+  const landOrLakeIds: number[] = [];
+  const lakeIds: number[] = [];
+  const shelfIds: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 1 || isLake[i] === 1) {
+      landOrLakeIds.push(i);
+      shelfIds.push(i);
+    } else if (isShallow[i] === 1) {
+      shelfIds.push(i);
+    }
+    if (isLake[i] === 1) {
+      lakeIds.push(i);
+    }
+  }
+
+  const rawLandBoundary = extractBoundaryRings(landOrLakeIds, mesh.cellPolygons);
+  const smoothedLandRings = rawLandBoundary.outerRings
+    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+    .filter((ring) => ring.length >= 4)
+    .map((ring) => ({
+      ring,
+      area: polygonArea(ring),
+      bbox: computeBBox(ring),
+    }))
+    .filter((item) => item.area > 12)
+    .sort((a, b) => b.area - a.area);
+
+  const largestLandArea = smoothedLandRings[0]?.area ?? 0;
+  const landmasses: RenderedCoastline[] = smoothedLandRings.map((item, idx) => ({
+    id: `landmass_${idx}`,
+    points: item.ring,
+    isLake: false,
+    isIsland: idx > 0 && item.area < largestLandArea * 0.25,
+    area: item.area,
+    bbox: item.bbox,
+  }));
+
+  const rawLakeBoundary = extractBoundaryRings(lakeIds, mesh.cellPolygons);
+  const lakes: RenderedCoastline[] = rawLakeBoundary.outerRings
+    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+    .filter((ring) => ring.length >= 4)
+    .map((ring) => ({
+      ring,
+      area: polygonArea(ring),
+      bbox: computeBBox(ring),
+    }))
+    .filter((item) => item.area > 8)
+    .sort((a, b) => b.area - a.area)
+    .map((item, idx) => ({
+      id: `lake_${idx}`,
+      points: item.ring,
+      isLake: true,
+      isIsland: false,
+      area: item.area,
+      bbox: item.bbox,
+    }));
+
+  const rawShelfBoundary = extractBoundaryRings(shelfIds, mesh.cellPolygons);
+  const shallowWaterPolygons: Vec2[][] = rawShelfBoundary.outerRings
+    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+    .filter((ring) => ring.length >= 4 && polygonArea(ring) > 20);
+
+  // Stage 3A: Priority-Flood depression filling (guarantees strictly downhill, cycle-free drainage)
+  const filledElevation = new Float64Array(n);
+  const visited = new Uint8Array(n);
+  const downhill = new Int32Array(n).fill(-1);
+  const heap = new MinHeap(n);
+
+  for (let i = 0; i < n; i++) {
+    if (isOcean[i] === 1 || isLake[i] === 1) {
+      visited[i] = 1;
+      filledElevation[i] = elevation[i];
+      heap.push(i, elevation[i]);
+    }
+  }
+
+  // Fallback for 100% land maps (seaLevel === 0): map boundary cells act as outlets
+  if (heap.size === 0) {
+    for (let i = 0; i < n; i++) {
+      if (mesh.cellIsBoundary[i] === 1) {
+        visited[i] = 1;
+        filledElevation[i] = elevation[i];
+        heap.push(i, elevation[i]);
+      }
+    }
+  }
+
+  const FILL_EPS = 1e-4;
+  while (heap.size > 0) {
+    const u = heap.pop();
+    const uElev = filledElevation[u];
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j++) {
+      const v = nbs[j];
+      if (visited[v] === 0) {
+        visited[v] = 1;
+        const vElev = Math.max(elevation[v], uElev + FILL_EPS);
+        filledElevation[v] = vElev;
+        downhill[v] = u;
+        heap.push(v, vElev);
+      }
+    }
+  }
+
+  // Refine downhill pointer to steepest strictly-lower neighbor (preserves strict DAG monotonicity)
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 0) continue;
+    const myElev = filledElevation[i];
+    const nbs = mesh.cellNeighbors[i];
+    let bestNb = downhill[i];
+    let bestSlope = -1;
+    const ix = mesh.points[i * 2];
+    const iy = mesh.points[i * 2 + 1];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      const drop = myElev - filledElevation[nb];
+      if (drop > 0) {
+        const d = Math.hypot(mesh.points[nb * 2] - ix, mesh.points[nb * 2 + 1] - iy);
+        const slope = drop / Math.max(1e-3, d);
+        if (slope > bestSlope) {
+          bestSlope = slope;
+          bestNb = nb;
+        }
+      }
+    }
+    downhill[i] = bestNb;
+  }
+
+  // Distance from water (ocean or lake) for climate moisture diffusion
+  const distFromWater = new Int32Array(n).fill(999);
+  qHead = 0;
+  qTail = 0;
+  for (let i = 0; i < n; i++) {
+    if (isOcean[i] === 1 || isLake[i] === 1) {
+      distFromWater[i] = 0;
+      queue[qTail++] = i;
+    }
+  }
+  while (qHead < qTail) {
+    const u = queue[qHead++];
+    const d = distFromWater[u];
+    if (d >= 18) continue;
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (distFromWater[nb] > d + 1) {
+        distFromWater[nb] = d + 1;
+        queue[qTail++] = nb;
+      }
+    }
+  }
+
+  // Preliminary climate noise for precipitation & temperature
+  const riverRng = createPrng(seed).fork('rivers');
+  const climateNoise = createSimplex2D(riverRng.fork('climate'));
+  const globalMoisture = clamp01(params.moisture);
+
+  const temperature = new Float64Array(n);
+  const moisture = new Float64Array(n);
+  const landIndices: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const nx = mesh.points[i * 2] / width;
+    const ny = mesh.points[i * 2 + 1] / height;
+    const climNoise = fbm2D(climateNoise, nx * 2.4, ny * 1.8, { octaves: 3 });
+
+    // Latitude gradient (poles cold, center warm) + altitude lapse rate
+    const lat = 1 - Math.abs(ny * 2 - 1);
+    const aboveSea =
+      isLand[i] === 1 && seaLevel < 0.99
+        ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel))
+        : 0;
+    temperature[i] = clamp01(lat * 0.85 + 0.1 + climNoise * 0.12 - aboveSea * 0.62);
+
+    // Coastal moisture decay + climate variation
+    const coastFactor = Math.exp(-distFromWater[i] * 0.15);
+    moisture[i] = clamp01(
+      globalMoisture * 0.68 + coastFactor * 0.34 + climNoise * 0.16 - aboveSea * 0.14,
+    );
+
+    if (isLand[i] === 1) {
+      landIndices.push(i);
+    }
+  }
+
+  // Flow accumulation in descending filledElevation order
+  landIndices.sort((a, b) => filledElevation[b] - filledElevation[a]);
+  const flux = new Float64Array(n);
+  for (let k = 0; k < landIndices.length; k++) {
+    const cid = landIndices[k];
+    flux[cid] += 0.45 + moisture[cid] * 0.9;
+    const target = downhill[cid];
+    if (target >= 0) {
+      flux[target] += flux[cid];
+    }
+  }
+
+  // Boost moisture slightly near major rivers
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 1 && flux[i] > 6) {
+      moisture[i] = clamp01(moisture[i] + Math.min(0.28, Math.log10(flux[i]) * 0.14));
+    }
+  }
+
+  // Extract main river network (strictly monotonic, cycle-free)
+  const riverFluxThreshold = Math.max(
+    10,
+    Math.min(48, landCellCount * (0.017 - globalMoisture * 0.007)),
+  );
+  const isRiverCell = new Uint8Array(n);
+  const upstreamRiverCount = new Int32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 1 && flux[i] >= riverFluxThreshold && downhill[i] >= 0) {
+      isRiverCell[i] = 1;
+      upstreamRiverCount[downhill[i]]++;
+    }
+  }
+
+  // Order candidate river headwaters (river cells with 0 river-threshold tributaries)
+  // Trace longest/highest-discharge stems first so major rivers claim the full trunk to sea
+  const riverHeadwaters: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (isRiverCell[i] === 1 && upstreamRiverCount[i] === 0) {
+      riverHeadwaters.push(i);
+    }
+  }
+
+  // Pre-evaluate downstream mouth discharge for each headwater so trunks sort first
+  const headwaterScore = new Float64Array(n);
+  for (const hw of riverHeadwaters) {
+    let curr = hw;
+    let peak = flux[hw];
+    let steps = 0;
+    while (curr >= 0 && isLand[curr] === 1 && steps < n) {
+      if (flux[curr] > peak) peak = flux[curr];
+      curr = downhill[curr];
+      steps++;
+    }
+    headwaterScore[hw] = peak * 10 + steps;
+  }
+  riverHeadwaters.sort((a, b) => headwaterScore[b] - headwaterScore[a]);
+
+  const claimedByRiver = new Uint8Array(n);
+  const riverNameRng = createPrng(seed).fork('names').fork('rivers');
+  const usedRiverNames = new Set<string>();
+  const rawRivers: Array<{
+    points: Vec2[];
+    widths: number[];
+    flow: number;
+  }> = [];
+
+  for (const hw of riverHeadwaters) {
+    if (rawRivers.length >= 26) break;
+    const chain: number[] = [];
+    const seen = new Set<number>();
+    let curr = hw;
+    let joinedExisting = false;
+
+    while (curr >= 0 && !seen.has(curr)) {
+      seen.add(curr);
+      chain.push(curr);
+      if (isLand[curr] === 0) {
+        break; // Reached ocean or lake mouth!
+      }
+      if (claimedByRiver[curr] === 1) {
+        joinedExisting = true;
+        break;
+      }
+      curr = downhill[curr];
+    }
+
+    if (chain.length < (joinedExisting ? 4 : 4)) {
+      continue;
+    }
+
+    for (let k = 0; k < chain.length - 1; k++) {
+      claimedByRiver[chain[k]] = 1;
+    }
+
+    const rawPts: Vec2[] = chain.map((cid) => [mesh.points[cid * 2], mesh.points[cid * 2 + 1]]);
+    const rawWidths: number[] = chain.map((cid, idx) => {
+      const f = idx === chain.length - 1 && idx > 0 ? flux[chain[idx - 1]] : flux[cid];
+      return Math.min(4.8, 0.9 + Math.sqrt(Math.max(1, f)) * 0.24);
+    });
+
+    const peakFlow = rawWidths.length > 0 ? flux[chain[Math.max(0, chain.length - 2)]] : 0;
+    const smoothedPts = chaikinSmoothOpen(rawPts, 1, width, height);
+
+    // Resample widths smoothly along the smoothed polyline
+    const widths: number[] = new Array(smoothedPts.length);
+    for (let k = 0; k < smoothedPts.length; k++) {
+      const t = smoothedPts.length > 1 ? k / (smoothedPts.length - 1) : 0;
+      const fIdx = t * (rawWidths.length - 1);
+      const lo = Math.floor(fIdx);
+      const hi = Math.min(rawWidths.length - 1, lo + 1);
+      const frac = fIdx - lo;
+      widths[k] = rawWidths[lo] * (1 - frac) + rawWidths[hi] * frac;
+    }
+
+    rawRivers.push({ points: smoothedPts, widths, flow: peakFlow });
+  }
+
+  rawRivers.sort((a, b) => b.flow - a.flow);
+  const rivers: RenderedRiver[] = rawRivers.map((r, idx) => ({
+    id: `river_${idx}`,
+    name: generateRiverName(riverNameRng, usedRiverNames),
+    points: r.points,
+    widths: r.widths,
+    flow: r.flow,
+  }));
+
+  // Compute biomes (applying explicit biome overrides last)
+  const biomes: BiomeId[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const ov = cellOverrides[String(i)];
+    if (ov?.biome !== undefined) {
+      biomes[i] = ov.biome;
+    } else {
+      biomes[i] = classifyBiome(
+        isLand[i] === 1,
+        isLake[i] === 1,
+        isShallow[i] === 1,
+        elevation[i],
+        seaLevel,
+        temperature[i],
+        moisture[i],
+      );
+    }
+  }
+
+  // Scatter deterministic cartographic feature symbols (mountains, hills, trees, dunes, marshes)
+  const featureRng = createPrng(seed).fork('rivers').fork('features');
+  const featureSymbols: RenderedFeatureSymbol[] = [];
+  const spacingScale = Math.sqrt((width * height) / Math.max(100, n));
+  const minSymbolSpacingSq = Math.pow(spacingScale * 0.85, 2);
+  const placedPositions: Vec2[] = [];
+
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 0) continue;
+    const biome = biomes[i];
+    const aboveSea =
+      seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
+
+    let kind: FeatureSymbolKind | null = null;
+    let prob = 0;
+    let baseScale = 1.0;
+
+    if (biome === 'mountain' || (biome === 'snow' && aboveSea > 0.6)) {
+      kind = aboveSea > 0.88 && params.roughness > 0.65 && featureRng.chance(0.08)
+        ? 'volcano'
+        : 'mountain';
+      prob = 0.52;
+      baseScale = 0.85 + aboveSea * 0.55;
+    } else if (aboveSea > 0.42 && aboveSea <= 0.56) {
+      kind = 'hill';
+      prob = 0.34;
+      baseScale = 0.85 + featureRng.range(0, 0.25);
+    } else if (biome === 'taiga') {
+      kind = 'pine_tree';
+      prob = 0.32;
+      baseScale = 0.8 + featureRng.range(0, 0.35);
+    } else if (biome === 'temperate_forest') {
+      kind = 'deciduous_tree';
+      prob = 0.3;
+      baseScale = 0.82 + featureRng.range(0, 0.32);
+    } else if (biome === 'tropical_forest') {
+      kind = 'palm_tree';
+      prob = 0.28;
+      baseScale = 0.85 + featureRng.range(0, 0.3);
+    } else if (biome === 'desert') {
+      kind = 'dune';
+      prob = 0.22;
+      baseScale = 0.85 + featureRng.range(0, 0.3);
+    } else if (biome === 'wetland') {
+      kind = 'marsh';
+      prob = 0.36;
+      baseScale = 0.85 + featureRng.range(0, 0.25);
+    }
+
+    if (!kind || !featureRng.chance(prob)) continue;
+
+    const jitter = spacingScale * 0.22;
+    const px = clamp(mesh.points[i * 2] + featureRng.range(-jitter, jitter), 8, width - 8);
+    const py = clamp(mesh.points[i * 2 + 1] + featureRng.range(-jitter, jitter), 8, height - 8);
+    const pos: Vec2 = [px, py];
+
+    // Quick local crowding guard against last ~40 symbols
+    let crowded = false;
+    const startCheck = Math.max(0, placedPositions.length - 48);
+    for (let p = startCheck; p < placedPositions.length; p++) {
+      if (distSq(pos, placedPositions[p]) < minSymbolSpacingSq) {
+        crowded = true;
+        break;
+      }
+    }
+    if (crowded) continue;
+
+    placedPositions.push(pos);
+    featureSymbols.push({
+      id: `feat_${featureSymbols.length}`,
+      kind,
+      position: pos,
+      scale: Math.round(baseScale * 100) / 100,
+      cellId: i,
+      variant: featureRng.nextInt(0, 3),
+    });
+  }
+
+  const stage: HydrologyStageData = {
+    mesh,
+    seaLevel,
+    elevation,
+    filledElevation,
+    downhill,
+    flux,
+    isLand,
+    isOcean,
+    isLake,
+    isShallow,
+    temperature,
+    moisture,
+    biomes,
+    landmasses,
+    lakes,
+    shallowWaterPolygons,
+    rivers,
+    featureSymbols,
+    landCellCount,
+  };
+
+  hydroCache.set(hydroKey, stage);
+  return stage;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 4: Multi-Source Dijkstra Realms & Watertight Border Stitching        */
+/* -------------------------------------------------------------------------- */
+
+function getOrBuildProceduralRealms(
+  hydro: HydrologyStageData,
+  seed: string,
+  realmCount: number,
+  cachePrefix: string,
+): ProceduralRealmStageData {
+  const safeCount = Math.max(0, Math.min(32, Math.round(realmCount)));
+  const key = `${cachePrefix}|realms=${safeCount}`;
+  const cached = proceduralRealmCache.get(key);
+  if (cached) return cached;
+
+  const { mesh, isLand, isShallow, elevation, biomes, flux, seaLevel } = hydro;
+  const n = mesh.cellCount;
+  const cellRealmIdx = new Int32Array(n).fill(-1);
+
+  if (safeCount === 0 || hydro.landCellCount === 0) {
+    const empty: ProceduralRealmStageData = {
+      cellRealmIdx,
+      capitalCells: new Int32Array(0),
+      actualCount: 0,
+    };
+    proceduralRealmCache.set(key, empty);
+    return empty;
+  }
+
+  const rng = createPrng(seed).fork('states');
+
+  // Score candidate capital cells on habitable land
+  const candidateScores: Array<{ cellId: number; score: number }> = [];
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 0) continue;
+    const b = biomes[i];
+    const aboveSea =
+      seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
+
+    let score = 2.0;
+    if (b === 'grassland' || b === 'temperate_forest') score += 3.2;
+    else if (b === 'savanna' || b === 'taiga') score += 1.8;
+    else if (b === 'tropical_forest') score += 1.2;
+    else if (b === 'desert' || b === 'tundra') score -= 1.2;
+    else if (b === 'mountain' || b === 'snow' || b === 'wetland') score -= 2.5;
+
+    if (aboveSea < 0.35) score += 1.5;
+    if (flux[i] > 10) score += 1.8;
+
+    // Coastal access bonus
+    const nbs = mesh.cellNeighbors[i];
+    for (let j = 0; j < nbs.length; j++) {
+      if (isLand[nbs[j]] === 0) {
+        score += 1.2;
+        break;
+      }
+    }
+
+    score += rng.range(0, 1.4);
+    candidateScores.push({ cellId: i, score });
+  }
+
+  candidateScores.sort((a, b) => b.score - a.score);
+
+  // Furthest-point spaced capital selection
+  const targetCount = Math.min(safeCount, candidateScores.length);
+  const capitals: number[] = [];
+  let minSep = Math.sqrt((mesh.width * mesh.height) / Math.max(1, targetCount)) * 0.42;
+
+  for (let pass = 0; pass < 3 && capitals.length < targetCount; pass++) {
+    const minSepSq = minSep * minSep;
+    const poolLimit = Math.min(candidateScores.length, Math.max(200, targetCount * 45));
+    for (let k = 0; k < poolLimit && capitals.length < targetCount; k++) {
+      const cid = candidateScores[k].cellId;
+      if (capitals.includes(cid)) continue;
+      const pt: Vec2 = [mesh.points[cid * 2], mesh.points[cid * 2 + 1]];
+      let farEnough = true;
+      for (const cap of capitals) {
+        const capPt: Vec2 = [mesh.points[cap * 2], mesh.points[cap * 2 + 1]];
+        if (distSq(pt, capPt) < minSepSq) {
+          farEnough = false;
+          break;
+        }
+      }
+      if (farEnough) {
+        capitals.push(cid);
+      }
+    }
+    minSep *= 0.55;
+  }
+
+  // Fallback fill if map land is tiny
+  for (let k = 0; k < candidateScores.length && capitals.length < targetCount; k++) {
+    const cid = candidateScores[k].cellId;
+    if (!capitals.includes(cid)) {
+      capitals.push(cid);
+    }
+  }
+
+  const actualCount = capitals.length;
+  const capitalCells = Int32Array.from(capitals);
+
+  // Multi-source terrain-weighted Dijkstra expansion
+  const bestCost = new Float64Array(n).fill(Infinity);
+  const owner = new Int32Array(n).fill(-1);
+  const expansionPower = new Float64Array(actualCount);
+  const heap = new MinHeap(n);
+
+  for (let r = 0; r < actualCount; r++) {
+    const cap = capitals[r];
+    expansionPower[r] = rng.range(0.84, 1.18);
+    bestCost[cap] = 0;
+    owner[cap] = r;
+    heap.push(cap, 0);
+  }
+
+  while (heap.size > 0) {
+    const u = heap.pop();
+    const r = owner[u];
+    const uCost = bestCost[u];
+    const ux = mesh.points[u * 2];
+    const uy = mesh.points[u * 2 + 1];
+    const nbs = mesh.cellNeighbors[u];
+
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      const stepDist = Math.hypot(mesh.points[nb * 2] - ux, mesh.points[nb * 2 + 1] - uy);
+      let mult = 1.0;
+
+      if (isLand[nb] === 0) {
+        // Sea crossing is heavily penalized so realms prefer contiguous landmasses
+        // but can still jump narrow straits in archipelago/shattered templates
+        mult = isShallow[nb] === 1 ? 8.5 : 18.0;
+      } else {
+        const b = biomes[nb];
+        const slope = Math.abs(elevation[nb] - elevation[u]);
+        mult = 1.0 + slope * 7.5;
+        if (b === 'mountain' || b === 'snow') mult += 3.6;
+        else if (b === 'desert' || b === 'wetland' || b === 'tundra') mult += 1.4;
+      }
+
+      const nextCost = uCost + (stepDist * mult) / expansionPower[r];
+      if (nextCost < bestCost[nb]) {
+        bestCost[nb] = nextCost;
+        owner[nb] = r;
+        heap.push(nb, nextCost);
+      }
+    }
+  }
+
+  // Assign only land cells
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 1) {
+      cellRealmIdx[i] = owner[i];
+    }
+  }
+
+  // Clean 1-cell isolated exclaves (if all land neighbors belong to a single different realm)
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 0) continue;
+      const myRealm = cellRealmIdx[i];
+      if (myRealm < 0) continue;
+      const nbs = mesh.cellNeighbors[i];
+      let sameCount = 0;
+      let dominantOther = -1;
+      let dominantCount = 0;
+      const counts = new Map<number, number>();
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (isLand[nb] === 0) continue;
+        const nbR = cellRealmIdx[nb];
+        if (nbR === myRealm) {
+          sameCount++;
+        } else if (nbR >= 0) {
+          const c = (counts.get(nbR) ?? 0) + 1;
+          counts.set(nbR, c);
+          if (c > dominantCount) {
+            dominantCount = c;
+            dominantOther = nbR;
+          }
+        }
+      }
+      if (sameCount === 0 && dominantOther >= 0) {
+        cellRealmIdx[i] = dominantOther;
+      }
+    }
+  }
+
+  const stage: ProceduralRealmStageData = {
+    cellRealmIdx,
+    capitalCells,
+    actualCount,
+  };
+  proceduralRealmCache.set(key, stage);
+  return stage;
+}
+
+/**
+ * Finds the deepest interior cell of a realm (visual pole of inaccessibility)
+ * via inward BFS from boundary cells so realm labels sit squarely inside core territory.
+ */
+function findInteriorAnchor(
+  cellIds: readonly number[],
+  cellSet: ReadonlySet<number>,
+  mesh: MeshData,
+  fallback: Vec2,
+): Vec2 {
+  if (cellIds.length === 0) return [fallback[0], fallback[1]];
+  if (cellIds.length === 1) {
+    const c = cellIds[0];
+    return [mesh.points[c * 2], mesh.points[c * 2 + 1]];
+  }
+
+  // Find largest connected component so label sits in the mainland rather than a tiny exclave
+  const visited = new Set<number>();
+  let largestComp: number[] = [];
+
+  for (const start of cellIds) {
+    if (visited.has(start)) continue;
+    const comp: number[] = [];
+    const stack: number[] = [start];
+    visited.add(start);
+    while (stack.length > 0) {
+      const u = stack.pop()!;
+      comp.push(u);
+      const nbs = mesh.cellNeighbors[u];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (cellSet.has(nb) && !visited.has(nb)) {
+          visited.add(nb);
+          stack.push(nb);
+        }
+      }
+    }
+    if (comp.length > largestComp.length) {
+      largestComp = comp;
+    }
+  }
+
+  if (largestComp.length === 0) return [fallback[0], fallback[1]];
+
+  // Multi-source BFS inward from component boundary cells
+  const compSet = new Set<number>(largestComp);
+  const depth = new Map<number, number>();
+  const bfs: number[] = [];
+
+  for (const c of largestComp) {
+    const nbs = mesh.cellNeighbors[c];
+    let isEdge = mesh.cellIsBoundary[c] === 1;
+    if (!isEdge) {
+      for (let j = 0; j < nbs.length; j++) {
+        if (!compSet.has(nbs[j])) {
+          isEdge = true;
+          break;
+        }
+      }
+    }
+    if (isEdge) {
+      depth.set(c, 0);
+      bfs.push(c);
+    }
+  }
+
+  let head = 0;
+  let deepestCell = largestComp[0];
+  let maxDepth = -1;
+
+  while (head < bfs.length) {
+    const u = bfs[head++];
+    const d = depth.get(u) ?? 0;
+    if (d > maxDepth) {
+      maxDepth = d;
+      deepestCell = u;
+    }
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (compSet.has(nb) && !depth.has(nb)) {
+        depth.set(nb, d + 1);
+        bfs.push(nb);
+      }
+    }
+  }
+
+  // Average the top deepest cells slightly for balanced centering
+  let sx = 0;
+  let sy = 0;
+  let cnt = 0;
+  for (const c of largestComp) {
+    if ((depth.get(c) ?? 0) === maxDepth) {
+      sx += mesh.points[c * 2];
+      sy += mesh.points[c * 2 + 1];
+      cnt++;
+    }
+  }
+
+  if (cnt > 0) {
+    const avg: Vec2 = [sx / cnt, sy / cnt];
+    const nearest = mesh.findCell(avg[0], avg[1], deepestCell);
+    if (nearest >= 0 && compSet.has(nearest)) {
+      return avg;
+    }
+  }
+
+  return [mesh.points[deepestCell * 2], mesh.points[deepestCell * 2 + 1]];
+}
+
+/**
+ * Resolves per-cell owning realmId and stitches watertight smoothed realm polygons
+ * and border segments, pinning all triple-junction vertices so neighboring borders
+ * align with zero gaps or overlaps.
+ */
+function resolveRenderedRealms(
+  doc: MapDocumentV1,
+  hydro: HydrologyStageData,
+  procRealms: ProceduralRealmStageData,
+): {
+  cellRealmIds: Array<string | null>;
+  renderedRealms: RenderedRealm[];
+} {
+  const { mesh, isLand } = hydro;
+  const { width, height } = mesh;
+  const n = mesh.cellCount;
+
+  const realmById = new Map<string, RealmEntity>();
+  for (const realm of doc.layers.realms) {
+    realmById.set(realm.id, realm);
+  }
+
+  const cellRealmIds: Array<string | null> = new Array(n).fill(null);
+
+  // 1. Seed from procedural realm assignment (only if that realm still exists in doc.layers.realms)
+  for (let i = 0; i < n; i++) {
+    if (isLand[i] === 0) continue;
+    const pIdx = procRealms.cellRealmIdx[i];
+    if (pIdx >= 0) {
+      const candidateId = `realm_${pIdx}`;
+      if (realmById.has(candidateId)) {
+        cellRealmIds[i] = candidateId;
+      }
+    }
+  }
+
+  // 2. Apply sparse realmCells overrides (explicit territory transfers / creations / removals)
+  const realmOverrides = doc.overrides.realmCells;
+  for (const key of Object.keys(realmOverrides)) {
+    const cid = Number(key);
+    if (!Number.isInteger(cid) || cid < 0 || cid >= n) continue;
+    if (isLand[cid] === 0) {
+      cellRealmIds[cid] = null;
+      continue;
+    }
+    const target = realmOverrides[key];
+    if (target === null) {
+      cellRealmIds[cid] = null;
+    } else if (realmById.has(target)) {
+      cellRealmIds[cid] = target;
+    }
+  }
+
+  // Group cells by realmId
+  const cellsByRealm = new Map<string, number[]>();
+  for (const realm of doc.layers.realms) {
+    cellsByRealm.set(realm.id, []);
+  }
+  for (let i = 0; i < n; i++) {
+    const rid = cellRealmIds[i];
+    if (rid !== null) {
+      cellsByRealm.get(rid)?.push(i);
+    }
+  }
+
+  // 3. Fallback for imported handcrafted realms that carry explicit geometry but 0 assigned cells
+  for (const realm of doc.layers.realms) {
+    const list = cellsByRealm.get(realm.id);
+    if (list && list.length === 0 && realm.geometry && realm.source === 'manual') {
+      const polys =
+        realm.geometry.type === 'Polygon'
+          ? [realm.geometry.coordinates]
+          : realm.geometry.coordinates;
+      for (let i = 0; i < n; i++) {
+        if (isLand[i] === 0 || cellRealmIds[i] !== null) continue;
+        const pt: Vec2 = [mesh.points[i * 2], mesh.points[i * 2 + 1]];
+        for (const poly of polys) {
+          if (pointInPolygonWithHoles(pt, poly)) {
+            cellRealmIds[i] = realm.id;
+            list.push(i);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Identify triple-junction vertices across all realm/water/unclaimed labels
+  // so pinned Chaikin smoothing makes shared realm borders fit identically.
+  const vertexOwners = new Map<string, Set<string>>();
+  for (let i = 0; i < n; i++) {
+    const ownerTag = isLand[i] === 0 ? '__WATER__' : cellRealmIds[i] ?? '__UNCLAIMED__';
+    const poly = mesh.cellPolygons[i];
+    for (let k = 0; k < poly.length; k++) {
+      const vk = vertexKey(poly[k]);
+      let set = vertexOwners.get(vk);
+      if (!set) {
+        set = new Set<string>();
+        vertexOwners.set(vk, set);
+      }
+      set.add(ownerTag);
+    }
+  }
+
+  const pinnedKeys = new Set<string>();
+  for (const [vk, owners] of vertexOwners.entries()) {
+    if (owners.size >= 3) {
+      pinnedKeys.add(vk);
+    }
+  }
+
+  // 5. Stitch smoothed MultiPolygons & borderSegments for each realm
+  const renderedRealms: RenderedRealm[] = [];
+
+  for (const realm of doc.layers.realms) {
+    const cellIds = cellsByRealm.get(realm.id) ?? [];
+    const borderColor = realm.borderColor ?? darkenHexColor(realm.color, 0.65);
+
+    if (cellIds.length === 0) {
+      // Preserve explicit geometry if provided on a landless/imported realm
+      let fallbackPolys: Vec2[][][] = [];
+      let fallbackArea = 0;
+      const fallbackBorders: Vec2[][] = [];
+      if (realm.geometry) {
+        fallbackPolys =
+          realm.geometry.type === 'Polygon'
+            ? [realm.geometry.coordinates.map((r) => closeRing(r))]
+            : realm.geometry.coordinates.map((p) => p.map((r) => closeRing(r)));
+        for (const poly of fallbackPolys) {
+          if (poly[0]) {
+            fallbackArea += polygonArea(poly[0]);
+            fallbackBorders.push(poly[0]);
+          }
+        }
+      }
+      renderedRealms.push({
+        id: realm.id,
+        name: realm.name,
+        type: realm.type,
+        color: realm.color,
+        borderColor,
+        capitalId: realm.capitalId ?? null,
+        labelAnchor: [realm.labelAnchor[0], realm.labelAnchor[1]],
+        polygons: fallbackPolys,
+        borderSegments: fallbackBorders,
+        area: fallbackArea,
+        cellIds: [],
+      });
+      continue;
+    }
+
+    const raw = extractBoundaryRings(cellIds, mesh.cellPolygons);
+    const smoothedOuters = raw.outerRings
+      .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
+      .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
+
+    const smoothedHoles = raw.holeRings
+      .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
+      .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
+
+    const polygons = assembleMultiPolygon(smoothedOuters, smoothedHoles);
+    const borderSegments: Vec2[][] = [];
+    let totalArea = 0;
+
+    for (const poly of polygons) {
+      for (let rIdx = 0; rIdx < poly.length; rIdx++) {
+        const ring = poly[rIdx];
+        const a = polygonArea(ring);
+        totalArea += rIdx === 0 ? a : -a;
+        borderSegments.push(ring);
+      }
+    }
+
+    const cellSet = new Set<number>(cellIds);
+    const labelAnchor = realm.locked
+      ? ([realm.labelAnchor[0], realm.labelAnchor[1]] as Vec2)
+      : findInteriorAnchor(cellIds, cellSet, mesh, realm.labelAnchor);
+
+    renderedRealms.push({
+      id: realm.id,
+      name: realm.name,
+      type: realm.type,
+      color: realm.color,
+      borderColor,
+      capitalId: realm.capitalId ?? null,
+      labelAnchor,
+      polygons,
+      borderSegments,
+      area: Math.max(0, totalArea),
+      cellIds,
+    });
+  }
+
+  return { cellRealmIds, renderedRealms };
+}
+
+/**
+ * Converts `RenderedRealm.polygons` into a valid Zod/GeoJSON `RealmGeometry`.
+ */
+export function polygonsToRealmGeometry(
+  polygons: Vec2[][][],
+): RealmGeometry | undefined {
+  const validPolys = polygons
+    .map((poly) => poly.map((ring) => closeRing(ring)).filter((r) => r.length >= 4))
+    .filter((poly) => poly.length > 0);
+
+  if (validPolys.length === 0) {
+    return undefined;
+  }
+  if (validPolys.length === 1) {
+    return {
+      type: 'Polygon',
+      coordinates: validPolys[0],
+    };
+  }
+  return {
+    type: 'MultiPolygon',
+    coordinates: validPolys,
+  };
+}
+
+/**
+ * Synchronizes materialized realm geometry & labelAnchor from a built `RenderScene`
+ * onto a mutable clone of `doc.layers.realms` so external consumers get up-to-date polygons.
+ */
+export function syncMaterializedRealmsToDocument(
+  doc: MapDocumentV1,
+  scene: RenderScene,
+): void {
+  const renderedMap = new Map<string, RenderedRealm>();
+  for (const rr of scene.realms) {
+    renderedMap.set(rr.id, rr);
+  }
+
+  doc.layers.realms = doc.layers.realms.map((realm) => {
+    const rr = renderedMap.get(realm.id);
+    if (!rr) return realm;
+    const geometry = polygonsToRealmGeometry(rr.polygons);
+    const next: RealmEntity = {
+      ...realm,
+      borderColor: realm.borderColor ?? rr.borderColor,
+      labelAnchor: realm.locked ? realm.labelAnchor : [rr.labelAnchor[0], rr.labelAnchor[1]],
+    };
+    if (geometry) {
+      next.geometry = geometry;
+    } else {
+      delete next.geometry;
+    }
+    return next;
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 5: Procedural Regions, Settlements & Terrain-Weighted Routes         */
+/* -------------------------------------------------------------------------- */
+
+function extractProceduralRegions(
+  hydro: HydrologyStageData,
+  seed: string,
+): RegionEntity[] {
+  const { mesh, isLand, biomes } = hydro;
+  const { width, height } = mesh;
+  const n = mesh.cellCount;
+  const rng = createPrng(seed).fork('regions');
+  const nameRng = createPrng(seed).fork('names').fork('regions');
+  const usedNames = new Set<string>();
+
+  interface ClusterCandidate {
+    kind: RegionKind;
+    cells: number[];
+  }
+
+  const targetDefs: Array<{
+    kind: RegionKind;
+    match: (cid: number) => boolean;
+    minCells: number;
+    maxKeep: number;
+  }> = [
+    {
+      kind: 'mountain_range',
+      match: (c) => isLand[c] === 1 && (biomes[c] === 'mountain' || biomes[c] === 'snow'),
+      minCells: Math.max(12, Math.round(n * 0.005)),
+      maxKeep: 2,
+    },
+    {
+      kind: 'forest',
+      match: (c) =>
+        isLand[c] === 1 &&
+        (biomes[c] === 'temperate_forest' ||
+          biomes[c] === 'taiga' ||
+          biomes[c] === 'tropical_forest'),
+      minCells: Math.max(22, Math.round(n * 0.01)),
+      maxKeep: 2,
+    },
+    {
+      kind: 'desert',
+      match: (c) => isLand[c] === 1 && biomes[c] === 'desert',
+      minCells: Math.max(16, Math.round(n * 0.008)),
+      maxKeep: 1,
+    },
+    {
+      kind: 'plains',
+      match: (c) =>
+        isLand[c] === 1 && (biomes[c] === 'grassland' || biomes[c] === 'savanna'),
+      minCells: Math.max(24, Math.round(n * 0.012)),
+      maxKeep: 1,
+    },
+    {
+      kind: 'swamp',
+      match: (c) => isLand[c] === 1 && biomes[c] === 'wetland',
+      minCells: Math.max(10, Math.round(n * 0.004)),
+      maxKeep: 1,
+    },
+  ];
+
+  const chosen: ClusterCandidate[] = [];
+
+  for (const def of targetDefs) {
+    const visited = new Uint8Array(n);
+    const comps: number[][] = [];
+
+    for (let i = 0; i < n; i++) {
+      if (visited[i] === 1 || !def.match(i)) continue;
+      const comp: number[] = [];
+      const stack: number[] = [i];
+      visited[i] = 1;
+      while (stack.length > 0) {
+        const u = stack.pop()!;
+        comp.push(u);
+        const nbs = mesh.cellNeighbors[u];
+        for (let j = 0; j < nbs.length; j++) {
+          const nb = nbs[j];
+          if (visited[nb] === 0 && def.match(nb)) {
+            visited[nb] = 1;
+            stack.push(nb);
+          }
+        }
+      }
+      if (comp.length >= def.minCells) {
+        comps.push(comp);
+      }
+    }
+
+    comps.sort((a, b) => b.length - a.length);
+    for (let k = 0; k < Math.min(def.maxKeep, comps.length); k++) {
+      chosen.push({ kind: def.kind, cells: comps[k] });
+    }
+  }
+
+  // Deterministic tie-break shuffle weight (keeps order stable while using rng)
+  void rng.next();
+
+  const regions: RegionEntity[] = [];
+  for (let idx = 0; idx < chosen.length; idx++) {
+    const { kind, cells } = chosen[idx];
+    const boundary = extractBoundaryRings(cells, mesh.cellPolygons);
+    if (boundary.outerRings.length === 0) continue;
+
+    // Pick largest outer ring
+    let bestRing = boundary.outerRings[0];
+    let bestArea = polygonArea(bestRing);
+    for (let r = 1; r < boundary.outerRings.length; r++) {
+      const a = polygonArea(boundary.outerRings[r]);
+      if (a > bestArea) {
+        bestArea = a;
+        bestRing = boundary.outerRings[r];
+      }
+    }
+
+    const smoothed = chaikinSmoothClosed(bestRing, 1, width, height);
+    if (smoothed.length < 4) continue;
+
+    const cellSet = new Set<number>(cells);
+    const anchor = findInteriorAnchor(cells, cellSet, mesh, smoothed[0]);
+
+    regions.push({
+      id: `region_${regions.length}`,
+      name: generateRegionName(nameRng, kind, usedNames),
+      kind,
+      labelAnchor: anchor,
+      geometry: {
+        type: 'Polygon',
+        coordinates: [smoothed],
+      },
+      source: 'generated',
+    });
+  }
+
+  return regions;
+}
+
+function generateProceduralCivilization(
+  doc: MapDocumentV1,
+  hydro: HydrologyStageData,
+  procRealms: ProceduralRealmStageData,
+  cellRealmIds: readonly (string | null)[],
+): {
+  settlements: SettlementEntity[];
+  routes: RouteEntity[];
+  regions: RegionEntity[];
+} {
+  const { mesh, isLand, isOcean, elevation, biomes, flux, seaLevel } = hydro;
+  const { seed, params } = doc.generator;
+  const n = mesh.cellCount;
+
+  const townRng = createPrng(seed).fork('towns');
+  const nameRng = createPrng(seed).fork('names').fork('towns');
+  const usedNames = new Set<string>();
+
+  const realmCultureMap = new Map<string, number>();
+  doc.layers.realms.forEach((realm, idx) => {
+    realmCultureMap.set(realm.id, idx);
+  });
+
+  const settlements: SettlementEntity[] = [];
+  const usedCells = new Set<number>();
+
+  // Helper: check if cell touches ocean
+  const isCoastalCell = (cid: number): boolean => {
+    const nbs = mesh.cellNeighbors[cid];
+    for (let j = 0; j < nbs.length; j++) {
+      if (isOcean[nbs[j]] === 1) return true;
+    }
+    return false;
+  };
+
+  // Helper: check if cell lies on a realm border
+  const isBorderCell = (cid: number): boolean => {
+    const myRealm = cellRealmIds[cid];
+    if (!myRealm) return false;
+    const nbs = mesh.cellNeighbors[cid];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (isLand[nb] === 1 && cellRealmIds[nb] !== myRealm) return true;
+    }
+    return false;
+  };
+
+  // 1. Place one capital per procedural realm at its capital cell (guaranteed on land)
+  for (let r = 0; r < procRealms.actualCount; r++) {
+    const realmId = `realm_${r}`;
+    const capCell = procRealms.capitalCells[r];
+    if (capCell < 0 || capCell >= n || isLand[capCell] === 0) continue;
+
+    usedCells.add(capCell);
+    const id = `settle_${settlements.length}`;
+    const pos: Vec2 = [mesh.points[capCell * 2], mesh.points[capCell * 2 + 1]];
+    const name = generateSettlementName(
+      nameRng,
+      'capital',
+      r,
+      biomes[capCell],
+      usedNames,
+    );
+    const population = townRng.nextInt(55_000, 185_000);
+
+    settlements.push({
+      id,
+      name,
+      kind: 'capital',
+      status: 'thriving',
+      position: pos,
+      realmId,
+      importance: 5,
+      population,
+      source: 'generated',
+    });
+
+    const realmEntity = doc.layers.realms.find((rl) => rl.id === realmId);
+    if (realmEntity) {
+      realmEntity.capitalId = id;
+    }
+  }
+
+  // 2. Score remaining land cells and place towns / cities / ports / fortresses / ruins
+  const density = clamp01(params.settlementDensity);
+  const extraTarget =
+    hydro.landCellCount === 0 || density <= 0
+      ? 0
+      : Math.min(
+          42,
+          Math.max(
+            density > 0.05 ? 3 : 0,
+            Math.round(Math.sqrt(hydro.landCellCount) * density * 1.1),
+          ),
+        );
+
+  if (extraTarget > 0) {
+    const scored: Array<{ cellId: number; score: number; coastal: boolean; border: boolean }> = [];
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 0 || usedCells.has(i)) continue;
+      const b = biomes[i];
+      const aboveSea =
+        seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
+      const coastal = isCoastalCell(i);
+      const border = isBorderCell(i);
+
+      let score = 1.0;
+      if (b === 'grassland' || b === 'temperate_forest') score += 2.6;
+      else if (b === 'savanna' || b === 'taiga') score += 1.6;
+      else if (b === 'tropical_forest') score += 1.0;
+      else if (b === 'desert' || b === 'tundra') score -= 0.8;
+      else if (b === 'mountain' || b === 'snow' || b === 'wetland') score -= 2.2;
+
+      if (aboveSea < 0.32) score += 1.2;
+      if (flux[i] > 8) score += 2.1; // Rivers attract towns
+      if (coastal) score += 2.0; // Natural harbors
+      if (border) score += 0.6;
+      score += townRng.range(0, 1.8);
+
+      scored.push({ cellId: i, score, coastal, border });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+
+    const totalExpected = settlements.length + extraTarget;
+    let minSep = Math.sqrt((mesh.width * mesh.height) / Math.max(4, totalExpected * 2.2)) * 0.65;
+    let placedExtra = 0;
+
+    for (let pass = 0; pass < 3 && placedExtra < extraTarget; pass++) {
+      const minSepSq = minSep * minSep;
+      for (let k = 0; k < scored.length && placedExtra < extraTarget; k++) {
+        const cand = scored[k];
+        if (usedCells.has(cand.cellId)) continue;
+        const pos: Vec2 = [mesh.points[cand.cellId * 2], mesh.points[cand.cellId * 2 + 1]];
+
+        let tooClose = false;
+        for (let s = 0; s < settlements.length; s++) {
+          if (distSq(pos, settlements[s].position) < minSepSq) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        usedCells.add(cand.cellId);
+        placedExtra++;
+
+        const realmId = cellRealmIds[cand.cellId];
+        const cultureIdx = realmId !== null ? (realmCultureMap.get(realmId) ?? 0) : townRng.nextInt(0, 5);
+        const biome = biomes[cand.cellId];
+
+        let kind: SettlementKind;
+        let status: SettlementEntity['status'] = 'thriving';
+        let importance = 3;
+        let population = townRng.nextInt(3_500, 16_000);
+
+        if (cand.coastal && townRng.chance(0.55)) {
+          kind = 'port';
+          importance = placedExtra <= Math.ceil(extraTarget * 0.35) ? 4 : 3;
+          population = townRng.nextInt(12_000, 48_000);
+        } else if (placedExtra <= Math.ceil(extraTarget * 0.25)) {
+          kind = 'city';
+          importance = 4;
+          population = townRng.nextInt(22_000, 75_000);
+        } else if (
+          (cand.border || biome === 'mountain' || biome === 'tundra') &&
+          townRng.chance(0.35)
+        ) {
+          kind = 'fortress';
+          importance = 3;
+          population = townRng.nextInt(2_000, 11_000);
+        } else if (townRng.chance(0.08)) {
+          kind = 'ruin';
+          status = 'ruined';
+          importance = 2;
+          population = 0;
+        } else if (placedExtra <= Math.ceil(extraTarget * 0.72)) {
+          kind = 'town';
+          importance = 3;
+          population = townRng.nextInt(4_500, 19_000);
+        } else {
+          kind = 'village';
+          importance = 2;
+          population = townRng.nextInt(600, 3_800);
+        }
+
+        settlements.push({
+          id: `settle_${settlements.length}`,
+          name: generateSettlementName(nameRng, kind, cultureIdx, biome, usedNames),
+          kind,
+          status,
+          position: pos,
+          realmId,
+          importance,
+          population,
+          source: 'generated',
+        });
+      }
+      minSep *= 0.65;
+    }
+  }
+
+  // 3. Connect backbone network via Terrain-Weighted A*: Roads, Imperial Trunk Railway & Port Sea Lanes
+  const routes: RouteEntity[] = [];
+  const terrainForPath: PathfindingTerrain = {
+    mesh,
+    elevation,
+    isLand,
+    isLake: hydro.isLake,
+    isShallow: hydro.isShallow,
+    biomes,
+    seaLevel,
+  };
+
+  const routePairs = new Set<string>();
+  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+  // Major hubs for road MST
+  const majorNodes = settlements.filter(
+    (s) => s.status !== 'ruined' && (s.importance >= 3 || s.kind === 'capital'),
+  );
+  const hubs = majorNodes.length >= 2 ? majorNodes.slice(0, 18) : settlements.slice(0, 10);
+
+  if (hubs.length >= 2) {
+    // Prim's Minimum Spanning Tree on Euclidean distance for clean non-spaghetti backbone
+    const inTree = new Uint8Array(hubs.length);
+    inTree[0] = 1;
+    const mstEdges: Array<[number, number, number]> = [];
+
+    for (let step = 1; step < hubs.length; step++) {
+      let bestU = -1;
+      let bestV = -1;
+      let bestD = Infinity;
+      for (let u = 0; u < hubs.length; u++) {
+        if (inTree[u] === 0) continue;
+        for (let v = 0; v < hubs.length; v++) {
+          if (inTree[v] === 1) continue;
+          const d = dist(hubs[u].position, hubs[v].position);
+          if (d < bestD) {
+            bestD = d;
+            bestU = u;
+            bestV = v;
+          }
+        }
+      }
+      if (bestU >= 0 && bestV >= 0) {
+        inTree[bestV] = 1;
+        mstEdges.push([bestU, bestV, bestD]);
+      }
+    }
+
+    // Add up to 2 short regional loops between major cities/capitals
+    for (let i = 0; i < Math.min(8, hubs.length); i++) {
+      for (let j = i + 1; j < Math.min(8, hubs.length); j++) {
+        if (mstEdges.length >= hubs.length + 1) break;
+        const already = mstEdges.some(
+          ([a, b]) => (a === i && b === j) || (a === j && b === i),
+        );
+        if (already) continue;
+        const d = dist(hubs[i].position, hubs[j].position);
+        if (d < mesh.width * 0.28) {
+          mstEdges.push([i, j, d]);
+        }
+      }
+    }
+
+    // Select 1 flagship overland link between top capitals/cities as initial trunk railway
+    let railwayEdgeIdx = -1;
+    let bestRailScore = -1;
+    for (let eIdx = 0; eIdx < mstEdges.length; eIdx++) {
+      const [u, v, d] = mstEdges[eIdx];
+      const su = hubs[u];
+      const sv = hubs[v];
+      if (
+        (su.kind === 'capital' || su.kind === 'city') &&
+        (sv.kind === 'capital' || sv.kind === 'city')
+      ) {
+        const railScore = (su.importance + sv.importance) * 100 - Math.abs(d - 320);
+        if (railScore > bestRailScore) {
+          bestRailScore = railScore;
+          railwayEdgeIdx = eIdx;
+        }
+      }
+    }
+
+    for (let eIdx = 0; eIdx < mstEdges.length; eIdx++) {
+      const [u, v] = mstEdges[eIdx];
+      const from = hubs[u];
+      const to = hubs[v];
+      const key = pairKey(from.id, to.id);
+      if (routePairs.has(key)) continue;
+
+      const isRailway = eIdx === railwayEdgeIdx;
+      const landPath = findTerrainPath(
+        terrainForPath,
+        from.position,
+        to.position,
+        isRailway ? 'railway' : 'road',
+        { allowFallback: false },
+      );
+
+      if (landPath && landPath.length >= 2) {
+        routePairs.add(key);
+        const kind = isRailway ? 'railway' : 'road';
+        routes.push({
+          id: `route_${routes.length}`,
+          name: generateRouteName(kind, from.name, to.name, routes.length + 1),
+          kind,
+          status: 'active',
+          fromId: from.id,
+          toId: to.id,
+          waypoints: landPath,
+          source: 'generated',
+        });
+      } else {
+        // Separated by sea: connect via coastal sea lane if water path exists
+        const seaPath = findTerrainPath(
+          terrainForPath,
+          from.position,
+          to.position,
+          'sea_lane',
+          { allowFallback: false },
+        );
+        if (seaPath && seaPath.length >= 2) {
+          routePairs.add(key);
+          routes.push({
+            id: `route_${routes.length}`,
+            name: generateRouteName('sea_lane', from.name, to.name, routes.length + 1),
+            kind: 'sea_lane',
+            status: 'active',
+            fromId: from.id,
+            toId: to.id,
+            waypoints: seaPath,
+            source: 'generated',
+          });
+        }
+      }
+    }
+  }
+
+  // Connect coastal ports with maritime shipping lanes
+  const ports = settlements.filter((s) => s.kind === 'port');
+  if (ports.length >= 2) {
+    let seaLinks = 0;
+    for (let i = 0; i < ports.length && seaLinks < 4; i++) {
+      // Find nearest distinct port not yet linked
+      let bestJ = -1;
+      let bestD = Infinity;
+      for (let j = i + 1; j < ports.length; j++) {
+        const key = pairKey(ports[i].id, ports[j].id);
+        if (routePairs.has(key)) continue;
+        const d = dist(ports[i].position, ports[j].position);
+        if (d < bestD && d < mesh.width * 0.6) {
+          bestD = d;
+          bestJ = j;
+        }
+      }
+      if (bestJ < 0) continue;
+      const from = ports[i];
+      const to = ports[bestJ];
+      const seaPath = findTerrainPath(
+        terrainForPath,
+        from.position,
+        to.position,
+        'sea_lane',
+        { allowFallback: false },
+      );
+      if (seaPath && seaPath.length >= 2) {
+        routePairs.add(pairKey(from.id, to.id));
+        routes.push({
+          id: `route_${routes.length}`,
+          name: generateRouteName('sea_lane', from.name, to.name, routes.length + 1),
+          kind: 'sea_lane',
+          status: 'active',
+          fromId: from.id,
+          toId: to.id,
+          waypoints: seaPath,
+          source: 'generated',
+        });
+        seaLinks++;
+      }
+    }
+  }
+
+  // 4. Natural geographic regions
+  const regions = extractProceduralRegions(hydro, seed);
+
+  return { settlements, routes, regions };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 6: Labels & Immutable RenderScene Assembly                           */
+/* -------------------------------------------------------------------------- */
+
+function buildRenderedLabels(
+  doc: MapDocumentV1,
+  renderedRealms: readonly RenderedRealm[],
+): RenderedLabel[] {
+  const labels: RenderedLabel[] = [];
+
+  // Realms (highest priority, scaled slightly by territory area)
+  const maxArea = renderedRealms.reduce((m, r) => Math.max(m, r.area), 1);
+  for (const realm of renderedRealms) {
+    if (realm.polygons.length === 0 && realm.cellIds.length === 0) continue;
+    const ratio = clamp01(realm.area / maxArea);
+    labels.push({
+      id: `label_realm_${realm.id}`,
+      entityId: realm.id,
+      layer: 'realms',
+      text: realm.name,
+      position: [realm.labelAnchor[0], realm.labelAnchor[1]],
+      priority: Math.round(90 + ratio * 10),
+      fontSize: Math.round(16 + ratio * 7),
+      style: 'realm',
+      color: realm.borderColor,
+      uppercase: true,
+    });
+  }
+
+  // Settlements
+  for (const s of doc.layers.settlements) {
+    const isCapital = s.kind === 'capital';
+    const isCity = s.kind === 'city';
+    const style: RenderedLabel['style'] = isCapital
+      ? 'capital'
+      : isCity
+        ? 'city'
+        : 'town';
+    const priority = isCapital
+      ? 86
+      : isCity
+        ? 68 + s.importance * 2
+        : 36 + s.importance * 5;
+    const fontSize = isCapital ? 14.5 : isCity ? 12.5 : 11;
+
+    labels.push({
+      id: `label_settle_${s.id}`,
+      entityId: s.id,
+      layer: 'settlements',
+      text: s.name,
+      position: [s.position[0], s.position[1]],
+      priority,
+      fontSize,
+      style,
+    });
+  }
+
+  // Geographic regions
+  for (const region of doc.layers.regions) {
+    labels.push({
+      id: `label_region_${region.id}`,
+      entityId: region.id,
+      layer: 'regions',
+      text: region.name,
+      position: [region.labelAnchor[0], region.labelAnchor[1]],
+      priority: 54,
+      fontSize: 13.5,
+      style: region.kind === 'sea' ? 'water' : 'region',
+      italic: true,
+    });
+  }
+
+  // Annotations with visible text
+  for (const ann of doc.layers.annotations) {
+    if (!ann.text || ann.text.trim().length === 0) continue;
+    labels.push({
+      id: `label_ann_${ann.id}`,
+      entityId: ann.id,
+      layer: 'annotations',
+      text: ann.text,
+      position: [ann.position[0], ann.position[1]],
+      priority: 72,
+      fontSize: ann.style?.fontSize ?? 12,
+      style: 'annotation',
+      color: ann.style?.color,
+    });
+  }
+
+  labels.sort((a, b) => b.priority - a.priority);
+  return labels;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Public Engine Core Functions: buildRenderScene & generateDocument          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Pure function building a complete headless `RenderScene` from any valid `MapDocumentV1`.
+ * Does NOT mutate `doc`. Uses internal dirty-stage caches for fast incremental rebuilds.
+ */
+export function buildRenderScene(doc: MapDocumentV1): RenderScene {
+  const hydro = getOrBuildHydrologyStage(doc);
+  const { mesh } = hydro;
+  const { seed, params } = doc.generator;
+
+  const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
+  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${params.template}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+
+  const procRealms = getOrBuildProceduralRealms(
+    hydro,
+    seed,
+    params.realmCount,
+    hydroPrefix,
+  );
+  const resolvedKey = `${hydroPrefix}|rc=${params.realmCount}|${fingerprintRealmState(doc.overrides.realmCells, doc.layers.realms)}`;
+  let resolved = resolvedRealmCache.get(resolvedKey);
+  if (!resolved) {
+    resolved = resolveRenderedRealms(doc, hydro, procRealms);
+    resolvedRealmCache.set(resolvedKey, resolved);
+  }
+  const { cellRealmIds, renderedRealms } = resolved;
+
+  const n = mesh.cellCount;
+  const cells: RenderedBiomeCell[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    cells[i] = {
+      cellId: i,
+      polygon: mesh.cellPolygons[i],
+      center: mesh.cellCenters[i],
+      elevation: hydro.elevation[i],
+      moisture: hydro.moisture[i],
+      temperature: hydro.temperature[i],
+      isLand: hydro.isLand[i] === 1,
+      isLake: hydro.isLake[i] === 1,
+      biome: hydro.biomes[i],
+      realmId: cellRealmIds[i],
+    };
+  }
+
+  const labels = buildRenderedLabels(doc, renderedRealms);
+  sceneRevisionCounter += 1;
+
+  return {
+    width: mesh.width,
+    height: mesh.height,
+    seed,
+    seaLevel: hydro.seaLevel,
+    revision: sceneRevisionCounter,
+    mesh,
+    cells,
+    landmasses: hydro.landmasses.map((c) => ({
+      ...c,
+      points: c.points.map((p) => [p[0], p[1]] as Vec2),
+      bbox: [...c.bbox] as [number, number, number, number],
+    })),
+    lakes: hydro.lakes.map((c) => ({
+      ...c,
+      points: c.points.map((p) => [p[0], p[1]] as Vec2),
+      bbox: [...c.bbox] as [number, number, number, number],
+    })),
+    shallowWaterPolygons: hydro.shallowWaterPolygons.map((ring) =>
+      ring.map((p) => [p[0], p[1]] as Vec2),
+    ),
+    rivers: hydro.rivers.map((r) => ({
+      ...r,
+      points: r.points.map((p) => [p[0], p[1]] as Vec2),
+      widths: [...r.widths],
+    })),
+    featureSymbols: hydro.featureSymbols.map((f) => ({
+      ...f,
+      position: [f.position[0], f.position[1]] as Vec2,
+    })),
+    realms: renderedRealms.map((r) => ({
+      ...r,
+      labelAnchor: [r.labelAnchor[0], r.labelAnchor[1]] as Vec2,
+      polygons: r.polygons.map((poly) =>
+        poly.map((ring) => ring.map((pt) => [pt[0], pt[1]] as Vec2)),
+      ),
+      borderSegments: r.borderSegments.map((seg) =>
+        seg.map((pt) => [pt[0], pt[1]] as Vec2),
+      ),
+      cellIds: [...r.cellIds],
+    })),
+    regions: deepClone(doc.layers.regions),
+    settlements: deepClone(doc.layers.settlements),
+    routes: deepClone(doc.layers.routes),
+    annotations: deepClone(doc.layers.annotations),
+    labels,
+  };
+}
+
+/**
+ * Deterministically generates a full, validated `MapDocumentV1` from `seed` and optional `params`.
+ * Same `(seed, params, options)` always produces 100% identical output.
+ */
+export function generateDocument(
+  seed: string,
+  params?: Partial<GeneratorParams>,
+  options?: { title?: string; themeId?: ThemeId },
+): MapDocumentV1 {
+  const normalizedSeed = seed.trim().length > 0 ? seed.trim() : 'avalon-42';
+  const defaultParams = createDefaultGeneratorParams();
+  const mergedParams: GeneratorParams = {
+    template: params?.template ?? defaultParams.template,
+    cellCount: clamp(
+      Math.round(params?.cellCount ?? defaultParams.cellCount),
+      100,
+      50_000,
+    ),
+    seaLevel: clamp01(params?.seaLevel ?? defaultParams.seaLevel),
+    roughness: clamp01(params?.roughness ?? defaultParams.roughness),
+    moisture: clamp01(params?.moisture ?? defaultParams.moisture),
+    realmCount: clamp(
+      Math.round(params?.realmCount ?? defaultParams.realmCount),
+      0,
+      32,
+    ),
+    settlementDensity: clamp01(
+      params?.settlementDensity ?? defaultParams.settlementDensity,
+    ),
+  };
+
+  const coordinateSystem = createDefaultCoordinateSystem();
+  const titleRng = createPrng(normalizedSeed).fork('names').fork('world');
+  const title =
+    options?.title && options.title.trim().length > 0
+      ? options.title.trim()
+      : generateWorldTitle(titleRng);
+
+  // Deterministic document ID derived from seed hash
+  const idRng = createPrng(normalizedSeed).fork('meta');
+  const idHash = Math.floor(idRng.next() * 0xffffffff)
+    .toString(16)
+    .padStart(8, '0');
+
+  const doc: MapDocumentV1 = {
+    format: DOCUMENT_FORMAT,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    meta: {
+      id: `map_${idHash}`,
+      title,
+      description: '',
+      author: '',
+      tags: [mergedParams.template],
+      license: 'CC-BY-4.0',
+      createdAt: DEFAULT_TIMESTAMP,
+      updatedAt: DEFAULT_TIMESTAMP,
+      appVersion: '0.1.0',
+    },
+    coordinateSystem,
+    generator: {
+      engine: 'wms-core',
+      engineVersion: '1.0.0',
+      seed: normalizedSeed,
+      params: mergedParams,
+    },
+    overrides: createEmptyOverrides(),
+    view: {
+      themeId: options?.themeId ?? 'parchment-fantasy',
+      layerVisibility: createDefaultLayerVisibility(),
+      viewport: {
+        center: [coordinateSystem.width / 2, coordinateSystem.height / 2],
+        zoom: 1,
+      },
+    },
+    layers: {
+      regions: [],
+      realms: [],
+      settlements: [],
+      routes: [],
+      annotations: [],
+    },
+    timeline: {
+      base: {
+        id: 'base',
+        label: '初版世界',
+        createdAt: DEFAULT_TIMESTAMP,
+        parentSnapshotId: null,
+        state: {
+          overrides: createEmptyOverrides(),
+          layers: {
+            regions: [],
+            realms: [],
+            settlements: [],
+            routes: [],
+            annotations: [],
+          },
+        },
+      },
+      snapshots: [],
+      activeSnapshotId: 'base',
+      eventLog: [],
+    },
+    assets: {},
+    extensionsUsed: [],
+    extensions: {},
+  };
+
+  // Run Stages 1-3 (cached) & Stage 4 procedural realms
+  const hydro = getOrBuildHydrologyStage(doc);
+  const { mesh } = hydro;
+  const hydroPrefix = `${normalizedSeed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${mergedParams.template}|${mergedParams.roughness.toFixed(4)}|${mergedParams.seaLevel.toFixed(4)}|${mergedParams.moisture.toFixed(4)}|none`;
+  const procRealms = getOrBuildProceduralRealms(
+    hydro,
+    normalizedSeed,
+    mergedParams.realmCount,
+    hydroPrefix,
+  );
+
+  // Materialize procedural RealmEntity objects
+  const realmTypes: readonly RealmType[] = [
+    'empire',
+    'kingdom',
+    'republic',
+    'federation',
+    'kingdom',
+    'city_state',
+    'order',
+    'guild',
+  ];
+  const realmRng = createPrng(normalizedSeed).fork('states').fork('meta');
+  const realmNameRng = createPrng(normalizedSeed).fork('names').fork('realms');
+  const usedRealmNames = new Set<string>();
+
+  for (let r = 0; r < procRealms.actualCount; r++) {
+    const capCell = procRealms.capitalCells[r];
+    const type = realmTypes[r % realmTypes.length];
+    const color = REALM_COLOR_PALETTE[r % REALM_COLOR_PALETTE.length];
+    const borderColor = darkenHexColor(color, 0.65);
+    const name = generateRealmName(realmNameRng, type, r, usedRealmNames);
+    const anchor: Vec2 = [mesh.points[capCell * 2], mesh.points[capCell * 2 + 1]];
+    void realmRng.next();
+
+    doc.layers.realms.push({
+      id: `realm_${r}`,
+      name,
+      type,
+      color,
+      borderColor,
+      capitalId: null,
+      labelAnchor: anchor,
+      source: 'generated',
+    });
+  }
+
+  // Resolve cell -> realmId mapping and stitched polygons
+  const { cellRealmIds, renderedRealms } = resolveRenderedRealms(
+    doc,
+    hydro,
+    procRealms,
+  );
+
+  // Materialize smoothed realm polygons & interior label anchors into doc.layers.realms
+  const renderedMap = new Map<string, RenderedRealm>();
+  for (const rr of renderedRealms) {
+    renderedMap.set(rr.id, rr);
+  }
+  for (const realm of doc.layers.realms) {
+    const rr = renderedMap.get(realm.id);
+    if (rr) {
+      realm.labelAnchor = [rr.labelAnchor[0], rr.labelAnchor[1]];
+      const geom = polygonsToRealmGeometry(rr.polygons);
+      if (geom) {
+        realm.geometry = geom;
+      }
+    }
+  }
+
+  // Stage 5: Settlements, Routes & Regions
+  const civ = generateProceduralCivilization(doc, hydro, procRealms, cellRealmIds);
+  doc.layers.settlements = civ.settlements;
+  doc.layers.routes = civ.routes;
+  doc.layers.regions = civ.regions;
+
+  // Snapshot base state into timeline.base for one-click reset to chapter 0
+  doc.timeline.base.state = {
+    overrides: deepClone(doc.overrides),
+    layers: deepClone(doc.layers),
+  };
+
+  return doc;
+}
+
+/**
+ * Helper exported for mutations needing live terrain access (e.g. route autoPath).
+ */
+export function getPathfindingTerrainForDocument(
+  doc: MapDocumentV1,
+): PathfindingTerrain {
+  const hydro = getOrBuildHydrologyStage(doc);
+  return {
+    mesh: hydro.mesh,
+    elevation: hydro.elevation,
+    isLand: hydro.isLand,
+    isLake: hydro.isLake,
+    isShallow: hydro.isShallow,
+    biomes: hydro.biomes,
+    seaLevel: hydro.seaLevel,
+  };
+}
+
+/**
+ * Helper exported for verifying ring cleanliness if needed.
+ */
+export function getCoastlineVertexCount(ring: readonly Vec2[]): number {
+  return stripClosingDuplicate(ring).length;
+}

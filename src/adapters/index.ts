@@ -1,0 +1,10 @@
+/**
+ * World Map Studio — Pluggable Storage & Asset Adapters Barrel Export
+ * Pure TypeScript, zero React dependencies.
+ */
+
+export * from './errors';
+export * from './memoryStorage';
+export * from './indexedDbStorage';
+export * from './localFileStorage';
+export * from './memoryAsset';

@@ -1,0 +1,618 @@
+/**
+ * World Map Studio — Lightweight Interactive SVG Overlay Projection Model
+ *
+ * Pure TypeScript, zero React / DOM dependencies.
+ * Projects settlements, collision-avoided labels, annotations, dynamic Living World
+ * overlay pins, and selection/highlight focus rings using the EXACT same
+ * ViewportTransform as Canvas 2D — guaranteeing zero drift at any zoom or DPR
+ * while enforcing a strict <300 interactive SVG node budget.
+ */
+
+import {
+  createDefaultLayerVisibility,
+  type AnnotationEntity,
+  type BBox,
+  type LayerVisibility,
+  type MapScaleConfig,
+  type RenderScene,
+  type SettlementEntity,
+  type SettlementKind,
+  type SettlementStatus,
+  type ThemeTokens,
+  type TransientOverlayPin,
+  type Vec2,
+  type ViewportTransform,
+} from '../schema';
+import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
+import {
+  getSettlementRadius,
+  resolveAnnotationBadgeKind,
+  resolveOverlayPinColor,
+} from './drawSymbols';
+import { getLabelLetterSpacing, layoutVisibleLabels } from './labels';
+import {
+  computeScaleBarMetrics,
+  getVisibleWorldBounds,
+  worldToScreen,
+  type ScaleBarMetrics,
+} from './viewport';
+
+export const MAX_INTERACTIVE_OVERLAY_NODES = 280;
+
+export interface OverlayInteractionState {
+  selectedEntityId?: string | null;
+  hoveredEntityId?: string | null;
+  highlightedEntityIds?: ReadonlySet<string> | readonly string[];
+  highlightColors?: ReadonlyMap<string, string> | Record<string, string>;
+  overlays?: readonly TransientOverlayPin[];
+  scaleConfig?: MapScaleConfig;
+  /** Optional override for total node cap (hard-clamped to <= 295). */
+  maxNodes?: number;
+}
+
+export interface OverlaySettlementNode {
+  id: string;
+  entityId: string;
+  name: string;
+  kind: SettlementKind;
+  status: SettlementStatus;
+  realmId: string | null;
+  importance: number;
+  worldPosition: Vec2;
+  screenPosition: Vec2;
+  radius: number;
+  fill: string;
+  stroke: string;
+  haloColor: string;
+  statusBadge: Exclude<SettlementStatus, 'thriving'> | null;
+  statusColor: string | null;
+  selected: boolean;
+  hovered: boolean;
+  highlighted: boolean;
+  highlightColor?: string;
+}
+
+export interface OverlayLabelNode {
+  id: string;
+  entityId: string;
+  layer: 'realms' | 'regions' | 'settlements' | 'annotations';
+  text: string;
+  style:
+    | 'realm'
+    | 'region'
+    | 'capital'
+    | 'city'
+    | 'town'
+    | 'water'
+    | 'annotation';
+  worldPosition: Vec2;
+  screenPosition: Vec2;
+  fontSize: number;
+  fontFamily: string;
+  fontWeight: number;
+  letterSpacing: number;
+  fill: string;
+  haloColor: string;
+  haloWidth: number;
+  italic: boolean;
+  uppercase: boolean;
+  opacity: number;
+  selected: boolean;
+  highlighted: boolean;
+}
+
+export interface OverlayAnnotationNode {
+  id: string;
+  entityId: string;
+  kind: AnnotationEntity['kind'];
+  badgeKind: 'pin' | 'label' | 'warning' | 'battle' | 'area' | 'note';
+  text: string;
+  worldPosition: Vec2;
+  screenPosition: Vec2;
+  screenPolygon?: Vec2[];
+  color: string;
+  fontSize: number;
+  selected: boolean;
+  hovered: boolean;
+  highlighted: boolean;
+}
+
+export interface OverlayPinNode {
+  id: string;
+  namespace: string;
+  kind: TransientOverlayPin['kind'];
+  glyphKind: 'party' | 'army' | 'quest' | 'event' | 'marker' | 'custom';
+  label: string;
+  tooltip?: string;
+  worldPosition: Vec2;
+  screenPosition: Vec2;
+  screenPath?: Vec2[];
+  heading?: number;
+  color: string;
+  haloColor: string;
+  pulse: boolean;
+  selected: boolean;
+  hovered: boolean;
+  pin: TransientOverlayPin;
+}
+
+export interface OverlayHighlightRing {
+  id: string;
+  entityId: string;
+  layer: 'settlements' | 'annotations' | 'realms' | 'regions' | 'overlays';
+  screenPosition: Vec2;
+  radius: number;
+  color: string;
+  kind: 'selected' | 'hovered' | 'highlighted';
+  pulse: boolean;
+}
+
+export interface InteractiveOverlayModel {
+  viewport: ViewportTransform;
+  visibleWorldBounds: BBox;
+  settlements: OverlaySettlementNode[];
+  labels: OverlayLabelNode[];
+  annotations: OverlayAnnotationNode[];
+  overlays: OverlayPinNode[];
+  highlights: OverlayHighlightRing[];
+  scaleBar: ScaleBarMetrics;
+  /** Total interactive elements projected (strictly < 300). */
+  nodeCount: number;
+}
+
+function toHighlightSet(
+  input?: ReadonlySet<string> | readonly string[],
+): Set<string> {
+  if (!input) return new Set();
+  if (input instanceof Set) return new Set(input);
+  return new Set(input as readonly string[]);
+}
+
+function resolveHighlightColor(
+  entityId: string,
+  map?: ReadonlyMap<string, string> | Record<string, string>,
+): string | undefined {
+  if (!map) return undefined;
+  if (map instanceof Map) return map.get(entityId);
+  return (map as Record<string, string>)[entityId];
+}
+
+function isInViewportBounds(
+  screenPos: Vec2,
+  viewport: ViewportTransform,
+  marginPx: number,
+): boolean {
+  return (
+    screenPos[0] >= -marginPx &&
+    screenPos[0] <= viewport.viewportWidth + marginPx &&
+    screenPos[1] >= -marginPx &&
+    screenPos[1] <= viewport.viewportHeight + marginPx
+  );
+}
+
+function resolveOverlayGlyphKind(
+  pin: TransientOverlayPin,
+): OverlayPinNode['glyphKind'] {
+  if (pin.kind === 'party') return 'party';
+  if (pin.kind === 'army') return 'army';
+  if (pin.kind === 'quest') return 'quest';
+  if (pin.kind === 'alert' || (pin.kind as string) === 'event') return 'event';
+  const iconHint = (pin.icon ?? '').toLowerCase();
+  if (iconHint === 'event' || iconHint === 'pulse') return 'event';
+  if (pin.kind === 'marker') return 'marker';
+  return 'custom';
+}
+
+function resolveSettlementColors(
+  settlement: SettlementEntity,
+  theme: ThemeTokens,
+): {
+  fill: string;
+  stroke: string;
+  statusBadge: Exclude<SettlementStatus, 'thriving'> | null;
+  statusColor: string | null;
+} {
+  const isRuined = settlement.status === 'ruined';
+  const fill = isRuined
+    ? theme.settlements.ruinedColor
+    : settlement.kind === 'capital'
+      ? theme.settlements.capitalFill
+      : settlement.kind === 'city' ||
+          settlement.kind === 'fortress' ||
+          settlement.kind === 'port'
+        ? theme.settlements.cityFill
+        : theme.settlements.townFill;
+
+  const stroke = isRuined
+    ? theme.settlements.ruinedColor
+    : settlement.kind === 'capital'
+      ? theme.settlements.capitalStroke
+      : settlement.kind === 'city' ||
+          settlement.kind === 'fortress' ||
+          settlement.kind === 'port'
+        ? theme.settlements.cityStroke
+        : theme.settlements.townStroke;
+
+  if (settlement.status === 'building') {
+    return {
+      fill,
+      stroke,
+      statusBadge: 'building',
+      statusColor: theme.settlements.buildingColor,
+    };
+  }
+  if (settlement.status === 'damaged') {
+    return {
+      fill,
+      stroke,
+      statusBadge: 'damaged',
+      statusColor: theme.settlements.damagedColor,
+    };
+  }
+  if (settlement.status === 'ruined') {
+    return {
+      fill,
+      stroke,
+      statusBadge: 'ruined',
+      statusColor: theme.settlements.ruinedColor,
+    };
+  }
+  return { fill, stroke, statusBadge: null, statusColor: null };
+}
+
+/**
+ * Pure headless builder for the interactive SVG overlay layer.
+ * Guarantees total projected interactive node count < 300.
+ */
+export function buildInteractiveOverlayModel(
+  scene: RenderScene,
+  theme: ThemeTokens,
+  visibilityInput: Partial<LayerVisibility> | undefined,
+  viewport: ViewportTransform,
+  state: OverlayInteractionState = {},
+): InteractiveOverlayModel {
+  const visibility: LayerVisibility = {
+    ...createDefaultLayerVisibility(),
+    ...(visibilityInput ?? {}),
+  };
+
+  const budgetCap = Math.max(
+    1,
+    Math.min(295, state.maxNodes ?? MAX_INTERACTIVE_OVERLAY_NODES),
+  );
+  let remainingBudget = budgetCap;
+
+  const selectedId = state.selectedEntityId ?? null;
+  const hoveredId = state.hoveredEntityId ?? null;
+  const highlightedSet = toHighlightSet(state.highlightedEntityIds);
+  const boostedIds = new Set<string>(highlightedSet);
+  if (selectedId) boostedIds.add(selectedId);
+  if (hoveredId) boostedIds.add(hoveredId);
+
+  const visibleWorldBounds = getVisibleWorldBounds(viewport);
+  const scaleCfg = state.scaleConfig ?? {
+    units: 'km' as const,
+    unitsPerLogicalUnit: 2.5,
+  };
+  const scaleBar = computeScaleBarMetrics(
+    viewport.scale,
+    scaleCfg.unitsPerLogicalUnit,
+    scaleCfg.units,
+    Math.min(148, Math.max(80, viewport.viewportWidth * 0.24)),
+  );
+
+  const overlays: OverlayPinNode[] = [];
+  const highlights: OverlayHighlightRing[] = [];
+  const settlements: OverlaySettlementNode[] = [];
+  const annotations: OverlayAnnotationNode[] = [];
+  const labels: OverlayLabelNode[] = [];
+
+  // 1. Dynamic Living World overlay pins (highest interactive priority)
+  const rawPins = state.overlays ?? [];
+  for (const pin of rawPins) {
+    if (remainingBudget <= 0) break;
+    const screenPosition = worldToScreen(pin.position, viewport);
+    const hasPath = Boolean(pin.path && pin.path.length >= 2);
+    if (!hasPath && !isInViewportBounds(screenPosition, viewport, 80)) {
+      continue;
+    }
+
+    const screenPath = hasPath
+      ? pin.path!.map((pt) => worldToScreen(pt, viewport))
+      : undefined;
+    const color = resolveOverlayPinColor(pin, theme);
+    const selected = selectedId === pin.id;
+    const hovered = hoveredId === pin.id;
+
+    overlays.push({
+      id: pin.id,
+      namespace: pin.namespace,
+      kind: pin.kind,
+      glyphKind: resolveOverlayGlyphKind(pin),
+      label: pin.label,
+      tooltip: pin.tooltip,
+      worldPosition: pin.position,
+      screenPosition,
+      screenPath,
+      heading: pin.heading,
+      color,
+      haloColor: theme.typography.haloColor,
+      pulse: pin.pulse ?? (pin.kind === 'alert' || pin.kind === 'party'),
+      selected,
+      hovered,
+      pin,
+    });
+    remainingBudget -= 1;
+
+    if ((selected || hovered) && remainingBudget > 0) {
+      highlights.push({
+        id: `hl_ov_${pin.id}`,
+        entityId: pin.id,
+        layer: 'overlays',
+        screenPosition,
+        radius: selected ? 15 : 13,
+        color: selected ? theme.overlays.selectionRing : theme.overlays.hoverRing,
+        kind: selected ? 'selected' : 'hovered',
+        pulse: selected,
+      });
+      remainingBudget -= 1;
+    }
+  }
+
+  // 2. Settlements (sorted by selection/highlight/importance so major cities always appear)
+  if (visibility.settlements && scene.settlements.length > 0 && remainingBudget > 0) {
+    const settlementCap = Math.min(remainingBudget, Math.max(40, Math.floor(budgetCap * 0.42)));
+    const visibleSettlements = scene.settlements
+      .map((s) => ({
+        entity: s,
+        screenPosition: worldToScreen(s.position, viewport),
+        boost:
+          (selectedId === s.id ? 100 : 0) +
+          (highlightedSet.has(s.id) ? 50 : 0) +
+          (hoveredId === s.id ? 25 : 0) +
+          (s.kind === 'capital' ? 12 : s.kind === 'city' ? 6 : 0) +
+          s.importance,
+      }))
+      .filter((item) => isInViewportBounds(item.screenPosition, viewport, 36))
+      .sort((a, b) => b.boost - a.boost || a.entity.id.localeCompare(b.entity.id));
+
+    for (const item of visibleSettlements) {
+      if (settlements.length >= settlementCap || remainingBudget <= 0) break;
+      const s = item.entity;
+      const selected = selectedId === s.id;
+      const hovered = hoveredId === s.id;
+      const highlighted = highlightedSet.has(s.id);
+      const highlightColor = resolveHighlightColor(s.id, state.highlightColors);
+
+      const colors = resolveSettlementColors(s, theme);
+      const baseR = getSettlementRadius(s.kind);
+      const radius = Math.max(3.5, Math.min(11, baseR * Math.pow(Math.max(0.4, viewport.scale), 0.16)));
+
+      settlements.push({
+        id: `ov_stl_${s.id}`,
+        entityId: s.id,
+        name: s.name,
+        kind: s.kind,
+        status: s.status,
+        realmId: s.realmId ?? null,
+        importance: s.importance,
+        worldPosition: s.position,
+        screenPosition: item.screenPosition,
+        radius,
+        fill: colors.fill,
+        stroke: colors.stroke,
+        haloColor: theme.typography.haloColor,
+        statusBadge: colors.statusBadge,
+        statusColor: colors.statusColor,
+        selected,
+        hovered,
+        highlighted,
+        highlightColor,
+      });
+      remainingBudget -= 1;
+
+      if ((selected || hovered || highlighted) && remainingBudget > 0) {
+        highlights.push({
+          id: `hl_stl_${s.id}`,
+          entityId: s.id,
+          layer: 'settlements',
+          screenPosition: item.screenPosition,
+          radius: radius + (selected ? 7 : 5.5),
+          color:
+            highlightColor ??
+            (selected
+              ? theme.overlays.selectionRing
+              : theme.overlays.hoverRing),
+          kind: selected ? 'selected' : highlighted ? 'highlighted' : 'hovered',
+          pulse: selected || highlighted,
+        });
+        remainingBudget -= 1;
+      }
+    }
+  }
+
+  // 3. Custom annotations (pin / label / warning / battle / area / note)
+  if (visibility.annotations && scene.annotations.length > 0 && remainingBudget > 0) {
+    const annCap = Math.min(remainingBudget, Math.max(20, Math.floor(budgetCap * 0.18)));
+    for (const ann of scene.annotations) {
+      if (annotations.length >= annCap || remainingBudget <= 0) break;
+      const screenPosition = worldToScreen(ann.position, viewport);
+      const hasPoly = Boolean(ann.polygon && ann.polygon.length >= 3);
+      if (!hasPoly && !isInViewportBounds(screenPosition, viewport, 48)) {
+        continue;
+      }
+
+      const selected = selectedId === ann.id;
+      const hovered = hoveredId === ann.id;
+      const highlighted = highlightedSet.has(ann.id);
+      const badgeKind = resolveAnnotationBadgeKind(ann);
+
+      const color =
+        ann.style?.color ??
+        (badgeKind === 'warning'
+          ? theme.overlays.alertColor
+          : badgeKind === 'battle'
+            ? theme.overlays.armyColor
+            : theme.overlays.questColor);
+
+      annotations.push({
+        id: `ov_ann_${ann.id}`,
+        entityId: ann.id,
+        kind: ann.kind,
+        badgeKind,
+        text: ann.text,
+        worldPosition: ann.position,
+        screenPosition,
+        screenPolygon: hasPoly
+          ? ann.polygon!.map((p) => worldToScreen(p, viewport))
+          : undefined,
+        color,
+        fontSize: ann.style?.fontSize ?? 12,
+        selected,
+        hovered,
+        highlighted,
+      });
+      remainingBudget -= 1;
+
+      if ((selected || hovered || highlighted) && remainingBudget > 0) {
+        highlights.push({
+          id: `hl_ann_${ann.id}`,
+          entityId: ann.id,
+          layer: 'annotations',
+          screenPosition,
+          radius: selected ? 13 : 11,
+          color:
+            resolveHighlightColor(ann.id, state.highlightColors) ??
+            (selected ? theme.overlays.selectionRing : theme.overlays.hoverRing),
+          kind: selected ? 'selected' : highlighted ? 'highlighted' : 'hovered',
+          pulse: selected || highlighted,
+        });
+        remainingBudget -= 1;
+      }
+    }
+  }
+
+  // 4. Realm / Region focus rings if selected or highlighted by host
+  if (remainingBudget > 0) {
+    if (visibility.realms) {
+      for (const realm of scene.realms) {
+        if (remainingBudget <= 0) break;
+        const selected = selectedId === realm.id;
+        const highlighted = highlightedSet.has(realm.id);
+        if (!selected && !highlighted) continue;
+        const sp = worldToScreen(realm.labelAnchor, viewport);
+        if (!isInViewportBounds(sp, viewport, 80)) continue;
+        highlights.push({
+          id: `hl_rlm_${realm.id}`,
+          entityId: realm.id,
+          layer: 'realms',
+          screenPosition: sp,
+          radius: 18,
+          color:
+            resolveHighlightColor(realm.id, state.highlightColors) ??
+            (selected ? theme.overlays.selectionRing : theme.overlays.hoverRing),
+          kind: selected ? 'selected' : 'highlighted',
+          pulse: true,
+        });
+        remainingBudget -= 1;
+      }
+    }
+    for (const region of scene.regions) {
+      if (remainingBudget <= 0) break;
+      const selected = selectedId === region.id;
+      const highlighted = highlightedSet.has(region.id);
+      if (!selected && !highlighted) continue;
+      const sp = worldToScreen(region.labelAnchor, viewport);
+      if (!isInViewportBounds(sp, viewport, 80)) continue;
+      highlights.push({
+        id: `hl_reg_${region.id}`,
+        entityId: region.id,
+        layer: 'regions',
+        screenPosition: sp,
+        radius: 15,
+        color:
+          resolveHighlightColor(region.id, state.highlightColors) ??
+          (selected ? theme.overlays.selectionRing : theme.overlays.hoverRing),
+        kind: selected ? 'selected' : 'highlighted',
+        pulse: true,
+      });
+      remainingBudget -= 1;
+    }
+  }
+
+  // 5. Collision-avoided labels filling remaining interactive node budget
+  if (visibility.labels && scene.labels.length > 0 && remainingBudget > 0) {
+    const filteredSourceLabels = scene.labels.filter((lbl) => {
+      if (lbl.layer === 'realms' && !visibility.realms) return false;
+      if (lbl.layer === 'settlements' && !visibility.settlements) return false;
+      if (lbl.layer === 'annotations' && !visibility.annotations) return false;
+      return true;
+    });
+
+    const laidOut = layoutVisibleLabels(
+      filteredSourceLabels,
+      viewport.scale,
+      remainingBudget,
+      {
+        visibleWorldBounds,
+        boostedEntityIds: boostedIds,
+      },
+    );
+
+    for (const lbl of laidOut) {
+      const screenPosition = worldToScreen(lbl.anchorPosition, viewport);
+      if (!isInViewportBounds(screenPosition, viewport, 100)) continue;
+      if (remainingBudget <= 0) break;
+
+      const selected = selectedId === lbl.entityId;
+      const highlighted = highlightedSet.has(lbl.entityId);
+
+      labels.push({
+        id: lbl.id,
+        entityId: lbl.entityId,
+        layer: lbl.layer,
+        text: lbl.uppercase ? lbl.text.toUpperCase() : lbl.text,
+        style: lbl.style,
+        worldPosition: lbl.anchorPosition,
+        screenPosition,
+        fontSize: lbl.computedFontSize,
+        fontFamily: resolveLabelFontFamily(lbl, theme),
+        fontWeight:
+          lbl.style === 'realm' || lbl.style === 'capital'
+            ? 700
+            : lbl.style === 'city'
+              ? 600
+              : 500,
+        letterSpacing: getLabelLetterSpacing(lbl),
+        fill: resolveLabelColor(lbl, theme),
+        haloColor: theme.typography.haloColor,
+        haloWidth: theme.typography.haloWidth,
+        italic: Boolean(lbl.italic || lbl.style === 'water'),
+        uppercase: Boolean(lbl.uppercase),
+        opacity: lbl.style === 'realm' ? 0.88 : 0.96,
+        selected,
+        highlighted,
+      });
+      remainingBudget -= 1;
+    }
+  }
+
+  const nodeCount =
+    overlays.length +
+    settlements.length +
+    annotations.length +
+    labels.length +
+    highlights.length;
+
+  return {
+    viewport,
+    visibleWorldBounds,
+    settlements,
+    labels,
+    annotations,
+    overlays,
+    highlights,
+    scaleBar,
+    nodeCount,
+  };
+}

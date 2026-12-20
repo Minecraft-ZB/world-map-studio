@@ -1,0 +1,1111 @@
+/**
+ * World Map Studio — Living World Unified Mutation Engine (`applyMutation`)
+ *
+ * Pure immutable state evolution supporting every `WorldMutation` defined in
+ * `src/schema/types.ts`:
+ * - terrain:modify (raise / lower / set_elevation / set_biome + coast/lake/river rebuild)
+ * - settlement:create / update / remove
+ * - route:create (with terrain-aware autoPath) / update / remove
+ * - realm:create / update / merge / remove
+ * - territory:transfer (cellIds / circle brush / polygon / fromRealmId + border restitch)
+ * - region:upsert / remove
+ * - annotation:upsert / remove
+ * - meta:update
+ * - world:batch (atomic multi-mutation execution with single final RenderScene rebuild)
+ *
+ * Never mutates the caller's input `MapDocumentV1`. Preserves all `extensions` losslessly.
+ */
+
+import type {
+  ApplyMutationOptions,
+  MutationResult,
+  RenderScene,
+} from '../schema/engine-contract';
+import {
+  EXTENSION_NAMESPACE_REGEX,
+  type AnnotationEntity,
+  type CellOverride,
+  type ExtensionMap,
+  type LayerId,
+  type MapDocumentV1,
+  type RealmEntity,
+  type RegionEntity,
+  type RouteEntity,
+  type SettlementEntity,
+  type SettlementKind,
+  type SingleWorldMutation,
+  type Vec2,
+  type WorldEventLogEntry,
+  type WorldMutation,
+} from '../schema/types';
+import {
+  buildRenderScene,
+  getOrBuildHydrologyStage,
+  getPathfindingTerrainForDocument,
+  syncMaterializedRealmsToDocument,
+} from './generator';
+import { clamp, clamp01, dist, pointInPolygon } from './geometry';
+import { findTerrainPath } from './pathfinding';
+import { darkenHexColor, deepClone } from './utils';
+
+function nextUniqueId(prefix: string, existing: Iterable<string>): string {
+  const used = new Set<string>(existing);
+  let idx = 1;
+  while (used.has(`${prefix}_${idx}`)) {
+    idx++;
+  }
+  return `${prefix}_${idx}`;
+}
+
+function defaultImportanceForKind(kind: SettlementKind): number {
+  switch (kind) {
+    case 'capital':
+      return 5;
+    case 'city':
+      return 4;
+    case 'port':
+    case 'fortress':
+    case 'town':
+      return 3;
+    case 'village':
+    case 'ruin':
+    case 'landmark':
+      return 2;
+  }
+}
+
+function mergeExtensions(
+  existing: ExtensionMap | undefined,
+  patch: ExtensionMap | undefined,
+): ExtensionMap | undefined {
+  if (!existing && !patch) return undefined;
+  if (!patch) return deepClone(existing);
+  if (!existing) return deepClone(patch);
+  return {
+    ...deepClone(existing),
+    ...deepClone(patch),
+  };
+}
+
+function registerExtensionsUsed(
+  doc: MapDocumentV1,
+  ext: ExtensionMap | undefined,
+): void {
+  if (!ext) return;
+  const set = new Set<string>(doc.extensionsUsed);
+  for (const key of Object.keys(ext)) {
+    if (EXTENSION_NAMESPACE_REGEX.test(key)) {
+      set.add(key);
+    }
+  }
+  doc.extensionsUsed = Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+function summarizeMutation(mutation: WorldMutation): string {
+  switch (mutation.type) {
+    case 'terrain:modify': {
+      const verb =
+        mutation.mode === 'raise'
+          ? '抬升地形'
+          : mutation.mode === 'lower'
+            ? '沉降地形'
+            : mutation.mode === 'set_elevation'
+              ? '设定高程'
+              : `绘制生物群系(${mutation.biome ?? '重置'})`;
+      return mutation.reason ? `${verb}：${mutation.reason}` : verb;
+    }
+    case 'settlement:create':
+      return `新建聚落「${mutation.settlement.name}」`;
+    case 'settlement:update':
+      return `更新聚落 ${mutation.id}`;
+    case 'settlement:remove':
+      return `移除聚落 ${mutation.id}`;
+    case 'route:create':
+      return `新建路线「${mutation.route.name}」(${mutation.route.kind})`;
+    case 'route:update':
+      return `更新路线 ${mutation.id}`;
+    case 'route:remove':
+      return `移除路线 ${mutation.id}`;
+    case 'realm:create':
+      return `建立新势力「${mutation.realm.name}」`;
+    case 'realm:update':
+      return `更新势力 ${mutation.id}`;
+    case 'realm:merge':
+      return `合并势力 ${mutation.sourceRealmId} -> ${mutation.targetRealmId}`;
+    case 'realm:remove':
+      return `解散势力 ${mutation.id}`;
+    case 'territory:transfer':
+      return mutation.targetRealmId
+        ? `领土划转至势力 ${mutation.targetRealmId}`
+        : '领土划转为无主之地';
+    case 'region:upsert':
+      return `更新地理区域「${mutation.region.name}」`;
+    case 'region:remove':
+      return `移除地理区域 ${mutation.id}`;
+    case 'annotation:upsert':
+      return `更新地图标注「${mutation.annotation.text || mutation.annotation.kind}」`;
+    case 'annotation:remove':
+      return `移除地图标注 ${mutation.id}`;
+    case 'meta:update':
+      return '更新地图元信息';
+    case 'world:batch':
+      return mutation.summary ?? `批量执行 ${mutation.mutations.length} 项世界演进`;
+  }
+}
+
+interface SingleExecutionContext {
+  doc: MapDocumentV1;
+  changedLayers: Set<LayerId>;
+  affectedEntityIds: Set<string>;
+  /** Lazily built snapshot of current scene when a mutation needs live cell ownership/terrain. */
+  cachedScene: RenderScene | null;
+  needsRealmMaterialize: boolean;
+}
+
+function ensureScene(ctx: SingleExecutionContext): RenderScene {
+  if (!ctx.cachedScene) {
+    ctx.cachedScene = buildRenderScene(ctx.doc);
+  }
+  return ctx.cachedScene;
+}
+
+function invalidateScene(ctx: SingleExecutionContext): void {
+  ctx.cachedScene = null;
+}
+
+function executeSingleMutation(
+  ctx: SingleExecutionContext,
+  mutation: SingleWorldMutation,
+): void {
+  const { doc, changedLayers, affectedEntityIds } = ctx;
+
+  switch (mutation.type) {
+    case 'terrain:modify': {
+      const hydro = getOrBuildHydrologyStage(doc);
+      const { mesh } = hydro;
+      const n = mesh.cellCount;
+
+      const targetWeights = new Map<number, number>();
+      const falloff = mutation.falloff ?? 'smooth';
+
+      if (mutation.cellIds) {
+        for (const cid of mutation.cellIds) {
+          if (Number.isInteger(cid) && cid >= 0 && cid < n) {
+            targetWeights.set(cid, 1);
+          }
+        }
+      }
+
+      if (mutation.center) {
+        const radius = Math.max(1, mutation.radius ?? 65);
+        const [cx, cy] = mutation.center;
+        const centerCell = mesh.findCell(cx, cy);
+        if (centerCell >= 0) {
+          targetWeights.set(centerCell, 1);
+        }
+        const rSq = radius * radius;
+        for (let i = 0; i < n; i++) {
+          const dx = mesh.points[i * 2] - cx;
+          const dy = mesh.points[i * 2 + 1] - cy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 <= rSq) {
+            const d = Math.sqrt(d2);
+            const w =
+              falloff === 'flat'
+                ? 1
+                : 0.5 * (1 + Math.cos(Math.PI * clamp01(d / radius)));
+            const prev = targetWeights.get(i) ?? 0;
+            if (w > prev) {
+              targetWeights.set(i, w);
+            }
+          }
+        }
+      }
+
+      if (targetWeights.size === 0) return;
+
+      const stepMag = Math.abs(mutation.delta ?? 0.14);
+
+      for (const [cid, weight] of targetWeights.entries()) {
+        if (weight <= 1e-4) continue;
+        const key = String(cid);
+        const current: CellOverride = doc.overrides.cells[key]
+          ? { ...doc.overrides.cells[key] }
+          : {};
+
+        if (mutation.mode === 'raise' || mutation.mode === 'lower') {
+          const signed = (mutation.mode === 'raise' ? 1 : -1) * stepMag * weight;
+          if (current.elevation !== undefined) {
+            current.elevation = clamp01(current.elevation + signed);
+          } else {
+            const prevDelta = current.elevationDelta ?? 0;
+            current.elevationDelta = clamp(prevDelta + signed, -1, 1);
+          }
+        } else if (mutation.mode === 'set_elevation') {
+          if (mutation.elevation !== undefined) {
+            current.elevation = clamp01(mutation.elevation);
+            delete current.elevationDelta;
+          } else {
+            // Reset elevation override when elevation is omitted
+            delete current.elevation;
+            delete current.elevationDelta;
+          }
+        } else if (mutation.mode === 'set_biome') {
+          if (mutation.biome !== undefined) {
+            current.biome = mutation.biome;
+          } else {
+            delete current.biome;
+          }
+        }
+
+        if (
+          current.elevation === undefined &&
+          current.elevationDelta === undefined &&
+          current.biome === undefined
+        ) {
+          delete doc.overrides.cells[key];
+        } else {
+          doc.overrides.cells[key] = current;
+        }
+      }
+
+      changedLayers.add('terrain');
+      changedLayers.add('biomes');
+      changedLayers.add('water');
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'settlement:create': {
+      const input = mutation.settlement;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'settle',
+              doc.layers.settlements.map((s) => s.id),
+            );
+
+      let resolvedRealmId: string | null = input.realmId ?? null;
+      if (input.realmId === undefined) {
+        const scene = ensureScene(ctx);
+        const cid = scene.mesh.findCell(input.position[0], input.position[1]);
+        if (cid >= 0) {
+          resolvedRealmId = scene.cells[cid].realmId;
+        }
+      }
+
+      const entity: SettlementEntity = {
+        id,
+        name: input.name,
+        kind: input.kind,
+        status: input.status ?? 'thriving',
+        position: [input.position[0], input.position[1]],
+        realmId: resolvedRealmId,
+        importance: clamp(
+          input.importance ?? defaultImportanceForKind(input.kind),
+          1,
+          5,
+        ),
+        source: input.source ?? 'manual',
+      };
+      if (input.population !== undefined) {
+        entity.population = Math.max(0, Math.round(input.population));
+      }
+      if (input.summary !== undefined) entity.summary = input.summary;
+      if (input.locked !== undefined) entity.locked = input.locked;
+      if (input.extensions !== undefined) {
+        entity.extensions = deepClone(input.extensions);
+        registerExtensionsUsed(doc, entity.extensions);
+      }
+
+      // Upsert safely if caller supplied an existing ID
+      const existingIdx = doc.layers.settlements.findIndex((s) => s.id === id);
+      if (existingIdx >= 0) {
+        doc.layers.settlements[existingIdx] = entity;
+      } else {
+        doc.layers.settlements.push(entity);
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('settlements');
+      changedLayers.add('labels');
+      return;
+    }
+
+    case 'settlement:update': {
+      const idx = doc.layers.settlements.findIndex((s) => s.id === mutation.id);
+      if (idx < 0) return;
+
+      const existing = doc.layers.settlements[idx];
+      const patch = mutation.patch;
+      const moved =
+        patch.position !== undefined &&
+        (patch.position[0] !== existing.position[0] ||
+          patch.position[1] !== existing.position[1]);
+
+      const mergedExt = mergeExtensions(existing.extensions, patch.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const updated: SettlementEntity = {
+        ...existing,
+        ...deepClone(patch),
+        id: existing.id,
+        position: patch.position
+          ? [patch.position[0], patch.position[1]]
+          : [existing.position[0], existing.position[1]],
+        importance: clamp(patch.importance ?? existing.importance, 1, 5),
+        source:
+          patch.source ??
+          (existing.source === 'generated' ? 'edited' : existing.source),
+      };
+      if (patch.population !== undefined) {
+        updated.population = Math.max(0, Math.round(patch.population));
+      }
+      if (mergedExt) {
+        updated.extensions = mergedExt;
+      }
+
+      doc.layers.settlements[idx] = updated;
+      affectedEntityIds.add(existing.id);
+      changedLayers.add('settlements');
+      changedLayers.add('labels');
+
+      // Keep attached route endpoints snapped if the settlement moved
+      if (moved) {
+        let routeTouched = false;
+        doc.layers.routes = doc.layers.routes.map((route) => {
+          if (route.fromId !== existing.id && route.toId !== existing.id) {
+            return route;
+          }
+          const nextWaypoints = route.waypoints.map((p): Vec2 => [p[0], p[1]]);
+          if (route.fromId === existing.id && nextWaypoints.length > 0) {
+            nextWaypoints[0] = [updated.position[0], updated.position[1]];
+          }
+          if (route.toId === existing.id && nextWaypoints.length > 0) {
+            nextWaypoints[nextWaypoints.length - 1] = [
+              updated.position[0],
+              updated.position[1],
+            ];
+          }
+          routeTouched = true;
+          affectedEntityIds.add(route.id);
+          return { ...route, waypoints: nextWaypoints };
+        });
+        if (routeTouched) {
+          changedLayers.add('routes');
+        }
+      }
+      return;
+    }
+
+    case 'settlement:remove': {
+      const idx = doc.layers.settlements.findIndex((s) => s.id === mutation.id);
+      if (idx < 0) return;
+
+      doc.layers.settlements.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('settlements');
+      changedLayers.add('labels');
+
+      // Clear capital reference on any realm pointing to removed settlement
+      for (const realm of doc.layers.realms) {
+        if (realm.capitalId === mutation.id) {
+          realm.capitalId = null;
+          affectedEntityIds.add(realm.id);
+          changedLayers.add('realms');
+        }
+      }
+
+      // Handle connected routes
+      if (mutation.removeConnectedRoutes) {
+        const before = doc.layers.routes.length;
+        doc.layers.routes = doc.layers.routes.filter((r) => {
+          const connected = r.fromId === mutation.id || r.toId === mutation.id;
+          if (connected) affectedEntityIds.add(r.id);
+          return !connected;
+        });
+        if (doc.layers.routes.length !== before) {
+          changedLayers.add('routes');
+        }
+      } else {
+        let touched = false;
+        doc.layers.routes = doc.layers.routes.map((r) => {
+          if (r.fromId !== mutation.id && r.toId !== mutation.id) return r;
+          touched = true;
+          affectedEntityIds.add(r.id);
+          return {
+            ...r,
+            fromId: r.fromId === mutation.id ? null : r.fromId,
+            toId: r.toId === mutation.id ? null : r.toId,
+          };
+        });
+        if (touched) changedLayers.add('routes');
+      }
+      return;
+    }
+
+    case 'route:create': {
+      const input = mutation.route;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'route',
+              doc.layers.routes.map((r) => r.id),
+            );
+
+      const fromSettle = input.fromId
+        ? doc.layers.settlements.find((s) => s.id === input.fromId)
+        : undefined;
+      const toSettle = input.toId
+        ? doc.layers.settlements.find((s) => s.id === input.toId)
+        : undefined;
+
+      let waypoints: Vec2[] = [];
+      const shouldAutoPath =
+        (input.autoPath === true || !input.waypoints || input.waypoints.length < 2) &&
+        fromSettle !== undefined &&
+        toSettle !== undefined;
+
+      if (shouldAutoPath && fromSettle && toSettle) {
+        const terrain = getPathfindingTerrainForDocument(doc);
+        const computed = findTerrainPath(
+          terrain,
+          fromSettle.position,
+          toSettle.position,
+          input.kind,
+          { allowFallback: true },
+        );
+        waypoints = computed ?? [
+          [fromSettle.position[0], fromSettle.position[1]],
+          [toSettle.position[0], toSettle.position[1]],
+        ];
+      } else if (input.waypoints && input.waypoints.length >= 2) {
+        waypoints = input.waypoints.map((p): Vec2 => [p[0], p[1]]);
+      } else if (fromSettle && toSettle) {
+        waypoints = [
+          [fromSettle.position[0], fromSettle.position[1]],
+          [toSettle.position[0], toSettle.position[1]],
+        ];
+      } else {
+        // Cannot create a valid LineString route with fewer than 2 points
+        return;
+      }
+
+      const entity: RouteEntity = {
+        id,
+        name: input.name,
+        kind: input.kind,
+        status: input.status ?? 'active',
+        fromId: input.fromId ?? null,
+        toId: input.toId ?? null,
+        waypoints,
+        source: input.source ?? 'manual',
+      };
+      if (input.summary !== undefined) entity.summary = input.summary;
+      if (input.locked !== undefined) entity.locked = input.locked;
+      if (input.extensions !== undefined) {
+        entity.extensions = deepClone(input.extensions);
+        registerExtensionsUsed(doc, entity.extensions);
+      }
+
+      const existingIdx = doc.layers.routes.findIndex((r) => r.id === id);
+      if (existingIdx >= 0) {
+        doc.layers.routes[existingIdx] = entity;
+      } else {
+        doc.layers.routes.push(entity);
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('routes');
+      return;
+    }
+
+    case 'route:update': {
+      const idx = doc.layers.routes.findIndex((r) => r.id === mutation.id);
+      if (idx < 0) return;
+
+      const existing = doc.layers.routes[idx];
+      const patch = mutation.patch;
+      const mergedExt = mergeExtensions(existing.extensions, patch.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const updated: RouteEntity = {
+        ...existing,
+        ...deepClone(patch),
+        id: existing.id,
+        waypoints:
+          patch.waypoints && patch.waypoints.length >= 2
+            ? patch.waypoints.map((p): Vec2 => [p[0], p[1]])
+            : existing.waypoints.map((p): Vec2 => [p[0], p[1]]),
+        source:
+          patch.source ??
+          (existing.source === 'generated' ? 'edited' : existing.source),
+      };
+      if (mergedExt) {
+        updated.extensions = mergedExt;
+      }
+
+      doc.layers.routes[idx] = updated;
+      affectedEntityIds.add(existing.id);
+      changedLayers.add('routes');
+      return;
+    }
+
+    case 'route:remove': {
+      const idx = doc.layers.routes.findIndex((r) => r.id === mutation.id);
+      if (idx < 0) return;
+      doc.layers.routes.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('routes');
+      return;
+    }
+
+    case 'realm:create': {
+      const input = mutation.realm;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'realm',
+              doc.layers.realms.map((r) => r.id),
+            );
+
+      const entity: RealmEntity = {
+        id,
+        name: input.name,
+        type: input.type,
+        color: input.color,
+        borderColor: input.borderColor ?? darkenHexColor(input.color, 0.65),
+        capitalId: input.capitalId ?? null,
+        labelAnchor: [input.labelAnchor[0], input.labelAnchor[1]],
+        source: input.source ?? 'manual',
+      };
+      if (input.geometry !== undefined) entity.geometry = deepClone(input.geometry);
+      if (input.summary !== undefined) entity.summary = input.summary;
+      if (input.locked !== undefined) entity.locked = input.locked;
+      if (input.extensions !== undefined) {
+        entity.extensions = deepClone(input.extensions);
+        registerExtensionsUsed(doc, entity.extensions);
+      }
+
+      const existingIdx = doc.layers.realms.findIndex((r) => r.id === id);
+      if (existingIdx >= 0) {
+        doc.layers.realms[existingIdx] = entity;
+      } else {
+        doc.layers.realms.push(entity);
+      }
+
+      // Assign initial territory cells if requested
+      const hydro = getOrBuildHydrologyStage(doc);
+      const { mesh, isLand } = hydro;
+      const assignedCells = new Set<number>();
+
+      if (input.seedCellIds) {
+        for (const cid of input.seedCellIds) {
+          if (Number.isInteger(cid) && cid >= 0 && cid < mesh.cellCount && isLand[cid] === 1) {
+            assignedCells.add(cid);
+          }
+        }
+      }
+
+      if (input.seedPosition) {
+        const radius = Math.max(10, input.initialRadius ?? 80);
+        const [sx, sy] = input.seedPosition;
+        const centerCell = mesh.findCell(sx, sy);
+        if (centerCell >= 0 && isLand[centerCell] === 1) {
+          assignedCells.add(centerCell);
+        }
+        for (let i = 0; i < mesh.cellCount; i++) {
+          if (isLand[i] === 0) continue;
+          if (dist([mesh.points[i * 2], mesh.points[i * 2 + 1]], input.seedPosition) <= radius) {
+            assignedCells.add(i);
+          }
+        }
+      }
+
+      for (const cid of assignedCells) {
+        doc.overrides.realmCells[String(cid)] = id;
+      }
+
+      // Update capital settlement's realmId if specified
+      if (entity.capitalId) {
+        const cap = doc.layers.settlements.find((s) => s.id === entity.capitalId);
+        if (cap) {
+          cap.realmId = id;
+          affectedEntityIds.add(cap.id);
+          changedLayers.add('settlements');
+        }
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'realm:update': {
+      const idx = doc.layers.realms.findIndex((r) => r.id === mutation.id);
+      if (idx < 0) return;
+
+      const existing = doc.layers.realms[idx];
+      const patch = mutation.patch;
+      const mergedExt = mergeExtensions(existing.extensions, patch.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const nextColor = patch.color ?? existing.color;
+      const nextBorderColor =
+        patch.borderColor ??
+        (patch.color !== undefined
+          ? darkenHexColor(patch.color, 0.65)
+          : existing.borderColor);
+
+      const updated: RealmEntity = {
+        ...existing,
+        ...deepClone(patch),
+        id: existing.id,
+        color: nextColor,
+        borderColor: nextBorderColor,
+        labelAnchor: patch.labelAnchor
+          ? [patch.labelAnchor[0], patch.labelAnchor[1]]
+          : [existing.labelAnchor[0], existing.labelAnchor[1]],
+        source:
+          patch.source ??
+          (existing.source === 'generated' ? 'edited' : existing.source),
+      };
+      if (mergedExt) {
+        updated.extensions = mergedExt;
+      }
+
+      doc.layers.realms[idx] = updated;
+      affectedEntityIds.add(existing.id);
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'realm:merge': {
+      if (mutation.sourceRealmId === mutation.targetRealmId) return;
+      const sourceIdx = doc.layers.realms.findIndex(
+        (r) => r.id === mutation.sourceRealmId,
+      );
+      const targetIdx = doc.layers.realms.findIndex(
+        (r) => r.id === mutation.targetRealmId,
+      );
+      if (sourceIdx < 0 || targetIdx < 0) return;
+
+      const scene = ensureScene(ctx);
+      // Reassign every land cell currently owned by sourceRealmId to targetRealmId
+      for (let i = 0; i < scene.cells.length; i++) {
+        const cell = scene.cells[i];
+        if (cell.isLand && cell.realmId === mutation.sourceRealmId) {
+          doc.overrides.realmCells[String(i)] = mutation.targetRealmId;
+        }
+      }
+
+      const targetRealm = doc.layers.realms[targetIdx];
+      const targetHasCapital = Boolean(targetRealm.capitalId);
+
+      // Update settlements owned by sourceRealmId
+      for (const settle of doc.layers.settlements) {
+        if (settle.realmId === mutation.sourceRealmId) {
+          settle.realmId = mutation.targetRealmId;
+          if (settle.kind === 'capital' && targetHasCapital) {
+            settle.kind = 'city';
+            settle.importance = Math.min(settle.importance, 4);
+          }
+          affectedEntityIds.add(settle.id);
+        }
+      }
+
+      // Apply optional rename / recolor on target realm
+      if (mutation.newName) targetRealm.name = mutation.newName;
+      if (mutation.newColor) {
+        targetRealm.color = mutation.newColor;
+        targetRealm.borderColor = darkenHexColor(mutation.newColor, 0.65);
+      }
+      targetRealm.source =
+        targetRealm.source === 'generated' ? 'edited' : targetRealm.source;
+
+      // Remove source realm
+      doc.layers.realms = doc.layers.realms.filter(
+        (r) => r.id !== mutation.sourceRealmId,
+      );
+
+      affectedEntityIds.add(mutation.sourceRealmId);
+      affectedEntityIds.add(mutation.targetRealmId);
+      changedLayers.add('realms');
+      changedLayers.add('settlements');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'realm:remove': {
+      const idx = doc.layers.realms.findIndex((r) => r.id === mutation.id);
+      if (idx < 0) return;
+
+      const reassignTo =
+        mutation.reassignToRealmId &&
+        mutation.reassignToRealmId !== mutation.id &&
+        doc.layers.realms.some((r) => r.id === mutation.reassignToRealmId)
+          ? mutation.reassignToRealmId
+          : null;
+
+      const scene = ensureScene(ctx);
+      for (let i = 0; i < scene.cells.length; i++) {
+        const cell = scene.cells[i];
+        if (cell.isLand && cell.realmId === mutation.id) {
+          doc.overrides.realmCells[String(i)] = reassignTo;
+        }
+      }
+
+      for (const settle of doc.layers.settlements) {
+        if (settle.realmId === mutation.id) {
+          settle.realmId = reassignTo;
+          if (settle.kind === 'capital' && reassignTo !== null) {
+            settle.kind = 'city';
+            settle.importance = Math.min(settle.importance, 4);
+          }
+          affectedEntityIds.add(settle.id);
+        }
+      }
+
+      doc.layers.realms.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      if (reassignTo) affectedEntityIds.add(reassignTo);
+      changedLayers.add('realms');
+      changedLayers.add('settlements');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'territory:transfer': {
+      const targetRealmId = mutation.targetRealmId;
+      if (
+        targetRealmId !== null &&
+        !doc.layers.realms.some((r) => r.id === targetRealmId)
+      ) {
+        return;
+      }
+
+      const scene = ensureScene(ctx);
+      const { mesh, cells } = scene;
+      const n = mesh.cellCount;
+
+      const candidates = new Set<number>();
+      const hasExplicitArea = Boolean(
+        (mutation.cellIds && mutation.cellIds.length > 0) ||
+          mutation.center !== undefined ||
+          (mutation.polygon && mutation.polygon.length >= 3),
+      );
+
+      if (mutation.cellIds) {
+        for (const cid of mutation.cellIds) {
+          if (Number.isInteger(cid) && cid >= 0 && cid < n) {
+            candidates.add(cid);
+          }
+        }
+      }
+
+      if (mutation.center) {
+        const radius = Math.max(1, mutation.radius ?? 70);
+        const [cx, cy] = mutation.center;
+        const centerCell = mesh.findCell(cx, cy);
+        if (centerCell >= 0) {
+          candidates.add(centerCell);
+        }
+        const rSq = radius * radius;
+        for (let i = 0; i < n; i++) {
+          const dx = mesh.points[i * 2] - cx;
+          const dy = mesh.points[i * 2 + 1] - cy;
+          if (dx * dx + dy * dy <= rSq) {
+            candidates.add(i);
+          }
+        }
+      }
+
+      if (mutation.polygon && mutation.polygon.length >= 3) {
+        for (let i = 0; i < n; i++) {
+          if (pointInPolygon(mesh.cellCenters[i], mutation.polygon)) {
+            candidates.add(i);
+          }
+        }
+      }
+
+      // If no spatial selector was provided but fromRealmId was given, transfer all its territory
+      if (!hasExplicitArea && mutation.fromRealmId) {
+        for (let i = 0; i < n; i++) {
+          if (cells[i].isLand && cells[i].realmId === mutation.fromRealmId) {
+            candidates.add(i);
+          }
+        }
+      }
+
+      const transferred = new Set<number>();
+      const affectedRealms = new Set<string>();
+      if (targetRealmId) affectedRealms.add(targetRealmId);
+
+      for (const cid of candidates) {
+        const cell = cells[cid];
+        if (!cell || !cell.isLand) continue;
+        if (mutation.fromRealmId && cell.realmId !== mutation.fromRealmId) {
+          continue;
+        }
+        if (cell.realmId) affectedRealms.add(cell.realmId);
+        doc.overrides.realmCells[String(cid)] = targetRealmId;
+        transferred.add(cid);
+      }
+
+      if (transferred.size === 0) return;
+
+      // Update settlement ownership inside transferred cells (default true)
+      if (mutation.updateSettlements !== false) {
+        let settlementsTouched = false;
+        for (const settle of doc.layers.settlements) {
+          const cid = mesh.findCell(settle.position[0], settle.position[1]);
+          if (cid >= 0 && transferred.has(cid)) {
+            const oldRealmId = settle.realmId;
+            if (oldRealmId !== targetRealmId) {
+              settle.realmId = targetRealmId;
+              affectedEntityIds.add(settle.id);
+              settlementsTouched = true;
+              if (oldRealmId) {
+                const oldRealm = doc.layers.realms.find((r) => r.id === oldRealmId);
+                if (oldRealm && oldRealm.capitalId === settle.id) {
+                  oldRealm.capitalId = null;
+                }
+              }
+            }
+          }
+        }
+        if (settlementsTouched) {
+          changedLayers.add('settlements');
+        }
+      }
+
+      for (const rid of affectedRealms) {
+        affectedEntityIds.add(rid);
+      }
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'region:upsert': {
+      const input = mutation.region;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'region',
+              doc.layers.regions.map((r) => r.id),
+            );
+      const existingIdx = doc.layers.regions.findIndex((r) => r.id === id);
+      const existing = existingIdx >= 0 ? doc.layers.regions[existingIdx] : undefined;
+      const mergedExt = mergeExtensions(existing?.extensions, input.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const entity: RegionEntity = {
+        id,
+        name: input.name,
+        kind: input.kind,
+        labelAnchor: [input.labelAnchor[0], input.labelAnchor[1]],
+        geometry: deepClone(input.geometry),
+        source:
+          input.source ??
+          (existing
+            ? existing.source === 'generated'
+              ? 'edited'
+              : existing.source
+            : 'manual'),
+      };
+      if (input.summary !== undefined) entity.summary = input.summary;
+      if (input.locked !== undefined) entity.locked = input.locked;
+      if (mergedExt) entity.extensions = mergedExt;
+
+      if (existingIdx >= 0) {
+        doc.layers.regions[existingIdx] = entity;
+      } else {
+        doc.layers.regions.push(entity);
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('terrain');
+      changedLayers.add('labels');
+      return;
+    }
+
+    case 'region:remove': {
+      const idx = doc.layers.regions.findIndex((r) => r.id === mutation.id);
+      if (idx < 0) return;
+      doc.layers.regions.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('terrain');
+      changedLayers.add('labels');
+      return;
+    }
+
+    case 'annotation:upsert': {
+      const input = mutation.annotation;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'ann',
+              doc.layers.annotations.map((a) => a.id),
+            );
+      const existingIdx = doc.layers.annotations.findIndex((a) => a.id === id);
+      const existing = existingIdx >= 0 ? doc.layers.annotations[existingIdx] : undefined;
+      const mergedExt = mergeExtensions(existing?.extensions, input.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const entity: AnnotationEntity = {
+        id,
+        kind: input.kind,
+        text: input.text,
+        position: [input.position[0], input.position[1]],
+        source: input.source ?? existing?.source ?? 'manual',
+      };
+      if (input.polygon !== undefined) {
+        entity.polygon = input.polygon.map((p): Vec2 => [p[0], p[1]]);
+      }
+      if (input.targetRef !== undefined) {
+        entity.targetRef = input.targetRef ? { ...input.targetRef } : null;
+      }
+      if (input.style !== undefined) {
+        entity.style = deepClone(input.style);
+      }
+      if (mergedExt) {
+        entity.extensions = mergedExt;
+      }
+
+      if (existingIdx >= 0) {
+        doc.layers.annotations[existingIdx] = entity;
+      } else {
+        doc.layers.annotations.push(entity);
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('annotations');
+      changedLayers.add('labels');
+      return;
+    }
+
+    case 'annotation:remove': {
+      const idx = doc.layers.annotations.findIndex((a) => a.id === mutation.id);
+      if (idx < 0) return;
+      doc.layers.annotations.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('annotations');
+      changedLayers.add('labels');
+      return;
+    }
+
+    case 'meta:update': {
+      const p = mutation.patch;
+      if (p.title !== undefined && p.title.trim().length > 0) {
+        doc.meta.title = p.title;
+      }
+      if (p.description !== undefined) doc.meta.description = p.description;
+      if (p.author !== undefined) doc.meta.author = p.author;
+      if (p.tags !== undefined) doc.meta.tags = [...p.tags];
+      if (p.license !== undefined) doc.meta.license = p.license;
+      changedLayers.add('decorations');
+      return;
+    }
+  }
+}
+
+/**
+ * Applies any `WorldMutation` (single or atomic `world:batch`) immutably to `doc`,
+ * recalculates the `RenderScene` (including coastlines, lakes, rivers & realm polygons
+ * when terrain/territory changed), and records an audit entry in `doc.timeline.eventLog`.
+ */
+export function applyMutation(
+  doc: MapDocumentV1,
+  mutation: WorldMutation,
+  options?: ApplyMutationOptions,
+): MutationResult {
+  const nextDoc = deepClone(doc);
+  const ctx: SingleExecutionContext = {
+    doc: nextDoc,
+    changedLayers: new Set<LayerId>(),
+    affectedEntityIds: new Set<string>(),
+    cachedScene: null,
+    needsRealmMaterialize: false,
+  };
+
+  if (mutation.type === 'world:batch') {
+    for (const sub of mutation.mutations) {
+      executeSingleMutation(ctx, sub);
+    }
+  } else {
+    executeSingleMutation(ctx, mutation);
+  }
+
+  const timestamp = new Date().toISOString();
+  nextDoc.meta.updatedAt = timestamp;
+
+  // Rebuild RenderScene once at the end and sync materialized realm polygons back to document
+  const scene = buildRenderScene(nextDoc);
+  if (ctx.needsRealmMaterialize) {
+    syncMaterializedRealmsToDocument(nextDoc, scene);
+  }
+
+  const summary =
+    options?.summary ??
+    (mutation.type === 'world:batch' ? mutation.summary : undefined) ??
+    summarizeMutation(mutation);
+
+  const era =
+    options?.era ??
+    (mutation.type === 'world:batch' ? mutation.era : undefined);
+
+  const logEntry: WorldEventLogEntry = {
+    id: nextUniqueId(
+      'evt',
+      nextDoc.timeline.eventLog.map((e) => e.id),
+    ),
+    timestamp,
+    snapshotId: nextDoc.timeline.activeSnapshotId,
+    summary,
+    mutation: deepClone(mutation),
+  };
+  if (era !== undefined) logEntry.era = era;
+  if (options?.actor !== undefined) logEntry.actor = options.actor;
+
+  if (options?.recordLog !== false) {
+    nextDoc.timeline.eventLog.push(logEntry);
+  }
+
+  return {
+    document: nextDoc,
+    scene,
+    changedLayers: Array.from(ctx.changedLayers),
+    affectedEntityIds: Array.from(ctx.affectedEntityIds),
+    logEntry,
+  };
+}

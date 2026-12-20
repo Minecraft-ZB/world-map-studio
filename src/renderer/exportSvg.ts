@@ -1,0 +1,1144 @@
+/**
+ * World Map Studio — 100% Headless True-Vector 10-Layer SVG Exporter
+ *
+ * Pure TypeScript, ZERO DOM / Canvas / React dependencies (runs cleanly in Node).
+ * Produces publication-ready, vector-editor-friendly (Figma / Illustrator / Inkscape)
+ * SVG 1.1 with:
+ *   - 10 canonical semantic <g id="layer-..."> groups
+ *   - All map typography cleanly consolidated at top in <g id="layer-labels">
+ *   - Crisp vector double-track railways, sleepers, roads, sea lanes & disrupted indicators
+ *   - Strict XML escaping & attribute sanitization (zero <script>, on*, or <image>)
+ *   - Offline system font stacks only
+ *   - Configurable coordinate decimal precision (default 2)
+ */
+
+import {
+  createDefaultLayerVisibility,
+  type AnnotationEntity,
+  type ExportSvgOptions,
+  type LayerVisibility,
+  type MapDocumentV1,
+  type RenderScene,
+  type RenderedFeatureSymbol,
+  type RenderedRiver,
+  type RouteEntity,
+  type SettlementEntity,
+  type ThemeTokens,
+  type TransientOverlayPin,
+  type Vec2,
+} from '../schema';
+import { getThemeTokens } from '../themes';
+import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
+import {
+  offsetPolyline,
+  sampleRouteAlongArc,
+  smoothRoutePolyline,
+} from './drawRoutes';
+import {
+  buildStarPolygon,
+  getSettlementRadius,
+  resolveAnnotationBadgeKind,
+  resolveOverlayPinColor,
+} from './drawSymbols';
+import {
+  getLabelLetterSpacing,
+  layoutVisibleLabels,
+  type PositionedLabel,
+} from './labels';
+import { computeScaleBarMetrics } from './viewport';
+
+export const SVG_LAYER_IDS = [
+  'layer-background',
+  'layer-biomes',
+  'layer-terrain',
+  'layer-water',
+  'layer-realms',
+  'layer-routes',
+  'layer-settlements',
+  'layer-annotations',
+  'layer-decorations',
+  'layer-labels',
+] as const;
+
+export type SvgLayerId = (typeof SVG_LAYER_IDS)[number];
+
+const SAFE_COLOR_REGEX =
+  /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*[\d.,\s%]+\)|hsla?\(\s*[\d.,\s%deg]+\)|[a-zA-Z]{3,20}|none|transparent)$/;
+
+/**
+ * Escapes all 5 XML special characters safely for text content and attribute values.
+ */
+export function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function sanitizeColor(color: string | undefined, fallback: string): string {
+  if (!color) return fallback;
+  const trimmed = color.trim();
+  if (SAFE_COLOR_REGEX.test(trimmed)) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+function sanitizeId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return /^[a-zA-Z_]/.test(cleaned) ? cleaned : `id_${cleaned}`;
+}
+
+function createFormatter(precision: number): (n: number) => string {
+  const digits = Math.max(0, Math.min(6, Math.round(precision)));
+  return (n: number): string => {
+    if (!Number.isFinite(n)) return '0';
+    const fixed = n.toFixed(digits);
+    const trimmed =
+      digits > 0 ? fixed.replace(/\.?0+$/, '') : fixed;
+    return trimmed === '-0' || trimmed === '' ? '0' : trimmed;
+  };
+}
+
+function polygonRingToPath(
+  ring: readonly Vec2[],
+  fmt: (n: number) => string,
+): string {
+  if (ring.length < 3) return '';
+  let d = `M${fmt(ring[0][0])},${fmt(ring[0][1])}`;
+  for (let i = 1; i < ring.length; i += 1) {
+    d += `L${fmt(ring[i][0])},${fmt(ring[i][1])}`;
+  }
+  return `${d}Z`;
+}
+
+function polylineToPath(
+  points: readonly Vec2[],
+  fmt: (n: number) => string,
+): string {
+  if (points.length < 2) return '';
+  let d = `M${fmt(points[0][0])},${fmt(points[0][1])}`;
+  for (let i = 1; i < points.length; i += 1) {
+    d += `L${fmt(points[i][0])},${fmt(points[i][1])}`;
+  }
+  return d;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layer Builders                                                             */
+/* -------------------------------------------------------------------------- */
+
+function buildFeatureSymbolSvg(
+  sym: RenderedFeatureSymbol,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const [x, y] = sym.position;
+  const baseSize = Math.max(6, Math.min(26, 12 * (sym.scale || 1)));
+  const mtStroke = sanitizeColor(theme.features.mountainStroke, '#5c422c');
+  const mtFill = sanitizeColor(theme.features.mountainFill, '#cbb99a');
+  const mtSnow = sanitizeColor(theme.features.mountainSnow, '#f7f3e9');
+  const trStroke = sanitizeColor(theme.features.treeStroke, '#485c3e');
+  const trFill = sanitizeColor(theme.features.treeFill, '#95a87a');
+
+  if (sym.kind === 'mountain' || sym.kind === 'volcano') {
+    const s = baseSize * (sym.kind === 'volcano' ? 1.2 : 1.12);
+    const w = s * (1.28 + (sym.variant % 2) * 0.12);
+    const h = s * (0.94 + ((sym.variant + 1) % 3) * 0.1);
+    const px = x + (sym.variant % 2 === 0 ? -0.05 : 0.05) * w;
+    const py = y - h;
+    const lx = x - w * 0.55;
+    const rx = x + w * 0.57;
+    const by = y + h * 0.18;
+    const sw = fmt(Math.max(0.85, s * 0.09));
+
+    const parts: string[] = [];
+    if (sym.kind === 'volcano') {
+      const cL = px - w * 0.1;
+      const cR = px + w * 0.1;
+      const cY = py + h * 0.12;
+      parts.push(
+        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(cL)},${fmt(cY)}L${fmt(cR)},${fmt(cY)}L${fmt(rx)},${fmt(by)}Z" fill="${mtFill}" fill-opacity="0.82" stroke="${mtStroke}" stroke-width="${sw}" stroke-linejoin="round"/>`,
+      );
+      parts.push(
+        `<line x1="${fmt(cL)}" y1="${fmt(cY)}" x2="${fmt(cR)}" y2="${fmt(cY)}" stroke="${sanitizeColor(theme.settlements.damagedColor, '#c84729')}" stroke-width="${fmt(Math.max(1.1, s * 0.11))}" stroke-linecap="round"/>`,
+      );
+    } else {
+      parts.push(
+        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(px)},${fmt(py)}L${fmt(rx)},${fmt(by)}Z" fill="${mtFill}" fill-opacity="0.82"/>`,
+      );
+      // Shaded eastern facet
+      parts.push(
+        `<path d="M${fmt(px)},${fmt(py)}L${fmt(px + w * 0.06)},${fmt(y - h * 0.3)}L${fmt(px - w * 0.02)},${fmt(by)}L${fmt(rx)},${fmt(by)}Z" fill="${mtStroke}" fill-opacity="0.24"/>`,
+      );
+      if (s >= 11) {
+        parts.push(
+          `<path d="M${fmt(px)},${fmt(py)}L${fmt(px - w * 0.18)},${fmt(py + h * 0.34)}L${fmt(px)},${fmt(py + h * 0.28)}L${fmt(px + w * 0.17)},${fmt(py + h * 0.32)}Z" fill="${mtSnow}" fill-opacity="${theme.isDark ? '0.5' : '0.84'}"/>`,
+        );
+      }
+      parts.push(
+        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(px)},${fmt(py)}L${fmt(rx)},${fmt(by)}M${fmt(px)},${fmt(py)}Q${fmt(px + w * 0.08)},${fmt(y - h * 0.34)} ${fmt(px - w * 0.02)},${fmt(by)}" fill="none" stroke="${mtStroke}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    return parts.join('');
+  }
+
+  if (sym.kind === 'hill') {
+    const w = baseSize * 1.05;
+    const h = baseSize * 0.4;
+    return `<path d="M${fmt(x - w * 0.6)},${fmt(y + h * 0.25)}Q${fmt(x - w * 0.08)},${fmt(y - h)} ${fmt(x + w * 0.5)},${fmt(y + h * 0.25)}" fill="none" stroke="${mtStroke}" stroke-opacity="0.7" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/>`;
+  }
+
+  if (sym.kind === 'pine_tree') {
+    const th = baseSize * 0.85;
+    const tw = baseSize * 0.38;
+    const d = `M${fmt(x)},${fmt(y - th)}L${fmt(x - tw)},${fmt(y - th * 0.15)}L${fmt(x - tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x - tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw)},${fmt(y - th * 0.15)}Z`;
+    return `<path d="${d}" fill="${trFill}" fill-opacity="0.76" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}" stroke-linejoin="round"/>`;
+  }
+
+  if (sym.kind === 'deciduous_tree') {
+    const r = baseSize * 0.34;
+    return `<g><line x1="${fmt(x)}" y1="${fmt(y)}" x2="${fmt(x)}" y2="${fmt(y + r * 1.1)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><circle cx="${fmt(x - r * 0.48)}" cy="${fmt(y - r * 0.12)}" r="${fmt(r * 0.68)}" fill="${trFill}" fill-opacity="0.76"/><circle cx="${fmt(x + r * 0.48)}" cy="${fmt(y - r * 0.06)}" r="${fmt(r * 0.64)}" fill="${trFill}" fill-opacity="0.76"/><circle cx="${fmt(x)}" cy="${fmt(y - r * 0.48)}" r="${fmt(r * 0.78)}" fill="${trFill}" fill-opacity="0.82" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}"/></g>`;
+  }
+
+  if (sym.kind === 'palm_tree') {
+    const tx = x + baseSize * 0.18;
+    const ty = y - baseSize * 0.55;
+    const r = baseSize * 0.42;
+    return `<path d="M${fmt(x)},${fmt(y + baseSize * 0.22)}Q${fmt(x + baseSize * 0.04)},${fmt(y - baseSize * 0.2)} ${fmt(tx)},${fmt(ty)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r)},${fmt(ty - r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r)},${fmt(ty - r * 0.25)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r * 0.6)},${fmt(ty + r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r * 0.7)},${fmt(ty + r * 0.4)}" fill="none" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.85, baseSize * 0.08))}" stroke-linecap="round"/>`;
+  }
+
+  if (sym.kind === 'dune') {
+    const w = baseSize * 0.95;
+    const h = baseSize * 0.32;
+    const duneColor = sanitizeColor(theme.features.duneStroke, '#9c7d4e');
+    return `<path d="M${fmt(x - w * 0.58)},${fmt(y + h * 0.3)}Q${fmt(x - w * 0.06)},${fmt(y - h * 0.85)} ${fmt(x + w * 0.54)},${fmt(y + h * 0.18)}" fill="none" stroke="${duneColor}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/>`;
+  }
+
+  // marsh
+  const w = baseSize * 0.8;
+  const riverColor = sanitizeColor(theme.water.riverStroke, '#598291');
+  return `<g><path d="M${fmt(x - w * 0.5)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.5)},${fmt(y + baseSize * 0.12)}" stroke="${riverColor}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.16)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.24)},${fmt(y - baseSize * 0.25)}M${fmt(x)},${fmt(y + baseSize * 0.12)}L${fmt(x)},${fmt(y - baseSize * 0.32)}M${fmt(x + w * 0.16)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.24)},${fmt(y - baseSize * 0.24)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.75, baseSize * 0.075))}" stroke-linecap="round"/></g>`;
+}
+
+function buildRiverSvg(
+  river: RenderedRiver,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const pts = river.points;
+  if (pts.length < 2) return '';
+  const color = sanitizeColor(theme.water.riverStroke, '#598291');
+  const segs: string[] = [];
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const w0 = river.widths[i] ?? 1.2;
+    const w1 = river.widths[i + 1] ?? w0;
+    const w = Math.max(0.75, Math.min(7, (w0 + w1) * 0.5));
+    segs.push(
+      `<line x1="${fmt(pts[i][0])}" y1="${fmt(pts[i][1])}" x2="${fmt(pts[i + 1][0])}" y2="${fmt(pts[i + 1][1])}" stroke="${color}" stroke-width="${fmt(w)}" stroke-linecap="round"/>`,
+    );
+  }
+  return `<g id="river-${sanitizeId(river.id)}" data-river-id="${escapeXml(river.id)}">${segs.join('')}</g>`;
+}
+
+function buildRouteSvg(
+  route: RouteEntity,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  if (!route.waypoints || route.waypoints.length < 2) return '';
+  const smoothed = smoothRoutePolyline(route.waypoints, 4);
+  const centerPath = polylineToPath(smoothed, fmt);
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+
+  const isBuilding = route.status === 'building';
+  const isDisrupted = route.status === 'disrupted';
+
+  const groupOpen = `<g id="route-${sanitizeId(route.id)}" data-route-id="${escapeXml(route.id)}" data-route-kind="${escapeXml(route.kind)}" data-route-status="${escapeXml(route.status)}"${isBuilding ? ' opacity="0.74"' : ''}>`;
+  const parts: string[] = [];
+
+  if (route.kind === 'railway') {
+    const baseW = theme.routes.railwayWidth;
+    const gauge = Math.max(2.6, baseW * 1.18);
+    const railW = Math.max(0.85, baseW * 0.34);
+    const primary = sanitizeColor(
+      isDisrupted
+        ? theme.routes.disruptedColor
+        : isBuilding
+          ? theme.routes.buildingColor
+          : theme.routes.railwayColor,
+      '#3a2617',
+    );
+    const tieColor = sanitizeColor(
+      isDisrupted
+        ? theme.routes.disruptedColor
+        : isBuilding
+          ? theme.routes.buildingColor
+          : theme.routes.railwayTieColor,
+      '#5c3f28',
+    );
+
+    if (theme.id === 'modern-atlas' && route.status === 'active') {
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.72" stroke-width="${fmt(baseW + 1.8)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${primary}" stroke-width="${fmt(baseW)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${tieColor}" stroke-width="${fmt(Math.max(1.1, baseW - 1.1))}" stroke-dasharray="6.5 6.5" stroke-linejoin="round"/>`,
+      );
+    } else {
+      // Vector ballast halo
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.52" stroke-width="${fmt(gauge + 2)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+
+      // Vector perpendicular railway sleepers (ties) combined into a single clean path
+      const tieSpacing = Math.max(5.5, gauge * 2.15);
+      const tieHalf = gauge * 0.92;
+      const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
+      let tiesD = '';
+      for (let i = 0; i < ties.length; i += 1) {
+        if (isDisrupted && i % 3 === 1) continue;
+        const t = ties[i];
+        tiesD += `M${fmt(t.point[0] - t.normal[0] * tieHalf)},${fmt(t.point[1] - t.normal[1] * tieHalf)}L${fmt(t.point[0] + t.normal[0] * tieHalf)},${fmt(t.point[1] + t.normal[1] * tieHalf)}`;
+      }
+      if (tiesD) {
+        parts.push(
+          `<path d="${tiesD}" fill="none" stroke="${tieColor}" stroke-width="${fmt(Math.max(0.85, railW * 0.95))}" stroke-linecap="round"/>`,
+        );
+      }
+
+      // Parallel double rails
+      const leftD = polylineToPath(offsetPolyline(smoothed, gauge * 0.48), fmt);
+      const rightD = polylineToPath(offsetPolyline(smoothed, -gauge * 0.48), fmt);
+      const dashAttr = isBuilding
+        ? ' stroke-dasharray="6 5"'
+        : isDisrupted
+          ? ' stroke-dasharray="9 8"'
+          : '';
+      parts.push(
+        `<path d="${leftD}" fill="none" stroke="${primary}" stroke-width="${fmt(railW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
+      );
+      parts.push(
+        `<path d="${rightD}" fill="none" stroke="${primary}" stroke-width="${fmt(railW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
+      );
+    }
+  } else if (route.kind === 'sea_lane') {
+    const color = sanitizeColor(
+      isDisrupted
+        ? theme.routes.disruptedColor
+        : isBuilding
+          ? theme.routes.buildingColor
+          : theme.routes.seaLaneColor,
+      '#486c7d',
+    );
+    const dash = isDisrupted ? '3 8' : '2.2 6';
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.82" stroke-width="${fmt(theme.routes.seaLaneWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+  } else {
+    // road
+    const color = sanitizeColor(
+      isDisrupted
+        ? theme.routes.disruptedColor
+        : isBuilding
+          ? theme.routes.buildingColor
+          : theme.routes.roadColor,
+      '#6f4e33',
+    );
+    const dash = isBuilding ? '4.5 5.5' : isDisrupted ? '6 7.5' : '7 4.2';
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.46" stroke-width="${fmt(theme.routes.roadWidth + 1.6)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-width="${fmt(theme.routes.roadWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+  }
+
+  // Disrupted warning cross marks
+  if (isDisrupted) {
+    const crosses = sampleRouteAlongArc(smoothed, 46, 23);
+    const size = 3.6;
+    let crossD = '';
+    for (const c of crosses) {
+      const [cx, cy] = c.point;
+      crossD += `M${fmt(cx - size)},${fmt(cy - size)}L${fmt(cx + size)},${fmt(cy + size)}M${fmt(cx + size)},${fmt(cy - size)}L${fmt(cx - size)},${fmt(cy + size)}`;
+    }
+    if (crossD) {
+      const warnColor = sanitizeColor(theme.routes.disruptedColor, '#b93829');
+      parts.push(
+        `<path d="${crossD}" fill="none" stroke="${halo}" stroke-width="2.6" stroke-linecap="round"/>`,
+      );
+      parts.push(
+        `<path d="${crossD}" fill="none" stroke="${warnColor}" stroke-width="1.4" stroke-linecap="round"/>`,
+      );
+    }
+  }
+
+  return `${groupOpen}${parts.join('')}</g>`;
+}
+
+function buildSettlementSvg(
+  settlement: SettlementEntity,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const [x, y] = settlement.position;
+  const r = getSettlementRadius(settlement.kind);
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const isRuined = settlement.status === 'ruined';
+  const fill = sanitizeColor(
+    isRuined
+      ? theme.settlements.ruinedColor
+      : settlement.kind === 'capital'
+        ? theme.settlements.capitalFill
+        : settlement.kind === 'city' ||
+            settlement.kind === 'fortress' ||
+            settlement.kind === 'port'
+          ? theme.settlements.cityFill
+          : theme.settlements.townFill,
+    '#efe3c8',
+  );
+  const stroke = sanitizeColor(
+    isRuined
+      ? theme.settlements.ruinedColor
+      : settlement.kind === 'capital'
+        ? theme.settlements.capitalStroke
+        : settlement.kind === 'city' ||
+            settlement.kind === 'fortress' ||
+            settlement.kind === 'port'
+          ? theme.settlements.cityStroke
+          : theme.settlements.townStroke,
+    '#3a2211',
+  );
+
+  const parts: string[] = [];
+  parts.push(
+    `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r + 2.2)}" fill="${halo}" fill-opacity="0.72"/>`,
+  );
+
+  if (settlement.kind === 'capital') {
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 1.12)}" fill="${halo}" stroke="${stroke}" stroke-width="1.6"/>`,
+    );
+    const star = buildStarPolygon(x, y, r * 0.92, r * 0.42, 5);
+    const pts = star.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(' ');
+    parts.push(
+      `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="1.1" stroke-linejoin="round"/>`,
+    );
+  } else if (settlement.kind === 'fortress') {
+    const d = `M${fmt(x - r * 0.85)},${fmt(y - r * 0.85)}L${fmt(x + r * 0.85)},${fmt(y - r * 0.85)}L${fmt(x + r * 0.85)},${fmt(y + r * 0.15)}Q${fmt(x)},${fmt(y + r * 1.12)} ${fmt(x - r * 0.85)},${fmt(y + r * 0.15)}Z`;
+    parts.push(
+      `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round"/>`,
+    );
+  } else if (settlement.kind === 'port') {
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.35"/>`,
+    );
+    const anchor = `M${fmt(x)},${fmt(y - r * 0.55)}L${fmt(x)},${fmt(y + r * 0.52)}M${fmt(x - r * 0.42)},${fmt(y - r * 0.18)}L${fmt(x + r * 0.42)},${fmt(y - r * 0.18)}M${fmt(x - r * 0.5)},${fmt(y + r * 0.18)}Q${fmt(x)},${fmt(y + r * 0.72)} ${fmt(x + r * 0.5)},${fmt(y + r * 0.18)}`;
+    parts.push(
+      `<path d="${anchor}" fill="none" stroke="${stroke}" stroke-width="1.25" stroke-linecap="round"/>`,
+    );
+  } else if (settlement.kind === 'city') {
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.55"/>`,
+    );
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 0.42)}" fill="${stroke}"/>`,
+    );
+  } else if (settlement.kind === 'landmark') {
+    const pts = `${fmt(x)},${fmt(y - r)} ${fmt(x + r * 0.8)},${fmt(y)} ${fmt(x)},${fmt(y + r)} ${fmt(x - r * 0.8)},${fmt(y)}`;
+    parts.push(
+      `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="1.35" stroke-linejoin="round"/>`,
+    );
+  } else {
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.3"/>`,
+    );
+  }
+
+  // Living World status badges
+  if (settlement.status === 'building') {
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r + 3.6)}" fill="none" stroke="${sanitizeColor(theme.settlements.buildingColor, '#c27b25')}" stroke-width="1.5" stroke-dasharray="3 2.5"/>`,
+    );
+  } else if (settlement.status === 'damaged') {
+    const bx = x + r * 0.95;
+    const by = y - r * 0.95;
+    const br = 3.8;
+    const pts = `${fmt(bx)},${fmt(by - br)} ${fmt(bx + br)},${fmt(by + br * 0.85)} ${fmt(bx - br)},${fmt(by + br * 0.85)}`;
+    parts.push(
+      `<polygon points="${pts}" fill="${sanitizeColor(theme.settlements.damagedColor, '#c84729')}" stroke="${halo}" stroke-width="1"/>`,
+    );
+  } else if (settlement.status === 'ruined') {
+    const s = r * 0.72;
+    const cross = `M${fmt(x - s)},${fmt(y - s)}L${fmt(x + s)},${fmt(y + s)}M${fmt(x + s)},${fmt(y - s)}L${fmt(x - s)},${fmt(y + s)}`;
+    parts.push(
+      `<path d="${cross}" fill="none" stroke="${sanitizeColor(theme.settlements.ruinedColor, '#766e64')}" stroke-width="1.6" stroke-linecap="round"/>`,
+    );
+  }
+
+  return `<g id="settlement-${sanitizeId(settlement.id)}" data-settlement-id="${escapeXml(settlement.id)}" data-kind="${escapeXml(settlement.kind)}" data-status="${escapeXml(settlement.status)}"${isRuined ? ' opacity="0.74"' : ''}>${parts.join('')}</g>`;
+}
+
+function buildAnnotationSvg(
+  ann: AnnotationEntity,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const badge = resolveAnnotationBadgeKind(ann);
+  const color = sanitizeColor(ann.style?.color, theme.overlays.questColor);
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const [x, y] = ann.position;
+  const r = 5.5;
+
+  if (badge === 'area' && ann.polygon && ann.polygon.length >= 3) {
+    const d = polygonRingToPath(ann.polygon, fmt);
+    return `<g id="annotation-${sanitizeId(ann.id)}" data-annotation-id="${escapeXml(ann.id)}"><path d="${d}" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.5" stroke-dasharray="5 4"/></g>`;
+  }
+
+  if (badge === 'label') {
+    return '';
+  }
+
+  if (badge === 'warning') {
+    const pts = `${fmt(x)},${fmt(y - r * 1.15)} ${fmt(x + r * 1.1)},${fmt(y + r * 0.9)} ${fmt(x - r * 1.1)},${fmt(y + r * 0.9)}`;
+    return `<g id="annotation-${sanitizeId(ann.id)}" data-annotation-id="${escapeXml(ann.id)}"><polygon points="${pts}" fill="${sanitizeColor(theme.overlays.alertColor, '#dc2626')}" stroke="${halo}" stroke-width="1.2"/></g>`;
+  }
+
+  if (badge === 'battle') {
+    const s = r * 0.72;
+    const d = `M${fmt(x - s)},${fmt(y - s)}L${fmt(x + s)},${fmt(y + s)}M${fmt(x + s)},${fmt(y - s)}L${fmt(x - s)},${fmt(y + s)}`;
+    return `<g id="annotation-${sanitizeId(ann.id)}" data-annotation-id="${escapeXml(ann.id)}"><circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 1.1)}" fill="${halo}" fill-opacity="0.85"/><path d="${d}" stroke="${sanitizeColor(theme.overlays.armyColor, '#b91c1c')}" stroke-width="1.6" stroke-linecap="round"/></g>`;
+  }
+
+  const pinPath = `M${fmt(x)},${fmt(y + r * 0.55)}L${fmt(x - r * 0.68)},${fmt(y - r * 0.45)}A${fmt(r * 0.72)},${fmt(r * 0.72)} 0 1,1 ${fmt(x + r * 0.68)},${fmt(y - r * 0.45)}Z`;
+  return `<g id="annotation-${sanitizeId(ann.id)}" data-annotation-id="${escapeXml(ann.id)}"><path d="${pinPath}" fill="${color}" stroke="${halo}" stroke-width="1.2" stroke-linejoin="round"/></g>`;
+}
+
+function buildOverlayPinVectorSvg(
+  pin: TransientOverlayPin,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const color = sanitizeColor(resolveOverlayPinColor(pin, theme), '#2563eb');
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const [x, y] = pin.position;
+  const r = 7;
+  const parts: string[] = [];
+
+  if (pin.path && pin.path.length >= 2) {
+    parts.push(
+      `<path d="${polylineToPath(pin.path, fmt)}" fill="none" stroke="${color}" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>`,
+    );
+  }
+  parts.push(
+    `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 1.45)}" fill="${color}" fill-opacity="0.22"/>`,
+  );
+  parts.push(
+    `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${color}" stroke="${halo}" stroke-width="1.8"/>`,
+  );
+  return `<g id="overlay-${sanitizeId(pin.id)}" data-overlay-kind="${escapeXml(pin.kind)}">${parts.join('')}</g>`;
+}
+
+function buildCompassRoseSvg(
+  cx: number,
+  cy: number,
+  r: number,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const primary = sanitizeColor(theme.decorations.compassPrimary, '#4a311d');
+  const secondary = sanitizeColor(theme.decorations.compassSecondary, '#b9935a');
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const inner = r * 0.25;
+  const sub = r * 0.68;
+
+  const petals: string[] = [];
+  petals.push(
+    `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r * 0.88)}" fill="${theme.isDark ? '#070e18' : '#fffaf0'}" fill-opacity="0.52" stroke="${secondary}" stroke-width="1.1"/>`,
+  );
+
+  // Intercardinal points
+  for (let i = 0; i < 4; i += 1) {
+    const a = Math.PI * 0.25 + (i * Math.PI) / 2;
+    const tipX = cx + Math.sin(a) * sub;
+    const tipY = cy - Math.cos(a) * sub;
+    const leftX = cx + Math.sin(a - Math.PI * 0.5) * (inner * 0.55);
+    const leftY = cy - Math.cos(a - Math.PI * 0.5) * (inner * 0.55);
+    const rightX = cx + Math.sin(a + Math.PI * 0.5) * (inner * 0.55);
+    const rightY = cy - Math.cos(a + Math.PI * 0.5) * (inner * 0.55);
+    petals.push(
+      `<polygon points="${fmt(tipX)},${fmt(tipY)} ${fmt(rightX)},${fmt(rightY)} ${fmt(cx)},${fmt(cy)}" fill="${secondary}"/>`,
+    );
+    petals.push(
+      `<polygon points="${fmt(tipX)},${fmt(tipY)} ${fmt(leftX)},${fmt(leftY)} ${fmt(cx)},${fmt(cy)}" fill="${halo}" stroke="${secondary}" stroke-width="0.75"/>`,
+    );
+  }
+
+  // Cardinal points
+  for (let i = 0; i < 4; i += 1) {
+    const a = (i * Math.PI) / 2;
+    const tipX = cx + Math.sin(a) * r;
+    const tipY = cy - Math.cos(a) * r;
+    const leftX = cx + Math.sin(a - Math.PI * 0.5) * inner;
+    const leftY = cy - Math.cos(a - Math.PI * 0.5) * inner;
+    const rightX = cx + Math.sin(a + Math.PI * 0.5) * inner;
+    const rightY = cy - Math.cos(a + Math.PI * 0.5) * inner;
+    petals.push(
+      `<polygon points="${fmt(tipX)},${fmt(tipY)} ${fmt(rightX)},${fmt(rightY)} ${fmt(cx)},${fmt(cy)}" fill="${primary}"/>`,
+    );
+    petals.push(
+      `<polygon points="${fmt(tipX)},${fmt(tipY)} ${fmt(leftX)},${fmt(leftY)} ${fmt(cx)},${fmt(cy)}" fill="${halo}" stroke="${primary}" stroke-width="0.9"/>`,
+    );
+  }
+  petals.push(
+    `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(Math.max(2.2, r * 0.085))}" fill="${primary}"/>`,
+  );
+
+  return `<g id="decoration-compass">${petals.join('')}</g>`;
+}
+
+function buildScaleBarGeometrySvg(
+  x: number,
+  y: number,
+  width: number,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const fill = sanitizeColor(theme.decorations.scaleBarFill, '#4a311d');
+  const stroke = sanitizeColor(theme.decorations.scaleBarStroke, '#4a311d');
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const w = Math.max(44, width);
+  const h = 6;
+  const segW = w / 4;
+  const parts: string[] = [];
+
+  parts.push(
+    `<rect x="${fmt(x - 10)}" y="${fmt(y - 20)}" width="${fmt(w + 26)}" height="34" fill="${theme.isDark ? '#070e18' : '#fffbf2'}" fill-opacity="0.72" stroke="${stroke}" stroke-opacity="0.32" stroke-width="0.85"/>`,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    parts.push(
+      `<rect x="${fmt(x + i * segW)}" y="${fmt(y)}" width="${fmt(segW)}" height="${fmt(h)}" fill="${i % 2 === 0 ? fill : halo}"/>`,
+    );
+  }
+  parts.push(
+    `<rect x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" fill="none" stroke="${stroke}" stroke-width="1.1"/>`,
+  );
+  return `<g id="decoration-scalebar">${parts.join('')}</g>`;
+}
+
+function buildLabelTextSvg(
+  label: PositionedLabel,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+): string {
+  const [x, y] = label.anchorPosition;
+  const fill = sanitizeColor(resolveLabelColor(label, theme), '#2a1b0f');
+  const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
+  const family = resolveLabelFontFamily(label, theme);
+  const weight =
+    label.style === 'realm' || label.style === 'capital'
+      ? '700'
+      : label.style === 'city'
+        ? '600'
+        : '500';
+  const italic =
+    label.italic || label.style === 'water' ? ' font-style="italic"' : '';
+  const spacing = getLabelLetterSpacing(label);
+  const spacingAttr =
+    spacing > 0.2 ? ` letter-spacing="${fmt(spacing)}"` : '';
+  const text = label.uppercase ? label.text.toUpperCase() : label.text;
+
+  return `<text id="label-${sanitizeId(label.id)}" data-entity-id="${escapeXml(label.entityId)}" data-label-style="${escapeXml(label.style)}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(family)}" font-size="${fmt(label.computedFontSize)}" font-weight="${weight}"${italic}${spacingAttr} fill="${fill}" fill-opacity="${label.style === 'realm' ? '0.88' : '0.96'}" stroke="${halo}" stroke-width="${fmt(theme.typography.haloWidth)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(text)}</text>`;
+}
+
+/**
+ * Exports the RenderScene + MapDocumentV1 to a standalone, 100% headless,
+ * 10-layer semantic vector SVG XML string.
+ */
+export function exportToSvg(
+  scene: RenderScene,
+  doc: MapDocumentV1,
+  theme: ThemeTokens,
+  options: ExportSvgOptions = {},
+  overlays: readonly TransientOverlayPin[] = [],
+): string {
+  const activeTheme =
+    options.themeId && options.themeId !== theme.id
+      ? getThemeTokens(options.themeId)
+      : theme;
+
+  const visibility: LayerVisibility = {
+    ...createDefaultLayerVisibility(),
+    ...doc.view.layerVisibility,
+    ...(options.layers ?? {}),
+  };
+
+  const fmt = createFormatter(options.precision ?? 2);
+  const width = Math.max(1, scene.width);
+  const height = Math.max(1, scene.height);
+  const background = options.background ?? 'theme';
+  const dec = options.decorations ?? {};
+  const showDecorations = visibility.decorations;
+  const showFrame = dec.frame ?? showDecorations;
+  const showCompass = dec.compass ?? showDecorations;
+  const showScaleBar = dec.scaleBar ?? showDecorations;
+  const showTitle = dec.title ?? false;
+  const showLegend = dec.legend ?? false;
+
+  // Shared landmass path string for <clipPath> & coastal ripples
+  const landmassCombinedD = scene.landmasses
+    .map((lm) => polygonRingToPath(lm.points, fmt))
+    .filter(Boolean)
+    .join('');
+
+  // <defs>: Ocean gradient + landmass clipPath (zero raster <image> elements!)
+  const defsParts: string[] = [];
+  defsParts.push(
+    `<radialGradient id="wms-ocean-grad" cx="50%" cy="48%" r="65%"><stop offset="0%" stop-color="${sanitizeColor(activeTheme.ocean.shallow, '#cfe0df')}"/><stop offset="45%" stop-color="${sanitizeColor(activeTheme.ocean.mid, '#b4c9cd')}"/><stop offset="100%" stop-color="${sanitizeColor(activeTheme.ocean.deep, '#9ab2b9')}"/></radialGradient>`,
+  );
+  if (landmassCombinedD) {
+    defsParts.push(
+      `<clipPath id="wms-landmass-clip"><path d="${landmassCombinedD}"/></clipPath>`,
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 1. layer-background                                                    */
+  /* ---------------------------------------------------------------------- */
+  const bgParts: string[] = [];
+  if (background === 'theme') {
+    bgParts.push(
+      `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="url(#wms-ocean-grad)"/>`,
+    );
+  } else if (background !== 'transparent') {
+    bgParts.push(
+      `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, activeTheme.ocean.mid)}"/>`,
+    );
+  }
+
+  if (visibility.grid || (activeTheme.id === 'dark-tactical' && background === 'theme')) {
+    const subtle = !visibility.grid;
+    const step = Math.max(80, Math.round(width / 16));
+    let gridD = '';
+    for (let x = step; x < width; x += step) {
+      gridD += `M${fmt(x)},0L${fmt(x)},${fmt(height)}`;
+    }
+    for (let y = step; y < height; y += step) {
+      gridD += `M0,${fmt(y)}L${fmt(width)},${fmt(y)}`;
+    }
+    if (gridD) {
+      bgParts.push(
+        `<path d="${gridD}" fill="none" stroke="${sanitizeColor(activeTheme.ocean.gridLine, 'rgba(92,70,46,0.14)')}" stroke-opacity="${subtle ? '0.45' : '1'}" stroke-width="${subtle ? '0.7' : '0.85'}"/>`,
+      );
+    }
+  }
+
+  if ((visibility.water || visibility.terrain) && scene.shallowWaterPolygons.length > 0) {
+    const shelfD = scene.shallowWaterPolygons
+      .map((poly) => polygonRingToPath(poly, fmt))
+      .filter(Boolean)
+      .join('');
+    if (shelfD) {
+      bgParts.push(
+        `<path d="${shelfD}" fill="${sanitizeColor(activeTheme.ocean.shallow, '#cfe0df')}" fill-opacity="${activeTheme.isDark ? '0.52' : '0.42'}"/>`,
+      );
+    }
+  }
+
+  // Multi-ring coastal ripples outside landmasses
+  const rippleCount = Math.max(0, Math.min(5, activeTheme.ocean.coastRippleCount));
+  if ((visibility.water || visibility.terrain) && rippleCount > 0 && landmassCombinedD) {
+    const rippleColor = sanitizeColor(activeTheme.ocean.coastRipple, '#6b858f');
+    const shallowColor = sanitizeColor(activeTheme.ocean.shallow, '#cfe0df');
+    for (let i = rippleCount; i >= 1; i -= 1) {
+      const bandWidth = i * 9.5;
+      const alpha = Math.max(0.08, 0.3 - i * 0.06);
+      bgParts.push(
+        `<path d="${landmassCombinedD}" fill="none" stroke="${rippleColor}" stroke-opacity="${fmt(alpha)}" stroke-width="${fmt(bandWidth)}" stroke-linejoin="round"/>`,
+      );
+      if (i > 1) {
+        bgParts.push(
+          `<path d="${landmassCombinedD}" fill="none" stroke="${shallowColor}" stroke-opacity="${activeTheme.isDark ? '0.45' : '0.55'}" stroke-width="${fmt(bandWidth - 2.2)}" stroke-linejoin="round"/>`,
+        );
+      }
+    }
+  }
+
+  // Landmass base silhouette (visible when terrain or biomes are enabled)
+  if ((visibility.terrain || visibility.biomes) && landmassCombinedD) {
+    bgParts.push(
+      `<path d="${landmassCombinedD}" fill="${sanitizeColor(activeTheme.land.base, '#efe3c8')}"/>`,
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 2. layer-biomes (clipped cleanly to landmasses)                        */
+  /* ---------------------------------------------------------------------- */
+  const biomeParts: string[] = [];
+  if (visibility.biomes && scene.cells.length > 0) {
+    // Group cells by biome color to keep SVG clean, compact, and editor-friendly
+    const byBiome = new Map<string, string[]>();
+    for (const cell of scene.cells) {
+      if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+      const d = polygonRingToPath(cell.polygon, fmt);
+      if (!d) continue;
+      const list = byBiome.get(cell.biome);
+      if (list) list.push(d);
+      else byBiome.set(cell.biome, [d]);
+    }
+    for (const [biomeId, paths] of byBiome.entries()) {
+      const fill = sanitizeColor(
+        activeTheme.biomes[biomeId as keyof typeof activeTheme.biomes],
+        activeTheme.land.base,
+      );
+      biomeParts.push(
+        `<path data-biome="${escapeXml(biomeId)}" d="${paths.join('')}" fill="${fill}" stroke="${fill}" stroke-width="0.65"/>`,
+      );
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 3. layer-terrain (relief shading + hand-drawn mountain/forest symbols) */
+  /* ---------------------------------------------------------------------- */
+  const terrainParts: string[] = [];
+  if (visibility.terrain && scene.featureSymbols.length > 0) {
+    const sortedSymbols = [...scene.featureSymbols].sort(
+      (a, b) => a.position[1] - b.position[1],
+    );
+    for (const sym of sortedSymbols) {
+      terrainParts.push(buildFeatureSymbolSvg(sym, activeTheme, fmt));
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 4. layer-water (lakes, flow-tapered rivers, crisp coastline ink)       */
+  /* ---------------------------------------------------------------------- */
+  const waterParts: string[] = [];
+  if (visibility.water) {
+    if (scene.lakes.length > 0) {
+      const lakesD = scene.lakes
+        .map((lk) => polygonRingToPath(lk.points, fmt))
+        .filter(Boolean)
+        .join('');
+      if (lakesD) {
+        waterParts.push(
+          `<path id="water-lakes" d="${lakesD}" fill="${sanitizeColor(activeTheme.water.lakeFill, '#b8d0d5')}" stroke="${sanitizeColor(activeTheme.water.lakeStroke, '#577582')}" stroke-width="1.25" stroke-linejoin="round"/>`,
+        );
+      }
+    }
+    for (const river of scene.rivers) {
+      const rSvg = buildRiverSvg(river, activeTheme, fmt);
+      if (rSvg) waterParts.push(rSvg);
+    }
+  }
+  if ((visibility.terrain || visibility.biomes || visibility.water) && landmassCombinedD) {
+    waterParts.push(
+      `<path id="water-coastlines" d="${landmassCombinedD}" fill="none" stroke="${sanitizeColor(activeTheme.land.coastlineStroke, '#583d27')}" stroke-width="${fmt(activeTheme.land.coastlineWidth)}" stroke-linejoin="round" stroke-linecap="round"/>`,
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 5. layer-realms (territory watercolor fills + border segments)         */
+  /* ---------------------------------------------------------------------- */
+  const realmParts: string[] = [];
+  if (visibility.realms && scene.realms.length > 0) {
+    const dashAttr =
+      activeTheme.realms.borderDash.length > 0
+        ? ` stroke-dasharray="${activeTheme.realms.borderDash.map(fmt).join(' ')}"`
+        : '';
+
+    for (const realm of scene.realms) {
+      const fill = sanitizeColor(realm.color, activeTheme.realms.palette[0] ?? '#a84b3e');
+      const stroke = sanitizeColor(realm.borderColor || realm.color, fill);
+      const rPieces: string[] = [];
+
+      const polyD = realm.polygons
+        .map((poly) =>
+          poly.map((ring) => polygonRingToPath(ring, fmt)).filter(Boolean).join(''),
+        )
+        .filter(Boolean)
+        .join('');
+
+      if (polyD) {
+        rPieces.push(
+          `<path d="${polyD}" fill="${fill}" fill-opacity="${fmt(activeTheme.realms.fillOpacity)}" fill-rule="evenodd"${landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
+        );
+      }
+
+      const borderD =
+        realm.borderSegments.length > 0
+          ? realm.borderSegments
+              .map((seg) => polylineToPath(seg, fmt))
+              .filter(Boolean)
+              .join('')
+          : polyD;
+
+      if (borderD) {
+        rPieces.push(
+          `<path d="${borderD}" fill="none" stroke="${stroke}" stroke-width="${fmt(activeTheme.realms.borderWidth)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
+        );
+      }
+
+      if (rPieces.length > 0) {
+        realmParts.push(
+          `<g id="realm-${sanitizeId(realm.id)}" data-realm-id="${escapeXml(realm.id)}" data-realm-name="${escapeXml(realm.name)}">${rPieces.join('')}</g>`,
+        );
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 6. layer-routes (railways, roads, sea lanes + status indicators)       */
+  /* ---------------------------------------------------------------------- */
+  const routeParts: string[] = [];
+  if (visibility.routes && scene.routes.length > 0) {
+    const orderWeight = (k: RouteEntity['kind']): number =>
+      k === 'sea_lane' ? 0 : k === 'road' ? 1 : 2;
+    const sortedRoutes = [...scene.routes].sort(
+      (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
+    );
+    for (const route of sortedRoutes) {
+      const rSvg = buildRouteSvg(route, activeTheme, fmt);
+      if (rSvg) routeParts.push(rSvg);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 7. layer-settlements (vector icons + Living World status badges)       */
+  /* ---------------------------------------------------------------------- */
+  const settlementParts: string[] = [];
+  if (visibility.settlements && scene.settlements.length > 0) {
+    for (const s of scene.settlements) {
+      settlementParts.push(buildSettlementSvg(s, activeTheme, fmt));
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 8. layer-annotations (custom annotations + optional overlay pins)      */
+  /* ---------------------------------------------------------------------- */
+  const annotationParts: string[] = [];
+  if (visibility.annotations && scene.annotations.length > 0) {
+    for (const ann of scene.annotations) {
+      const aSvg = buildAnnotationSvg(ann, activeTheme, fmt);
+      if (aSvg) annotationParts.push(aSvg);
+    }
+  }
+  if (options.includeOverlays && overlays.length > 0) {
+    for (const pin of overlays) {
+      annotationParts.push(buildOverlayPinVectorSvg(pin, activeTheme, fmt));
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 9. layer-decorations (vector frame, compass rose, scale bar, plaque)   */
+  /* ---------------------------------------------------------------------- */
+  const decorationParts: string[] = [];
+  const decorationTextParts: string[] = [];
+
+  if (showFrame) {
+    const pad = Math.max(10, Math.min(width, height) * 0.015);
+    const frameStroke = sanitizeColor(activeTheme.decorations.frameStroke, '#6a4c32');
+    decorationParts.push(
+      `<rect x="${fmt(pad)}" y="${fmt(pad)}" width="${fmt(width - pad * 2)}" height="${fmt(height - pad * 2)}" fill="none" stroke="${frameStroke}" stroke-opacity="0.72" stroke-width="1.6"/>`,
+    );
+    decorationParts.push(
+      `<rect x="${fmt(pad + 4)}" y="${fmt(pad + 4)}" width="${fmt(width - (pad + 4) * 2)}" height="${fmt(height - (pad + 4) * 2)}" fill="none" stroke="${frameStroke}" stroke-opacity="0.46" stroke-width="0.8"/>`,
+    );
+  }
+
+  if (showScaleBar) {
+    const metrics = computeScaleBarMetrics(
+      1,
+      doc.coordinateSystem.scale.unitsPerLogicalUnit,
+      doc.coordinateSystem.scale.units,
+      Math.min(170, width * 0.16),
+    );
+    const sx = 36;
+    const sy = height - 38;
+    decorationParts.push(
+      buildScaleBarGeometrySvg(sx, sy, metrics.pixelWidth, activeTheme, fmt),
+    );
+    const fontFamily =
+      activeTheme.id === 'dark-tactical'
+        ? activeTheme.typography.monoFamily
+        : activeTheme.typography.sansFamily;
+    const fill = sanitizeColor(activeTheme.decorations.scaleBarFill, '#4a311d');
+    const halfText = Number.isInteger(metrics.halfDistance)
+      ? String(metrics.halfDistance)
+      : metrics.halfDistance.toFixed(1);
+    decorationTextParts.push(
+      `<text x="${fmt(sx)}" y="${fmt(sy - 5)}" text-anchor="start" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">0</text>`,
+      `<text x="${fmt(sx + metrics.pixelWidth * 0.5)}" y="${fmt(sy - 5)}" text-anchor="middle" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">${escapeXml(halfText)}</text>`,
+      `<text x="${fmt(sx + metrics.pixelWidth + 8)}" y="${fmt(sy - 5)}" text-anchor="end" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">${escapeXml(metrics.label)}</text>`,
+    );
+  }
+
+  if (showCompass) {
+    const r = Math.max(24, Math.min(36, Math.min(width, height) * 0.036));
+    const cx = width - r - 36;
+    const cy = height - r - 34;
+    decorationParts.push(buildCompassRoseSvg(cx, cy, r, activeTheme, fmt));
+
+    const fontFamily =
+      activeTheme.id === 'dark-tactical'
+        ? activeTheme.typography.monoFamily
+        : activeTheme.id === 'modern-atlas'
+          ? activeTheme.typography.sansFamily
+          : activeTheme.typography.serifFamily;
+    const primary = sanitizeColor(activeTheme.decorations.compassPrimary, '#4a311d');
+    const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
+    const dist = r * 1.24;
+    const fs = Math.max(9, Math.round(r * 0.34));
+    const cardinals: Array<[string, number, number]> = [
+      ['N', cx, cy - dist],
+      ['E', cx + dist, cy],
+      ['S', cx, cy + dist],
+      ['W', cx - dist, cy],
+    ];
+    for (const [ch, tx, ty] of cardinals) {
+      decorationTextParts.push(
+        `<text x="${fmt(tx)}" y="${fmt(ty)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(fontFamily)}" font-size="${fmt(fs)}" font-weight="700" fill="${primary}" stroke="${halo}" stroke-width="2.4" paint-order="stroke">${ch}</text>`,
+      );
+    }
+  }
+
+  if (showTitle && doc.meta.title.trim()) {
+    const boxW = Math.min(width * 0.48, Math.max(240, doc.meta.title.length * 22 + 64));
+    const boxH = 46;
+    const bx = (width - boxW) * 0.5;
+    const by = 24;
+    const frameStroke = sanitizeColor(activeTheme.decorations.frameStroke, '#6a4c32');
+    decorationParts.push(
+      `<rect x="${fmt(bx)}" y="${fmt(by)}" width="${fmt(boxW)}" height="${fmt(boxH)}" fill="${activeTheme.isDark ? '#0d1522' : '#fdf9f0'}" fill-opacity="0.9" stroke="${frameStroke}" stroke-width="1.5"/>`,
+    );
+    const titleFont =
+      activeTheme.id === 'parchment-fantasy'
+        ? activeTheme.typography.serifFamily
+        : activeTheme.typography.sansFamily;
+    decorationTextParts.push(
+      `<text x="${fmt(bx + boxW * 0.5)}" y="${fmt(by + boxH * 0.5)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(titleFont)}" font-size="21" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">${escapeXml(doc.meta.title)}</text>`,
+    );
+  }
+
+  if (showLegend) {
+    const shownRealms = visibility.realms ? scene.realms.slice(0, 5) : [];
+    const lx = 30;
+    const ly = showTitle ? 92 : 30;
+    const boxW = 186;
+    const boxH = 26 + (3 + shownRealms.length) * 19;
+    const frameStroke = sanitizeColor(activeTheme.decorations.frameStroke, '#6a4c32');
+    const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#2a1b0f');
+    const legendParts: string[] = [
+      `<rect x="${fmt(lx)}" y="${fmt(ly)}" width="${fmt(boxW)}" height="${fmt(boxH)}" fill="${activeTheme.isDark ? '#0d1522' : '#fdf9f0'}" fill-opacity="0.88" stroke="${frameStroke}" stroke-width="1.2"/>`,
+    ];
+    decorationTextParts.push(
+      `<text x="${fmt(lx + 12)}" y="${fmt(ly + 16)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="12" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">LEGEND</text>`,
+    );
+
+    let cy = ly + 36;
+    const capStar = buildStarPolygon(lx + 22, cy, 5.5, 2.5, 5)
+      .map((p) => `${fmt(p[0])},${fmt(p[1])}`)
+      .join(' ');
+    legendParts.push(
+      `<polygon points="${capStar}" fill="${sanitizeColor(activeTheme.settlements.capitalFill, '#d8a23a')}" stroke="${sanitizeColor(activeTheme.settlements.capitalStroke, '#3a2211')}" stroke-width="1"/>`,
+    );
+    decorationTextParts.push(
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Capital</text>`,
+    );
+
+    cy += 19;
+    legendParts.push(
+      `<line x1="${fmt(lx + 12)}" y1="${fmt(cy)}" x2="${fmt(lx + 34)}" y2="${fmt(cy)}" stroke="${sanitizeColor(activeTheme.routes.railwayColor, '#3a2617')}" stroke-width="2.4"/>`,
+    );
+    decorationTextParts.push(
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Railway</text>`,
+    );
+
+    cy += 19;
+    legendParts.push(
+      `<line x1="${fmt(lx + 12)}" y1="${fmt(cy)}" x2="${fmt(lx + 34)}" y2="${fmt(cy)}" stroke="${sanitizeColor(activeTheme.routes.roadColor, '#6f4e33')}" stroke-width="1.6" stroke-dasharray="4 3"/>`,
+    );
+    decorationTextParts.push(
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Road</text>`,
+    );
+
+    for (const realm of shownRealms) {
+      cy += 19;
+      const rColor = sanitizeColor(realm.color, activeTheme.realms.palette[0] ?? '#a84b3e');
+      legendParts.push(
+        `<rect x="${fmt(lx + 14)}" y="${fmt(cy - 5)}" width="16" height="10" fill="${rColor}" fill-opacity="0.6" stroke="${sanitizeColor(realm.borderColor || realm.color, rColor)}" stroke-width="1"/>`,
+      );
+      decorationTextParts.push(
+        `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">${escapeXml(realm.name)}</text>`,
+      );
+    }
+
+    decorationParts.push(`<g id="decoration-legend">${legendParts.join('')}</g>`);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 10. layer-labels (ALL typography consolidated cleanly at topmost layer)*/
+  /* ---------------------------------------------------------------------- */
+  const labelParts: string[] = [];
+  if (visibility.labels && scene.labels.length > 0) {
+    const filtered = scene.labels.filter((lbl) => {
+      if (lbl.layer === 'realms' && !visibility.realms) return false;
+      if (lbl.layer === 'settlements' && !visibility.settlements) return false;
+      if (lbl.layer === 'annotations' && !visibility.annotations) return false;
+      return true;
+    });
+    const positioned = layoutVisibleLabels(filtered, 1, 220, {
+      disableZoomFiltering: true,
+    });
+    for (const lbl of positioned) {
+      labelParts.push(buildLabelTextSvg(lbl, activeTheme, fmt));
+    }
+  }
+
+  if (options.includeOverlays && overlays.length > 0) {
+    const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
+    const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#2a1b0f');
+    for (const pin of overlays) {
+      if (!pin.label.trim()) continue;
+      const [px, py] = pin.position;
+      labelParts.push(
+        `<text id="label-overlay-${sanitizeId(pin.id)}" x="${fmt(px)}" y="${fmt(py + 14)}" text-anchor="middle" dominant-baseline="hanging" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11.5" font-weight="600" fill="${textFill}" stroke="${halo}" stroke-width="3" stroke-linejoin="round" paint-order="stroke">${escapeXml(pin.label)}</text>`,
+      );
+    }
+  }
+
+  // Place decoration text cleanly inside layer-labels so 100% of <text> nodes sit in layer-labels
+  labelParts.push(...decorationTextParts);
+
+  const biomeGroupOpen = landmassCombinedD
+    ? `<g id="layer-biomes"${visibility.biomes ? '' : ' display="none"'} clip-path="url(#wms-landmass-clip)">`
+    : `<g id="layer-biomes"${visibility.biomes ? '' : ' display="none"'}>`;
+
+  const titleText = escapeXml(doc.meta.title || 'World Map Studio');
+
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}" role="img" aria-label="${titleText}" data-theme="${escapeXml(activeTheme.id)}" data-seed="${escapeXml(scene.seed)}">`,
+    `  <title>${titleText}</title>`,
+    `  <defs>${defsParts.join('')}</defs>`,
+    `  <g id="layer-background">${bgParts.join('')}</g>`,
+    `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
+    `  <g id="layer-terrain"${visibility.terrain ? '' : ' display="none"'}>${terrainParts.join('')}</g>`,
+    `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}>${waterParts.join('')}</g>`,
+    `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}>${realmParts.join('')}</g>`,
+    `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,
+    `  <g id="layer-settlements"${visibility.settlements ? '' : ' display="none"'}>${settlementParts.join('')}</g>`,
+    `  <g id="layer-annotations"${visibility.annotations || options.includeOverlays ? '' : ' display="none"'}>${annotationParts.join('')}</g>`,
+    `  <g id="layer-decorations"${showDecorations || showFrame || showTitle || showLegend ? '' : ' display="none"'}>${decorationParts.join('')}</g>`,
+    `  <g id="layer-labels"${visibility.labels || decorationTextParts.length > 0 ? '' : ' display="none"'}>${labelParts.join('')}</g>`,
+    '</svg>',
+  ];
+
+  return lines.join('\n');
+}

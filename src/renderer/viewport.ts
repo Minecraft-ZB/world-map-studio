@@ -1,0 +1,333 @@
+/**
+ * World Map Studio — Headless Viewport & Scale Bar Math
+ *
+ * Pure TypeScript, zero DOM / React dependencies.
+ * Canvas 2D renderer, interactive SVG overlay, hit-testing, and exporters
+ * share these exact transforms to guarantee zero coordinate drift.
+ */
+
+import type {
+  BBox,
+  MapScaleConfig,
+  Vec2,
+  ViewportState,
+  ViewportTransform,
+} from '../schema';
+
+export const DEFAULT_MIN_SCALE = 0.25;
+export const DEFAULT_MAX_SCALE = 8;
+
+export interface ScaleBarMetrics {
+  /** Real-world distance represented by the full bar (e.g., 250). */
+  distance: number;
+  /** Half-mark distance for alternating bar segments. */
+  halfDistance: number;
+  /** Units label ('km' | 'mi' | 'leagues'). */
+  units: MapScaleConfig['units'];
+  /** Exact width in screen pixels (or logical units when scale === 1). */
+  pixelWidth: number;
+  /** Formatted label string, e.g. "250 km". */
+  label: string;
+}
+
+function safePositive(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+/**
+ * Converts a logical world-space point [x, y] into CSS screen-space coordinates.
+ */
+export function worldToScreen(
+  point: Vec2,
+  viewport: ViewportTransform,
+): Vec2 {
+  const scale = safePositive(viewport.scale, 1);
+  return [point[0] * scale + viewport.tx, point[1] * scale + viewport.ty];
+}
+
+/**
+ * Inverse transform: converts CSS screen-space coordinates into logical world-space [x, y].
+ */
+export function screenToWorld(
+  point: Vec2,
+  viewport: ViewportTransform,
+): Vec2 {
+  const scale = safePositive(viewport.scale, 1);
+  return [(point[0] - viewport.tx) / scale, (point[1] - viewport.ty) / scale];
+}
+
+/**
+ * Fits the entire logical scene cleanly inside the target viewport with optional padding.
+ */
+export function fitSceneToViewport(
+  sceneWidth: number,
+  sceneHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  padding = 24,
+): ViewportTransform {
+  const sw = safePositive(sceneWidth, 1600);
+  const sh = safePositive(sceneHeight, 1000);
+  const vw = safePositive(viewportWidth, sw);
+  const vh = safePositive(viewportHeight, sh);
+  const safePad = Math.max(0, Math.min(padding, Math.min(vw, vh) * 0.4));
+
+  const availW = Math.max(1, vw - safePad * 2);
+  const availH = Math.max(1, vh - safePad * 2);
+  const scale = Math.min(availW / sw, availH / sh);
+  const tx = (vw - sw * scale) * 0.5;
+  const ty = (vh - sh * scale) * 0.5;
+
+  return {
+    tx,
+    ty,
+    scale,
+    viewportWidth: vw,
+    viewportHeight: vh,
+  };
+}
+
+/**
+ * Zooms around a fixed screen-space focal point (e.g., cursor or pinch midpoint),
+ * keeping the underlying world coordinate stationary.
+ */
+export function zoomAtPoint(
+  viewport: ViewportTransform,
+  screenPoint: Vec2,
+  zoomFactor: number,
+  minScale = DEFAULT_MIN_SCALE,
+  maxScale = DEFAULT_MAX_SCALE,
+): ViewportTransform {
+  const currentScale = safePositive(viewport.scale, 1);
+  const factor = safePositive(zoomFactor, 1);
+  const safeMin = safePositive(minScale, DEFAULT_MIN_SCALE);
+  const safeMax = Math.max(safeMin, safePositive(maxScale, DEFAULT_MAX_SCALE));
+
+  const nextScale = clamp(currentScale * factor, safeMin, safeMax);
+  const worldFocus = screenToWorld(screenPoint, viewport);
+  const tx = screenPoint[0] - worldFocus[0] * nextScale;
+  const ty = screenPoint[1] - worldFocus[1] * nextScale;
+
+  return {
+    ...viewport,
+    tx,
+    ty,
+    scale: nextScale,
+  };
+}
+
+/**
+ * Translates the viewport by a screen-pixel delta.
+ */
+export function panViewport(
+  viewport: ViewportTransform,
+  dx: number,
+  dy: number,
+): ViewportTransform {
+  return {
+    ...viewport,
+    tx: viewport.tx + (Number.isFinite(dx) ? dx : 0),
+    ty: viewport.ty + (Number.isFinite(dy) ? dy : 0),
+  };
+}
+
+/**
+ * Computes the visible logical world bounding box [minX, minY, maxX, maxY].
+ */
+export function getVisibleWorldBounds(viewport: ViewportTransform): BBox {
+  const topLeft = screenToWorld([0, 0], viewport);
+  const bottomRight = screenToWorld(
+    [viewport.viewportWidth, viewport.viewportHeight],
+    viewport,
+  );
+  return [
+    Math.min(topLeft[0], bottomRight[0]),
+    Math.min(topLeft[1], bottomRight[1]),
+    Math.max(topLeft[0], bottomRight[0]),
+    Math.max(topLeft[1], bottomRight[1]),
+  ];
+}
+
+/**
+ * Centers and scales the viewport so a world-space BBox [minX, minY, maxX, maxY]
+ * fits comfortably with padding, capped at maxZoom.
+ */
+export function focusBoundsInViewport(
+  bounds: BBox,
+  viewportWidth: number,
+  viewportHeight: number,
+  maxZoom = 3.2,
+  padding = 48,
+): ViewportTransform {
+  const vw = safePositive(viewportWidth, 1280);
+  const vh = safePositive(viewportHeight, 720);
+  const safeMaxZoom = safePositive(maxZoom, 3.2);
+  const safePad = Math.max(0, Math.min(padding, Math.min(vw, vh) * 0.35));
+
+  const minX = Math.min(bounds[0], bounds[2]);
+  const minY = Math.min(bounds[1], bounds[3]);
+  const maxX = Math.max(bounds[0], bounds[2]);
+  const maxY = Math.max(bounds[1], bounds[3]);
+
+  const bw = maxX - minX;
+  const bh = maxY - minY;
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+
+  const availW = Math.max(1, vw - safePad * 2);
+  const availH = Math.max(1, vh - safePad * 2);
+
+  let scale: number;
+  if (bw < 1e-3 && bh < 1e-3) {
+    scale = safeMaxZoom;
+  } else {
+    const sx = bw > 1e-3 ? availW / bw : safeMaxZoom;
+    const sy = bh > 1e-3 ? availH / bh : safeMaxZoom;
+    scale = Math.min(safeMaxZoom, sx, sy);
+  }
+
+  scale = clamp(scale, DEFAULT_MIN_SCALE, DEFAULT_MAX_SCALE);
+
+  return {
+    tx: vw * 0.5 - cx * scale,
+    ty: vh * 0.5 - cy * scale,
+    scale,
+    viewportWidth: vw,
+    viewportHeight: vh,
+  };
+}
+
+/**
+ * Centers the viewport on a specific world point at a given scale.
+ */
+export function focusPointInViewport(
+  worldPoint: Vec2,
+  scale: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): ViewportTransform {
+  const vw = safePositive(viewportWidth, 1280);
+  const vh = safePositive(viewportHeight, 720);
+  const clampedScale = clamp(
+    safePositive(scale, 1),
+    DEFAULT_MIN_SCALE,
+    DEFAULT_MAX_SCALE,
+  );
+  return {
+    tx: vw * 0.5 - worldPoint[0] * clampedScale,
+    ty: vh * 0.5 - worldPoint[1] * clampedScale,
+    scale: clampedScale,
+    viewportWidth: vw,
+    viewportHeight: vh,
+  };
+}
+
+/**
+ * Converts a runtime ViewportTransform to the serializable ViewportState { center, zoom }.
+ */
+export function viewportTransformToState(
+  viewport: ViewportTransform,
+): ViewportState {
+  const center = screenToWorld(
+    [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5],
+    viewport,
+  );
+  return {
+    center,
+    zoom: safePositive(viewport.scale, 1),
+  };
+}
+
+/**
+ * Converts a serialized ViewportState { center, zoom } to a runtime ViewportTransform.
+ */
+export function viewportStateToTransform(
+  state: ViewportState,
+  viewportWidth: number,
+  viewportHeight: number,
+): ViewportTransform {
+  return focusPointInViewport(
+    state.center,
+    state.zoom,
+    viewportWidth,
+    viewportHeight,
+  );
+}
+
+/**
+ * Gently clamps panning so at least a portion of the map remains inside the viewport.
+ */
+export function clampViewportToScene(
+  viewport: ViewportTransform,
+  sceneWidth: number,
+  sceneHeight: number,
+  marginPx = 120,
+): ViewportTransform {
+  const scale = safePositive(viewport.scale, 1);
+  const mapW = safePositive(sceneWidth, 1600) * scale;
+  const mapH = safePositive(sceneHeight, 1000) * scale;
+  const padX = Math.min(marginPx, viewport.viewportWidth * 0.45);
+  const padY = Math.min(marginPx, viewport.viewportHeight * 0.45);
+
+  const minTx = padX - mapW;
+  const maxTx = viewport.viewportWidth - padX;
+  const minTy = padY - mapH;
+  const maxTy = viewport.viewportHeight - padY;
+
+  return {
+    ...viewport,
+    tx: clamp(viewport.tx, minTx, maxTx),
+    ty: clamp(viewport.ty, minTy, maxTy),
+  };
+}
+
+const NICE_SCALE_STEPS = [1, 2, 2.5, 5];
+
+/**
+ * Computes a clean cartographic scale bar width & human-friendly distance label
+ * driven by coordinateSystem.scale and the current viewport zoom.
+ */
+export function computeScaleBarMetrics(
+  viewportScale: number,
+  unitsPerLogicalUnit: number,
+  units: MapScaleConfig['units'],
+  maxBarPx = 140,
+): ScaleBarMetrics {
+  const safeScale = safePositive(viewportScale, 1);
+  const safeUnitsPerLogical = safePositive(unitsPerLogicalUnit, 2.5);
+  const targetMaxPx = Math.max(48, maxBarPx);
+
+  const maxLogical = targetMaxPx / safeScale;
+  const maxRealDistance = maxLogical * safeUnitsPerLogical;
+
+  const exponent = Math.floor(Math.log10(Math.max(1e-6, maxRealDistance)));
+  const magnitude = Math.pow(10, exponent);
+
+  let chosen = NICE_SCALE_STEPS[0] * magnitude;
+  for (const step of NICE_SCALE_STEPS) {
+    const candidate = step * magnitude;
+    if (candidate <= maxRealDistance * 1.0001) {
+      chosen = candidate;
+    }
+  }
+
+  const pixelWidth = (chosen / safeUnitsPerLogical) * safeScale;
+  const formattedDistance =
+    chosen >= 10 || Number.isInteger(chosen)
+      ? Math.round(chosen).toString()
+      : chosen.toFixed(1);
+
+  return {
+    distance: chosen,
+    halfDistance: chosen * 0.5,
+    units,
+    pixelWidth,
+    label: `${formattedDistance} ${units}`,
+  };
+}

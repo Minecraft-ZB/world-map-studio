@@ -1,0 +1,299 @@
+/**
+ * World Map Studio — Priority-Based Screen-Space Label Collision Avoidance
+ *
+ * Pure TypeScript, zero DOM / React dependencies.
+ * Ensures legible typography at every zoom level without overlapping glyphs,
+ * progressively revealing secondary settlements as the user zooms in.
+ */
+
+import type { BBox, LabelStyleKind, RenderedLabel, Vec2 } from '../schema';
+
+export interface PositionedLabel extends RenderedLabel {
+  /** Adjusted world anchor position (e.g. offset below settlement icon). */
+  anchorPosition: Vec2;
+  /** Effective font size in screen pixels for the current viewportScale. */
+  computedFontSize: number;
+  /** Estimated rendered width in screen pixels. */
+  estimatedWidth: number;
+  /** Estimated rendered height in screen pixels. */
+  estimatedHeight: number;
+  /** Screen-space bounding box [minX, minY, maxX, maxY] relative to world origin * scale. */
+  screenBox: BBox;
+}
+
+export interface LabelLayoutOptions {
+  /** Optional visible world bounds [minX, minY, maxX, maxY] for frustum culling. */
+  visibleWorldBounds?: BBox;
+  /** Optional entity IDs that receive a priority boost (selected / highlighted). */
+  boostedEntityIds?: ReadonlySet<string>;
+  /** Extra horizontal padding between label bounding boxes in screen pixels. */
+  paddingX?: number;
+  /** Extra vertical padding between label bounding boxes in screen pixels. */
+  paddingY?: number;
+  /** When true, ignores zoom-out filtering (useful for full-map exports). */
+  disableZoomFiltering?: boolean;
+}
+
+const STYLE_RANK: Record<LabelStyleKind, number> = {
+  realm: 6,
+  capital: 5,
+  region: 4,
+  city: 3,
+  annotation: 2,
+  water: 1.5,
+  town: 1,
+};
+
+/**
+ * Estimates horizontal text advance width in pixels without DOM Canvas measurement.
+ * Distinguishes wide CJK ideographs from narrow Latin glyphs and uppercase tracking.
+ */
+export function estimateTextWidth(
+  text: string,
+  fontSize: number,
+  uppercase = false,
+  letterSpacing = 0,
+): number {
+  if (!text) return 0;
+  const displayed = uppercase ? text.toUpperCase() : text;
+  let units = 0;
+
+  for (let i = 0; i < displayed.length; i += 1) {
+    const code = displayed.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) {
+      // CJK unified ideographs & punctuation
+      units += 1.02;
+    } else if (code >= 0xff00 && code <= 0xffef) {
+      // Full-width forms
+      units += 1.0;
+    } else if (code === 0x20) {
+      units += 0.32;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      // Latin uppercase
+      units += 0.68;
+    } else if ('ilI1|.,!;:'.includes(displayed[i])) {
+      units += 0.34;
+    } else if ('mwMW@'.includes(displayed[i])) {
+      units += 0.84;
+    } else {
+      units += 0.58;
+    }
+  }
+
+  const spacingTotal = Math.max(0, displayed.length - 1) * letterSpacing;
+  return units * fontSize + spacingTotal;
+}
+
+/**
+ * Returns the vertical world-space offset so settlement labels sit neatly beneath
+ * their icons rather than covering the city symbol.
+ */
+export function getLabelAnchorOffset(
+  label: RenderedLabel,
+  viewportScale: number,
+): Vec2 {
+  const safeScale = Math.max(0.25, viewportScale);
+  if (label.layer === 'settlements') {
+    const iconClearancePx =
+      label.style === 'capital' ? 14 : label.style === 'city' ? 11.5 : 9.5;
+    return [0, iconClearancePx / safeScale];
+  }
+  if (label.layer === 'annotations') {
+    return [0, 12 / safeScale];
+  }
+  return [0, 0];
+}
+
+/**
+ * Computes visual font size in screen pixels for a label at a given zoom level.
+ * Keeps labels readable on zoom-out without letting them explode on deep zoom-in.
+ */
+export function computeScreenFontSize(
+  label: RenderedLabel,
+  viewportScale: number,
+): number {
+  const base = Number.isFinite(label.fontSize) && label.fontSize > 0
+    ? label.fontSize
+    : 12;
+  const safeScale = Math.max(0.25, viewportScale);
+
+  if (label.style === 'realm') {
+    const scaled = base * Math.pow(safeScale, 0.55);
+    return Math.max(11, Math.min(28, scaled));
+  }
+  if (label.style === 'region' || label.style === 'water') {
+    const scaled = base * Math.pow(safeScale, 0.45);
+    return Math.max(10, Math.min(22, scaled));
+  }
+  // Settlements & annotations remain crisp and gently grow on zoom-in
+  const scaled = base * Math.pow(safeScale, 0.25);
+  return Math.max(10, Math.min(18, scaled));
+}
+
+/**
+ * Computes extra tracking (letter-spacing) in pixels for cartographic display styles.
+ */
+export function getLabelLetterSpacing(label: RenderedLabel): number {
+  if (label.style === 'realm') return 2.2;
+  if (label.style === 'region') return 1.4;
+  if (label.style === 'water') return 1.2;
+  if (label.style === 'capital') return 0.5;
+  return 0.15;
+}
+
+function isEligibleAtScale(
+  label: RenderedLabel,
+  viewportScale: number,
+  isBoosted: boolean,
+): boolean {
+  if (isBoosted) return true;
+  if (
+    label.style === 'realm' ||
+    label.style === 'capital' ||
+    label.style === 'region' ||
+    label.style === 'annotation'
+  ) {
+    return true;
+  }
+  if (viewportScale >= 0.72) {
+    return true;
+  }
+  if (viewportScale >= 0.45) {
+    return label.style === 'city' || label.priority >= 3;
+  }
+  return label.priority >= 4;
+}
+
+function boxesOverlap(a: BBox, b: BBox): boolean {
+  return !(a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3]);
+}
+
+function isPointNearBounds(point: Vec2, bounds: BBox, marginWorld: number): boolean {
+  return (
+    point[0] >= bounds[0] - marginWorld &&
+    point[0] <= bounds[2] + marginWorld &&
+    point[1] >= bounds[1] - marginWorld &&
+    point[1] <= bounds[3] + marginWorld
+  );
+}
+
+/**
+ * Selects and places visible labels using descending priority ordering
+ * and screen-space AABB collision avoidance.
+ */
+export function layoutVisibleLabels(
+  labels: readonly RenderedLabel[],
+  viewportScale: number,
+  maxLabels = 120,
+  options: LabelLayoutOptions = {},
+): PositionedLabel[] {
+  if (!labels.length || maxLabels <= 0) {
+    return [];
+  }
+
+  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0
+    ? viewportScale
+    : 1;
+  const padX = options.paddingX ?? 6;
+  const padY = options.paddingY ?? 3;
+  const boosted = options.boostedEntityIds;
+  const visibleBounds = options.visibleWorldBounds;
+  const marginWorld = 120 / safeScale;
+
+  interface Candidate {
+    label: RenderedLabel;
+    effectivePriority: number;
+    styleRank: number;
+  }
+
+  const candidates: Candidate[] = [];
+  for (const label of labels) {
+    const trimmed = label.text.trim();
+    if (!trimmed) continue;
+
+    if (visibleBounds && !isPointNearBounds(label.position, visibleBounds, marginWorld)) {
+      continue;
+    }
+
+    const isBoosted = Boolean(boosted?.has(label.entityId));
+    if (
+      !options.disableZoomFiltering &&
+      !isEligibleAtScale(label, safeScale, isBoosted)
+    ) {
+      continue;
+    }
+
+    const basePriority = Number.isFinite(label.priority) ? label.priority : 0;
+    candidates.push({
+      label,
+      effectivePriority: isBoosted ? basePriority + 1000 : basePriority,
+      styleRank: STYLE_RANK[label.style] ?? 0,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (b.effectivePriority !== a.effectivePriority) {
+      return b.effectivePriority - a.effectivePriority;
+    }
+    if (b.styleRank !== a.styleRank) {
+      return b.styleRank - a.styleRank;
+    }
+    if (b.label.fontSize !== a.label.fontSize) {
+      return b.label.fontSize - a.label.fontSize;
+    }
+    return a.label.id.localeCompare(b.label.id);
+  });
+
+  const placed: PositionedLabel[] = [];
+  const placedBoxes: BBox[] = [];
+
+  for (const item of candidates) {
+    if (placed.length >= maxLabels) break;
+
+    const { label } = item;
+    const offset = getLabelAnchorOffset(label, safeScale);
+    const anchorPosition: Vec2 = [
+      label.position[0] + offset[0],
+      label.position[1] + offset[1],
+    ];
+
+    const computedFontSize = computeScreenFontSize(label, safeScale);
+    const letterSpacing = getLabelLetterSpacing(label);
+    const estimatedWidth = estimateTextWidth(
+      label.text,
+      computedFontSize,
+      label.uppercase,
+      letterSpacing,
+    );
+    const estimatedHeight = computedFontSize * 1.2;
+
+    const sx = anchorPosition[0] * safeScale;
+    const sy = anchorPosition[1] * safeScale;
+    const halfW = estimatedWidth * 0.5 + padX;
+    const halfH = estimatedHeight * 0.5 + padY;
+
+    const box: BBox = [sx - halfW, sy - halfH, sx + halfW, sy + halfH];
+
+    let collided = false;
+    for (let i = 0; i < placedBoxes.length; i += 1) {
+      if (boxesOverlap(box, placedBoxes[i])) {
+        collided = true;
+        break;
+      }
+    }
+
+    if (!collided) {
+      placedBoxes.push(box);
+      placed.push({
+        ...label,
+        anchorPosition,
+        computedFontSize,
+        estimatedWidth,
+        estimatedHeight,
+        screenBox: box,
+      });
+    }
+  }
+
+  return placed;
+}

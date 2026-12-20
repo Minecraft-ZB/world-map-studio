@@ -1,0 +1,1797 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>World Map Studio · 活地图跨网页剧情演进演示页</title>
+    <style>
+      :root {
+        --bg: #0f131a;
+        --panel: #151a24;
+        --panel-elevated: #1c2331;
+        --panel-hover: #232c3d;
+        --border: rgba(255, 255, 255, 0.09);
+        --border-strong: rgba(217, 168, 91, 0.35);
+        --text: #eef1f6;
+        --text-muted: #98a4b8;
+        --text-dim: #6f7c92;
+        --accent: #d9a85b;
+        --accent-soft: rgba(217, 168, 91, 0.14);
+        --emerald: #34d399;
+        --emerald-soft: rgba(52, 211, 153, 0.14);
+        --sky: #38bdf8;
+        --sky-soft: rgba(56, 189, 248, 0.14);
+        --danger: #f87171;
+        --danger-soft: rgba(248, 113, 113, 0.14);
+        --radius: 10px;
+        --font-sans: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.5;
+        overflow: hidden;
+      }
+
+      .app-shell {
+        display: flex;
+        width: 100%;
+        height: 100vh;
+      }
+
+      /* Left 35% Host Control Console */
+      .host-console {
+        width: 35%;
+        min-width: 360px;
+        max-width: 540px;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        background: var(--panel);
+        border-right: 1px solid var(--border);
+        overflow: hidden;
+      }
+
+      .console-header {
+        padding: 14px 16px 12px;
+        border-bottom: 1px solid var(--border);
+        background: linear-gradient(180deg, rgba(217, 168, 91, 0.08), transparent);
+      }
+
+      .title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .brand-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        color: var(--text);
+      }
+
+      .brand-subtitle {
+        margin: 3px 0 0;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+        background: rgba(148, 163, 184, 0.14);
+        color: var(--text-muted);
+        border: 1px solid var(--border);
+      }
+
+      .status-pill .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--text-dim);
+      }
+
+      .status-pill.ready {
+        background: var(--emerald-soft);
+        color: var(--emerald);
+        border-color: rgba(52, 211, 153, 0.32);
+      }
+
+      .status-pill.ready .dot {
+        background: var(--emerald);
+        box-shadow: 0 0 8px var(--emerald);
+      }
+
+      .status-pill.error {
+        background: var(--danger-soft);
+        color: var(--danger);
+        border-color: rgba(248, 113, 113, 0.32);
+      }
+
+      .status-pill.error .dot {
+        background: var(--danger);
+      }
+
+      .origin-warning {
+        display: none;
+        margin-top: 10px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--danger-soft);
+        border: 1px solid rgba(248, 113, 113, 0.35);
+        color: #fecaca;
+        font-size: 12px;
+      }
+
+      .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 6px;
+        margin-top: 12px;
+      }
+
+      .stat-card {
+        background: var(--panel-elevated);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px 4px;
+        text-align: center;
+      }
+
+      .stat-value {
+        font-family: var(--font-mono);
+        font-size: 15px;
+        font-weight: 700;
+        color: var(--accent);
+        line-height: 1.2;
+      }
+
+      .stat-label {
+        font-size: 10px;
+        color: var(--text-muted);
+        margin-top: 2px;
+      }
+
+      .console-scroll {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px 16px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .section {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .section-title {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--text-muted);
+        margin: 0;
+      }
+
+      .section-hint {
+        font-size: 11px;
+        color: var(--text-dim);
+      }
+
+      .chapter-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .chapter-btn {
+        width: 100%;
+        text-align: left;
+        background: var(--panel-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 10px 12px;
+        color: var(--text);
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .chapter-btn:hover:not(:disabled) {
+        background: var(--panel-hover);
+        border-color: var(--border-strong);
+      }
+
+      .chapter-btn:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+
+      .chapter-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .chapter-btn.active {
+        border-color: var(--accent);
+        background: linear-gradient(135deg, rgba(217, 168, 91, 0.14), rgba(28, 35, 49, 0.95));
+      }
+
+      .chapter-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .chapter-name {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .chapter-badge {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        white-space: nowrap;
+      }
+
+      .chapter-badge.danger {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
+      .chapter-badge.sky {
+        background: var(--sky-soft);
+        color: var(--sky);
+      }
+
+      .chapter-desc {
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+
+      .pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .mini-btn {
+        background: var(--panel-elevated);
+        border: 1px solid var(--border);
+        color: var(--text);
+        border-radius: 7px;
+        padding: 6px 10px;
+        font-size: 12px;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+
+      .mini-btn:hover:not(:disabled) {
+        background: var(--panel-hover);
+        border-color: var(--border-strong);
+      }
+
+      .mini-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .mini-btn.active {
+        background: var(--accent-soft);
+        border-color: var(--accent);
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .export-result {
+        display: none;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: rgba(56, 189, 248, 0.08);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        font-size: 12px;
+        color: #bae6fd;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .export-result.visible {
+        display: flex;
+      }
+
+      .export-link {
+        color: var(--accent);
+        font-weight: 600;
+        text-decoration: underline;
+        white-space: nowrap;
+      }
+
+      /* Interactive Entity Click Callout Card */
+      .click-callout {
+        padding: 11px 12px;
+        border-radius: var(--radius);
+        background: var(--panel-elevated);
+        border: 1px solid var(--border);
+        transition: border-color 0.2s ease, background 0.2s ease;
+      }
+
+      .click-callout.highlighted {
+        border-color: var(--accent);
+        background: linear-gradient(135deg, rgba(217, 168, 91, 0.12), rgba(28, 35, 49, 0.96));
+      }
+
+      .callout-headline {
+        font-size: 12.5px;
+        font-weight: 700;
+        color: var(--accent);
+        margin: 0 0 4px;
+      }
+
+      .callout-meta {
+        font-size: 11.5px;
+        color: var(--text-muted);
+        margin: 0;
+        word-break: break-word;
+      }
+
+      .callout-json {
+        margin: 8px 0 0;
+        padding: 7px 9px;
+        border-radius: 6px;
+        background: rgba(9, 12, 18, 0.72);
+        border: 1px solid var(--border);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: #cbd5e1;
+        max-height: 92px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        display: none;
+      }
+
+      .callout-json.visible {
+        display: block;
+      }
+
+      /* Live Event Stream */
+      .event-log {
+        background: #0b0e14;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 8px;
+        min-height: 120px;
+        max-height: 195px;
+        overflow-y: auto;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .log-item {
+        display: flex;
+        gap: 6px;
+        align-items: baseline;
+        color: #cbd5e1;
+      }
+
+      .log-time {
+        color: var(--text-dim);
+        flex-shrink: 0;
+      }
+
+      .log-tag {
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        flex-shrink: 0;
+        background: rgba(148, 163, 184, 0.16);
+        color: #cbd5e1;
+      }
+
+      .log-tag.evt {
+        background: var(--emerald-soft);
+        color: var(--emerald);
+      }
+
+      .log-tag.cmd {
+        background: var(--sky-soft);
+        color: var(--sky);
+      }
+
+      .log-tag.err {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
+      .log-msg {
+        word-break: break-word;
+      }
+
+      /* Right 65% Living Map Stage */
+      .map-stage {
+        flex: 1;
+        width: 65%;
+        height: 100%;
+        position: relative;
+        background: #0a0d12;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .stage-topbar {
+        height: 38px;
+        padding: 0 14px;
+        background: rgba(15, 19, 26, 0.92);
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+
+      .stage-url {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--text-dim);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 72%;
+      }
+
+      .stage-badge {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .iframe-wrap {
+        flex: 1;
+        position: relative;
+      }
+
+      #wms-iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        display: block;
+        background: #141820;
+      }
+
+      .text-link-btn {
+        background: none;
+        border: none;
+        color: var(--text-dim);
+        font-size: 11px;
+        cursor: pointer;
+        padding: 0;
+      }
+
+      .text-link-btn:hover {
+        color: var(--text);
+      }
+
+      @media (max-width: 960px) {
+        html,
+        body {
+          overflow: auto;
+        }
+        .app-shell {
+          flex-direction: column;
+          height: auto;
+          min-height: 100vh;
+        }
+        .host-console {
+          width: 100%;
+          min-width: 0;
+          max-width: none;
+          height: auto;
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+        }
+        .map-stage {
+          width: 100%;
+          height: 62vh;
+          min-height: 440px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- 左侧 35%：外部宿主控制台 -->
+      <aside class="host-console">
+        <header class="console-header">
+          <div class="title-row">
+            <div>
+              <h1 class="brand-title">故事 / 游戏外部宿主控制台</h1>
+              <p class="brand-subtitle">
+                通过 <code>world-map-studio/v1</code> 实时驱动右侧嵌入活地图
+              </p>
+            </div>
+            <div id="status-pill" class="status-pill">
+              <span class="dot"></span>
+              <span id="status-text">等待握手...</span>
+            </div>
+          </div>
+
+          <div id="origin-warning" class="origin-warning">
+            检测到当前以 <code>file://</code> 本地文件方式打开，浏览器会拦截跨帧
+            <code>postMessage</code> 源校验。请通过开发/预览服务（如
+            <code>npm run dev</code> 或 <code>npm run preview</code>）访问本页面。
+          </div>
+
+          <div class="stats-grid" aria-label="地图实时统计">
+            <div class="stat-card">
+              <div id="stat-realms" class="stat-value">-</div>
+              <div class="stat-label">势力</div>
+            </div>
+            <div class="stat-card">
+              <div id="stat-settlements" class="stat-value">-</div>
+              <div class="stat-label">城镇</div>
+            </div>
+            <div class="stat-card">
+              <div id="stat-routes" class="stat-value">-</div>
+              <div class="stat-label">路线</div>
+            </div>
+            <div class="stat-card">
+              <div id="stat-regions" class="stat-value">-</div>
+              <div class="stat-label">区域</div>
+            </div>
+            <div class="stat-card">
+              <div id="stat-snapshots" class="stat-value">-</div>
+              <div class="stat-label">快照</div>
+            </div>
+          </div>
+        </header>
+
+        <div class="console-scroll">
+          <!-- 一键剧情演进 -->
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">活地图剧情推进（自动读取真实坐标）</h2>
+              <span id="active-chapter-label" class="section-hint">初版世界</span>
+            </div>
+            <div class="chapter-list">
+              <button id="btn-ch0" class="chapter-btn active" disabled>
+                <div class="chapter-top">
+                  <span class="chapter-name">第 0 章 · 重置初版世界</span>
+                  <span class="chapter-badge sky">timeline:switch</span>
+                </div>
+                <span class="chapter-desc">
+                  切回 <code>base</code> 初版快照，清除所有动态临时小队棋子并复位全图视野。
+                </span>
+              </button>
+
+              <button id="btn-ch1" class="chapter-btn" disabled>
+                <div class="chapter-top">
+                  <span class="chapter-name">第 1 章 · 修通帝国大干线铁路</span>
+                  <span class="chapter-badge">route:create + 枢纽站</span>
+                </div>
+                <span class="chapter-desc">
+                  连接两座核心都市修筑 <code>railway</code> 铁路与枢纽站，存为「第1章·蒸汽铁道」并高亮居中。
+                </span>
+              </button>
+
+              <button id="btn-ch2" class="chapter-btn" disabled>
+                <div class="chapter-top">
+                  <span class="chapter-name">第 2 章 · 边境战争与势力扩张</span>
+                  <span class="chapter-badge">territory:transfer + 战损</span>
+                </div>
+                <span class="chapter-desc">
+                  划转边境领土扩张势力版图，前线重镇改名并置为 <code>damaged</code> 战损态，存为「第2章·边境易主」。
+                </span>
+              </button>
+
+              <button id="btn-ch3" class="chapter-btn" disabled>
+                <div class="chapter-top">
+                  <span class="chapter-name">第 3 章 · 天灾沉陆 + 铁路中断 + 派发小队</span>
+                  <span class="chapter-badge danger">terrain:modify + 棋子</span>
+                </div>
+                <span class="chapter-desc">
+                  下沉沿海地形改变海岸线、铁路中断为 <code>disrupted</code>，并派发主角调查小队与工兵救援营。
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <!-- 画风与时间线快照 -->
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">一键切换画风</h2>
+              <span class="section-hint">view:setTheme</span>
+            </div>
+            <div class="pill-row">
+              <button class="mini-btn theme-btn active" data-theme="parchment-fantasy" disabled>
+                羊皮纸奇幻
+              </button>
+              <button class="mini-btn theme-btn" data-theme="modern-atlas" disabled>
+                现代地图册
+              </button>
+              <button class="mini-btn theme-btn" data-theme="dark-tactical" disabled>
+                深色战术
+              </button>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">已存章节快照</h2>
+              <span class="section-hint">timeline:list / switch</span>
+            </div>
+            <div id="snapshot-pills" class="pill-row">
+              <span class="section-hint">连接后自动加载时间线快照...</span>
+            </div>
+          </section>
+
+          <!-- 快照导出 -->
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">跨网页请求数据快照</h2>
+              <span class="section-hint">export:snapshot</span>
+            </div>
+            <div class="pill-row">
+              <button id="btn-export-svg" class="mini-btn" disabled>请求 SVG 矢量快照</button>
+              <button id="btn-export-geojson" class="mini-btn" disabled>请求 GeoJSON 数据</button>
+              <button id="btn-clear-overlays" class="mini-btn" disabled>清除临时棋子</button>
+            </div>
+            <div id="export-result" class="export-result">
+              <span id="export-summary"></span>
+              <a id="export-download" class="export-link" href="#" download>下载文件</a>
+            </div>
+          </section>
+
+          <!-- 地图点击联动回传卡片 -->
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">外部站点点击联动回传</h2>
+              <span class="section-hint">entity:click / overlay:click</span>
+            </div>
+            <div id="click-callout" class="click-callout">
+              <p id="callout-headline" class="callout-headline">
+                点击右侧地图上的任何城市、国家、铁路或小队棋子
+              </p>
+              <p id="callout-meta" class="callout-meta">
+                外部网站将实时收到完整实体数据与坐标，可直接弹出角色卡或世界观词条。
+              </p>
+              <pre id="callout-json" class="callout-json"></pre>
+            </div>
+          </section>
+
+          <!-- 实时事件流 -->
+          <section class="section">
+            <div class="section-header">
+              <h2 class="section-title">协议实时事件流</h2>
+              <button id="btn-clear-log" class="text-link-btn" type="button">清空日志</button>
+            </div>
+            <div id="event-log" class="event-log" role="log" aria-live="polite"></div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- 右侧 65%：嵌入活地图 iframe -->
+      <main class="map-stage">
+        <div class="stage-topbar">
+          <span id="iframe-url-display" class="stage-url">正在构造同源嵌入地址...</span>
+          <span id="stage-protocol-badge" class="stage-badge">world-map-studio/v1</span>
+        </div>
+        <div class="iframe-wrap">
+          <iframe
+            id="wms-iframe"
+            title="World Map Studio Embedded Living Map"
+            allow="clipboard-write"
+          ></iframe>
+        </div>
+      </main>
+    </div>
+
+    <script>
+      (function () {
+        'use strict';
+
+        var PROTOCOL = 'world-map-studio/v1';
+        var DEMO_SEED = 'iron-crown-2026';
+        var OVERLAY_NAMESPACE = 'story-campaign';
+
+        var iframe = document.getElementById('wms-iframe');
+        var statusPill = document.getElementById('status-pill');
+        var statusText = document.getElementById('status-text');
+        var originWarning = document.getElementById('origin-warning');
+        var iframeUrlDisplay = document.getElementById('iframe-url-display');
+        var activeChapterLabel = document.getElementById('active-chapter-label');
+        var snapshotPills = document.getElementById('snapshot-pills');
+        var exportResultEl = document.getElementById('export-result');
+        var exportSummaryEl = document.getElementById('export-summary');
+        var exportDownloadEl = document.getElementById('export-download');
+        var clickCallout = document.getElementById('click-callout');
+        var calloutHeadline = document.getElementById('callout-headline');
+        var calloutMeta = document.getElementById('callout-meta');
+        var calloutJson = document.getElementById('callout-json');
+        var eventLogEl = document.getElementById('event-log');
+
+        var statRealms = document.getElementById('stat-realms');
+        var statSettlements = document.getElementById('stat-settlements');
+        var statRoutes = document.getElementById('stat-routes');
+        var statRegions = document.getElementById('stat-regions');
+        var statSnapshots = document.getElementById('stat-snapshots');
+
+        var btnCh0 = document.getElementById('btn-ch0');
+        var btnCh1 = document.getElementById('btn-ch1');
+        var btnCh2 = document.getElementById('btn-ch2');
+        var btnCh3 = document.getElementById('btn-ch3');
+        var btnExportSvg = document.getElementById('btn-export-svg');
+        var btnExportGeoJson = document.getElementById('btn-export-geojson');
+        var btnClearOverlays = document.getElementById('btn-clear-overlays');
+        var btnClearLog = document.getElementById('btn-clear-log');
+        var themeButtons = Array.prototype.slice.call(document.querySelectorAll('.theme-btn'));
+
+        var isReady = false;
+        var isBusy = false;
+        var msgSeq = 0;
+        var pending = new Map();
+        var lastExportBlobUrl = null;
+        var probeTimer = null;
+
+        var currentOrigin =
+          window.location.origin && window.location.origin !== 'null'
+            ? window.location.origin
+            : '';
+
+        if (!currentOrigin) {
+          originWarning.style.display = 'block';
+          statusPill.className = 'status-pill error';
+          statusText.textContent = '需通过 HTTP 服务打开';
+        }
+
+        // 严格使用同源相对路径，零硬编码端口或私有域名
+        var embedUrl =
+          '../?mode=embed&controls=minimal&seed=' +
+          encodeURIComponent(DEMO_SEED) +
+          (currentOrigin ? '&parentOrigin=' + encodeURIComponent(currentOrigin) : '');
+
+        iframeUrlDisplay.textContent = embedUrl;
+        iframe.src = embedUrl;
+
+        function formatTime() {
+          var d = new Date();
+          return (
+            String(d.getHours()).padStart(2, '0') +
+            ':' +
+            String(d.getMinutes()).padStart(2, '0') +
+            ':' +
+            String(d.getSeconds()).padStart(2, '0')
+          );
+        }
+
+        function appendLog(kind, tag, message) {
+          var item = document.createElement('div');
+          item.className = 'log-item';
+          var timeSpan = document.createElement('span');
+          timeSpan.className = 'log-time';
+          timeSpan.textContent = formatTime();
+
+          var tagSpan = document.createElement('span');
+          tagSpan.className = 'log-tag ' + kind;
+          tagSpan.textContent = tag;
+
+          var msgSpan = document.createElement('span');
+          msgSpan.className = 'log-msg';
+          msgSpan.textContent = message;
+
+          item.appendChild(timeSpan);
+          item.appendChild(tagSpan);
+          item.appendChild(msgSpan);
+          eventLogEl.insertBefore(item, eventLogEl.firstChild);
+
+          while (eventLogEl.children.length > 60) {
+            eventLogEl.removeChild(eventLogEl.lastChild);
+          }
+        }
+
+        function setControlsEnabled(enabled) {
+          var allBtns = [
+            btnCh0,
+            btnCh1,
+            btnCh2,
+            btnCh3,
+            btnExportSvg,
+            btnExportGeoJson,
+            btnClearOverlays,
+          ].concat(themeButtons);
+          allBtns.forEach(function (btn) {
+            btn.disabled = !enabled;
+          });
+          var snapBtns = snapshotPills.querySelectorAll('button');
+          for (var i = 0; i < snapBtns.length; i += 1) {
+            snapBtns[i].disabled = !enabled;
+          }
+        }
+
+        function setActiveChapterButton(activeBtn) {
+          [btnCh0, btnCh1, btnCh2, btnCh3].forEach(function (btn) {
+            btn.classList.toggle('active', btn === activeBtn);
+          });
+        }
+
+        function sendCommand(type, payload, timeoutMs) {
+          if (!currentOrigin) {
+            return Promise.reject(new Error('当前非 HTTP(S) 同源环境，无法建立安全 postMessage 通道'));
+          }
+          if (!iframe.contentWindow) {
+            return Promise.reject(new Error('嵌入地图 iframe 尚未就绪'));
+          }
+
+          msgSeq += 1;
+          var id = 'demo_' + Date.now().toString(36) + '_' + msgSeq;
+          var envelope = {
+            protocol: PROTOCOL,
+            kind: 'command',
+            id: id,
+            type: type,
+            timestamp: Date.now(),
+            payload: payload || {},
+          };
+
+          return new Promise(function (resolve, reject) {
+            var timer = setTimeout(function () {
+              pending.delete(id);
+              reject(new Error('指令 ' + type + ' 响应超时'));
+            }, timeoutMs || 15000);
+
+            pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+            // 严格定向发送至精确 currentOrigin，绝不使用 '*'
+            iframe.contentWindow.postMessage(envelope, currentOrigin);
+          });
+        }
+
+        function roundCoord(val, min, max) {
+          var clamped = Math.max(min, Math.min(max, val));
+          return Math.round(clamped * 100) / 100;
+        }
+
+        function distSq(a, b) {
+          var dx = a[0] - b[0];
+          var dy = a[1] - b[1];
+          return dx * dx + dy * dy;
+        }
+
+        function computeHeadingDeg(from, to) {
+          return Math.round((Math.atan2(to[1] - from[1], to[0] - from[0]) * 180) / Math.PI);
+        }
+
+        /**
+         * 从当前真实生成的地图文档中动态挑选核心城市、边境要镇与沿海坐标，
+         * 确保无论 Seed 如何变化，所有活地图变更指令都落在真实世界之上。
+         */
+        function pickStoryActors(doc) {
+          var width = (doc.coordinateSystem && doc.coordinateSystem.width) || 1600;
+          var height = (doc.coordinateSystem && doc.coordinateSystem.height) || 1000;
+          var settlements = ((doc.layers && doc.layers.settlements) || []).slice();
+          var realms = ((doc.layers && doc.layers.realms) || []).slice();
+          var routes = ((doc.layers && doc.layers.routes) || []).slice();
+
+          settlements.sort(function (a, b) {
+            var aCap = a.kind === 'capital' ? 1 : 0;
+            var bCap = b.kind === 'capital' ? 1 : 0;
+            if (bCap !== aCap) return bCap - aCap;
+            return (b.importance || 1) - (a.importance || 1);
+          });
+
+          var capitalA = settlements[0] || {
+            id: 'stl_fallback_a',
+            name: '铁冠王都',
+            position: [width * 0.35, height * 0.45],
+            realmId: realms[0] ? realms[0].id : null,
+          };
+
+          // 挑选与 capitalA 距离适中且较远的核心都市，让帝国大干线横贯大陆
+          var capitalB = settlements[1] || {
+            id: 'stl_fallback_b',
+            name: '东境要港',
+            position: [width * 0.68, height * 0.55],
+            realmId: realms[1] ? realms[1].id : capitalA.realmId,
+          };
+          if (settlements.length > 2) {
+            var candidates = settlements.slice(1, Math.min(settlements.length, 8));
+            var best = candidates[0];
+            var bestDist = distSq(capitalA.position, best.position);
+            for (var i = 1; i < candidates.length; i += 1) {
+              var d = distSq(capitalA.position, candidates[i].position);
+              if (d > bestDist) {
+                bestDist = d;
+                best = candidates[i];
+              }
+            }
+            capitalB = best;
+          }
+
+          var hubPos = [
+            roundCoord((capitalA.position[0] + capitalB.position[0]) / 2, 80, width - 80),
+            roundCoord((capitalA.position[1] + capitalB.position[1]) / 2, 80, height - 80),
+          ];
+
+          var realmA =
+            realms.find(function (r) {
+              return r.id === capitalA.realmId;
+            }) ||
+            realms[0] || { id: 'rlm_empire', name: '铁冠帝国' };
+
+          // 优先挑选距离 realmA 核心最近的异国前线城镇作为边境战火焦点
+          var foreignSettlements = settlements.filter(function (s) {
+            return s.id !== capitalA.id && s.realmId && s.realmId !== realmA.id;
+          });
+          foreignSettlements.sort(function (a, b) {
+            return distSq(capitalA.position, a.position) - distSq(capitalA.position, b.position);
+          });
+          var borderSettlement =
+            foreignSettlements[0] ||
+            settlements.find(function (s) {
+              return s.id !== capitalA.id && s.id !== capitalB.id;
+            }) ||
+            capitalB;
+
+          // 优先挑选港口或靠近大陆外缘的节点作为裂海天灾沉陆中心
+          var portSettlement = settlements.find(function (s) {
+            return s.kind === 'port';
+          });
+          var quakeCenter;
+          if (portSettlement) {
+            quakeCenter = [
+              roundCoord(portSettlement.position[0] + 18, 90, width - 90),
+              roundCoord(portSettlement.position[1] + 12, 90, height - 90),
+            ];
+          } else {
+            quakeCenter = [
+              roundCoord(capitalB.position[0] * 0.72 + hubPos[0] * 0.28, 90, width - 90),
+              roundCoord(capitalB.position[1] * 0.72 + hubPos[1] * 0.28, 90, height - 90),
+            ];
+          }
+
+          return {
+            width: width,
+            height: height,
+            settlements: settlements,
+            realms: realms,
+            routes: routes,
+            capitalA: capitalA,
+            capitalB: capitalB,
+            hubPos: hubPos,
+            realmA: realmA,
+            borderSettlement: borderSettlement,
+            quakeCenter: quakeCenter,
+          };
+        }
+
+        function refreshStatsAndSnapshots() {
+          return Promise.all([
+            sendCommand('map:getDocument', { format: 'object' }),
+            sendCommand('timeline:list', {}),
+          ]).then(function (results) {
+            var doc = results[0].document;
+            var timeline = results[1];
+
+            statRealms.textContent = String((doc.layers && doc.layers.realms && doc.layers.realms.length) || 0);
+            statSettlements.textContent = String(
+              (doc.layers && doc.layers.settlements && doc.layers.settlements.length) || 0,
+            );
+            statRoutes.textContent = String((doc.layers && doc.layers.routes && doc.layers.routes.length) || 0);
+            statRegions.textContent = String((doc.layers && doc.layers.regions && doc.layers.regions.length) || 0);
+            statSnapshots.textContent = String(1 + ((timeline.snapshots && timeline.snapshots.length) || 0));
+
+            renderSnapshotPills(timeline);
+            syncThemeButtons(doc.view && doc.view.themeId);
+            return { doc: doc, timeline: timeline };
+          });
+        }
+
+        function syncThemeButtons(themeId) {
+          if (!themeId) return;
+          themeButtons.forEach(function (btn) {
+            btn.classList.toggle('active', btn.getAttribute('data-theme') === themeId);
+          });
+        }
+
+        function renderSnapshotPills(timeline) {
+          snapshotPills.innerHTML = '';
+          var allSnaps = [timeline.base].concat(timeline.snapshots || []);
+          allSnaps.forEach(function (snap) {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'mini-btn' + (snap.id === timeline.activeSnapshotId ? ' active' : '');
+            btn.textContent = snap.label + (snap.era ? ' · ' + snap.era : '');
+            btn.disabled = !isReady || isBusy;
+            btn.addEventListener('click', function () {
+              runAction('切换快照「' + snap.label + '」', function () {
+                return sendCommand('timeline:switch', { snapshotId: snap.id }).then(function (res) {
+                  activeChapterLabel.textContent = res.label;
+                  appendLog('cmd', 'timeline:switch', '已切换至章节：' + res.label);
+                  return refreshStatsAndSnapshots();
+                });
+              });
+            });
+            snapshotPills.appendChild(btn);
+            if (snap.id === timeline.activeSnapshotId) {
+              activeChapterLabel.textContent = snap.label;
+            }
+          });
+        }
+
+        function runAction(label, fn) {
+          if (!isReady || isBusy) return;
+          isBusy = true;
+          setControlsEnabled(false);
+          fn()
+            .catch(function (err) {
+              appendLog('err', 'ERROR', label + '失败：' + (err && err.message ? err.message : String(err)));
+            })
+            .finally(function () {
+              isBusy = false;
+              setControlsEnabled(isReady);
+            });
+        }
+
+        function showClickCallout(headline, metaText, extraObj) {
+          clickCallout.classList.add('highlighted');
+          calloutHeadline.textContent = headline;
+          calloutMeta.textContent = metaText;
+          if (extraObj && Object.keys(extraObj).length > 0) {
+            calloutJson.textContent = JSON.stringify(extraObj, null, 2);
+            calloutJson.classList.add('visible');
+          } else {
+            calloutJson.textContent = '';
+            calloutJson.classList.remove('visible');
+          }
+        }
+
+        function onMapReady(payload) {
+          if (probeTimer) {
+            clearInterval(probeTimer);
+            probeTimer = null;
+          }
+          var firstReady = !isReady;
+          isReady = true;
+          statusPill.className = 'status-pill ready';
+          statusText.textContent = '已连接 · wms:ready';
+          setControlsEnabled(true);
+
+          if (firstReady) {
+            appendLog(
+              'evt',
+              'wms:ready',
+              '握手成功（' +
+                payload.protocolVersion +
+                ' · mode=' +
+                payload.mode +
+                ' · ' +
+                (payload.capabilities ? payload.capabilities.length : 0) +
+                ' 项能力）',
+            );
+            refreshStatsAndSnapshots()
+              .then(function (state) {
+                appendLog(
+                  'cmd',
+                  'map:getDocument',
+                  '已同步初始世界《' +
+                    state.doc.meta.title +
+                    '》（Seed: ' +
+                    state.doc.generator.seed +
+                    '）',
+                );
+              })
+              .catch(function (err) {
+                appendLog('err', 'ERROR', '读取初始地图失败：' + err.message);
+              });
+          }
+        }
+
+        /* ---- 4 个一键剧情推进按钮 ---- */
+
+        // 第 0 章：重置初版世界
+        btnCh0.addEventListener('click', function () {
+          runAction('重置初版世界', function () {
+            return sendCommand('timeline:switch', { snapshotId: 'base' })
+              .then(function () {
+                return sendCommand('overlay:clear', {});
+              })
+              .then(function () {
+                return sendCommand('view:setViewport', { fitAll: true, animate: true });
+              })
+              .then(function () {
+                setActiveChapterButton(btnCh0);
+                activeChapterLabel.textContent = '初版世界';
+                appendLog('cmd', '第 0 章', '已重置回 base 初版世界并清除所有临时动态棋子');
+                return refreshStatsAndSnapshots();
+              });
+          });
+        });
+
+        // 第 1 章：修通帝国大干线铁路
+        btnCh1.addEventListener('click', function () {
+          runAction('第 1 章 · 修通帝国大干线铁路', function () {
+            return sendCommand('map:getDocument', { format: 'object' })
+              .then(function (res) {
+                var doc = res.document;
+                var actors = pickStoryActors(doc);
+                var hubId = 'stl_demo_rail_hub';
+                var railId = 'rte_demo_grand_rail';
+
+                var hasHub = actors.settlements.some(function (s) {
+                  return s.id === hubId;
+                });
+                var hasRail = actors.routes.some(function (r) {
+                  return r.id === railId;
+                });
+
+                var mutations = [];
+                if (hasHub) {
+                  mutations.push({
+                    type: 'settlement:update',
+                    id: hubId,
+                    patch: {
+                      name: '铁脊枢纽站',
+                      status: 'building',
+                      summary: '帝国大干线蒸汽铁路中转枢纽（扩建中）',
+                    },
+                  });
+                } else {
+                  mutations.push({
+                    type: 'settlement:create',
+                    settlement: {
+                      id: hubId,
+                      name: '铁脊枢纽站',
+                      kind: 'town',
+                      status: 'building',
+                      position: actors.hubPos,
+                      realmId: actors.capitalA.realmId || null,
+                      importance: 4,
+                      population: 18500,
+                      summary:
+                        '随帝国大干线铁路兴建的蒸汽枢纽城镇，衔接 ' +
+                        actors.capitalA.name +
+                        ' 与 ' +
+                        actors.capitalB.name,
+                      source: 'manual',
+                      extensions: {
+                        'demo.story': { chapter: 1, role: 'railway-hub' },
+                      },
+                    },
+                  });
+                }
+
+                if (hasRail) {
+                  mutations.push({
+                    type: 'route:update',
+                    id: railId,
+                    patch: {
+                      name: '帝国大干线蒸汽铁路',
+                      kind: 'railway',
+                      status: 'active',
+                      waypoints: [actors.capitalA.position, actors.hubPos, actors.capitalB.position],
+                    },
+                  });
+                } else {
+                  mutations.push({
+                    type: 'route:create',
+                    route: {
+                      id: railId,
+                      name: '帝国大干线蒸汽铁路',
+                      kind: 'railway',
+                      status: 'active',
+                      fromId: actors.capitalA.id,
+                      toId: actors.capitalB.id,
+                      waypoints: [actors.capitalA.position, actors.hubPos, actors.capitalB.position],
+                      autoPath: true,
+                      summary:
+                        '横贯 ' +
+                        actors.capitalA.name +
+                        ' — 铁脊枢纽站 — ' +
+                        actors.capitalB.name +
+                        ' 的钢铁主干线',
+                      source: 'manual',
+                      extensions: {
+                        'demo.story': { chapter: 1, gauge: 'standard-steam' },
+                      },
+                    },
+                  });
+                }
+
+                return sendCommand('world:mutate', {
+                  mutation: {
+                    type: 'world:batch',
+                    summary: '第1章：修通帝国大干线蒸汽铁路并建成铁脊枢纽站',
+                    era: '蒸汽纪元 102年',
+                    mutations: mutations,
+                  },
+                  summary: '修通帝国大干线蒸汽铁路并新建铁脊枢纽站',
+                  era: '蒸汽纪元 102年',
+                  actor: 'story-host',
+                }).then(function () {
+                  return sendCommand('timeline:snapshot', {
+                    id: 'snap_ch01_rail',
+                    label: '第1章·蒸汽铁道',
+                    era: '蒸汽纪元 102年',
+                    description:
+                      actors.capitalA.name +
+                      ' 至 ' +
+                      actors.capitalB.name +
+                      ' 帝国大干线贯通，铁脊枢纽站动工。',
+                  });
+                });
+              })
+              .then(function () {
+                return sendCommand('view:highlightEntities', {
+                  items: [
+                    { layer: 'routes', entityId: 'rte_demo_grand_rail' },
+                    { layer: 'settlements', entityId: 'stl_demo_rail_hub' },
+                  ],
+                  clearOthers: true,
+                });
+              })
+              .then(function () {
+                return sendCommand('view:focusEntity', {
+                  layer: 'settlements',
+                  entityId: 'stl_demo_rail_hub',
+                  zoom: 1.55,
+                  highlight: true,
+                  animate: true,
+                });
+              })
+              .then(function () {
+                setActiveChapterButton(btnCh1);
+                appendLog('cmd', '第 1 章', '帝国大干线铁路与铁脊枢纽站已落图并存为「第1章·蒸汽铁道」');
+                return refreshStatsAndSnapshots();
+              });
+          });
+        });
+
+        // 第 2 章：边境战争与势力扩张
+        btnCh2.addEventListener('click', function () {
+          runAction('第 2 章 · 边境战争与势力扩张', function () {
+            var targetSettlementId = null;
+            return sendCommand('map:getDocument', { format: 'object' })
+              .then(function (res) {
+                var doc = res.document;
+                var actors = pickStoryActors(doc);
+                var border = actors.borderSettlement;
+                targetSettlementId = border.id;
+
+                var cleanName = border.name.replace(/（战火）$/, '');
+                var transfer = {
+                  type: 'territory:transfer',
+                  targetRealmId: actors.realmA.id,
+                  center: border.position,
+                  radius: 140,
+                  updateSettlements: true,
+                };
+                if (border.realmId && border.realmId !== actors.realmA.id) {
+                  transfer.fromRealmId = border.realmId;
+                }
+
+                var mutations = [
+                  transfer,
+                  {
+                    type: 'settlement:update',
+                    id: border.id,
+                    patch: {
+                      name: cleanName + '（战火）',
+                      status: 'damaged',
+                      realmId: actors.realmA.id,
+                      summary:
+                        '边境战役后由 ' + actors.realmA.name + ' 接管，城防在炮火中受损',
+                    },
+                  },
+                ];
+
+                if (
+                  actors.settlements.some(function (s) {
+                    return s.id === 'stl_demo_rail_hub';
+                  })
+                ) {
+                  mutations.push({
+                    type: 'settlement:update',
+                    id: 'stl_demo_rail_hub',
+                    patch: { status: 'thriving' },
+                  });
+                }
+
+                return sendCommand('world:mutate', {
+                  mutation: {
+                    type: 'world:batch',
+                    summary: '第2章：边境战争爆发，' + actors.realmA.name + '扩张领土并攻占' + cleanName,
+                    era: '铁血纪元 105年',
+                    mutations: mutations,
+                  },
+                  summary: actors.realmA.name + '跨境推进并攻占' + cleanName,
+                  era: '铁血纪元 105年',
+                  actor: 'story-host',
+                }).then(function () {
+                  return sendCommand('timeline:snapshot', {
+                    id: 'snap_ch02_war',
+                    label: '第2章·边境易主',
+                    era: '铁血纪元 105年',
+                    description:
+                      actors.realmA.name + ' 夺取 ' + cleanName + ' 周边版图，前线城镇转入战损态。',
+                  });
+                });
+              })
+              .then(function () {
+                return sendCommand('view:focusEntity', {
+                  layer: 'settlements',
+                  entityId: targetSettlementId,
+                  zoom: 1.65,
+                  highlight: true,
+                  animate: true,
+                });
+              })
+              .then(function () {
+                setActiveChapterButton(btnCh2);
+                appendLog('cmd', '第 2 章', '边境势力扩张与城镇战损已更新并存为「第2章·边境易主」');
+                return refreshStatsAndSnapshots();
+              });
+          });
+        });
+
+        // 第 3 章：天灾沉陆与铁路中断 + 派发调查小队
+        btnCh3.addEventListener('click', function () {
+          runAction('第 3 章 · 天灾沉陆与铁路中断 + 派发调查小队', function () {
+            var focusCenter = null;
+            return sendCommand('map:getDocument', { format: 'object' })
+              .then(function (res) {
+                var doc = res.document;
+                var actors = pickStoryActors(doc);
+                focusCenter = actors.quakeCenter;
+
+                var existingGrandRail = actors.routes.find(function (r) {
+                  return r.id === 'rte_demo_grand_rail';
+                });
+                var fallbackRoute = existingGrandRail || actors.routes[0];
+
+                var mutations = [
+                  {
+                    type: 'terrain:modify',
+                    mode: 'lower',
+                    center: actors.quakeCenter,
+                    radius: 120,
+                    delta: 0.34,
+                    falloff: 'smooth',
+                    reason: '裂海大地震导致沿海地块沉没，海岸线重塑',
+                  },
+                  {
+                    type: 'annotation:upsert',
+                    annotation: {
+                      id: 'ann_demo_cataclysm',
+                      kind: 'pin',
+                      text: '裂海沉陆灾区',
+                      position: actors.quakeCenter,
+                      style: { color: '#ef4444', badge: '天灾' },
+                      source: 'manual',
+                    },
+                  },
+                ];
+
+                if (fallbackRoute) {
+                  mutations.push({
+                    type: 'route:update',
+                    id: fallbackRoute.id,
+                    patch: {
+                      status: 'disrupted',
+                      summary: '受裂海沉陆地陷波及，路基中断亟待抢修',
+                    },
+                  });
+                } else {
+                  mutations.push({
+                    type: 'route:create',
+                    route: {
+                      id: 'rte_demo_grand_rail',
+                      name: '帝国大干线蒸汽铁路',
+                      kind: 'railway',
+                      status: 'disrupted',
+                      fromId: actors.capitalA.id,
+                      toId: actors.capitalB.id,
+                      waypoints: [actors.capitalA.position, actors.quakeCenter, actors.capitalB.position],
+                      summary: '受裂海浩劫影响中断的蒸汽干线',
+                      source: 'manual',
+                    },
+                  });
+                }
+
+                return sendCommand('world:mutate', {
+                  mutation: {
+                    type: 'world:batch',
+                    summary: '第3章：裂海天灾沉陆、海岸线改道与干线铁路中断',
+                    era: '裂海纪元 108年',
+                    mutations: mutations,
+                  },
+                  summary: '裂海天灾沉陆导致沿海下沉与铁路中断',
+                  era: '裂海纪元 108年',
+                  actor: 'story-host',
+                })
+                  .then(function () {
+                    var partyPos = [
+                      roundCoord(actors.quakeCenter[0] - 42, 60, actors.width - 60),
+                      roundCoord(actors.quakeCenter[1] - 28, 60, actors.height - 60),
+                    ];
+                    var armyPos = [
+                      roundCoord(
+                        actors.capitalB.position[0] * 0.55 + actors.quakeCenter[0] * 0.45,
+                        60,
+                        actors.width - 60,
+                      ),
+                      roundCoord(
+                        actors.capitalB.position[1] * 0.55 + actors.quakeCenter[1] * 0.45,
+                        60,
+                        actors.height - 60,
+                      ),
+                    ];
+
+                    return sendCommand('overlay:setPins', {
+                      namespace: OVERLAY_NAMESPACE,
+                      replace: true,
+                      pins: [
+                        {
+                          id: 'pin_party_vanguard',
+                          namespace: OVERLAY_NAMESPACE,
+                          kind: 'party',
+                          label: '主角调查小队',
+                          position: partyPos,
+                          color: '#38bdf8',
+                          pulse: true,
+                          heading: computeHeadingDeg(actors.capitalA.position, partyPos),
+                          path: [actors.capitalA.position, partyPos, actors.quakeCenter],
+                          tooltip: '奉命勘察裂海沉陆原因与铁轨断点的主角调查团',
+                          metadata: {
+                            chapter: 3,
+                            partyMembers: ['艾拉拉（测绘师）', '托林（机械师）', '赛琳（秘术师）'],
+                            mission: '查明地陷真相并护送幸存者',
+                          },
+                        },
+                        {
+                          id: 'pin_army_relief',
+                          namespace: OVERLAY_NAMESPACE,
+                          kind: 'army',
+                          label: '第三工兵救援营',
+                          position: armyPos,
+                          color: '#f59e0b',
+                          pulse: true,
+                          heading: computeHeadingDeg(actors.capitalB.position, actors.quakeCenter),
+                          path: [actors.capitalB.position, armyPos, actors.quakeCenter],
+                          tooltip: '携带应急钢轨与救灾补给驰援裂海灾区的工兵部队',
+                          metadata: {
+                            chapter: 3,
+                            strength: 1200,
+                            origin: actors.capitalB.name,
+                          },
+                        },
+                      ],
+                    });
+                  })
+                  .then(function () {
+                    return sendCommand('timeline:snapshot', {
+                      id: 'snap_ch03_cataclysm',
+                      label: '第3章·裂海浩劫',
+                      era: '裂海纪元 108年',
+                      description: '沿海天灾沉陆、铁路中断，调查小队与工兵救援营火速驰援。',
+                    });
+                  });
+              })
+              .then(function () {
+                return sendCommand('view:setViewport', {
+                  center: focusCenter,
+                  zoom: 1.5,
+                  animate: true,
+                });
+              })
+              .then(function () {
+                setActiveChapterButton(btnCh3);
+                appendLog(
+                  'cmd',
+                  '第 3 章',
+                  '沿海沉陆重算海岸线 + 铁路置为 disrupted + 已派发 2 枚动态小队/救援棋子',
+                );
+                return refreshStatsAndSnapshots();
+              });
+          });
+        });
+
+        /* ---- 主题切换 / 清棋子 / 快照导出 ---- */
+
+        themeButtons.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var themeId = btn.getAttribute('data-theme');
+            runAction('切换画风 ' + themeId, function () {
+              return sendCommand('view:setTheme', { themeId: themeId }).then(function (res) {
+                syncThemeButtons(res.themeId);
+                appendLog('cmd', 'view:setTheme', '已切换视觉画风：' + res.themeId);
+              });
+            });
+          });
+        });
+
+        btnClearOverlays.addEventListener('click', function () {
+          runAction('清除临时棋子', function () {
+            return sendCommand('overlay:clear', { namespace: OVERLAY_NAMESPACE }).then(function (res) {
+              appendLog('cmd', 'overlay:clear', '已清除 ' + res.clearedCount + ' 枚临时动态棋子');
+            });
+          });
+        });
+
+        function handleExport(format) {
+          runAction('导出 ' + format.toUpperCase() + ' 快照', function () {
+            return sendCommand('export:snapshot', { format: format }).then(function (res) {
+              if (lastExportBlobUrl) {
+                URL.revokeObjectURL(lastExportBlobUrl);
+                lastExportBlobUrl = null;
+              }
+              var content = typeof res.data === 'string' ? res.data : '';
+              var blob = new Blob([res.data], { type: res.mimeType || 'application/octet-stream' });
+              lastExportBlobUrl = URL.createObjectURL(blob);
+              var kb = (blob.size / 1024).toFixed(1);
+
+              var detail = format.toUpperCase() + ' 就绪（' + kb + ' KB';
+              if (format === 'svg') {
+                var layerMatches = content.match(/id="layer-[^"]+"/g) || [];
+                detail += ' · ' + layerMatches.length + ' 个图层组';
+              } else if (format === 'geojson') {
+                try {
+                  var fc = JSON.parse(content);
+                  detail += ' · ' + ((fc.features && fc.features.length) || 0) + ' 个地理要素';
+                } catch (_e) {
+                  // Ignore parse error
+                }
+              }
+              detail += '）';
+
+              exportSummaryEl.textContent = detail;
+              exportDownloadEl.href = lastExportBlobUrl;
+              exportDownloadEl.download =
+                'living-world-' + DEMO_SEED + '.' + (format === 'geojson' ? 'geojson' : format);
+              exportResultEl.classList.add('visible');
+
+              appendLog('cmd', 'export:snapshot', detail);
+            });
+          });
+        }
+
+        btnExportSvg.addEventListener('click', function () {
+          handleExport('svg');
+        });
+        btnExportGeoJson.addEventListener('click', function () {
+          handleExport('geojson');
+        });
+        btnClearLog.addEventListener('click', function () {
+          eventLogEl.innerHTML = '';
+        });
+
+        /* ---- 严格 Origin + Source 校验的消息接收器 ---- */
+
+        window.addEventListener('message', function (event) {
+          if (!currentOrigin || event.origin !== currentOrigin) {
+            return;
+          }
+          if (!iframe.contentWindow || event.source !== iframe.contentWindow) {
+            return;
+          }
+
+          var msg = event.data;
+          if (!msg || typeof msg !== 'object' || msg.protocol !== PROTOCOL) {
+            return;
+          }
+
+          if (msg.kind === 'response') {
+            var req = pending.get(msg.replyTo);
+            if (!req) return;
+            pending.delete(msg.replyTo);
+            clearTimeout(req.timer);
+            if (msg.ok) {
+              req.resolve(msg.data);
+            } else {
+              req.reject(
+                new Error(
+                  (msg.error && msg.error.message) ||
+                    (msg.error && msg.error.code) ||
+                    '指令执行失败',
+                ),
+              );
+            }
+            return;
+          }
+
+          if (msg.kind === 'event') {
+            var payload = msg.payload || {};
+            switch (msg.type) {
+              case 'wms:ready':
+                onMapReady(payload);
+                break;
+
+              case 'entity:click': {
+                var entity = payload.entity || {};
+                var displayName = entity.name || entity.text || payload.entityId;
+                var layerLabels = {
+                  settlements: '城镇',
+                  realms: '国家/势力',
+                  routes: '路线/铁路',
+                  regions: '地理区域',
+                  annotations: '地图标注',
+                };
+                var layerZh = layerLabels[payload.layer] || payload.layer;
+                showClickCallout(
+                  '外部网站收到地图点击：' + displayName + '（可在此弹出角色卡 / 世界观设定！）',
+                  '图层：' +
+                    layerZh +
+                    ' · ID：' +
+                    payload.entityId +
+                    (entity.status ? ' · 状态：' + entity.status : '') +
+                    (entity.kind ? ' · 类型：' + entity.kind : '') +
+                    (payload.canvasPoint
+                      ? ' · 坐标：[' +
+                        Math.round(payload.canvasPoint[0]) +
+                        ', ' +
+                        Math.round(payload.canvasPoint[1]) +
+                        ']'
+                      : '') +
+                    (entity.summary ? ' ｜ ' + entity.summary : ''),
+                  entity.extensions || { id: payload.entityId, layer: payload.layer },
+                );
+                appendLog('evt', 'entity:click', '点击' + layerZh + '「' + displayName + '」(' + payload.entityId + ')');
+                break;
+              }
+
+              case 'overlay:click': {
+                var pin = payload.pin || {};
+                showClickCallout(
+                  '外部网站收到地图点击：' + (pin.label || pin.id) + '（可在此弹出角色卡 / 小队面板！）',
+                  '动态棋子 · 类型：' +
+                    pin.kind +
+                    ' · 命名空间：' +
+                    pin.namespace +
+                    (pin.tooltip ? ' ｜ ' + pin.tooltip : ''),
+                  pin.metadata || { id: pin.id, kind: pin.kind },
+                );
+                appendLog('evt', 'overlay:click', '点击动态棋子「' + (pin.label || pin.id) + '」');
+                break;
+              }
+
+              case 'canvas:click': {
+                var info = payload.terrainInfo;
+                var pt = payload.canvasPoint
+                  ? '[' + Math.round(payload.canvasPoint[0]) + ', ' + Math.round(payload.canvasPoint[1]) + ']'
+                  : '';
+                var terrainDesc = info
+                  ? (info.isLand ? '陆地' : '海域') +
+                    ' · 生态：' +
+                    info.biome +
+                    ' · 海拔：' +
+                    Number(info.elevation).toFixed(2)
+                  : '空白画布';
+                showClickCallout(
+                  '外部网站收到地图点击：坐标 ' + pt + '（' + terrainDesc + '）',
+                  '外部游戏可在此弹出「派发队伍至此」或「新建据点」快捷菜单。',
+                  info || { canvasPoint: payload.canvasPoint },
+                );
+                appendLog('evt', 'canvas:click', '点击画布 ' + pt + ' (' + terrainDesc + ')');
+                break;
+              }
+
+              case 'world:mutated':
+                appendLog(
+                  'evt',
+                  'world:mutated',
+                  (payload.summary || payload.mutationType) +
+                    '（修订 #' +
+                    payload.revision +
+                    '）',
+                );
+                break;
+
+              case 'timeline:changed':
+                activeChapterLabel.textContent = payload.label || payload.activeSnapshotId;
+                appendLog(
+                  'evt',
+                  'timeline:changed',
+                  '当前时间线：' + (payload.label || payload.activeSnapshotId),
+                );
+                break;
+
+              case 'document:change':
+                appendLog(
+                  'evt',
+                  'document:change',
+                  '文档变更（reason=' + payload.reason + ', rev=' + payload.revision + '）',
+                );
+                break;
+
+              case 'viewport:change':
+                appendLog(
+                  'evt',
+                  'viewport:change',
+                  '视野更新 zoom=' + Number(payload.zoom || 1).toFixed(2),
+                );
+                break;
+
+              case 'wms:error':
+                appendLog('err', 'wms:error', (payload.code || 'ERR') + ': ' + (payload.message || ''));
+                break;
+
+              default:
+                appendLog('evt', msg.type, JSON.stringify(payload));
+                break;
+            }
+          }
+        });
+
+        /* ---- 防竞态主动握手探针（兼容 iframe 先于或晚于宿主就绪） ---- */
+        function sendInitProbe() {
+          if (isReady || !currentOrigin || !iframe.contentWindow) return;
+          sendCommand('host:init', { locale: 'zh-CN', interactive: true }, 2000)
+            .then(function (res) {
+              if (!isReady) {
+                onMapReady({
+                  protocolVersion: res.protocolVersion || PROTOCOL,
+                  schemaVersion: res.schemaVersion || '1.0.0',
+                  mode: 'embed',
+                  capabilities: res.capabilities || [],
+                });
+              }
+            })
+            .catch(function () {
+              // iframe 可能仍在加载，等待下一次探测或 wms:ready 事件
+            });
+        }
+
+        iframe.addEventListener('load', function () {
+          appendLog('cmd', 'iframe:load', '嵌入页面加载完成，开始双向防竞态握手...');
+          sendInitProbe();
+          if (!isReady && !probeTimer) {
+            probeTimer = setInterval(sendInitProbe, 600);
+          }
+        });
+
+        appendLog('cmd', 'BOOT', '宿主控制台启动，目标嵌入地址：' + embedUrl);
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,1310 @@
+/**
+ * World Map Studio — Cartographic Feature Symbols, Settlements & Decorations
+ *
+ * Pure TypeScript, zero React dependencies.
+ * Deterministic geometry helpers are shared between Canvas 2D and Headless SVG export.
+ */
+
+import type {
+  AnnotationEntity,
+  RenderedFeatureSymbol,
+  RenderedRealm,
+  SettlementEntity,
+  ThemeTokens,
+  TransientOverlayPin,
+  Vec2,
+} from '../schema';
+import type { ScaleBarMetrics } from './viewport';
+
+/**
+ * Deterministic 32-bit FNV-1a hash normalized to [0, 1) for subtle hand-drawn variation.
+ */
+export function deterministicHashUnit(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 10000) / 10000;
+}
+
+/**
+ * Generates vertices for a regular star polygon (used for capital emblems & quest icons).
+ */
+export function buildStarPolygon(
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  points = 5,
+): Vec2[] {
+  const verts: Vec2[] = [];
+  const total = points * 2;
+  for (let i = 0; i < total; i += 1) {
+    const angle = -Math.PI * 0.5 + (i * Math.PI) / points;
+    const r = i % 2 === 0 ? outerR : innerR;
+    verts.push([cx + Math.cos(angle) * r, cy + Math.sin(angle) * r]);
+  }
+  return verts;
+}
+
+/**
+ * Resolves the canonical visual badge kind for an AnnotationEntity, supporting
+ * both schema AnnotationKind and optional style.icon/badge ('warning' | 'battle').
+ */
+export function resolveAnnotationBadgeKind(
+  annotation: AnnotationEntity,
+): 'pin' | 'label' | 'warning' | 'battle' | 'area' | 'note' {
+  const iconHint = (
+    annotation.style?.icon ??
+    annotation.style?.badge ??
+    ''
+  ).toLowerCase();
+  if (iconHint === 'warning' || iconHint === 'alert' || iconHint === 'danger') {
+    return 'warning';
+  }
+  if (iconHint === 'battle' || iconHint === 'war' || iconHint === 'sword') {
+    return 'battle';
+  }
+  if (annotation.kind === 'area') return 'area';
+  if (annotation.kind === 'label') return 'label';
+  if (annotation.kind === 'note') return 'note';
+  return 'pin';
+}
+
+/**
+ * Resolves the display color of a TransientOverlayPin from its explicit color or theme token.
+ */
+export function resolveOverlayPinColor(
+  pin: TransientOverlayPin,
+  theme: ThemeTokens,
+): string {
+  if (pin.color && pin.color.trim()) {
+    return pin.color;
+  }
+  switch (pin.kind) {
+    case 'party':
+      return theme.overlays.partyColor;
+    case 'army':
+      return theme.overlays.armyColor;
+    case 'quest':
+      return theme.overlays.questColor;
+    case 'alert':
+      return theme.overlays.alertColor;
+    default:
+      return theme.overlays.hoverRing;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Terrain Feature Symbols (Canvas 2D)                                        */
+/* -------------------------------------------------------------------------- */
+
+function drawMountainSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  variant: number,
+  theme: ThemeTokens,
+  isVolcano: boolean,
+): void {
+  const w = size * (1.28 + (variant % 2) * 0.14);
+  const h = size * (0.95 + ((variant + 1) % 3) * 0.12);
+  const peakX = x + (variant % 2 === 0 ? -0.06 : 0.06) * w;
+  const peakY = y - h;
+  const leftX = x - w * 0.56;
+  const rightX = x + w * 0.58;
+  const baseY = y + h * 0.18;
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Subtle side shoulder peak for natural range silhouettes
+  if (variant % 3 !== 2 && !isVolcano) {
+    const shDir = variant % 2 === 0 ? 1 : -1;
+    const shPeakX = x + shDir * w * 0.44;
+    const shPeakY = y - h * 0.62;
+    const shOuterX = x + shDir * w * 0.86;
+    ctx.beginPath();
+    ctx.moveTo(x + shDir * w * 0.08, baseY);
+    ctx.lineTo(shPeakX, shPeakY);
+    ctx.lineTo(shOuterX, baseY);
+    ctx.closePath();
+    ctx.fillStyle = theme.features.mountainFill;
+    ctx.globalAlpha = 0.72;
+    ctx.fill();
+    ctx.globalAlpha = 0.85;
+    ctx.strokeStyle = theme.features.mountainStroke;
+    ctx.lineWidth = Math.max(0.75, size * 0.08);
+    ctx.stroke();
+  }
+
+  // Main peak base silhouette
+  ctx.beginPath();
+  ctx.moveTo(leftX, baseY);
+  if (isVolcano) {
+    ctx.lineTo(peakX - w * 0.11, peakY + h * 0.12);
+    ctx.lineTo(peakX + w * 0.11, peakY + h * 0.12);
+  } else {
+    ctx.lineTo(peakX, peakY);
+  }
+  ctx.lineTo(rightX, baseY);
+  ctx.closePath();
+  ctx.fillStyle = theme.features.mountainFill;
+  ctx.globalAlpha = theme.isDark ? 0.78 : 0.85;
+  ctx.fill();
+
+  // Eastern shaded facet for cartographic relief volume
+  ctx.beginPath();
+  ctx.moveTo(peakX, isVolcano ? peakY + h * 0.12 : peakY);
+  ctx.lineTo(peakX + w * 0.08, y - h * 0.32);
+  ctx.lineTo(peakX - w * 0.04, baseY);
+  ctx.lineTo(rightX, baseY);
+  ctx.closePath();
+  ctx.fillStyle = theme.features.mountainStroke;
+  ctx.globalAlpha = theme.isDark ? 0.28 : 0.24;
+  ctx.fill();
+
+  // Snow cap on crisp mountain peaks
+  if (!isVolcano && size >= 11) {
+    ctx.beginPath();
+    ctx.moveTo(peakX, peakY);
+    ctx.lineTo(peakX - w * 0.19, peakY + h * 0.34);
+    ctx.lineTo(peakX - w * 0.05, peakY + h * 0.28);
+    ctx.lineTo(peakX + w * 0.05, peakY + h * 0.36);
+    ctx.lineTo(peakX + w * 0.18, peakY + h * 0.32);
+    ctx.closePath();
+    ctx.fillStyle = theme.features.mountainSnow;
+    ctx.globalAlpha = theme.isDark ? 0.52 : 0.84;
+    ctx.fill();
+  }
+
+  // Volcano crater ember + subtle smoke plume
+  if (isVolcano) {
+    ctx.strokeStyle = theme.settlements.damagedColor;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = Math.max(1.1, size * 0.12);
+    ctx.beginPath();
+    ctx.moveTo(peakX - w * 0.09, peakY + h * 0.12);
+    ctx.lineTo(peakX + w * 0.09, peakY + h * 0.12);
+    ctx.stroke();
+
+    ctx.strokeStyle = theme.features.mountainStroke;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = Math.max(0.8, size * 0.08);
+    ctx.beginPath();
+    ctx.moveTo(peakX, peakY + h * 0.05);
+    ctx.quadraticCurveTo(
+      peakX + w * 0.16,
+      peakY - h * 0.25,
+      peakX + w * 0.32,
+      peakY - h * 0.18,
+    );
+    ctx.stroke();
+  }
+
+  // Hand-drawn ink ridge outline
+  ctx.globalAlpha = 0.92;
+  ctx.strokeStyle = theme.features.mountainStroke;
+  ctx.lineWidth = Math.max(0.9, size * 0.095);
+  ctx.beginPath();
+  ctx.moveTo(leftX, baseY);
+  if (isVolcano) {
+    ctx.lineTo(peakX - w * 0.11, peakY + h * 0.12);
+    ctx.moveTo(peakX + w * 0.11, peakY + h * 0.12);
+  } else {
+    ctx.lineTo(peakX, peakY);
+  }
+  ctx.lineTo(rightX, baseY);
+  // Central ridge spur
+  if (!isVolcano) {
+    ctx.moveTo(peakX, peakY);
+    ctx.quadraticCurveTo(
+      peakX + w * 0.09,
+      y - h * 0.34,
+      peakX - w * 0.02,
+      baseY * 0.99,
+    );
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawHillSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  variant: number,
+  theme: ThemeTokens,
+): void {
+  const w = size * 1.1;
+  const h = size * 0.42;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = theme.features.mountainStroke;
+  ctx.lineWidth = Math.max(0.85, size * 0.085);
+  ctx.globalAlpha = 0.7;
+
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.65, y + h * 0.25);
+  ctx.quadraticCurveTo(x - w * 0.1, y - h * 1.05, x + w * 0.48, y + h * 0.25);
+  ctx.stroke();
+
+  if (variant % 2 === 0) {
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x - w * 0.05, y + h * 0.32);
+    ctx.quadraticCurveTo(x + w * 0.35, y - h * 0.55, x + w * 0.78, y + h * 0.32);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawPineTreeSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  variant: number,
+  theme: ThemeTokens,
+): void {
+  const offsets: Array<[number, number, number]> =
+    variant % 2 === 0
+      ? [
+          [-size * 0.38, size * 0.08, 0.78],
+          [size * 0.36, size * 0.12, 0.74],
+          [0, 0, 1.0],
+        ]
+      : [
+          [-size * 0.26, size * 0.06, 0.82],
+          [size * 0.24, 0, 0.96],
+        ];
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  for (const [ox, oy, s] of offsets) {
+    const cx = x + ox;
+    const cy = y + oy;
+    const th = size * 0.92 * s;
+    const tw = size * 0.42 * s;
+
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - th);
+    ctx.lineTo(cx - tw, cy - th * 0.15);
+    ctx.lineTo(cx - tw * 0.52, cy - th * 0.15);
+    ctx.lineTo(cx - tw * 1.08, cy + th * 0.22);
+    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
+    ctx.lineTo(cx + tw, cy - th * 0.15);
+    ctx.closePath();
+
+    ctx.fillStyle = theme.features.treeFill;
+    ctx.globalAlpha = theme.isDark ? 0.8 : 0.76;
+    ctx.fill();
+
+    ctx.strokeStyle = theme.features.treeStroke;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = Math.max(0.7, size * 0.075);
+    ctx.stroke();
+
+    // Trunk tick
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + th * 0.22);
+    ctx.lineTo(cx, cy + th * 0.38);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawDeciduousTreeSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  variant: number,
+  theme: ThemeTokens,
+): void {
+  const r = size * 0.34;
+  const shift = variant % 2 === 0 ? 1 : -1;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Trunk
+  ctx.strokeStyle = theme.features.treeStroke;
+  ctx.lineWidth = Math.max(0.9, size * 0.095);
+  ctx.globalAlpha = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(x, y + r * 0.15);
+  ctx.lineTo(x, y + r * 1.15);
+  ctx.stroke();
+
+  // Organic scalloped canopy
+  ctx.beginPath();
+  ctx.arc(x - r * 0.58 * shift, y - r * 0.12, r * 0.72, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.56 * shift, y - r * 0.04, r * 0.68, 0, Math.PI * 2);
+  ctx.arc(x, y - r * 0.56, r * 0.84, 0, Math.PI * 2);
+  ctx.fillStyle = theme.features.treeFill;
+  ctx.globalAlpha = theme.isDark ? 0.78 : 0.75;
+  ctx.fill();
+
+  // Delicate ink canopy arc
+  ctx.strokeStyle = theme.features.treeStroke;
+  ctx.globalAlpha = 0.86;
+  ctx.lineWidth = Math.max(0.75, size * 0.08);
+  ctx.beginPath();
+  ctx.arc(x, y - r * 0.42, r * 0.92, Math.PI * 0.92, Math.PI * 2.08);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawPalmTreeSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  variant: number,
+  theme: ThemeTokens,
+): void {
+  const dir = variant % 2 === 0 ? 1 : -1;
+  const topX = x + dir * size * 0.22;
+  const topY = y - size * 0.62;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = theme.features.treeStroke;
+  ctx.lineWidth = Math.max(0.95, size * 0.095);
+  ctx.globalAlpha = 0.88;
+
+  // Curved trunk
+  ctx.beginPath();
+  ctx.moveTo(x, y + size * 0.24);
+  ctx.quadraticCurveTo(x + dir * size * 0.06, y - size * 0.22, topX, topY);
+  ctx.stroke();
+
+  // Radiating fronds
+  const frondAngles = [-2.55, -1.85, -1.05, -0.35, 0.25];
+  ctx.lineWidth = Math.max(0.8, size * 0.08);
+  for (const ang of frondAngles) {
+    const len = size * 0.48;
+    const fx = topX + Math.cos(ang) * len;
+    const fy = topY + Math.sin(ang) * len + size * 0.14;
+    ctx.beginPath();
+    ctx.moveTo(topX, topY);
+    ctx.quadraticCurveTo(
+      (topX + fx) * 0.5,
+      Math.min(topY, fy) - size * 0.14,
+      fx,
+      fy,
+    );
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawDuneSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  theme: ThemeTokens,
+): void {
+  const w = size * 1.05;
+  const h = size * 0.34;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = theme.features.duneStroke;
+  ctx.lineWidth = Math.max(0.85, size * 0.085);
+  ctx.globalAlpha = 0.72;
+
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.6, y + h * 0.35);
+  ctx.quadraticCurveTo(x - w * 0.08, y - h * 0.9, x + w * 0.55, y + h * 0.2);
+  ctx.stroke();
+
+  ctx.globalAlpha = 0.45;
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.25, y + h * 0.72);
+  ctx.quadraticCurveTo(x + w * 0.2, y + h * 0.08, x + w * 0.65, y + h * 0.62);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawMarshSymbol(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  theme: ThemeTokens,
+): void {
+  const w = size * 0.85;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = theme.water.riverStroke;
+  ctx.lineWidth = Math.max(0.8, size * 0.08);
+  ctx.globalAlpha = 0.72;
+
+  // Water ripples
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.55, y + size * 0.12);
+  ctx.lineTo(x + w * 0.55, y + size * 0.12);
+  ctx.moveTo(x - w * 0.32, y + size * 0.34);
+  ctx.lineTo(x + w * 0.38, y + size * 0.34);
+  ctx.stroke();
+
+  // Sedge reed tufts
+  ctx.strokeStyle = theme.features.treeStroke;
+  ctx.globalAlpha = 0.82;
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.18, y + size * 0.12);
+  ctx.lineTo(x - w * 0.28, y - size * 0.28);
+  ctx.moveTo(x, y + size * 0.12);
+  ctx.lineTo(x, y - size * 0.36);
+  ctx.moveTo(x + w * 0.18, y + size * 0.12);
+  ctx.lineTo(x + w * 0.28, y - size * 0.26);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Renders all terrain feature symbols depth-sorted north-to-south.
+ */
+export function drawFeatureSymbols(
+  ctx: CanvasRenderingContext2D,
+  symbols: readonly RenderedFeatureSymbol[],
+  theme: ThemeTokens,
+): void {
+  if (!symbols.length) return;
+
+  const sorted = [...symbols].sort((a, b) => a.position[1] - b.position[1]);
+
+  for (const sym of sorted) {
+    const [x, y] = sym.position;
+    const baseSize = Math.max(6, Math.min(26, 12 * (sym.scale || 1)));
+
+    switch (sym.kind) {
+      case 'mountain':
+        drawMountainSymbol(ctx, x, y, baseSize * 1.15, sym.variant, theme, false);
+        break;
+      case 'volcano':
+        drawMountainSymbol(ctx, x, y, baseSize * 1.22, sym.variant, theme, true);
+        break;
+      case 'hill':
+        drawHillSymbol(ctx, x, y, baseSize * 0.95, sym.variant, theme);
+        break;
+      case 'pine_tree':
+        drawPineTreeSymbol(ctx, x, y, baseSize * 0.86, sym.variant, theme);
+        break;
+      case 'deciduous_tree':
+        drawDeciduousTreeSymbol(ctx, x, y, baseSize * 0.86, sym.variant, theme);
+        break;
+      case 'palm_tree':
+        drawPalmTreeSymbol(ctx, x, y, baseSize * 0.88, sym.variant, theme);
+        break;
+      case 'dune':
+        drawDuneSymbol(ctx, x, y, baseSize * 0.92, theme);
+        break;
+      case 'marsh':
+        drawMarshSymbol(ctx, x, y, baseSize * 0.88, theme);
+        break;
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Settlements, Annotations & Dynamic Overlay Pins (Canvas 2D / PNG)          */
+/* -------------------------------------------------------------------------- */
+
+export function getSettlementRadius(kind: SettlementEntity['kind']): number {
+  switch (kind) {
+    case 'capital':
+      return 7.5;
+    case 'city':
+      return 5.8;
+    case 'fortress':
+      return 5.6;
+    case 'port':
+      return 5.4;
+    case 'town':
+      return 4.4;
+    case 'landmark':
+      return 5.0;
+    case 'ruin':
+      return 4.6;
+    default:
+      return 3.5;
+  }
+}
+
+export function drawSettlementIcon(
+  ctx: CanvasRenderingContext2D,
+  settlement: SettlementEntity,
+  theme: ThemeTokens,
+  scaleComp = 1,
+): void {
+  const [x, y] = settlement.position;
+  const r = getSettlementRadius(settlement.kind) * scaleComp;
+  const isRuined = settlement.status === 'ruined';
+  const isDamaged = settlement.status === 'damaged';
+  const isBuilding = settlement.status === 'building';
+
+  const fill = isRuined
+    ? theme.settlements.ruinedColor
+    : settlement.kind === 'capital'
+      ? theme.settlements.capitalFill
+      : settlement.kind === 'city' ||
+          settlement.kind === 'fortress' ||
+          settlement.kind === 'port'
+        ? theme.settlements.cityFill
+        : theme.settlements.townFill;
+
+  const stroke = isRuined
+    ? theme.settlements.ruinedColor
+    : settlement.kind === 'capital'
+      ? theme.settlements.capitalStroke
+      : settlement.kind === 'city' ||
+          settlement.kind === 'fortress' ||
+          settlement.kind === 'port'
+        ? theme.settlements.cityStroke
+        : theme.settlements.townStroke;
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Crisp halo backing so icons pop on any terrain or realm
+  ctx.beginPath();
+  ctx.arc(x, y, r + 2.2 * scaleComp, 0, Math.PI * 2);
+  ctx.fillStyle = theme.typography.haloColor;
+  ctx.globalAlpha = 0.72;
+  ctx.fill();
+  ctx.globalAlpha = isRuined ? 0.72 : 1;
+
+  if (settlement.kind === 'capital') {
+    // Outer regal double ring
+    ctx.beginPath();
+    ctx.arc(x, y, r * 1.12, 0, Math.PI * 2);
+    ctx.fillStyle = theme.typography.haloColor;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.6 * scaleComp;
+    ctx.stroke();
+
+    // 5-point crown star
+    const star = buildStarPolygon(x, y, r * 0.92, r * 0.42, 5);
+    ctx.beginPath();
+    star.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+      else ctx.lineTo(pt[0], pt[1]);
+    });
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.1 * scaleComp;
+    ctx.stroke();
+  } else if (settlement.kind === 'fortress') {
+    // Heraldic shield bastion
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.85, y - r * 0.85);
+    ctx.lineTo(x + r * 0.85, y - r * 0.85);
+    ctx.lineTo(x + r * 0.85, y + r * 0.15);
+    ctx.quadraticCurveTo(x, y + r * 1.12, x - r * 0.85, y + r * 0.15);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5 * scaleComp;
+    ctx.stroke();
+  } else if (settlement.kind === 'port') {
+    // Anchor inside badge
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.35 * scaleComp;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(x, y - r * 0.55);
+    ctx.lineTo(x, y + r * 0.52);
+    ctx.moveTo(x - r * 0.42, y - r * 0.18);
+    ctx.lineTo(x + r * 0.42, y - r * 0.18);
+    ctx.moveTo(x - r * 0.5, y + r * 0.18);
+    ctx.quadraticCurveTo(x, y + r * 0.72, x + r * 0.5, y + r * 0.18);
+    ctx.stroke();
+  } else if (settlement.kind === 'city') {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.55 * scaleComp;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.42, 0, Math.PI * 2);
+    ctx.fillStyle = stroke;
+    ctx.fill();
+  } else if (settlement.kind === 'landmark') {
+    ctx.beginPath();
+    ctx.moveTo(x, y - r * 1.05);
+    ctx.lineTo(x + r * 0.82, y);
+    ctx.lineTo(x, y + r * 1.05);
+    ctx.lineTo(x - r * 0.82, y);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.35 * scaleComp;
+    ctx.stroke();
+  } else if (settlement.kind === 'ruin') {
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.82, Math.PI * 0.2, Math.PI * 1.75);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.45 * scaleComp;
+    ctx.stroke();
+  } else {
+    // town / village
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.3 * scaleComp;
+    ctx.stroke();
+  }
+
+  // Living World status indicators
+  if (isBuilding) {
+    ctx.save();
+    ctx.strokeStyle = theme.settlements.buildingColor;
+    ctx.lineWidth = 1.5 * scaleComp;
+    ctx.setLineDash([3 * scaleComp, 2.5 * scaleComp]);
+    ctx.beginPath();
+    ctx.arc(x, y, r + 3.6 * scaleComp, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (isDamaged) {
+    const bx = x + r * 0.95;
+    const by = y - r * 0.95;
+    const br = 3.8 * scaleComp;
+    ctx.beginPath();
+    ctx.moveTo(bx, by - br);
+    ctx.lineTo(bx + br, by + br * 0.85);
+    ctx.lineTo(bx - br, by + br * 0.85);
+    ctx.closePath();
+    ctx.fillStyle = theme.settlements.damagedColor;
+    ctx.fill();
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.lineWidth = 1.0 * scaleComp;
+    ctx.stroke();
+  } else if (isRuined) {
+    const s = r * 0.72;
+    ctx.strokeStyle = theme.settlements.ruinedColor;
+    ctx.lineWidth = 1.6 * scaleComp;
+    ctx.beginPath();
+    ctx.moveTo(x - s, y - s);
+    ctx.lineTo(x + s, y + s);
+    ctx.moveTo(x + s, y - s);
+    ctx.lineTo(x - s, y + s);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+export function drawAnnotationMarker(
+  ctx: CanvasRenderingContext2D,
+  annotation: AnnotationEntity,
+  theme: ThemeTokens,
+  scaleComp = 1,
+): void {
+  const badge = resolveAnnotationBadgeKind(annotation);
+  const color = annotation.style?.color ?? theme.overlays.questColor;
+  const [x, y] = annotation.position;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (badge === 'area' && annotation.polygon && annotation.polygon.length >= 3) {
+    ctx.beginPath();
+    annotation.polygon.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+      else ctx.lineTo(pt[0], pt[1]);
+    });
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.16;
+    ctx.fill();
+    ctx.globalAlpha = 0.8;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5 * scaleComp;
+    ctx.setLineDash([5 * scaleComp, 4 * scaleComp]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+    return;
+  }
+
+  if (badge === 'label') {
+    ctx.restore();
+    return;
+  }
+
+  const r = 5.5 * scaleComp;
+  if (badge === 'warning') {
+    ctx.beginPath();
+    ctx.moveTo(x, y - r * 1.15);
+    ctx.lineTo(x + r * 1.1, y + r * 0.9);
+    ctx.lineTo(x - r * 1.1, y + r * 0.9);
+    ctx.closePath();
+    ctx.fillStyle = theme.overlays.alertColor;
+    ctx.fill();
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.lineWidth = 1.3 * scaleComp;
+    ctx.stroke();
+  } else if (badge === 'battle') {
+    ctx.beginPath();
+    ctx.arc(x, y, r * 1.1, 0, Math.PI * 2);
+    ctx.fillStyle = theme.typography.haloColor;
+    ctx.globalAlpha = 0.85;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = theme.overlays.armyColor;
+    ctx.lineWidth = 1.6 * scaleComp;
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.72, y - r * 0.72);
+    ctx.lineTo(x + r * 0.72, y + r * 0.72);
+    ctx.moveTo(x + r * 0.72, y - r * 0.72);
+    ctx.lineTo(x - r * 0.72, y + r * 0.72);
+    ctx.stroke();
+  } else {
+    // Classic map pin teardrop
+    ctx.beginPath();
+    ctx.arc(x, y - r * 0.65, r * 0.72, Math.PI * 0.8, Math.PI * 2.2);
+    ctx.lineTo(x, y + r * 0.5);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.lineWidth = 1.25 * scaleComp;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+export function drawOverlayPin(
+  ctx: CanvasRenderingContext2D,
+  pin: TransientOverlayPin,
+  theme: ThemeTokens,
+  scaleComp = 1,
+): void {
+  const color = resolveOverlayPinColor(pin, theme);
+  const [x, y] = pin.position;
+  const r = 7.2 * scaleComp;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Trajectory path beneath dynamic token
+  if (pin.path && pin.path.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.7;
+    ctx.lineWidth = 2.0 * scaleComp;
+    ctx.setLineDash([5 * scaleComp, 4 * scaleComp]);
+    ctx.beginPath();
+    pin.path.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+      else ctx.lineTo(pt[0], pt[1]);
+    });
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Outer beacon halo
+  ctx.beginPath();
+  ctx.arc(x, y, r * 1.48, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.globalAlpha = 0.22;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Token medallion
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = theme.typography.haloColor;
+  ctx.lineWidth = 1.8 * scaleComp;
+  ctx.stroke();
+
+  // Inner symbol glyph
+  ctx.strokeStyle = '#ffffff';
+  ctx.fillStyle = '#ffffff';
+  ctx.lineWidth = 1.4 * scaleComp;
+  if (pin.kind === 'party') {
+    // Pennant flag
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.25, y + r * 0.45);
+    ctx.lineTo(x - r * 0.25, y - r * 0.45);
+    ctx.lineTo(x + r * 0.45, y - r * 0.15);
+    ctx.lineTo(x - r * 0.25, y + r * 0.12);
+    ctx.stroke();
+  } else if (pin.kind === 'army') {
+    // Crossed swords
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.4, y - r * 0.4);
+    ctx.lineTo(x + r * 0.4, y + r * 0.4);
+    ctx.moveTo(x + r * 0.4, y - r * 0.4);
+    ctx.lineTo(x - r * 0.4, y + r * 0.4);
+    ctx.stroke();
+  } else if (pin.kind === 'quest') {
+    // Diamond star
+    ctx.beginPath();
+    ctx.moveTo(x, y - r * 0.5);
+    ctx.lineTo(x + r * 0.42, y);
+    ctx.lineTo(x, y + r * 0.5);
+    ctx.lineTo(x - r * 0.42, y);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Pin label pill
+  if (pin.label) {
+    const fontSize = Math.max(10, 11.5 * scaleComp);
+    ctx.font = `600 ${fontSize}px ${theme.typography.sansFamily}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.lineWidth = 3.2 * scaleComp;
+    ctx.strokeText(pin.label, x, y + r + 3 * scaleComp);
+    ctx.fillStyle = theme.typography.settlementColor;
+    ctx.fillText(pin.label, x, y + r + 3 * scaleComp);
+  }
+
+  ctx.restore();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cartographic Decorations: Compass Rose, Scale Bar, Frame, Vignette, Legend */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Draws an ornate 8-point cartographic compass rose in screen/export pixels.
+ */
+export function drawCompassRose(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  theme: ThemeTokens,
+): void {
+  const r = Math.max(18, radius);
+  const inner = r * 0.26;
+  const sub = r * 0.68;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Subtle translucent backing disc
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.06, 0, Math.PI * 2);
+  ctx.fillStyle = theme.isDark
+    ? 'rgba(7, 14, 24, 0.55)'
+    : 'rgba(255, 250, 240, 0.48)';
+  ctx.fill();
+
+  // Outer degree ring
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.88, 0, Math.PI * 2);
+  ctx.strokeStyle = theme.decorations.compassSecondary;
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
+  ctx.globalAlpha = 0.5;
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Intercardinal points (NE, SE, SW, NW)
+  for (let i = 0; i < 4; i += 1) {
+    const angle = Math.PI * 0.25 + (i * Math.PI) / 2;
+    ctx.save();
+    ctx.rotate(angle);
+
+    ctx.beginPath();
+    ctx.moveTo(0, -sub);
+    ctx.lineTo(inner * 0.58, 0);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fillStyle = theme.decorations.compassSecondary;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(0, -sub);
+    ctx.lineTo(-inner * 0.58, 0);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fillStyle = theme.typography.haloColor;
+    ctx.fill();
+    ctx.strokeStyle = theme.decorations.compassSecondary;
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Cardinal points (N, E, S, W) with beveled light/dark halves
+  for (let i = 0; i < 4; i += 1) {
+    const angle = (i * Math.PI) / 2;
+    ctx.save();
+    ctx.rotate(angle);
+
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.lineTo(inner, 0);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fillStyle = theme.decorations.compassPrimary;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.lineTo(-inner, 0);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fillStyle = theme.typography.haloColor;
+    ctx.fill();
+    ctx.strokeStyle = theme.decorations.compassPrimary;
+    ctx.lineWidth = 0.95;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Center pin
+  ctx.beginPath();
+  ctx.arc(0, 0, Math.max(2.2, r * 0.085), 0, Math.PI * 2);
+  ctx.fillStyle = theme.decorations.compassPrimary;
+  ctx.fill();
+
+  // Cardinal letters
+  const fontSize = Math.max(9, Math.round(r * 0.34));
+  const fontFamily =
+    theme.id === 'dark-tactical'
+      ? theme.typography.monoFamily
+      : theme.id === 'modern-atlas'
+        ? theme.typography.sansFamily
+        : theme.typography.serifFamily;
+  ctx.font = `700 ${fontSize}px ${fontFamily}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.strokeStyle = theme.typography.haloColor;
+  ctx.lineWidth = 2.6;
+  ctx.fillStyle = theme.decorations.compassPrimary;
+
+  const labelDist = r * 1.24;
+  const dirs: Array<[string, number, number]> = [
+    ['N', 0, -labelDist],
+    ['E', labelDist, 0],
+    ['S', 0, labelDist],
+    ['W', -labelDist, 0],
+  ];
+  for (const [ch, dx, dy] of dirs) {
+    ctx.strokeText(ch, dx, dy);
+    ctx.fillText(ch, dx, dy);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws an alternating cartographic scale bar synchronized to real map units.
+ */
+export function drawScaleBar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  metrics: ScaleBarMetrics,
+  theme: ThemeTokens,
+): void {
+  const w = Math.max(44, metrics.pixelWidth);
+  const h = 6;
+  const segCount = 4;
+  const segW = w / segCount;
+
+  ctx.save();
+  // Translucent card backdrop
+  ctx.fillStyle = theme.isDark
+    ? 'rgba(7, 14, 24, 0.68)'
+    : 'rgba(255, 251, 242, 0.72)';
+  ctx.strokeStyle = theme.decorations.scaleBarStroke;
+  ctx.globalAlpha = 0.86;
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.rect(x - 10, y - 20, w + 26, 34);
+  ctx.fill();
+  ctx.globalAlpha = 0.32;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Alternating segments
+  for (let i = 0; i < segCount; i += 1) {
+    ctx.fillStyle =
+      i % 2 === 0 ? theme.decorations.scaleBarFill : theme.typography.haloColor;
+    ctx.fillRect(x + i * segW, y, segW, h);
+  }
+  ctx.strokeStyle = theme.decorations.scaleBarStroke;
+  ctx.lineWidth = 1.1;
+  ctx.strokeRect(x, y, w, h);
+
+  // Tick labels
+  const fontFamily =
+    theme.id === 'dark-tactical'
+      ? theme.typography.monoFamily
+      : theme.typography.sansFamily;
+  ctx.font = `600 10.5px ${fontFamily}`;
+  ctx.fillStyle = theme.decorations.scaleBarFill;
+  ctx.textBaseline = 'bottom';
+
+  ctx.textAlign = 'left';
+  ctx.fillText('0', x, y - 4);
+
+  ctx.textAlign = 'center';
+  const halfText = Number.isInteger(metrics.halfDistance)
+    ? String(metrics.halfDistance)
+    : metrics.halfDistance.toFixed(1);
+  ctx.fillText(halfText, x + w * 0.5, y - 4);
+
+  ctx.textAlign = 'right';
+  ctx.fillText(metrics.label, x + w + 8, y - 4);
+
+  ctx.restore();
+}
+
+/**
+ * Draws edge vignette and theme-styled cartographic frame.
+ */
+export function drawMapFrameAndVignette(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  theme: ThemeTokens,
+  options: { vignette?: boolean; frame?: boolean } = {},
+): void {
+  const showVignette = options.vignette ?? true;
+  const showFrame = options.frame ?? false;
+
+  if (showVignette && theme.decorations.vignetteOpacity > 0) {
+    ctx.save();
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const outerR = Math.hypot(width, height) * 0.56;
+    const innerR = outerR * 0.54;
+    const grad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(1, theme.decorations.vignetteColor);
+    ctx.globalAlpha = theme.decorations.vignetteOpacity;
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
+  if (showFrame) {
+    const pad = Math.max(10, Math.min(width, height) * 0.015);
+    ctx.save();
+    ctx.strokeStyle = theme.decorations.frameStroke;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.72;
+    ctx.strokeRect(pad, pad, width - pad * 2, height - pad * 2);
+
+    ctx.lineWidth = 0.8;
+    ctx.globalAlpha = 0.48;
+    ctx.strokeRect(
+      pad + 4,
+      pad + 4,
+      width - (pad + 4) * 2,
+      height - (pad + 4) * 2,
+    );
+    ctx.restore();
+  }
+}
+
+/**
+ * Draws an export title cartouche banner (used when decorations.title is enabled).
+ */
+export function drawExportTitleCartouche(
+  ctx: CanvasRenderingContext2D,
+  title: string,
+  subtitle: string | undefined,
+  width: number,
+  theme: ThemeTokens,
+): void {
+  if (!title.trim()) return;
+  ctx.save();
+
+  const fontFamily =
+    theme.id === 'parchment-fantasy'
+      ? theme.typography.serifFamily
+      : theme.typography.sansFamily;
+
+  ctx.font = `700 22px ${fontFamily}`;
+  const titleW = ctx.measureText(title).width;
+  const boxW = Math.max(220, Math.min(width * 0.56, titleW + 56));
+  const boxH = subtitle ? 64 : 46;
+  const x = (width - boxW) * 0.5;
+  const y = 24;
+
+  ctx.fillStyle = theme.isDark
+    ? 'rgba(13, 21, 34, 0.88)'
+    : 'rgba(253, 249, 240, 0.9)';
+  ctx.fillRect(x, y, boxW, boxH);
+
+  ctx.strokeStyle = theme.decorations.frameStroke;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x, y, boxW, boxH);
+  ctx.lineWidth = 0.75;
+  ctx.globalAlpha = 0.55;
+  ctx.strokeRect(x + 3, y + 3, boxW - 6, boxH - 6);
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = theme.typography.realmColor;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, x + boxW * 0.5, y + (subtitle ? 24 : boxH * 0.5));
+
+  if (subtitle) {
+    ctx.font = `500 11.5px ${theme.typography.sansFamily}`;
+    ctx.fillStyle = theme.ui.textSecondary;
+    ctx.fillText(subtitle, x + boxW * 0.5, y + 46);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a compact export legend box (used when decorations.legend is enabled).
+ */
+export function drawExportLegend(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  theme: ThemeTokens,
+  realms: readonly RenderedRealm[],
+): void {
+  const shownRealms = realms.slice(0, 5);
+  const rows = 4 + shownRealms.length;
+  const boxW = 186;
+  const boxH = 26 + rows * 19;
+
+  ctx.save();
+  ctx.fillStyle = theme.isDark
+    ? 'rgba(13, 21, 34, 0.86)'
+    : 'rgba(253, 249, 240, 0.88)';
+  ctx.fillRect(x, y, boxW, boxH);
+  ctx.strokeStyle = theme.decorations.frameStroke;
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(x, y, boxW, boxH);
+
+  ctx.font = `700 12px ${theme.typography.sansFamily}`;
+  ctx.fillStyle = theme.typography.realmColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('图例 / LEGEND', x + 12, y + 16);
+
+  let cy = y + 36;
+  const drawRow = (label: string, drawGlyph: () => void): void => {
+    drawGlyph();
+    ctx.font = `500 11px ${theme.typography.sansFamily}`;
+    ctx.fillStyle = theme.typography.settlementColor;
+    ctx.fillText(label, x + 42, cy);
+    cy += 19;
+  };
+
+  drawRow('首都 / Capital', () => {
+    const star = buildStarPolygon(x + 22, cy, 6, 2.7, 5);
+    ctx.beginPath();
+    star.forEach((p, idx) =>
+      idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1]),
+    );
+    ctx.closePath();
+    ctx.fillStyle = theme.settlements.capitalFill;
+    ctx.fill();
+    ctx.strokeStyle = theme.settlements.capitalStroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  });
+
+  drawRow('铁路 / Railway', () => {
+    ctx.strokeStyle = theme.routes.railwayColor;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(x + 12, cy);
+    ctx.lineTo(x + 34, cy);
+    ctx.stroke();
+    ctx.strokeStyle = theme.routes.railwayTieColor;
+    ctx.lineWidth = 1.2;
+    for (let tx = x + 15; tx <= x + 31; tx += 5) {
+      ctx.beginPath();
+      ctx.moveTo(tx, cy - 3.5);
+      ctx.lineTo(tx, cy + 3.5);
+      ctx.stroke();
+    }
+  });
+
+  drawRow('公路 / Road', () => {
+    ctx.strokeStyle = theme.routes.roadColor;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x + 12, cy);
+    ctx.lineTo(x + 34, cy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  });
+
+  drawRow('航线 / Sea Lane', () => {
+    ctx.strokeStyle = theme.routes.seaLaneColor;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x + 12, cy);
+    ctx.lineTo(x + 34, cy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  });
+
+  for (const realm of shownRealms) {
+    drawRow(realm.name, () => {
+      ctx.fillStyle = realm.color;
+      ctx.globalAlpha = 0.6;
+      ctx.fillRect(x + 14, cy - 5, 16, 10);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = realm.borderColor || realm.color;
+      ctx.lineWidth = 1.1;
+      ctx.strokeRect(x + 14, cy - 5, 16, 10);
+    });
+  }
+
+  ctx.restore();
+}

@@ -1,0 +1,138 @@
+/**
+ * Theme 1 (Default): Parchment Fantasy Atlas (羊皮纸手绘奇幻)
+ *
+ * Warm hand-inked parchment cartography with muted sea-glass waters,
+ * coastal ink ripples, watercolor heraldic realms, double-track steam railways,
+ * and offline classic serif typography.
+ */
+
+import type { ThemeTokens } from '../schema';
+
+export const PARCHMENT_FANTASY_THEME: ThemeTokens = {
+  id: 'parchment-fantasy',
+  name: '羊皮纸手绘奇幻',
+  description: '温润羊皮纸底纹、淡青海域水波纹、手绘山林笔触与复古水彩政区，开箱即出架空世界地图册质感。',
+  isDark: false,
+  ocean: {
+    deep: '#9ab2b9',
+    mid: '#b4c9cd',
+    shallow: '#cfe0df',
+    coastRipple: '#6b858f',
+    coastRippleCount: 3,
+    gridLine: 'rgba(92, 70, 46, 0.14)',
+  },
+  land: {
+    base: '#efe3c8',
+    paperTextureOpacity: 0.18,
+    coastlineStroke: '#583d27',
+    coastlineWidth: 2.1,
+    contourLine: 'rgba(116, 86, 54, 0.24)',
+    hillshadeOpacity: 0.15,
+  },
+  biomes: {
+    ocean: '#a8bfc5',
+    shallow_sea: '#c7d9da',
+    lake: '#b2cbd1',
+    tundra: '#d9d9cc',
+    snow: '#f5f1e8',
+    taiga: '#c7d0b5',
+    temperate_forest: '#ced6b5',
+    grassland: '#e7dfc3',
+    desert: '#ecd9b1',
+    savanna: '#e4d4ac',
+    tropical_forest: '#bed0a7',
+    wetland: '#c5ccb4',
+    mountain: '#d5c6ab',
+  },
+  water: {
+    riverStroke: '#598291',
+    lakeFill: '#b8d0d5',
+    lakeStroke: '#577582',
+  },
+  realms: {
+    fillOpacity: 0.24,
+    borderWidth: 2.2,
+    borderDash: [],
+    palette: [
+      '#a84b3e',
+      '#3c6f7a',
+      '#b88435',
+      '#5b7c52',
+      '#7a4e70',
+      '#a7663b',
+      '#4d5f86',
+      '#4a7e6e',
+    ],
+  },
+  routes: {
+    roadColor: '#6f4e33',
+    roadWidth: 1.65,
+    railwayColor: '#3a2617',
+    railwayTieColor: '#5c3f28',
+    railwayWidth: 2.7,
+    seaLaneColor: '#486c7d',
+    seaLaneWidth: 1.5,
+    buildingColor: '#c27b25',
+    disruptedColor: '#b93829',
+  },
+  settlements: {
+    capitalFill: '#d8a23a',
+    capitalStroke: '#3a2211',
+    cityFill: '#faf2df',
+    cityStroke: '#482d19',
+    townFill: '#efe3c8',
+    townStroke: '#5d3e26',
+    damagedColor: '#c84729',
+    ruinedColor: '#766e64',
+    buildingColor: '#c27b25',
+  },
+  features: {
+    mountainStroke: '#5c422c',
+    mountainFill: '#cbb99a',
+    mountainSnow: '#f7f3e9',
+    treeStroke: '#485c3e',
+    treeFill: '#95a87a',
+    duneStroke: '#9c7d4e',
+  },
+  typography: {
+    serifFamily:
+      "'Palatino Linotype', 'Book Antiqua', Palatino, 'Songti SC', 'STSong', 'Noto Serif SC', Georgia, serif",
+    sansFamily:
+      "'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    monoFamily:
+      "'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace",
+    realmColor: '#3c2615',
+    regionColor: '#5c422c',
+    settlementColor: '#2a1b0f',
+    waterColor: '#3b6070',
+    haloColor: '#f6ecd7',
+    haloWidth: 3.4,
+  },
+  decorations: {
+    frameStroke: '#6a4c32',
+    compassPrimary: '#4a311d',
+    compassSecondary: '#b9935a',
+    scaleBarFill: '#4a311d',
+    scaleBarStroke: '#4a311d',
+    vignetteColor: '#5b3f22',
+    vignetteOpacity: 0.2,
+  },
+  overlays: {
+    selectionRing: '#b45309',
+    hoverRing: '#0f766e',
+    partyColor: '#2563eb',
+    armyColor: '#b91c1c',
+    questColor: '#d97706',
+    alertColor: '#dc2626',
+  },
+  ui: {
+    surface: '#f7efe0',
+    surfaceElevated: '#fdf9f0',
+    border: '#d6c4a3',
+    textPrimary: '#2d2014',
+    textSecondary: '#6b553e',
+    accent: '#8c4a27',
+    accentText: '#fdf9f0',
+    danger: '#b93829',
+  },
+};

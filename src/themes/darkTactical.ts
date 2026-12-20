@@ -1,0 +1,138 @@
+/**
+ * Theme 3: Dark Tactical Command (深色战术政区)
+ *
+ * Deep charcoal-navy oceans with subtle coordinate grid, slate-gray terrain,
+ * low-glare high-contrast glowing faction borders and illuminated rail corridors,
+ * engineered for dark sci-fi/strategy sites and iframe embedding.
+ */
+
+import type { ThemeTokens } from '../schema';
+
+export const DARK_TACTICAL_THEME: ThemeTokens = {
+  id: 'dark-tactical',
+  name: '深色战术政区',
+  description: '深海炭蓝网格底图、低刺眼石板暗灰陆地与霓虹微光势力边界和铁路走廊，极度适配深色网站与沙盘推演。',
+  isDark: true,
+  ocean: {
+    deep: '#070e18',
+    mid: '#0d192a',
+    shallow: '#142740',
+    coastRipple: '#2a5a88',
+    coastRippleCount: 2,
+    gridLine: 'rgba(82, 148, 214, 0.16)',
+  },
+  land: {
+    base: '#1c2633',
+    paperTextureOpacity: 0.04,
+    coastlineStroke: '#4d8bc4',
+    coastlineWidth: 1.7,
+    contourLine: 'rgba(124, 162, 202, 0.18)',
+    hillshadeOpacity: 0.2,
+  },
+  biomes: {
+    ocean: '#0b1625',
+    shallow_sea: '#13263e',
+    lake: '#13314d',
+    tundra: '#25313e',
+    snow: '#405064',
+    taiga: '#1c2e2d',
+    temperate_forest: '#1f322c',
+    grassland: '#23302c',
+    desert: '#353027',
+    savanna: '#2e2f28',
+    tropical_forest: '#19312a',
+    wetland: '#1c2d31',
+    mountain: '#2e3642',
+  },
+  water: {
+    riverStroke: '#38bdf8',
+    lakeFill: '#12314e',
+    lakeStroke: '#38bdf8',
+  },
+  realms: {
+    fillOpacity: 0.24,
+    borderWidth: 2.3,
+    borderDash: [],
+    palette: [
+      '#f43f5e',
+      '#38bdf8',
+      '#f59e0b',
+      '#34d399',
+      '#a78bfa',
+      '#fb7185',
+      '#2dd4bf',
+      '#fb923c',
+    ],
+  },
+  routes: {
+    roadColor: '#94a3b8',
+    roadWidth: 1.5,
+    railwayColor: '#38bdf8',
+    railwayTieColor: '#e0f2fe',
+    railwayWidth: 2.7,
+    seaLaneColor: '#22d3ee',
+    seaLaneWidth: 1.45,
+    buildingColor: '#fbbf24',
+    disruptedColor: '#fb7185',
+  },
+  settlements: {
+    capitalFill: '#f59e0b',
+    capitalStroke: '#fef3c7',
+    cityFill: '#0f172a',
+    cityStroke: '#38bdf8',
+    townFill: '#1e293b',
+    townStroke: '#94a3b8',
+    damagedColor: '#fb7185',
+    ruinedColor: '#64748b',
+    buildingColor: '#fbbf24',
+  },
+  features: {
+    mountainStroke: '#64748b',
+    mountainFill: '#334155',
+    mountainSnow: '#94a3b8',
+    treeStroke: '#3b6e5c',
+    treeFill: '#21453a',
+    duneStroke: '#78684d',
+  },
+  typography: {
+    serifFamily:
+      "'Georgia', 'Songti SC', 'Noto Serif SC', serif",
+    sansFamily:
+      "'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    monoFamily:
+      "'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace",
+    realmColor: '#e2e8f0',
+    regionColor: '#94a3b8',
+    settlementColor: '#f8fafc',
+    waterColor: '#7dd3fc',
+    haloColor: '#070e18',
+    haloWidth: 3.4,
+  },
+  decorations: {
+    frameStroke: '#38bdf8',
+    compassPrimary: '#38bdf8',
+    compassSecondary: '#64748b',
+    scaleBarFill: '#38bdf8',
+    scaleBarStroke: '#64748b',
+    vignetteColor: '#020617',
+    vignetteOpacity: 0.36,
+  },
+  overlays: {
+    selectionRing: '#38bdf8',
+    hoverRing: '#2dd4bf',
+    partyColor: '#60a5fa',
+    armyColor: '#fb7185',
+    questColor: '#fbbf24',
+    alertColor: '#f43f5e',
+  },
+  ui: {
+    surface: '#0d1522',
+    surfaceElevated: '#152033',
+    border: '#24354d',
+    textPrimary: '#e2e8f0',
+    textSecondary: '#94a3b8',
+    accent: '#38bdf8',
+    accentText: '#08101c',
+    danger: '#f43f5e',
+  },
+};
