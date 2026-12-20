@@ -28,19 +28,26 @@
 import { describe, expect, it } from 'vitest';
 import {
   AI_MACRO_MAX_OUTPUT_EDGE,
+  AI_VISION_PROFILES_STORAGE_KEY,
   AI_VISION_STORAGE_KEY,
   DEFAULT_AI_VISION_CONFIG,
   DEFAULT_GEMINI_BASE_URL,
+  buildAiVisionModelsRequest,
   buildGeminiVisionRequest,
   buildOpenAiVisionRequest,
   clearAiVisionConfig,
+  clearAllSavedAiVisionProfiles,
+  deleteSavedAiVisionProfile,
   extractKnownPlacesFromWorldbookText,
+  fetchAiVisionModels,
   loadAiVisionConfig,
+  loadSavedAiVisionProfiles,
   packWorldMapZip,
   planAiExtractMergeMutations,
   planAiLosslessGridChunks,
   runAutoAiMapExtraction,
   saveAiVisionConfig,
+  saveAiVisionProfile,
   testAiVisionConnection,
   translateAiVisionError,
   unpackWorldMapZip,
@@ -1030,5 +1037,277 @@ describe('Phase 4 Task 2: Pure-Browser BYOK Vision AI Client & Full-Auto Extract
     expect(revertedDoc!.layers.settlements).toHaveLength(0);
     expect(revertedDoc!.layers.routes).toHaveLength(0);
     expect(undoManager.canUndo()).toBe(false);
+  });
+
+  it('fetches, deduplicates, and sorts models from OpenAI-compatible /models (both data[] and relay models[])', async () => {
+    const req1 = buildAiVisionModelsRequest({
+      provider: 'openai-compatible',
+      baseUrl: `${MOCK_RELAY_BASE_URL}/chat/completions/`,
+      apiKey: MOCK_OPENAI_KEY,
+      model: '',
+      concurrency: 2,
+    });
+    expect(req1.method).toBe('GET');
+    expect(req1.url).toBe(`${MOCK_RELAY_BASE_URL}/models`);
+    expect(req1.headers.Authorization).toBe(`Bearer ${MOCK_OPENAI_KEY}`);
+
+    // Standard OpenAI { data: [...] } response with duplicates & unsorted IDs
+    const seenUrls: string[] = [];
+    const seenAuths: string[] = [];
+    const openAiRes = await fetchAiVisionModels(
+      {
+        provider: 'openai-compatible',
+        baseUrl: `${MOCK_RELAY_BASE_URL}/`,
+        apiKey: MOCK_OPENAI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      {
+        fetchImpl: async (url, init) => {
+          seenUrls.push(String(url));
+          seenAuths.push((init?.headers as Record<string, string>)?.Authorization ?? '');
+          return makeJsonResponse({
+            object: 'list',
+            data: [
+              { id: 'gpt-4o-mini' },
+              { id: 'claude-sonnet-4-5' },
+              { id: 'gpt-4o-mini' }, // duplicate
+              { id: 'gemini-2.5-pro' },
+            ],
+          });
+        },
+      },
+    );
+
+    expect(openAiRes.ok).toBe(true);
+    expect(seenUrls[0]).toBe(`${MOCK_RELAY_BASE_URL}/models`);
+    expect(seenAuths[0]).toBe(`Bearer ${MOCK_OPENAI_KEY}`);
+    expect(openAiRes.models.map((m) => m.id)).toEqual([
+      'claude-sonnet-4-5',
+      'gemini-2.5-pro',
+      'gpt-4o-mini',
+    ]);
+    expect(openAiRes.message).toContain('3');
+
+    // Relay variant returning { models: [...] } with mixed string & object items
+    const relayRes = await fetchAiVisionModels(
+      {
+        provider: 'openai-compatible',
+        baseUrl: MOCK_RELAY_BASE_URL,
+        apiKey: MOCK_OPENAI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      {
+        fetchImpl: async () =>
+          makeJsonResponse({
+            models: [
+              'qwen-vl-max',
+              { id: 'deepseek-vl2', displayName: 'DeepSeek VL2' },
+              'qwen-vl-max',
+            ],
+          }),
+      },
+    );
+    expect(relayRes.ok).toBe(true);
+    expect(relayRes.models).toEqual([
+      { id: 'deepseek-vl2', displayName: 'DeepSeek VL2' },
+      { id: 'qwen-vl-max' },
+    ]);
+  });
+
+  it('fetches Gemini native /models via x-goog-api-key header only, strips models/ prefix, and filters for generateContent', async () => {
+    const customProxy = 'https://gemini-proxy.example.test/v1beta/';
+    const seenUrls: string[] = [];
+    const seenHeaders: Record<string, string>[] = [];
+
+    const geminiRes = await fetchAiVisionModels(
+      {
+        provider: 'gemini',
+        baseUrl: customProxy,
+        apiKey: MOCK_GEMINI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      {
+        fetchImpl: async (url, init) => {
+          seenUrls.push(String(url));
+          seenHeaders.push((init?.headers as Record<string, string>) ?? {});
+          return makeJsonResponse({
+            models: [
+              {
+                name: 'models/text-embedding-004',
+                displayName: 'Text Embedding 004',
+                supportedGenerationMethods: ['embedContent'],
+              },
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                supportedGenerationMethods: ['generateContent', 'countTokens'],
+              },
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                supportedGenerationMethods: ['generateContent'],
+              },
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          });
+        },
+      },
+    );
+
+    expect(geminiRes.ok).toBe(true);
+    expect(seenUrls[0]).toBe('https://gemini-proxy.example.test/v1beta/models');
+    expect(seenUrls[0]).not.toContain(MOCK_GEMINI_KEY);
+    expect(seenUrls[0]).not.toContain('key=');
+    expect(seenHeaders[0]['x-goog-api-key']).toBe(MOCK_GEMINI_KEY);
+    // Embedding-only model dropped, models/ prefix stripped, deduplicated & sorted
+    expect(geminiRes.models).toEqual([
+      { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' },
+    ]);
+
+    // Default Google Gemini endpoint when baseUrl is empty
+    const defaultReq = buildAiVisionModelsRequest({
+      provider: 'gemini',
+      baseUrl: '',
+      apiKey: MOCK_GEMINI_KEY,
+      model: '',
+      concurrency: 2,
+    });
+    expect(defaultReq.url).toBe(`${DEFAULT_GEMINI_BASE_URL}/models`);
+    expect(defaultReq.url).not.toContain(MOCK_GEMINI_KEY);
+    expect(defaultReq.headers['x-goog-api-key']).toBe(MOCK_GEMINI_KEY);
+  });
+
+  it('returns plain-Chinese non-blocking errors for /models failures and isolates saved API profiles in localStorage', async () => {
+    // Missing key -> invalid_config
+    const noKey = await fetchAiVisionModels({
+      provider: 'openai-compatible',
+      baseUrl: MOCK_RELAY_BASE_URL,
+      apiKey: '',
+      model: '',
+      concurrency: 2,
+    });
+    expect(noKey.ok).toBe(false);
+    expect(noKey.errorKind).toBe('invalid_config');
+
+    // Relay without /models endpoint (HTTP 404)
+    const noEndpoint = await fetchAiVisionModels(
+      {
+        provider: 'openai-compatible',
+        baseUrl: MOCK_RELAY_BASE_URL,
+        apiKey: MOCK_OPENAI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      { fetchImpl: async () => makeJsonResponse({ error: 'Not Found' }, 404) },
+    );
+    expect(noEndpoint.ok).toBe(false);
+    expect(noEndpoint.message).toContain('/models');
+    expect(noEndpoint.message).toContain('手动');
+
+    // HTTP 401 auth error must redact key
+    const authFail = await fetchAiVisionModels(
+      {
+        provider: 'openai-compatible',
+        baseUrl: MOCK_RELAY_BASE_URL,
+        apiKey: MOCK_OPENAI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      {
+        fetchImpl: async () =>
+          makeJsonResponse({ error: { message: `Invalid key ${MOCK_OPENAI_KEY}` } }, 401),
+      },
+    );
+    expect(authFail.ok).toBe(false);
+    expect(authFail.errorKind).toBe('auth');
+    expect(authFail.message).not.toContain(MOCK_OPENAI_KEY);
+    expect(authFail.message).toContain('手动');
+
+    // Browser CORS error
+    const corsFail = await fetchAiVisionModels(
+      {
+        provider: 'openai-compatible',
+        baseUrl: MOCK_RELAY_BASE_URL,
+        apiKey: MOCK_OPENAI_KEY,
+        model: '',
+        concurrency: 2,
+      },
+      {
+        fetchImpl: async () => {
+          throw new TypeError('Failed to fetch');
+        },
+      },
+    );
+    expect(corsFail.ok).toBe(false);
+    expect(corsFail.errorKind).toBe('cors');
+    expect(corsFail.message).toContain('CORS');
+
+    // Isolated multi-profile localStorage CRUD
+    const mockStorage = createMockStorage();
+    expect(loadSavedAiVisionProfiles(mockStorage)).toEqual([]);
+
+    const afterFirst = saveAiVisionProfile(
+      {
+        name: '自用中转站',
+        config: {
+          provider: 'openai-compatible',
+          baseUrl: MOCK_RELAY_BASE_URL,
+          apiKey: MOCK_OPENAI_KEY,
+          model: 'claude-sonnet-4-5',
+          concurrency: 3,
+        },
+      },
+      mockStorage,
+    );
+    expect(afterFirst).toHaveLength(1);
+    expect(mockStorage.getItem(AI_VISION_PROFILES_STORAGE_KEY)).toBeTruthy();
+
+    const afterSecond = saveAiVisionProfile(
+      {
+        name: 'Gemini 官方',
+        config: {
+          provider: 'gemini',
+          baseUrl: DEFAULT_GEMINI_BASE_URL,
+          apiKey: MOCK_GEMINI_KEY,
+          model: 'gemini-2.5-flash',
+          concurrency: 2,
+        },
+      },
+      mockStorage,
+    );
+    expect(afterSecond).toHaveLength(2);
+    expect(afterSecond[0].name).toBe('Gemini 官方');
+
+    // Updating existing profile name replaces instead of duplicating
+    const afterUpdate = saveAiVisionProfile(
+      {
+        name: '自用中转站',
+        config: {
+          provider: 'openai-compatible',
+          baseUrl: MOCK_RELAY_BASE_URL,
+          apiKey: MOCK_OPENAI_KEY,
+          model: 'gemini-2.5-pro',
+          concurrency: 2,
+        },
+      },
+      mockStorage,
+    );
+    expect(afterUpdate).toHaveLength(2);
+    expect(afterUpdate[0].config.model).toBe('gemini-2.5-pro');
+
+    const afterDelete = deleteSavedAiVisionProfile(afterUpdate[0].id, mockStorage);
+    expect(afterDelete).toHaveLength(1);
+    expect(afterDelete[0].name).toBe('Gemini 官方');
+
+    expect(clearAllSavedAiVisionProfiles(mockStorage)).toBe(true);
+    expect(loadSavedAiVisionProfiles(mockStorage)).toEqual([]);
   });
 });

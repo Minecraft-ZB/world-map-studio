@@ -3,7 +3,7 @@
 > 唯一进度账本 · 最后更新：2026-12-21
 
 ## 当前阶段
-- **状态**：**魔棒/多边形重叠融合修复 + 一键全自动 AI 识图升级（Phase 4）**全部完成，通过 `npm run check`（14 套件 / 136 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动）与真实浏览器同势力重叠融合防破洞、跨国自动扣重叠、Mock 视觉 AI 全自动流水线与 WorldLoom 0 回归实测，待用户用自己的视觉 AI API Key 与真实地图亲手试玩确认（`driver-accepted`）
+- **状态**：**Phase 4（重叠融合修复 + 一键全自动 AI 识图升级）+ AI 接口配置极简体验热修（一键拉取模型列表 / 模糊搜索选用 / 本地多方案切换）**全部完成，通过 `npm run check`（14 套件 / 139 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动）与真实浏览器全流程实测，待用户填入自己的视觉 AI Key 亲手试玩确认（`driver-accepted`）
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
 
 ## 已拍板的核心决定
@@ -31,6 +31,9 @@
 - [x] **Phase 4（魔棒/多边形重叠融合修复 + 一键全自动 AI 识图升级）全部 2 项交付**：
   1. **根治重叠破洞与乱线 Bug**：新建 `src/engine/polygonBoolean.ts` 纯内存紧包围盒掩膜布尔引擎（同势力并集融合 + 跨势力默认 `subtractOthers: true` 差集扣重叠 + 飞地零损耗 + CW/CCW 绕向归一化），并在 `ToolDock.tsx` 补齐「自动扣重叠」开关；`canvasRenderer.ts` / `exportSvg.ts` / `runtimeRenderer.ts` 全部切换为 `'nonzero'` 渲染（0 处残留 `evenodd`）。
   2. **纯浏览器 BYOK 一键全自动 AI 识图**：新建 `src/adapters/aiVisionClient.ts` 支持 OpenAI 兼容与 Gemini 原生直连、仅存 `localStorage` 独立 Key、一键测试连通与大白话报错、SillyTavern 世界书 `.json`/`.txt` 自动抽地名过滤系统条目、宏观 + 1:1 无损分块 2～3 路并发重试与 `AbortSignal` 取消；重构 `AiExtractModal.tsx`、`LeftPanel.tsx`、`MapViewport.tsx`、`useMapStudio.ts` 为两步直达全自动主界面、顶部实时流式进度浮条、「停止并保留」、底部折叠手动模式及单步 `Ctrl+Z` 统一撤销检查点。
+- [x] **AI 接口配置极简体验热修（拉取模型列表 + 模糊搜索 + 本地多方案切换）**：
+  1. `src/adapters/aiVisionClient.ts` 新增 `fetchAiVisionModels` / `buildAiVisionModelsRequest` / `parseAiVisionModelsResponse`（支持 OpenAI 兼容 `GET {baseUrl}/models` 解析 `data[]` 与中转 `models[]`、支持 Gemini 原生 `GET {baseUrl}/models` 仅走 `x-goog-api-key` 请求头绝不进 URL query、自动剥离 `models/` 前缀并优先过滤 `generateContent` 模型，拉取失败返回非阻塞大白话提示）及独立 `localStorage` 多方案存取（`AI_VISION_PROFILES_STORAGE_KEY`，绝不写入地图文件）。
+  2. `src/ui/AiExtractModal.tsx` 移除过时硬编码模型快捷标签，升级为「可搜索下拉/手填模型框 + `拉取模型列表`」（支持多关键词实时模糊筛选，适配百级模型中转站，随时支持手填任意模型 ID），并新增「常用方案」一行式保存/一键切换/删除工具条（纯内联表单、零原生弹窗）。
 - [ ] 用户试用验收（`driver-accepted`）：等待用户用自己的视觉 AI API Key 与真实高清原图亲手试玩并确认收口
 
 ## 实测证据汇总
@@ -40,7 +43,7 @@
 - `git diff -- package.json`：**严格 0 字节改动**（零新增第三方依赖）
 - `npm run typecheck`（`tsc --noEmit`）：通过（0 errors）
 - `npm run lint`（`eslint .`）：通过（0 errors, 0 warnings；核心 8 层零 React 导入与全仓禁用原生弹窗均受检）
-- `npm test`（`vitest run`）：**14 个测试文件 / 136 项单测 136/136 全绿**（新增 `tests/engine/phase4-polygon-boolean.test.ts` 6 用例与 `tests/adapters/phase4-ai-vision-auto.test.ts` 7 用例，覆盖同势力重叠并集无破洞、飞地零损耗、多岛桥接、环形甜甜圈抽孔、跨国差集与 `locked` 保护、Canvas/SVG `nonzero`、单步撤销还原邻国；OpenAI/Gemini 请求构造、CORS/401/429/模型不支持看图大白话翻译、世界书中文系统标题过滤、并发队列重试、`AbortSignal` 取消、流式合并去重与单步撤销、以及 API Key 零泄露审计）
+- `npm test`（`vitest run`）：**14 个测试文件 / 139 项单测 139/139 全绿**（在 136 项 Phase 4 基线上新增 3 项模型列表与多方案热修用例：OpenAI 兼容 `data[]`/中转 `models[]` 拉取去重排序、Gemini 原生 `x-goog-api-key` 请求头零 URL 泄露与 `models/` 前缀清理及 `generateContent` 过滤、404/401/CORS 非阻塞大白话报错与 `localStorage` 常用方案增删改隔离）
 - `npm run hygiene`（`node scripts/check-hygiene.mjs`）：通过（128 files / 0 违规）
 - `npm run build` + `build:runtime`：通过，完整产出 `dist/index.html`、`dist/assets/tileSlice.worker-*.js`、`dist/world-map-runtime.mjs`（0 React 符号）、`dist/world-map-runtime.css`、`dist/examples/worldloom-bridge-demo.html`、`dist/examples/embed-host-demo.html`。
 
@@ -55,6 +58,10 @@
   - 启动「高清全细节模式（1 宏观 + 2 块 1:1 无损分块）」后弹窗自动收起露出画布，顶部实时进度浮条正常显示进度/计数/`展开详情`/`停止并保留`，3 步全部跑通并实时完成跨分块势力融合与城镇去重；按 1 次 `撤销 (Ctrl+Z)` 一次性撤空全部 3 步成果、按 1 次 `重做 (Ctrl+Y)` 完整恢复；再次启动并中途点击 `停止并保留` 正常中止并保留已有实体。
 - **Part C · WorldLoom 联调演示页 0 回归**：
   - `/examples/worldloom-bridge-demo.html` HTTP 200 且 0 报错，深色大陆清晰，拖动时间轴 `Layer 0` 底图重建恒定为 `1`、`onTimeCursorChange` 恒定为 `0`，防剧透开关正常。
+- **AI 接口配置体验热修实测（本地临时 Mock `/models` 接口，6/6 通过，0 console errors）**：
+  - 确认 4 枚旧硬编码模型快捷标签已完全移除；OpenAI 兼容点击 `拉取模型列表` 拉回 12 个模型（`已拉取 12 个`），输入 `claude` 实时筛选为 `匹配 2 / 12 个模型`，点选 `claude-sonnet-4-5` 并点 `测试连通` 绿灯通过（`31–48 ms`）；
+  - Gemini 原生点击 `拉取模型列表` 经 `x-goog-api-key` 请求头（核验 URL 无 `?key=`）拉回 3 个支持 `generateContent` 的模型（自动剔除 `text-embedding-004` 并去掉 `models/` 前缀），选中 `gemini-3-pro-preview` 测通绿灯（`57 ms`）；
+  - 实测保存两套「常用方案」（`我的中转站`、`Gemini 测试方案`）、下拉一键切换回原协议/地址/模型、以及删除方案均正常（测完已关闭临时 Mock 服务）。
 
 ### 3. 未测项与明确边界（Coverage Gaps）
 - 真实浏览器中的全自动 AI 识图是连接临时本地回环 OpenAI 兼容 Mock 服务完成真 `fetch` 实测（验证了连通测试、世界书、实时浮条、3 步并发、去重融合、单步撤销与中途停止，测完已关闭该临时服务）；**真实公网 OpenAI / 中转站 / Google Gemini 原生端点的实盘识图准确度、实际跨域 CORS 放行情况与耗时**需由用户填入自己的 API Key 亲手实测验证（Gemini 请求头 `x-goog-api-key`、`inline_data` 与错误分类已由离线单测覆盖）。

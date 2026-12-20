@@ -16,6 +16,7 @@ import {
   Archive,
   ArrowRight,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -31,7 +32,10 @@ import {
   KeyRound,
   Loader2,
   PlugZap,
+  RefreshCw,
+  Save,
   ScanSearch,
+  Search,
   Settings2,
   ShieldCheck,
   Sparkles,
@@ -45,23 +49,29 @@ import {
   buildAiExtractionPrompt,
   clearAiVisionConfig,
   computeCropPixelRectFromWorldBounds,
+  deleteSavedAiVisionProfile,
   downloadBlob,
   exportAiChunksZip,
   extractKnownPlacesFromWorldbookText,
+  fetchAiVisionModels,
   loadAiVisionConfig,
+  loadSavedAiVisionProfiles,
   parseAiMapExtractResponse,
   planAiExtractMergeMutations,
   planAiLosslessGridChunks,
   renderRuledReferenceImage,
   sanitizeDownloadFilename,
   saveAiVisionConfig,
+  saveAiVisionProfile,
   testAiVisionConnection,
   type AiAutoExtractionMode,
   type AiExtractMergePlan,
   type AiGridChunkSpec,
+  type AiVisionModelInfo,
   type AiVisionProviderConfig,
   type AiVisionProviderKind,
   type AiVisionTestResult,
+  type SavedAiVisionProfile,
 } from '../adapters';
 import { resolveBackdropBounds } from '../renderer';
 import type { BBox } from '../schema';
@@ -78,6 +88,38 @@ const OPENAI_DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 const GEMINI_DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const OPENAI_DEFAULT_MODEL = 'gpt-4o';
 const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
+
+function suggestProfileName(cfg: AiVisionProviderConfig): string {
+  const trimmedUrl = cfg.baseUrl.trim();
+  if (cfg.provider === 'gemini') {
+    if (!trimmedUrl || trimmedUrl === GEMINI_DEFAULT_BASE_URL) {
+      return cfg.model.trim() ? `Gemini · ${cfg.model.trim()}` : 'Google Gemini 官方';
+    }
+  }
+  if (trimmedUrl === OPENAI_DEFAULT_BASE_URL) {
+    return cfg.model.trim() ? `OpenAI · ${cfg.model.trim()}` : 'OpenAI 官方';
+  }
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.hostname) {
+      return `${parsed.hostname}${cfg.model.trim() ? ` · ${cfg.model.trim()}` : ''}`.slice(0, 48);
+    }
+  } catch {
+    // Fallback below
+  }
+  return cfg.provider === 'gemini' ? 'Gemini 方案' : 'OpenAI 兼容方案';
+}
+
+function matchesFuzzyModelQuery(model: AiVisionModelInfo, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${model.id} ${model.displayName ?? ''}`.toLowerCase();
+  const tokens = q.split(/\s+/).filter(Boolean);
+  for (const token of tokens) {
+    if (!hay.includes(token)) return false;
+  }
+  return true;
+}
 
 function parsePlaceListInput(text: string): string[] {
   const seen = new Set<string>();
@@ -126,6 +168,26 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   const [testResult, setTestResult] = useState<AiVisionTestResult | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
 
+  // --- Model List Fetching & Searchable Picker State ---
+  const [fetchingModels, setFetchingModels] = useState<boolean>(false);
+  const [fetchedModels, setFetchedModels] = useState<AiVisionModelInfo[]>([]);
+  const [fetchModelsNotice, setFetchModelsNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [modelDropdownOpen, setModelDropdownOpen] = useState<boolean>(false);
+  const [modelSearchQuery, setModelSearchQuery] = useState<string>('');
+  const fetchModelsAbortRef = useRef<AbortController | null>(null);
+  const modelPickerRef = useRef<HTMLDivElement | null>(null);
+
+  // --- Local Saved API Profiles (strictly in localStorage, never written to map docs) ---
+  const [savedProfiles, setSavedProfiles] = useState<SavedAiVisionProfile[]>(() =>
+    loadSavedAiVisionProfiles(),
+  );
+  const [activeProfileId, setActiveProfileId] = useState<string>('');
+  const [savingProfileOpen, setSavingProfileOpen] = useState<boolean>(false);
+  const [profileNameDraft, setProfileNameDraft] = useState<string>('');
+
   // --- Optional Worldbook Drag-Drop & Editable Place Names ---
   const [worldbookDragOver, setWorldbookDragOver] = useState<boolean>(false);
   const [knownPlacesDraft, setKnownPlacesDraft] = useState<string>('');
@@ -169,18 +231,51 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     );
   }, [activeBackdrop, aiCropRect, worldBounds]);
 
-  // Reload saved local config & default collapse state when opening modal
+  // Reload saved local config, profiles & default collapse state when opening modal
   useEffect(() => {
     if (!aiExtractOpen) {
       testAbortRef.current?.abort();
       testAbortRef.current = null;
+      fetchModelsAbortRef.current?.abort();
+      fetchModelsAbortRef.current = null;
       setTestingConnection(false);
+      setFetchingModels(false);
+      setModelDropdownOpen(false);
+      setSavingProfileOpen(false);
       return;
     }
     const saved = loadAiVisionConfig();
+    const profiles = loadSavedAiVisionProfiles();
     setConfig(saved);
+    setSavedProfiles(profiles);
     setApiConfigExpanded(saved.apiKey.trim().length === 0);
+    const matched = profiles.find(
+      (p) =>
+        p.config.provider === saved.provider &&
+        p.config.baseUrl === saved.baseUrl &&
+        p.config.model === saved.model &&
+        p.config.apiKey === saved.apiKey,
+    );
+    setActiveProfileId(matched?.id ?? '');
   }, [aiExtractOpen]);
+
+  // Close model picker dropdown when clicking outside
+  useEffect(() => {
+    if (!modelDropdownOpen) return;
+    const handleOutsidePointer = (event: MouseEvent) => {
+      if (
+        modelPickerRef.current &&
+        event.target instanceof Node &&
+        !modelPickerRef.current.contains(event.target)
+      ) {
+        setModelDropdownOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutsidePointer);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsidePointer);
+    };
+  }, [modelDropdownOpen]);
 
   // Keep local draft synced if studio knownPlaces already populated when reopening modal
   useEffect(() => {
@@ -193,11 +288,13 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     }
   }, [aiAutoState.knownPlaces, aiExtractOpen, knownPlacesDraft, worldbookHints]);
 
-  // Abort in-flight connection test on unmount
+  // Abort in-flight connection test / model fetch on unmount
   useEffect(() => {
     return () => {
       testAbortRef.current?.abort();
       testAbortRef.current = null;
+      fetchModelsAbortRef.current?.abort();
+      fetchModelsAbortRef.current = null;
     };
   }, []);
 
@@ -265,6 +362,11 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     });
   }, [doc, parseResult, proximityThreshold, scene]);
 
+  const filteredModels = useMemo(
+    () => fetchedModels.filter((item) => matchesFuzzyModelQuery(item, modelSearchQuery)),
+    [fetchedModels, modelSearchQuery],
+  );
+
   if (!aiExtractOpen) {
     return null;
   }
@@ -275,6 +377,9 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     patch: Partial<AiVisionProviderConfig>,
     resetTest = true,
   ) => {
+    const endpointChanged =
+      (patch.provider !== undefined && patch.provider !== config.provider) ||
+      (patch.baseUrl !== undefined && patch.baseUrl !== config.baseUrl);
     setConfig((prev) => {
       const next: AiVisionProviderConfig = {
         ...prev,
@@ -286,6 +391,15 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     if (resetTest) {
       setTestResult(null);
     }
+    if (endpointChanged) {
+      fetchModelsAbortRef.current?.abort();
+      fetchModelsAbortRef.current = null;
+      setFetchingModels(false);
+      setFetchedModels([]);
+      setFetchModelsNotice(null);
+      setModelDropdownOpen(false);
+      setModelSearchQuery('');
+    }
   };
 
   const handleSwitchProvider = (nextProvider: AiVisionProviderKind) => {
@@ -294,9 +408,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       const shouldResetBase =
         !config.baseUrl.trim() || config.baseUrl.trim() === OPENAI_DEFAULT_BASE_URL;
       const shouldResetModel =
-        !config.model.trim() ||
-        config.model.trim() === OPENAI_DEFAULT_MODEL ||
-        config.model.trim() === 'gpt-4.1-mini';
+        !config.model.trim() || config.model.trim() === OPENAI_DEFAULT_MODEL;
       updateConfig({
         provider: 'gemini',
         baseUrl: shouldResetBase ? GEMINI_DEFAULT_BASE_URL : config.baseUrl,
@@ -306,15 +418,110 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       const shouldResetBase =
         !config.baseUrl.trim() || config.baseUrl.trim() === GEMINI_DEFAULT_BASE_URL;
       const shouldResetModel =
-        !config.model.trim() ||
-        config.model.trim() === GEMINI_DEFAULT_MODEL ||
-        config.model.trim() === 'gemini-2.5-pro';
+        !config.model.trim() || config.model.trim() === GEMINI_DEFAULT_MODEL;
       updateConfig({
         provider: 'openai-compatible',
         baseUrl: shouldResetBase ? OPENAI_DEFAULT_BASE_URL : config.baseUrl,
         model: shouldResetModel ? OPENAI_DEFAULT_MODEL : config.model,
       });
     }
+  };
+
+  const handleFetchModels = async () => {
+    if (fetchingModels) return;
+    fetchModelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchModelsAbortRef.current = controller;
+    setFetchingModels(true);
+    setFetchModelsNotice(null);
+    saveAiVisionConfig(config);
+
+    try {
+      const res = await fetchAiVisionModels(config, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (res.ok) {
+        setFetchedModels(res.models);
+        setFetchModelsNotice({ ok: true, message: res.message });
+        setModelSearchQuery('');
+        setModelDropdownOpen(true);
+        showToast(`已拉取 ${res.models.length} 个模型，点击或输关键字即可筛选`, 'success');
+      } else {
+        setFetchedModels([]);
+        setFetchModelsNotice({ ok: false, message: res.message });
+        setModelDropdownOpen(false);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setFetchedModels([]);
+      setFetchModelsNotice({
+        ok: false,
+        message:
+          err instanceof Error
+            ? `${err.message}（不影响使用，仍可手动输入模型名）`
+            : '拉取模型列表失败，可直接手动输入模型名',
+      });
+      setModelDropdownOpen(false);
+    } finally {
+      if (fetchModelsAbortRef.current === controller) {
+        fetchModelsAbortRef.current = null;
+        setFetchingModels(false);
+      }
+    }
+  };
+
+  const handleSelectSavedProfile = (profileId: string) => {
+    setActiveProfileId(profileId);
+    if (!profileId) return;
+    const found = savedProfiles.find((item) => item.id === profileId);
+    if (!found) return;
+    fetchModelsAbortRef.current?.abort();
+    fetchModelsAbortRef.current = null;
+    setFetchingModels(false);
+    setFetchedModels([]);
+    setFetchModelsNotice(null);
+    setModelDropdownOpen(false);
+    setModelSearchQuery('');
+    setTestResult(null);
+    setSavingProfileOpen(false);
+    setConfig({ ...found.config });
+    saveAiVisionConfig(found.config);
+    showToast(`已切换方案「${found.name}」`, 'info');
+  };
+
+  const handleOpenSaveProfile = () => {
+    const activeProfile = savedProfiles.find((p) => p.id === activeProfileId);
+    setProfileNameDraft(activeProfile?.name ?? suggestProfileName(config));
+    setSavingProfileOpen(true);
+  };
+
+  const handleConfirmSaveProfile = () => {
+    const cleanName = profileNameDraft.trim();
+    if (!cleanName) {
+      showToast('请先输入方案名称', 'warning');
+      return;
+    }
+    const nextList = saveAiVisionProfile({
+      name: cleanName,
+      config,
+    });
+    setSavedProfiles(nextList);
+    if (nextList.length > 0) {
+      setActiveProfileId(nextList[0].id);
+    }
+    setSavingProfileOpen(false);
+    showToast(`已保存常用方案「${cleanName}」（仅存本机浏览器）`, 'success');
+  };
+
+  const handleDeleteActiveProfile = () => {
+    if (!activeProfileId) return;
+    const found = savedProfiles.find((p) => p.id === activeProfileId);
+    const nextList = deleteSavedAiVisionProfile(activeProfileId);
+    setSavedProfiles(nextList);
+    setActiveProfileId('');
+    setSavingProfileOpen(false);
+    showToast(`已删除方案「${found?.name ?? '已选方案'}」`, 'info');
   };
 
   const handleClearStoredKey = () => {
@@ -329,6 +536,9 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     };
     setConfig(next);
     setTestResult(null);
+    setFetchedModels([]);
+    setFetchModelsNotice(null);
+    setModelDropdownOpen(false);
     setApiConfigExpanded(true);
     setShowApiKey(false);
     showToast('已清除本机保存的 API Key', 'info');
@@ -669,11 +879,6 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
         )
     : 100;
 
-  const modelQuickChips =
-    config.provider === 'gemini'
-      ? ['gemini-2.5-flash', 'gemini-2.5-pro']
-      : ['gpt-4o', 'gpt-4.1-mini', 'gemini-2.5-flash'];
-
   const providerShortLabel =
     config.provider === 'gemini' ? 'Google Gemini 原生' : 'OpenAI 兼容接口';
 
@@ -956,6 +1161,95 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
 
               {apiConfigExpanded && (
                 <div className="flex flex-col gap-3 border-t border-[var(--wms-border)] pt-3">
+                  {/* Minimalist Multi-Profile Switcher Bar (localStorage only) */}
+                  <div className="flex flex-col gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)]/70 px-3 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <span className="shrink-0 text-[11.5px] font-medium text-[var(--wms-text-muted)]">
+                          常用方案
+                        </span>
+                        {savedProfiles.length > 0 ? (
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:max-w-[340px]">
+                            <select
+                              aria-label="切换已保存的常用方案"
+                              value={activeProfileId}
+                              onChange={(e) => handleSelectSavedProfile(e.target.value)}
+                              className="min-w-0 flex-1 truncate rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                            >
+                              <option value="">选择已保存方案（共 {savedProfiles.length} 套）...</option>
+                              {savedProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}（
+                                  {profile.config.provider === 'gemini' ? 'Gemini' : 'OpenAI'} ·{' '}
+                                  {profile.config.model || '未选模型'}）
+                                </option>
+                              ))}
+                            </select>
+                            {activeProfileId && (
+                              <button
+                                type="button"
+                                onClick={handleDeleteActiveProfile}
+                                aria-label="删除当前常用方案"
+                                title="删除当前选中的常用方案"
+                                className="inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11.5px] text-[var(--wms-text-muted)]">
+                            尚未保存方案，可将多个中转站或官方接口存成常用方案一键切换
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          savingProfileOpen
+                            ? setSavingProfileOpen(false)
+                            : handleOpenSaveProfile()
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"
+                      >
+                        <Save className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                        {savingProfileOpen ? '取消保存' : '保存为常用方案'}
+                      </button>
+                    </div>
+
+                    {savingProfileOpen && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--wms-border)] pt-2">
+                        <input
+                          type="text"
+                          aria-label="常用方案名称"
+                          value={profileNameDraft}
+                          onChange={(e) => setProfileNameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleConfirmSaveProfile();
+                            } else if (e.key === 'Escape') {
+                              e.stopPropagation();
+                              setSavingProfileOpen(false);
+                            }
+                          }}
+                          placeholder="输入方案名（如：自用中转站 / Gemini 官方）"
+                          maxLength={60}
+                          className="min-w-[180px] flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-1 text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleConfirmSaveProfile}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--wms-accent)] px-3 py-1 text-[12px] font-medium text-[var(--wms-accent-text)] hover:opacity-90"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          确认保存
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   {/* Provider Switcher */}
                   <div
                     role="tablist"
@@ -990,7 +1284,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                     </button>
                   </div>
 
-                  {/* Base URL + Model Grid */}
+                  {/* Base URL + Searchable Model Picker Grid */}
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="flex flex-col gap-1">
                       <label
@@ -1017,45 +1311,190 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                       />
                     </div>
 
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <label
-                          htmlFor="wms-ai-model"
-                          className="text-[12px] font-medium text-[var(--wms-text-muted)]"
-                        >
-                          视觉模型名称
-                        </label>
-                        <div className="flex items-center gap-1">
-                          {modelQuickChips.map((preset) => (
-                            <button
-                              key={preset}
-                              type="button"
-                              onClick={() => updateConfig({ model: preset })}
-                              className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
-                                config.model === preset
-                                  ? 'bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
-                                  : 'bg-[var(--wms-surface-elevated)] text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
-                              }`}
-                            >
-                              {preset}
-                            </button>
-                          ))}
+                    <div ref={modelPickerRef} className="relative flex flex-col gap-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <label
+                            htmlFor="wms-ai-model"
+                            className="text-[12px] font-medium text-[var(--wms-text-muted)]"
+                          >
+                            视觉模型名称
+                          </label>
+                          {fetchedModels.length > 0 && (
+                            <span className="rounded-md bg-[var(--wms-accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--wms-accent)]">
+                              已拉取 {fetchedModels.length} 个
+                            </span>
+                          )}
                         </div>
+                        <button
+                          type="button"
+                          disabled={fetchingModels}
+                          onClick={() => void handleFetchModels()}
+                          aria-label="拉取可用模型列表"
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
+                        >
+                          {fetchingModels ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-[var(--wms-accent)]" />
+                          ) : (
+                            <RefreshCw className="h-3 w-3 text-[var(--wms-accent)]" />
+                          )}
+                          {fetchingModels ? '拉取中...' : '拉取模型列表'}
+                        </button>
                       </div>
-                      <input
-                        id="wms-ai-model"
-                        type="text"
-                        spellCheck={false}
-                        autoComplete="off"
-                        value={config.model}
-                        onChange={(e) => updateConfig({ model: e.target.value })}
-                        placeholder={
-                          config.provider === 'gemini'
-                            ? GEMINI_DEFAULT_MODEL
-                            : OPENAI_DEFAULT_MODEL
-                        }
-                        className="w-full rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
-                      />
+
+                      <div className="relative flex items-center">
+                        <input
+                          id="wms-ai-model"
+                          type="text"
+                          spellCheck={false}
+                          autoComplete="off"
+                          value={config.model}
+                          onFocus={() => {
+                            if (fetchedModels.length > 0) {
+                              setModelDropdownOpen(true);
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateConfig({ model: val });
+                            if (fetchedModels.length > 0) {
+                              setModelSearchQuery(val);
+                              setModelDropdownOpen(true);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && modelDropdownOpen) {
+                              e.stopPropagation();
+                              setModelDropdownOpen(false);
+                            }
+                          }}
+                          placeholder="手填或先点「拉取模型列表」搜索选用"
+                          className={`w-full rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] py-2 pl-3 font-mono text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] ${
+                            fetchedModels.length > 0 ? 'pr-8' : 'pr-3'
+                          }`}
+                        />
+                        {fetchedModels.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModelSearchQuery('');
+                              setModelDropdownOpen((prev) => !prev);
+                            }}
+                            aria-label={modelDropdownOpen ? '收起模型列表' : '展开已拉取的模型列表'}
+                            aria-expanded={modelDropdownOpen}
+                            className="absolute right-1.5 flex h-7 w-7 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+                          >
+                            <ChevronDown
+                              className={`h-4 w-4 transition-transform ${
+                                modelDropdownOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Searchable Fetched Model Dropdown */}
+                      {modelDropdownOpen && fetchedModels.length > 0 && (
+                        <div
+                          role="listbox"
+                          aria-label="已拉取的可用模型列表"
+                          className="wms-glass-elevated absolute left-0 right-0 top-full z-40 mt-1 flex flex-col overflow-hidden rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-solid)] shadow-lg"
+                        >
+                          <div className="flex items-center gap-1.5 border-b border-[var(--wms-border)] px-2.5 py-2">
+                            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--wms-text-muted)]" />
+                            <input
+                              type="text"
+                              aria-label="搜索模型关键字"
+                              value={modelSearchQuery}
+                              onChange={(e) => setModelSearchQuery(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  setModelDropdownOpen(false);
+                                }
+                              }}
+                              placeholder={`输入关键字模糊筛选（共 ${fetchedModels.length} 个）...`}
+                              className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--wms-text)] outline-none"
+                            />
+                            {modelSearchQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setModelSearchQuery('')}
+                                aria-label="清空搜索词"
+                                className="rounded p-0.5 text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between border-b border-[var(--wms-border)] bg-[var(--wms-surface-elevated)]/60 px-2.5 py-1 text-[11px] text-[var(--wms-text-muted)]">
+                            <span>
+                              {modelSearchQuery.trim()
+                                ? `匹配 ${filteredModels.length} / ${fetchedModels.length} 个模型`
+                                : `共拉取 ${fetchedModels.length} 个模型，点击即可选用`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setModelDropdownOpen(false)}
+                              className="text-[11px] text-[var(--wms-accent)] hover:underline"
+                            >
+                              收起
+                            </button>
+                          </div>
+                          <div className="wms-scroll max-h-[210px] overflow-y-auto p-1">
+                            {filteredModels.length === 0 ? (
+                              <div className="px-2.5 py-3 text-center text-[11.5px] text-[var(--wms-text-muted)]">
+                                列表中未匹配到「{modelSearchQuery}」— 仍可直接在输入框手填任意模型 ID
+                              </div>
+                            ) : (
+                              filteredModels.map((item) => {
+                                const isCurrent = config.model.trim() === item.id;
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isCurrent}
+                                    onClick={() => {
+                                      updateConfig({ model: item.id });
+                                      setModelDropdownOpen(false);
+                                      setModelSearchQuery('');
+                                    }}
+                                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                                      isCurrent
+                                        ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+                                        : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate font-mono text-[12px] font-medium">
+                                        {item.id}
+                                      </div>
+                                      {item.displayName && (
+                                        <div className="truncate text-[11px] text-[var(--wms-text-muted)]">
+                                          {item.displayName}
+                                        </div>
+                                      )}
+                                    </div>
+                                    {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Non-blocking Model Fetch Error / Status Hint */}
+                      {fetchModelsNotice && !fetchModelsNotice.ok && (
+                        <div
+                          role="alert"
+                          className="mt-0.5 flex items-start gap-1.5 rounded-lg border border-[var(--wms-danger)]/35 bg-[var(--wms-danger-soft)] px-2.5 py-1.5 text-[11.5px] leading-snug text-[var(--wms-danger)]"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{fetchModelsNotice.message}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 

@@ -31,6 +31,8 @@ import {
 /* -------------------------------------------------------------------------- */
 
 export const AI_VISION_STORAGE_KEY = 'wms.byok.aiVisionConfig.v1';
+export const AI_VISION_PROFILES_STORAGE_KEY = 'wms.byok.aiVisionProfiles.v1';
+export const MAX_SAVED_AI_VISION_PROFILES = 20;
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const AI_MACRO_MAX_OUTPUT_EDGE = 2800;
@@ -119,6 +121,38 @@ export interface TestAiVisionConnectionOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+}
+
+export interface SavedAiVisionProfile {
+  id: string;
+  name: string;
+  config: AiVisionProviderConfig;
+  updatedAt: number;
+}
+
+export interface AiVisionModelInfo {
+  id: string;
+  displayName?: string;
+}
+
+export interface AiVisionModelsHttpRequest {
+  url: string;
+  method: 'GET';
+  headers: Record<string, string>;
+}
+
+export interface FetchAiVisionModelsOptions {
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface FetchAiVisionModelsResult {
+  ok: boolean;
+  models: AiVisionModelInfo[];
+  latencyMs: number;
+  message: string;
+  errorKind?: AiVisionErrorKind;
 }
 
 export interface AiAutoExtractionProgress {
@@ -479,6 +513,130 @@ export function clearAiVisionConfig(storage?: AiVisionStorageLike | null): boole
   if (!target) return false;
   try {
     target.removeItem(AI_VISION_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeSavedProfile(raw: unknown): SavedAiVisionProfile | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+  const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+  if (!id || !name) return null;
+  const updatedAt =
+    typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : Date.now();
+  return {
+    id: id.slice(0, 80),
+    name: name.slice(0, 60),
+    config: sanitizeConfigObject(rec.config),
+    updatedAt,
+  };
+}
+
+function persistSavedProfiles(
+  profiles: SavedAiVisionProfile[],
+  storage?: AiVisionStorageLike | null,
+): void {
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) return;
+  try {
+    target.setItem(AI_VISION_PROFILES_STORAGE_KEY, JSON.stringify(profiles));
+  } catch {
+    // Ignore storage quota or restricted environment errors gracefully.
+  }
+}
+
+/**
+ * Loads user-saved BYOK vision API preset profiles strictly from isolated `localStorage`
+ * (`AI_VISION_PROFILES_STORAGE_KEY`). Never written to map documents, ZIP archives, or logs.
+ */
+export function loadSavedAiVisionProfiles(
+  storage?: AiVisionStorageLike | null,
+): SavedAiVisionProfile[] {
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) return [];
+  try {
+    const raw = target.getItem(AI_VISION_PROFILES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seenIds = new Set<string>();
+    const out: SavedAiVisionProfile[] = [];
+    for (const item of parsed) {
+      const clean = sanitizeSavedProfile(item);
+      if (!clean || seenIds.has(clean.id)) continue;
+      seenIds.add(clean.id);
+      out.push(clean);
+      if (out.length >= MAX_SAVED_AI_VISION_PROFILES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Saves or updates a named BYOK vision API preset profile in isolated `localStorage`.
+ * Returns the updated profile list sorted by most recently updated first.
+ */
+export function saveAiVisionProfile(
+  input: { id?: string; name: string; config: AiVisionProviderConfig },
+  storage?: AiVisionStorageLike | null,
+): SavedAiVisionProfile[] {
+  const existing = loadSavedAiVisionProfiles(storage);
+  const cleanName = input.name.trim().slice(0, 60);
+  if (!cleanName) return existing;
+
+  const normalizedName = normalizeNameKey(cleanName);
+  const cleanId = input.id?.trim() || '';
+  const matchIdx = existing.findIndex(
+    (item) => (cleanId && item.id === cleanId) || normalizeNameKey(item.name) === normalizedName,
+  );
+
+  const now = Date.now();
+  const profileId =
+    matchIdx >= 0
+      ? existing[matchIdx].id
+      : cleanId || `profile_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const nextProfile: SavedAiVisionProfile = {
+    id: profileId,
+    name: cleanName,
+    config: sanitizeConfigObject(input.config),
+    updatedAt: now,
+  };
+
+  const remaining = existing.filter((_, idx) => idx !== matchIdx);
+  const nextList = [nextProfile, ...remaining].slice(0, MAX_SAVED_AI_VISION_PROFILES);
+  persistSavedProfiles(nextList, storage);
+  return nextList;
+}
+
+/**
+ * Deletes a saved BYOK vision API preset profile by ID from isolated `localStorage`.
+ */
+export function deleteSavedAiVisionProfile(
+  profileId: string,
+  storage?: AiVisionStorageLike | null,
+): SavedAiVisionProfile[] {
+  const existing = loadSavedAiVisionProfiles(storage);
+  const targetId = profileId.trim();
+  if (!targetId) return existing;
+  const nextList = existing.filter((item) => item.id !== targetId);
+  persistSavedProfiles(nextList, storage);
+  return nextList;
+}
+
+/**
+ * Clears all saved BYOK vision API preset profiles from `localStorage`.
+ */
+export function clearAllSavedAiVisionProfiles(storage?: AiVisionStorageLike | null): boolean {
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) return false;
+  try {
+    target.removeItem(AI_VISION_PROFILES_STORAGE_KEY);
     return true;
   } catch {
     return false;
@@ -1038,6 +1196,349 @@ export async function testAiVisionConnection(
       ok: false,
       latencyMs,
       message: redactSecrets(translated.message, sanitized.apiKey),
+      errorKind: translated.errorKind,
+    };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+function normalizeOpenAiModelsUrl(rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim() || DEFAULT_OPENAI_BASE_URL;
+  const queryIdx = trimmed.indexOf('?');
+  const pathPart = queryIdx >= 0 ? trimmed.slice(0, queryIdx) : trimmed;
+  const queryPart = queryIdx >= 0 ? trimmed.slice(queryIdx) : '';
+  const cleanPath = pathPart
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '');
+  if (/\/models$/i.test(cleanPath)) {
+    return `${cleanPath}${queryPart}`;
+  }
+  return `${cleanPath}/models${queryPart}`;
+}
+
+function normalizeGeminiModelsUrl(rawBaseUrl: string): string {
+  const trimmedBase = rawBaseUrl.trim() || DEFAULT_GEMINI_BASE_URL;
+  const queryIdx = trimmedBase.indexOf('?');
+  const pathPart = queryIdx >= 0 ? trimmedBase.slice(0, queryIdx) : trimmedBase;
+  const queryPart = queryIdx >= 0 ? trimmedBase.slice(queryIdx) : '';
+  const cleanPath = pathPart
+    .replace(/\/+$/, '')
+    .replace(/\/models\/[^/]+:generateContent$/i, '');
+  if (/\/models$/i.test(cleanPath)) {
+    return `${cleanPath}${queryPart}`;
+  }
+  return `${cleanPath}/models${queryPart}`;
+}
+
+function validateModelFetchConfig(config: AiVisionProviderConfig | null | undefined): string | null {
+  if (!config || typeof config !== 'object') {
+    return '请先填写视觉 AI 接口地址与 API Key 再拉取模型列表。';
+  }
+  const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
+  if (!apiKey) {
+    return '请先填写 API Key 再拉取模型列表（也可以直接手动输入模型名）。';
+  }
+  const provider: AiVisionProviderKind =
+    config.provider === 'gemini' ? 'gemini' : 'openai-compatible';
+  const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
+  if (provider === 'openai-compatible') {
+    if (!isValidHttpUrl(rawBaseUrl)) {
+      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
+    }
+  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
+    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+  }
+  return null;
+}
+
+/**
+ * Builds the `GET /models` HTTP request for OpenAI-compatible or Google Gemini native endpoints.
+ * For Gemini, the API key is sent strictly via the `x-goog-api-key` header and NEVER in the URL query.
+ */
+export function buildAiVisionModelsRequest(
+  config: AiVisionProviderConfig,
+): AiVisionModelsHttpRequest {
+  const sanitized = sanitizeConfigObject(config);
+  const apiKey = sanitized.apiKey.trim();
+
+  if (sanitized.provider === 'gemini') {
+    const headers: Record<string, string> = {};
+    if (apiKey) {
+      headers['x-goog-api-key'] = apiKey;
+    }
+    return {
+      url: normalizeGeminiModelsUrl(sanitized.baseUrl),
+      method: 'GET',
+      headers,
+    };
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return {
+    url: normalizeOpenAiModelsUrl(sanitized.baseUrl),
+    method: 'GET',
+    headers,
+  };
+}
+
+function parseOpenAiModelsList(rawItems: readonly unknown[]): AiVisionModelInfo[] {
+  const map = new Map<string, AiVisionModelInfo>();
+  for (const item of rawItems) {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (id && !map.has(id)) {
+        map.set(id, { id });
+      }
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawId =
+      typeof rec.id === 'string'
+        ? rec.id
+        : typeof rec.name === 'string'
+          ? rec.name
+          : '';
+    const id = rawId.trim();
+    if (!id || map.has(id)) continue;
+    const displayName =
+      typeof rec.displayName === 'string' && rec.displayName.trim()
+        ? rec.displayName.trim()
+        : typeof rec.display_name === 'string' && rec.display_name.trim()
+          ? rec.display_name.trim()
+          : undefined;
+    map.set(id, displayName && displayName !== id ? { id, displayName } : { id });
+  }
+  return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function parseGeminiModelsList(rawItems: readonly unknown[]): AiVisionModelInfo[] {
+  const supported = new Map<string, AiVisionModelInfo>();
+  const allValid = new Map<string, AiVisionModelInfo>();
+  let sawMethodsMetadata = false;
+
+  for (const item of rawItems) {
+    if (typeof item === 'string') {
+      const id = item.trim().replace(/^models\//i, '');
+      if (id && !allValid.has(id)) {
+        allValid.set(id, { id });
+        supported.set(id, { id });
+      }
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawName =
+      typeof rec.name === 'string'
+        ? rec.name
+        : typeof rec.id === 'string'
+          ? rec.id
+          : '';
+    const id = rawName.trim().replace(/^models\//i, '');
+    if (!id) continue;
+
+    const displayName =
+      typeof rec.displayName === 'string' && rec.displayName.trim()
+        ? rec.displayName.trim()
+        : undefined;
+    const info: AiVisionModelInfo =
+      displayName && displayName !== id ? { id, displayName } : { id };
+
+    if (!allValid.has(id)) {
+      allValid.set(id, info);
+    }
+
+    const methods = rec.supportedGenerationMethods;
+    if (Array.isArray(methods)) {
+      sawMethodsMetadata = true;
+      const supportsGenerate = methods.some(
+        (m) => typeof m === 'string' && m.trim().toLowerCase() === 'generatecontent',
+      );
+      if (supportsGenerate && !supported.has(id)) {
+        supported.set(id, info);
+      }
+    } else if (!supported.has(id)) {
+      supported.set(id, info);
+    }
+  }
+
+  const chosen = sawMethodsMetadata && supported.size > 0 ? supported : allValid;
+  return Array.from(chosen.values()).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * Parses model listing JSON returned by OpenAI-compatible (`/models`) or Gemini (`/models`) endpoints.
+ */
+export function parseAiVisionModelsResponse(
+  provider: AiVisionProviderKind,
+  json: unknown,
+): AiVisionModelInfo[] {
+  if (Array.isArray(json)) {
+    return provider === 'gemini' ? parseGeminiModelsList(json) : parseOpenAiModelsList(json);
+  }
+  if (!json || typeof json !== 'object') {
+    return [];
+  }
+  const rec = json as Record<string, unknown>;
+  if (provider === 'gemini') {
+    if (Array.isArray(rec.models)) {
+      return parseGeminiModelsList(rec.models);
+    }
+    if (Array.isArray(rec.data)) {
+      return parseGeminiModelsList(rec.data);
+    }
+    return [];
+  }
+
+  if (Array.isArray(rec.data)) {
+    return parseOpenAiModelsList(rec.data);
+  }
+  if (Array.isArray(rec.models)) {
+    return parseOpenAiModelsList(rec.models);
+  }
+  return [];
+}
+
+/**
+ * Fetches available models from an OpenAI-compatible or Google Gemini native `/models` endpoint.
+ * Failures return plain Chinese messages without blocking manual model name input.
+ */
+export async function fetchAiVisionModels(
+  config: AiVisionProviderConfig,
+  opts?: FetchAiVisionModelsOptions,
+): Promise<FetchAiVisionModelsResult> {
+  const sanitized = sanitizeConfigObject(config);
+  const validationError = validateModelFetchConfig(sanitized);
+  if (validationError) {
+    return {
+      ok: false,
+      models: [],
+      latencyMs: 0,
+      message: validationError,
+      errorKind: 'invalid_config',
+    };
+  }
+
+  if (opts?.signal?.aborted) {
+    return {
+      ok: false,
+      models: [],
+      latencyMs: 0,
+      message: '已取消拉取模型列表。',
+      errorKind: 'network',
+    };
+  }
+
+  const fetchFn =
+    opts?.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    return {
+      ok: false,
+      models: [],
+      latencyMs: 0,
+      message: '当前运行环境不支持 fetch 网络请求，请直接手动输入模型名。',
+      errorKind: 'network',
+    };
+  }
+
+  const req = buildAiVisionModelsRequest(sanitized);
+  const startedAt = nowMs();
+  const linked = createLinkedTimeoutSignal(
+    opts?.signal,
+    opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS,
+  );
+
+  try {
+    const response = await fetchFn(req.url, {
+      method: req.method,
+      headers: req.headers,
+      signal: linked.signal,
+    });
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      if (response.status === 404 || response.status === 405) {
+        return {
+          ok: false,
+          models: [],
+          latencyMs,
+          message:
+            '该接口未开放模型列表（/models），不影响正常使用，您可以直接在输入框手动填写模型名称。',
+          errorKind: 'unknown',
+        };
+      }
+      const translated = translateAiVisionError(null, response.status, bodyText);
+      return {
+        ok: false,
+        models: [],
+        latencyMs,
+        message: `${redactSecrets(translated.message, sanitized.apiKey)}（不影响使用，仍可手动输入模型名）`,
+        errorKind: translated.errorKind,
+      };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = await response.json();
+    } catch {
+      return {
+        ok: false,
+        models: [],
+        latencyMs,
+        message:
+          '模型列表接口返回了非 JSON 内容（可能 Base URL 填成了网页地址），请检查地址或直接手动输入模型名。',
+        errorKind: 'unknown',
+      };
+    }
+
+    const models = parseAiVisionModelsResponse(sanitized.provider, parsedJson);
+    if (models.length === 0) {
+      return {
+        ok: false,
+        models: [],
+        latencyMs,
+        message: '接口返回了空的模型列表，请检查 Key 权限或直接手动输入模型名称。',
+        errorKind: 'unknown',
+      };
+    }
+
+    return {
+      ok: true,
+      models,
+      latencyMs,
+      message: `已拉取 ${models.length} 个可用模型（耗时 ${latencyMs} ms）`,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+    if (opts?.signal?.aborted) {
+      return {
+        ok: false,
+        models: [],
+        latencyMs,
+        message: '已取消拉取模型列表。',
+        errorKind: 'network',
+      };
+    }
+    if (linked.didTimeout()) {
+      return {
+        ok: false,
+        models: [],
+        latencyMs,
+        message: '拉取模型列表超时，请检查网络与代理设置，或直接手动输入模型名称。',
+        errorKind: 'network',
+      };
+    }
+    const translated = translateAiVisionError(err);
+    return {
+      ok: false,
+      models: [],
+      latencyMs,
+      message: `${redactSecrets(translated.message, sanitized.apiKey)}（不影响使用，仍可手动输入模型名）`,
       errorKind: translated.errorKind,
     };
   } finally {
