@@ -3,7 +3,7 @@
 > 唯一进度账本 · 最后更新：2026-12-21
 
 ## 当前阶段
-- **状态**：**Phase 4（重叠融合修复 + 一键全自动 AI 识图升级）+ AI 接口配置极简体验热修（一键拉取模型列表 / 模糊搜索选用 / 本地多方案切换）**全部完成，通过 `npm run check`（14 套件 / 139 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动）与真实浏览器全流程实测，待用户填入自己的视觉 AI Key 亲手试玩确认（`driver-accepted`）
+- **状态**：**Phase 4（重叠融合 + 一键全自动 AI 识图）+ 接口拉模热修 + 超大 14K 防 `HTTP 413` JPEG 字节门禁与 `2×2` 原像素自动细分热修**全部完成，通过 `npm run check`（14 套件 / 142 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动），待用户用真实 14K 原图与真实公网接口亲手复测确认（`driver-accepted`）
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
 
 ## 已拍板的核心决定
@@ -34,6 +34,9 @@
 - [x] **AI 接口配置极简体验热修（拉取模型列表 + 模糊搜索 + 本地多方案切换）**：
   1. `src/adapters/aiVisionClient.ts` 新增 `fetchAiVisionModels` / `buildAiVisionModelsRequest` / `parseAiVisionModelsResponse`（支持 OpenAI 兼容 `GET {baseUrl}/models` 解析 `data[]` 与中转 `models[]`、支持 Gemini 原生 `GET {baseUrl}/models` 仅走 `x-goog-api-key` 请求头绝不进 URL query、自动剥离 `models/` 前缀并优先过滤 `generateContent` 模型，拉取失败返回非阻塞大白话提示）及独立 `localStorage` 多方案存取（`AI_VISION_PROFILES_STORAGE_KEY`，绝不写入地图文件）。
   2. `src/ui/AiExtractModal.tsx` 移除过时硬编码模型快捷标签，升级为「可搜索下拉/手填模型框 + `拉取模型列表`」（支持多关键词实时模糊筛选，适配百级模型中转站，随时支持手填任意模型 ID），并新增「常用方案」一行式保存/一键切换/删除工具条（纯内联表单、零原生弹窗）。
+- [x] **14K 直连防 `HTTP 413` 字节门禁与 `2×2` 原像素细分热修**：
+  1. `src/adapters/aiMapExtract.ts`：`renderRuledReferenceImage` 新增可选 `{ mimeType, quality, maxBytes }` 编码选项（手动下载仍默认无损 `image/png`；自动直连 AI 改用 `image/jpeg` 初始质量 `0.92` + `4.5 MiB` 安全字节上限，超限时自动按 `0.92 → 0.86 → 0.80 → 0.72` 降质量而**保持 1:1 原始像素零缩图**；仅宏观总图在 `0.72` 仍超限时允许适度下调边长）；新增 `splitCropRectInto2x2SubChunks` 保持重叠边与精确全局坐标尺。
+  2. `src/adapters/aiVisionClient.ts`：新增 `payload_too_large` 错误分类（识别 `HTTP 413` / `file_too_large` / `exceeds inline limit`）；单张上传超 `5 MiB` 且遇 `Failed to fetch` 时补充网关 413 无 CORS 头诊断提示；当 1:1 分块编码到 `0.72` 仍超 `4.5 MiB`、或遇 `HTTP 413` / 超 5 MiB 网关断连时，自动拆分为 `2×2` 更小的 1:1 原像素子块重试（最大深度严格限 1 层防无限细分）。
 - [ ] 用户试用验收（`driver-accepted`）：等待用户用自己的视觉 AI API Key 与真实高清原图亲手试玩并确认收口
 
 ## 实测证据汇总
@@ -43,7 +46,7 @@
 - `git diff -- package.json`：**严格 0 字节改动**（零新增第三方依赖）
 - `npm run typecheck`（`tsc --noEmit`）：通过（0 errors）
 - `npm run lint`（`eslint .`）：通过（0 errors, 0 warnings；核心 8 层零 React 导入与全仓禁用原生弹窗均受检）
-- `npm test`（`vitest run`）：**14 个测试文件 / 139 项单测 139/139 全绿**（在 136 项 Phase 4 基线上新增 3 项模型列表与多方案热修用例：OpenAI 兼容 `data[]`/中转 `models[]` 拉取去重排序、Gemini 原生 `x-goog-api-key` 请求头零 URL 泄露与 `models/` 前缀清理及 `generateContent` 过滤、404/401/CORS 非阻塞大白话报错与 `localStorage` 常用方案增删改隔离）
+- `npm test`（`vitest run`）：**14 个测试文件 / 142 项单测 142/142 全绿**（在 139 项基线上新增 3 项 413/JPEG/2×2 细分热修用例：手动 PNG 不变 + 直连 JPEG `0.92→0.86→0.80→0.72` 质量阶梯与 1:1 零缩图/宏观降边、`HTTP 413` 与 `file_too_large` 精准分类及 `>5 MiB` `Failed to fetch` 提示、以及发送前超 `4.5 MiB` 与服务端 `HTTP 413` 触发 `2×2` 1:1 原像素自动细分 + 最大深度 1 防无限递归）
 - `npm run hygiene`（`node scripts/check-hygiene.mjs`）：通过（128 files / 0 违规）
 - `npm run build` + `build:runtime`：通过，完整产出 `dist/index.html`、`dist/assets/tileSlice.worker-*.js`、`dist/world-map-runtime.mjs`（0 React 符号）、`dist/world-map-runtime.css`、`dist/examples/worldloom-bridge-demo.html`、`dist/examples/embed-host-demo.html`。
 

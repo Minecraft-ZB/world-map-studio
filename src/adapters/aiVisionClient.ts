@@ -18,12 +18,17 @@
 
 import type { BBox } from '../schema';
 import {
+  DEFAULT_AI_DIRECT_MIME_TYPE,
+  DEFAULT_AI_DIRECT_QUALITY,
+  DEFAULT_AI_MAX_IMAGE_BYTES,
   blobToBase64DataUrl,
   buildAiExtractionPrompt,
   parseAiMapExtractResponse,
   planAiLosslessGridChunks,
   renderRuledReferenceImage,
+  splitCropRectInto2x2SubChunks,
   type AiMapExtractPayload,
+  type AiReferenceImageMimeType,
 } from './aiMapExtract';
 
 /* -------------------------------------------------------------------------- */
@@ -36,6 +41,9 @@ export const MAX_SAVED_AI_VISION_PROFILES = 20;
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const AI_MACRO_MAX_OUTPUT_EDGE = 2800;
+export const AI_VISION_MAX_IMAGE_BYTES = DEFAULT_AI_MAX_IMAGE_BYTES;
+export const AI_VISION_LARGE_UPLOAD_WARN_BYTES = 5 * 1024 * 1024;
+export const AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH = 1;
 export const MAX_WORLDBOOK_PLACES = 120;
 
 export type AiVisionProviderKind = 'openai-compatible' | 'gemini';
@@ -45,6 +53,7 @@ export type AiVisionErrorKind =
   | 'auth'
   | 'cors'
   | 'rate_limit'
+  | 'payload_too_large'
   | 'model_unsupported'
   | 'network'
   | 'invalid_config'
@@ -183,6 +192,8 @@ export interface AiStepImagePayload {
   dataUrl: string;
   base64: string;
   mimeType: string;
+  /** Raw encoded binary image byte length (before Base64 expansion). */
+  byteLength?: number;
 }
 
 export interface AiStepImageRenderRequest {
@@ -194,6 +205,14 @@ export interface AiStepImageRenderRequest {
   worldBounds: BBox;
   /** `2800` for macro overview, `undefined` for strict 1:1 native-pixel lossless chunks. */
   maxOutputEdge?: number;
+  /** Recommended direct-upload MIME type (`'image/jpeg'` by default for auto AI extraction). */
+  mimeType?: AiReferenceImageMimeType;
+  /** Initial encoding quality (`0.92` by default for JPEG). */
+  quality?: number;
+  /** Max encoded binary image bytes before quality step-down / 2×2 sub-chunk split (`4.5 MiB` default). */
+  maxBytes?: number;
+  /** Current sub-chunk split depth (`0` = primary chunk, `1` = 2×2 sub-chunk). */
+  splitDepth?: number;
 }
 
 export type AiStepImageRenderer = (
@@ -221,6 +240,10 @@ export interface RunAutoAiMapExtractionOptions {
   retryDelaysMs?: readonly number[];
   /** Optional per-request timeout in ms (defaults to `120000`). */
   requestTimeoutMs?: number;
+  /** Optional max encoded binary image bytes before 1:1 2×2 sub-chunk split (defaults to `4.5 MiB`). */
+  maxImageBytes?: number;
+  /** Maximum sub-chunk 2×2 split recursion depth (clamped `0..1`, defaults to `1`). */
+  maxSubChunkSplitDepth?: number;
 }
 
 export interface RunAutoAiMapExtractionSummary {
@@ -913,6 +936,11 @@ function extractErrorMessageFromBody(responseBody?: string): string {
   return trimmed.slice(0, 400);
 }
 
+export interface TranslateAiVisionErrorContext {
+  /** Optional single-image binary or upload payload size in bytes for diagnosing gateway 413 drops. */
+  payloadBytes?: number;
+}
+
 /**
  * Translates technical HTTP / Fetch / Provider errors into plain Chinese user messages
  * with accurate `errorKind` classification and retryability flags.
@@ -921,6 +949,7 @@ export function translateAiVisionError(
   err: unknown,
   status?: number,
   responseBody?: string,
+  context?: TranslateAiVisionErrorContext,
 ): TranslatedAiVisionError {
   const errMsg =
     err instanceof Error
@@ -952,7 +981,22 @@ export function translateAiVisionError(
     };
   }
 
-  // 2. Rate limit / quota exhausted (429)
+  // 2. Payload / attachment too large (HTTP 413 / inline attachment limit)
+  if (
+    status === 413 ||
+    /\b(?:payload[_\s-]*too[_\s-]*large|request[_\s-]*entity[_\s-]*too[_\s-]*large|file[_\s-]*too[_\s-]*large|entity[_\s-]*too[_\s-]*large|body[_\s-]*too[_\s-]*large)\b|attachment\s+size[\s\S]{0,60}exceeds|exceeds\s+(?:the\s+)?(?:inline|max|maximum|file|payload|body|request)\s*(?:size\s*)?limit|request\s+body\s+too\s+large/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'payload_too_large',
+      message:
+        '单张图片体积超出接口或网关上限（HTTP 413）：已自动尝试拆分为更小的 1:1 原像素子块重试；若仍超限请换用允许更大图片附件的中转或官方接口。',
+      retryable: false,
+    };
+  }
+
+  // 3. Rate limit / quota exhausted (429)
   if (
     status === 429 ||
     /\b(?:rate_limit|rate limit|too many requests|insufficient_quota|quota exceeded|resource_exhausted)\b/i.test(
@@ -966,7 +1010,7 @@ export function translateAiVisionError(
     };
   }
 
-  // 3. Model does not support vision / image input (typically 400/422, or unsupported model name)
+  // 4. Model does not support vision / image input (typically 400/422, or unsupported model name)
   if (
     /does not support image|doesn'?t support image|not support image|unsupported.*image|image_url|inline_data|multimodal|does not support vision|vision.*not supported|not a vision model|image input|cannot read image|invalid content type/i.test(
       combined,
@@ -992,7 +1036,7 @@ export function translateAiVisionError(
     };
   }
 
-  // 4. Server transient errors (5xx) -> retryable network/service error
+  // 5. Server transient errors (5xx) -> retryable network/service error
   if (typeof status === 'number' && status >= 500 && status < 600) {
     return {
       errorKind: 'network',
@@ -1001,7 +1045,7 @@ export function translateAiVisionError(
     };
   }
 
-  // 5. Explicit timeout / abort / socket disconnect -> network error
+  // 6. Explicit timeout / abort / socket disconnect -> network error
   if (
     errName === 'TimeoutError' ||
     /\b(?:timed out|timeout|etimedout|econnreset|econnrefused|enotfound|ehostunreach|socket hang up|err_connection|err_internet_disconnected|offline)\b/i.test(
@@ -1015,7 +1059,7 @@ export function translateAiVisionError(
     };
   }
 
-  // 6. Browser CORS block or unreachable endpoint (`TypeError: Failed to fetch` / `Load failed`)
+  // 7. Browser CORS block or gateway oversized-body drop (`TypeError: Failed to fetch` / `Load failed`)
   const isBrowserOffline =
     typeof navigator !== 'undefined' &&
     typeof navigator.onLine === 'boolean' &&
@@ -1031,6 +1075,15 @@ export function translateAiVisionError(
       isFetchTypeError ||
       /failed to fetch/i.test(errMsg))
   ) {
+    const payloadBytes = context?.payloadBytes ?? 0;
+    if (payloadBytes > AI_VISION_LARGE_UPLOAD_WARN_BYTES) {
+      const mib = (payloadBytes / (1024 * 1024)).toFixed(2);
+      return {
+        errorKind: 'cors',
+        message: `浏览器直连中断（本次上传载荷约 ${mib} MiB，超过 5 MiB）：很可能是网关直接拒收超大请求体（HTTP 413 且未附带 CORS 响应头），也可能是接口地址不可达或未开启跨域（CORS）。`,
+        retryable: false,
+      };
+    }
     return {
       errorKind: 'cors',
       message:
@@ -1966,6 +2019,17 @@ interface PlannedExtractionStep {
   worldBounds: BBox;
   /** `2800` for macro overview; strictly `undefined` for 1:1 native lossless chunks. */
   maxOutputEdge?: number;
+  /** Current 2×2 sub-chunk split depth (`0` = primary chunk, `1` = already split once). */
+  splitDepth: number;
+}
+
+function estimateBase64ByteLength(base64: string): number {
+  const clean = base64.replace(/\s+/g, '');
+  if (!clean) return 0;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
 }
 
 function isExplicitEmptyMapJson(rawText: string): boolean {
@@ -1992,28 +2056,38 @@ function isExplicitEmptyMapJson(rawText: string): boolean {
 
 async function normalizeStepImage(
   rendered: Blob | AiStepImagePayload | string,
-): Promise<AiStepImagePayload> {
+): Promise<AiStepImagePayload & { byteLength: number }> {
   if (typeof rendered === 'string') {
     const stripped = stripDataUrlPrefix(rendered);
-    const mimeType = stripped.detectedMime || 'image/png';
+    const mimeType = stripped.detectedMime || DEFAULT_AI_DIRECT_MIME_TYPE;
     return {
       dataUrl: `data:${mimeType};base64,${stripped.base64}`,
       base64: stripped.base64,
       mimeType,
+      byteLength: estimateBase64ByteLength(stripped.base64),
     };
   }
   if (typeof Blob !== 'undefined' && rendered instanceof Blob) {
-    return blobToBase64DataUrl(rendered);
+    const encoded = await blobToBase64DataUrl(rendered);
+    return {
+      ...encoded,
+      byteLength: rendered.size,
+    };
   }
   const obj = rendered as AiStepImagePayload;
   const stripped = stripDataUrlPrefix(obj.base64 || obj.dataUrl || '');
-  const mimeType = obj.mimeType?.trim() || stripped.detectedMime || 'image/png';
+  const mimeType = obj.mimeType?.trim() || stripped.detectedMime || DEFAULT_AI_DIRECT_MIME_TYPE;
+  const byteLength =
+    typeof obj.byteLength === 'number' && Number.isFinite(obj.byteLength) && obj.byteLength >= 0
+      ? obj.byteLength
+      : estimateBase64ByteLength(stripped.base64);
   return {
     dataUrl: obj.dataUrl?.startsWith('data:')
       ? obj.dataUrl
       : `data:${mimeType};base64,${stripped.base64}`,
     base64: stripped.base64,
     mimeType,
+    byteLength,
   };
 }
 
@@ -2040,6 +2114,17 @@ export async function runAutoAiMapExtraction(
       ? options.retryDelaysMs
       : DEFAULT_RETRY_DELAYS_MS;
   const stepTimeoutMs = options.requestTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+  const maxImageBytes =
+    typeof options.maxImageBytes === 'number' &&
+    Number.isFinite(options.maxImageBytes) &&
+    options.maxImageBytes > 0
+      ? options.maxImageBytes
+      : AI_VISION_MAX_IMAGE_BYTES;
+  const maxSplitDepth =
+    typeof options.maxSubChunkSplitDepth === 'number' &&
+    Number.isFinite(options.maxSubChunkSplitDepth)
+      ? Math.max(0, Math.min(AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH, Math.round(options.maxSubChunkSplitDepth)))
+      : AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH;
 
   const discoveredRealmKeys = new Set<string>();
   const discoveredSettlementKeys = new Set<string>();
@@ -2150,6 +2235,7 @@ export async function runAutoAiMapExtraction(
     cropPixelRect: [0, 0, safeW, safeH],
     worldBounds: options.worldBounds,
     maxOutputEdge: AI_MACRO_MAX_OUTPUT_EDGE,
+    splitDepth: 0,
   };
 
   const chunkSteps: PlannedExtractionStep[] =
@@ -2162,10 +2248,12 @@ export async function runAutoAiMapExtraction(
           worldBounds: chunk.worldBounds,
           // Strictly undefined => 1:1 native lossless pixels with zero downscaling!
           maxOutputEdge: undefined,
+          splitDepth: 0,
         }))
       : [];
 
   totalSteps = 1 + chunkSteps.length;
+  let nextDynamicStepIndex = totalSteps;
 
   emitProgress(
     'preparing',
@@ -2204,7 +2292,9 @@ export async function runAutoAiMapExtraction(
     }
   };
 
-  const renderImageForStep = async (step: PlannedExtractionStep): Promise<AiStepImagePayload> => {
+  const renderImageForStep = async (
+    step: PlannedExtractionStep,
+  ): Promise<AiStepImagePayload & { byteLength: number }> => {
     if (options.imageRenderer) {
       const customRendered = await options.imageRenderer({
         stepIndex: step.stepIndex,
@@ -2214,6 +2304,10 @@ export async function runAutoAiMapExtraction(
         cropPixelRect: step.cropPixelRect,
         worldBounds: step.worldBounds,
         maxOutputEdge: step.maxOutputEdge,
+        mimeType: DEFAULT_AI_DIRECT_MIME_TYPE,
+        quality: DEFAULT_AI_DIRECT_QUALITY,
+        maxBytes: maxImageBytes,
+        splitDepth: step.splitDepth,
       });
       return normalizeStepImage(customRendered);
     }
@@ -2227,9 +2321,34 @@ export async function runAutoAiMapExtraction(
       {
         title: step.chunkLabel,
         maxOutputEdge: step.maxOutputEdge,
+        mimeType: DEFAULT_AI_DIRECT_MIME_TYPE,
+        quality: DEFAULT_AI_DIRECT_QUALITY,
+        maxBytes: maxImageBytes,
       },
     );
-    return blobToBase64DataUrl(blob);
+    const encoded = await blobToBase64DataUrl(blob);
+    return {
+      ...encoded,
+      byteLength: blob.size,
+    };
+  };
+
+  const splitStepInto2x2SubSteps = (step: PlannedExtractionStep): PlannedExtractionStep[] => {
+    const subs = splitCropRectInto2x2SubChunks(step.cropPixelRect, step.worldBounds);
+    return subs.map((sub) => {
+      const assignedIndex = nextDynamicStepIndex;
+      nextDynamicStepIndex += 1;
+      return {
+        stepIndex: assignedIndex,
+        chunkLabel: `${step.chunkLabel} · ${sub.quadrantLabel}(${sub.subIndex}/4)`,
+        isMacro: false,
+        cropPixelRect: sub.pixelRect,
+        worldBounds: sub.worldBounds,
+        // Strictly undefined => 1:1 native pixels preserved even when subdivided!
+        maxOutputEdge: undefined,
+        splitDepth: step.splitDepth + 1,
+      };
+    });
   };
 
   const buildPromptForStep = (step: PlannedExtractionStep): string => {
@@ -2273,6 +2392,27 @@ export async function runAutoAiMapExtraction(
       const imagePayload = await renderImageForStep(step);
       if (signal?.aborted) return;
 
+      const canSubdivide = !step.isMacro && step.splitDepth < maxSplitDepth;
+
+      // Pre-send byte budget guard: if a 1:1 chunk STILL exceeds maxImageBytes even after JPEG
+      // quality ladder down to 0.72, subdivide into 2×2 native 1:1 sub-chunks without downscaling!
+      if (canSubdivide && imagePayload.byteLength > maxImageBytes) {
+        activeChunkLabels.delete(step.chunkLabel);
+        const subSteps = splitStepInto2x2SubSteps(step);
+        totalSteps += subSteps.length - 1;
+        retriedChunks += 1;
+        const mib = (imagePayload.byteLength / (1024 * 1024)).toFixed(2);
+        emitProgress(
+          phase,
+          `${step.chunkLabel} 编码后仍达 ${mib} MiB，自动拆分为 2×2 原像素子块精读...`,
+        );
+        for (const subStep of subSteps) {
+          if (signal?.aborted) return;
+          await executeSingleStep(subStep);
+        }
+        return;
+      }
+
       const prompt = buildPromptForStep(step);
       const req =
         sanitizedConfig.provider === 'gemini'
@@ -2283,6 +2423,10 @@ export async function runAutoAiMapExtraction(
               prompt,
             )
           : buildOpenAiVisionRequest(sanitizedConfig, imagePayload.dataUrl, prompt);
+
+      const serializedBody = JSON.stringify(req.body);
+      // Track the effective upload size (larger of binary image or full JSON request body) for 413/CORS diagnostics
+      const uploadPayloadBytes = Math.max(imagePayload.byteLength, serializedBody.length);
 
       const maxRetries = retryDelays.length;
       let rawText = '';
@@ -2296,7 +2440,7 @@ export async function runAutoAiMapExtraction(
           response = await fetchFn(req.url, {
             method: req.method,
             headers: req.headers,
-            body: JSON.stringify(req.body),
+            body: serializedBody,
             signal: linked.signal,
           });
         } catch (fetchErr) {
@@ -2310,7 +2454,31 @@ export async function runAutoAiMapExtraction(
                 message: '单块识图请求超时，网络连接不稳定或模型响应过慢。',
                 retryable: true,
               }
-            : translateAiVisionError(fetchErr);
+            : translateAiVisionError(fetchErr, undefined, undefined, {
+                payloadBytes: uploadPayloadBytes,
+              });
+
+          // If a >5 MiB chunk triggers Failed to fetch (likely gateway 413 without CORS headers),
+          // subdivide into 2×2 native 1:1 sub-chunks once rather than giving up immediately.
+          if (
+            canSubdivide &&
+            translated.errorKind === 'cors' &&
+            uploadPayloadBytes > AI_VISION_LARGE_UPLOAD_WARN_BYTES
+          ) {
+            activeChunkLabels.delete(step.chunkLabel);
+            const subSteps = splitStepInto2x2SubSteps(step);
+            totalSteps += subSteps.length - 1;
+            retriedChunks += 1;
+            emitProgress(
+              phase,
+              `${step.chunkLabel} 疑似因体积过大被网关中断，自动拆分为 2×2 原像素子块重试...`,
+            );
+            for (const subStep of subSteps) {
+              if (signal?.aborted) return;
+              await executeSingleStep(subStep);
+            }
+            return;
+          }
 
           if (translated.retryable && attempt < maxRetries) {
             retriedChunks += 1;
@@ -2334,7 +2502,27 @@ export async function runAutoAiMapExtraction(
           linked.cleanup();
           if (signal?.aborted) return;
 
-          const translated = translateAiVisionError(null, response.status, bodyText);
+          const translated = translateAiVisionError(null, response.status, bodyText, {
+            payloadBytes: uploadPayloadBytes,
+          });
+
+          // HTTP 413 / inline attachment limit on a 1:1 chunk -> subdivide into 2×2 native 1:1 sub-chunks (max depth 1)
+          if (canSubdivide && translated.errorKind === 'payload_too_large') {
+            activeChunkLabels.delete(step.chunkLabel);
+            const subSteps = splitStepInto2x2SubSteps(step);
+            totalSteps += subSteps.length - 1;
+            retriedChunks += 1;
+            emitProgress(
+              phase,
+              `${step.chunkLabel} 超出接口附件大小上限（HTTP 413），自动拆分为 2×2 原像素子块重试...`,
+            );
+            for (const subStep of subSteps) {
+              if (signal?.aborted) return;
+              await executeSingleStep(subStep);
+            }
+            return;
+          }
+
           const isRetryableHttp =
             response.status === 429 || (response.status >= 500 && response.status < 600);
 

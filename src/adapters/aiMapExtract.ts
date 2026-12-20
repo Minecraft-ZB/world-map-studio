@@ -39,6 +39,28 @@ export const DEFAULT_AI_TARGET_CHUNK_PX = 3650;
 export const DEFAULT_AI_SINGLE_CHUNK_MAX_PX = 3600;
 export const DEFAULT_AI_OVERLAP_RATIO = 0.08;
 export const DEFAULT_AI_PROXIMITY_THRESHOLD = 24;
+export const DEFAULT_AI_DIRECT_MIME_TYPE = 'image/jpeg' as const;
+export const DEFAULT_AI_DIRECT_QUALITY = 0.92;
+export const DEFAULT_AI_MAX_IMAGE_BYTES = Math.round(4.5 * 1024 * 1024); // 4.5 MiB (~6 MiB after Base64)
+export const AI_QUALITY_FALLBACK_LADDER: readonly number[] = [0.92, 0.86, 0.8, 0.72];
+
+export type AiReferenceImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export interface RenderRuledReferenceImageOptions {
+  title?: string;
+  maxOutputEdge?: number;
+  gridDivisions?: number;
+  /** Output image encoding MIME type (defaults to lossless `'image/png'` for manual downloads). */
+  mimeType?: AiReferenceImageMimeType;
+  /** Initial lossy encoding quality for JPEG/WebP (`0.1..1.0`, defaults to `0.92`). */
+  quality?: number;
+  /**
+   * Optional byte-size ceiling (e.g. `4.5 MiB` for direct AI API upload).
+   * For JPEG/WebP, steps quality down (`0.92 -> 0.86 -> 0.80 -> 0.72`) while preserving 1:1 pixels.
+   * Only macro overviews (where `maxOutputEdge` is explicitly set) may further step down edge size.
+   */
+  maxBytes?: number;
+}
 
 const AI_REALM_COLOR_PALETTE: readonly string[] = [
   '#C85A53',
@@ -352,6 +374,84 @@ export function computeCropPixelRectFromWorldBounds(
   };
 }
 
+export interface AiSubChunkSpec {
+  subIndex: number;
+  quadrantLabel: string;
+  pixelRect: [number, number, number, number];
+  worldBounds: BBox;
+}
+
+/**
+ * Splits a single 1:1 native-pixel chunk into a 2×2 grid of smaller 1:1 native-pixel sub-chunks
+ * (with edge overlap and linearly mapped global world bounds) without ANY downscaling.
+ */
+export function splitCropRectInto2x2SubChunks(
+  parentPixelRect: [number, number, number, number],
+  parentWorldBounds: BBox,
+  overlapRatio = DEFAULT_AI_OVERLAP_RATIO,
+): AiSubChunkSpec[] {
+  const [px, py, pw, ph] = parentPixelRect;
+  const safeX = Math.max(0, Math.floor(Number.isFinite(px) ? px : 0));
+  const safeY = Math.max(0, Math.floor(Number.isFinite(py) ? py : 0));
+  const safeW = Math.max(2, Math.round(Number.isFinite(pw) ? pw : 2));
+  const safeH = Math.max(2, Math.round(Number.isFinite(ph) ? ph : 2));
+  const [wx0, wy0, wx1, wy1] = normalizeBBox(parentWorldBounds);
+  const wSpan = wx1 - wx0;
+  const hSpan = wy1 - wy0;
+
+  const clampedOverlap = clamp(
+    Number.isFinite(overlapRatio) ? overlapRatio : DEFAULT_AI_OVERLAP_RATIO,
+    0,
+    0.2,
+  );
+  const halfW = Math.ceil(safeW / 2);
+  const halfH = Math.ceil(safeH / 2);
+  const padX = Math.min(Math.floor(halfW * 0.25), Math.round(halfW * clampedOverlap));
+  const padY = Math.min(Math.floor(halfH * 0.25), Math.round(halfH * clampedOverlap));
+
+  const xRanges: Array<[number, number]> = [
+    [safeX, Math.min(safeX + safeW, safeX + halfW + padX)],
+    [Math.max(safeX, safeX + halfW - padX), safeX + safeW],
+  ];
+  const yRanges: Array<[number, number]> = [
+    [safeY, Math.min(safeY + safeH, safeY + halfH + padY)],
+    [Math.max(safeY, safeY + halfH - padY), safeY + safeH],
+  ];
+
+  const labels = ['西北子块', '东北子块', '西南子块', '东南子块'];
+  const out: AiSubChunkSpec[] = [];
+  let idx = 0;
+
+  for (let row = 0; row < 2; row += 1) {
+    for (let col = 0; col < 2; col += 1) {
+      const [sx0, sx1] = xRanges[col];
+      const [sy0, sy1] = yRanges[row];
+      const sw = Math.max(1, sx1 - sx0);
+      const sh = Math.max(1, sy1 - sy0);
+
+      const u0 = (sx0 - safeX) / safeW;
+      const u1 = (sx0 + sw - safeX) / safeW;
+      const v0 = (sy0 - safeY) / safeH;
+      const v1 = (sy0 + sh - safeY) / safeH;
+
+      out.push({
+        subIndex: idx + 1,
+        quadrantLabel: labels[idx],
+        pixelRect: [sx0, sy0, sw, sh],
+        worldBounds: [
+          round2(wx0 + u0 * wSpan),
+          round2(wy0 + v0 * hSpan),
+          round2(wx0 + u1 * wSpan),
+          round2(wy0 + v1 * hSpan),
+        ],
+      });
+      idx += 1;
+    }
+  }
+
+  return out;
+}
+
 /* -------------------------------------------------------------------------- */
 /* 3. 1:1 Lossless Ruled Reference Image Renderer                             */
 /* -------------------------------------------------------------------------- */
@@ -395,20 +495,73 @@ function createRenderCanvas(
   return null;
 }
 
-async function encodeCanvasPngBlob(
+async function encodeCanvasBlob(
   canvas: OffscreenCanvas | HTMLCanvasElement,
+  mimeType: AiReferenceImageMimeType,
+  quality?: number,
 ): Promise<Blob> {
+  const isLossy = mimeType === 'image/jpeg' || mimeType === 'image/webp';
+  const clampedQuality =
+    isLossy && typeof quality === 'number' && Number.isFinite(quality)
+      ? clamp(quality, 0.1, 1)
+      : undefined;
+
   if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
-    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    const blob = await canvas.convertToBlob(
+      clampedQuality !== undefined ? { type: mimeType, quality: clampedQuality } : { type: mimeType },
+    );
     if (blob && blob.size > 0) return blob;
   }
   if ('toBlob' in canvas && typeof canvas.toBlob === 'function') {
     const blob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((res) => resolve(res), 'image/png');
+      canvas.toBlob((res) => resolve(res), mimeType, clampedQuality);
     });
     if (blob && blob.size > 0) return blob;
   }
-  throw new Error('当前环境无法将坐标尺参考图编码为 PNG 文件');
+  throw new Error(`当前环境无法将坐标尺参考图编码为 ${mimeType} 文件`);
+}
+
+function buildQualityAttemptLadder(initialQuality: number): number[] {
+  const start = clamp(
+    Number.isFinite(initialQuality) ? initialQuality : DEFAULT_AI_DIRECT_QUALITY,
+    0.1,
+    1,
+  );
+  const steps: number[] = [start];
+  for (const fallback of AI_QUALITY_FALLBACK_LADDER) {
+    if (fallback < start - 1e-4) {
+      steps.push(fallback);
+    }
+  }
+  return steps;
+}
+
+async function encodeCanvasWithinByteBudget(
+  canvas: OffscreenCanvas | HTMLCanvasElement,
+  mimeType: AiReferenceImageMimeType,
+  initialQuality: number,
+  maxBytes?: number,
+): Promise<Blob> {
+  if (mimeType === 'image/png') {
+    return encodeCanvasBlob(canvas, 'image/png');
+  }
+
+  const budget =
+    typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
+      ? maxBytes
+      : undefined;
+  const ladder = budget ? buildQualityAttemptLadder(initialQuality) : [clamp(initialQuality, 0.1, 1)];
+
+  let lastBlob: Blob | null = null;
+  for (const q of ladder) {
+    const encoded = await encodeCanvasBlob(canvas, mimeType, q);
+    lastBlob = encoded;
+    if (!budget || encoded.size <= budget) {
+      return encoded;
+    }
+  }
+
+  return lastBlob as Blob;
 }
 
 function chooseNiceAxisStep(span: number, targetDivisions: number): number {
@@ -474,11 +627,7 @@ export async function renderRuledReferenceImage(
   nativeHeight: number,
   cropPixelRect: [number, number, number, number],
   globalWorldBounds: BBox,
-  options?: {
-    title?: string;
-    maxOutputEdge?: number;
-    gridDivisions?: number;
-  },
+  options?: RenderRuledReferenceImageOptions,
 ): Promise<Blob> {
   const safeNativeW = Math.max(1, Math.round(Number.isFinite(nativeWidth) ? nativeWidth : 1));
   const safeNativeH = Math.max(1, Math.round(Number.isFinite(nativeHeight) ? nativeHeight : 1));
@@ -493,193 +642,228 @@ export async function renderRuledReferenceImage(
   const worldSpanY = wy1 - wy0;
 
   const margin = AI_REFERENCE_RULER_MARGIN_PX;
+  const mimeType: AiReferenceImageMimeType = options?.mimeType ?? 'image/png';
+  const initialQuality = options?.quality ?? DEFAULT_AI_DIRECT_QUALITY;
+  const maxBytes =
+    typeof options?.maxBytes === 'number' &&
+    Number.isFinite(options.maxBytes) &&
+    options.maxBytes > 0
+      ? options.maxBytes
+      : undefined;
 
-  // Strictly preserve 1:1 native pixels when maxOutputEdge is undefined!
-  let drawW = sw;
-  let drawH = sh;
-  if (
-    options?.maxOutputEdge !== undefined &&
-    Number.isFinite(options.maxOutputEdge) &&
-    options.maxOutputEdge > 0
-  ) {
-    const maxMapEdge = Math.max(128, Math.round(options.maxOutputEdge) - margin * 2);
-    const longest = Math.max(drawW, drawH);
-    if (longest > maxMapEdge) {
-      const ratio = maxMapEdge / longest;
-      drawW = Math.max(1, Math.round(drawW * ratio));
-      drawH = Math.max(1, Math.round(drawH * ratio));
+  const renderAtEdgeLimit = async (
+    edgeLimit: number | undefined,
+    startQuality: number,
+  ): Promise<Blob> => {
+    // Strictly preserve 1:1 native pixels when edgeLimit is undefined!
+    let drawW = sw;
+    let drawH = sh;
+    if (edgeLimit !== undefined && Number.isFinite(edgeLimit) && edgeLimit > 0) {
+      const maxMapEdge = Math.max(128, Math.round(edgeLimit) - margin * 2);
+      const longest = Math.max(drawW, drawH);
+      if (longest > maxMapEdge) {
+        const ratio = maxMapEdge / longest;
+        drawW = Math.max(1, Math.round(drawW * ratio));
+        drawH = Math.max(1, Math.round(drawH * ratio));
+      }
     }
-  }
 
-  const canvasW = drawW + margin * 2;
-  const canvasH = drawH + margin * 2;
-  const surface = createRenderCanvas(canvasW, canvasH);
-  if (!surface) {
-    throw new Error('当前环境不支持离屏画布渲染，无法导出坐标尺参考图');
-  }
+    const canvasW = drawW + margin * 2;
+    const canvasH = drawH + margin * 2;
+    const surface = createRenderCanvas(canvasW, canvasH);
+    if (!surface) {
+      throw new Error('当前环境不支持离屏画布渲染，无法导出坐标尺参考图');
+    }
 
-  const { canvas, ctx } = surface;
+    const { canvas, ctx } = surface;
 
-  // 1. Clean high-contrast light ruler frame background
-  ctx.fillStyle = '#F8FAFC';
-  ctx.fillRect(0, 0, canvasW, canvasH);
+    // 1. Clean high-contrast light ruler frame background
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, canvasW, canvasH);
 
-  // 2. Draw map region 1:1 (or scaled ONLY when maxOutputEdge was explicitly provided)
-  const srcDims = getCanvasSourceDimensions(source, safeNativeW, safeNativeH);
-  const scaleFromNativeX = srcDims.width / safeNativeW;
-  const scaleFromNativeY = srcDims.height / safeNativeH;
-  const srcX = sx * scaleFromNativeX;
-  const srcY = sy * scaleFromNativeY;
-  const srcW = sw * scaleFromNativeX;
-  const srcH = sh * scaleFromNativeY;
+    // 2. Draw map region 1:1 (or scaled ONLY when maxOutputEdge was explicitly provided)
+    const srcDims = getCanvasSourceDimensions(source, safeNativeW, safeNativeH);
+    const scaleFromNativeX = srcDims.width / safeNativeW;
+    const scaleFromNativeY = srcDims.height / safeNativeH;
+    const srcX = sx * scaleFromNativeX;
+    const srcY = sy * scaleFromNativeY;
+    const srcW = sw * scaleFromNativeX;
+    const srcH = sh * scaleFromNativeY;
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(margin, margin, drawW, drawH);
-  ctx.clip();
-
-  const isExactOneToOne =
-    Math.abs(srcW - drawW) < 0.5 && Math.abs(srcH - drawH) < 0.5;
-  ctx.imageSmoothingEnabled = !isExactOneToOne;
-  if (!isExactOneToOne && 'imageSmoothingQuality' in ctx) {
-    ctx.imageSmoothingQuality = 'high';
-  }
-  ctx.drawImage(source, srcX, srcY, srcW, srcH, margin, margin, drawW, drawH);
-
-  // 3. Draw semi-transparent dual-contrast coordinate grid lines inside the map area
-  const divisions = clamp(Math.round(options?.gridDivisions ?? 8), 4, 16);
-  const xTicks = buildAxisTicks(wx0, wx1, divisions);
-  const yTicks = buildAxisTicks(wy0, wy1, Math.max(4, Math.round(divisions * (drawH / Math.max(1, drawW)))));
-
-  const gridLineWidth = drawW >= 2200 ? 1.5 : 1;
-
-  const drawGridLines = (strokeStyle: string, lineWidth: number, dash: number[]) => {
-    ctx.strokeStyle = strokeStyle;
-    ctx.lineWidth = lineWidth;
-    ctx.setLineDash(dash);
+    ctx.save();
     ctx.beginPath();
-    for (const tx of xTicks) {
-      const ratio = (tx - wx0) / worldSpanX;
-      if (ratio <= 0.002 || ratio >= 0.998) continue;
+    ctx.rect(margin, margin, drawW, drawH);
+    ctx.clip();
+
+    const isExactOneToOne =
+      Math.abs(srcW - drawW) < 0.5 && Math.abs(srcH - drawH) < 0.5;
+    ctx.imageSmoothingEnabled = !isExactOneToOne;
+    if (!isExactOneToOne && 'imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = 'high';
+    }
+    ctx.drawImage(source, srcX, srcY, srcW, srcH, margin, margin, drawW, drawH);
+
+    // 3. Draw semi-transparent dual-contrast coordinate grid lines inside the map area
+    const divisions = clamp(Math.round(options?.gridDivisions ?? 8), 4, 16);
+    const xTicks = buildAxisTicks(wx0, wx1, divisions);
+    const yTicks = buildAxisTicks(
+      wy0,
+      wy1,
+      Math.max(4, Math.round(divisions * (drawH / Math.max(1, drawW)))),
+    );
+
+    const gridLineWidth = drawW >= 2200 ? 1.5 : 1;
+
+    const drawGridLines = (strokeStyle: string, lineWidth: number, dash: number[]) => {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      for (const tx of xTicks) {
+        const ratio = (tx - wx0) / worldSpanX;
+        if (ratio <= 0.002 || ratio >= 0.998) continue;
+        const px = margin + ratio * drawW;
+        ctx.moveTo(px, margin);
+        ctx.lineTo(px, margin + drawH);
+      }
+      for (const ty of yTicks) {
+        const ratio = (ty - wy0) / worldSpanY;
+        if (ratio <= 0.002 || ratio >= 0.998) continue;
+        const py = margin + ratio * drawH;
+        ctx.moveTo(margin, py);
+        ctx.lineTo(margin + drawW, py);
+      }
+      ctx.stroke();
+    };
+
+    drawGridLines('rgba(255, 255, 255, 0.45)', gridLineWidth + 1.2, []);
+    drawGridLines('rgba(15, 23, 42, 0.48)', gridLineWidth, [8, 6]);
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 4. Crisp inner dark frame separating map from coordinate rulers
+    ctx.strokeStyle = '#0F172A';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(margin, margin, drawW, drawH);
+
+    // 5. High-contrast global coordinate tick labels on all 4 edges
+    const tickFontSize = clamp(Math.round(Math.min(drawW, drawH) * 0.014), 14, 20);
+    const fontStack = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.fillStyle = '#0F172A';
+    ctx.strokeStyle = '#0F172A';
+    ctx.lineWidth = 1.6;
+    ctx.font = `700 ${tickFontSize}px ${fontStack}`;
+
+    // Top & Bottom X-axis ticks
+    ctx.textAlign = 'center';
+    const minHorizontalLabelSpacing = tickFontSize * 3.4;
+    let lastTopLabelX = -Infinity;
+    for (let i = 0; i < xTicks.length; i += 1) {
+      const tx = xTicks[i];
+      const ratio = clamp((tx - wx0) / worldSpanX, 0, 1);
       const px = margin + ratio * drawW;
-      ctx.moveTo(px, margin);
-      ctx.lineTo(px, margin + drawH);
+
+      ctx.beginPath();
+      ctx.moveTo(px, margin - 8);
+      ctx.lineTo(px, margin);
+      ctx.moveTo(px, margin + drawH);
+      ctx.lineTo(px, margin + drawH + 8);
+      ctx.stroke();
+
+      const isLast = i === xTicks.length - 1;
+      if (px - lastTopLabelX < minHorizontalLabelSpacing && !isLast) {
+        continue;
+      }
+      if (isLast && px - lastTopLabelX < minHorizontalLabelSpacing * 0.72) {
+        continue;
+      }
+      lastTopLabelX = px;
+
+      const label = String(tx);
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(label, px, margin - 12);
+      ctx.textBaseline = 'top';
+      ctx.fillText(label, px, margin + drawH + 12);
     }
-    for (const ty of yTicks) {
-      const ratio = (ty - wy0) / worldSpanY;
-      if (ratio <= 0.002 || ratio >= 0.998) continue;
+
+    // Left & Right Y-axis ticks (horizontal text for highest Vision-AI OCR accuracy)
+    const yFontSize = Math.min(tickFontSize, 17);
+    ctx.font = `700 ${yFontSize}px ${fontStack}`;
+    ctx.textBaseline = 'middle';
+    const minVerticalLabelSpacing = yFontSize * 1.9;
+    let lastLeftLabelY = -Infinity;
+
+    for (let i = 0; i < yTicks.length; i += 1) {
+      const ty = yTicks[i];
+      const ratio = clamp((ty - wy0) / worldSpanY, 0, 1);
       const py = margin + ratio * drawH;
-      ctx.moveTo(margin, py);
-      ctx.lineTo(margin + drawW, py);
+
+      ctx.beginPath();
+      ctx.moveTo(margin - 8, py);
+      ctx.lineTo(margin, py);
+      ctx.moveTo(margin + drawW, py);
+      ctx.lineTo(margin + drawW + 8, py);
+      ctx.stroke();
+
+      const isLast = i === yTicks.length - 1;
+      if (py - lastLeftLabelY < minVerticalLabelSpacing && !isLast) {
+        continue;
+      }
+      if (isLast && py - lastLeftLabelY < minVerticalLabelSpacing * 0.72) {
+        continue;
+      }
+      lastLeftLabelY = py;
+
+      const label = String(ty);
+      ctx.textAlign = 'right';
+      ctx.fillText(label, margin - 11, py);
+      ctx.textAlign = 'left';
+      ctx.fillText(label, margin + drawW + 11, py);
     }
-    ctx.stroke();
+
+    // 6. Corner axis legends & concise header title / global range badge
+    ctx.font = '700 12px sans-serif';
+    ctx.fillStyle = '#334155';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('X→ Y↓', margin * 0.5, margin * 0.5);
+
+    const rangeBadge = `全局坐标 X:[${Math.round(wx0)}..${Math.round(wx1)}]  Y:[${Math.round(wy0)}..${Math.round(wy1)}]`;
+    const headerText = options?.title?.trim()
+      ? `${options.title.trim()}  ·  ${rangeBadge}`
+      : rangeBadge;
+
+    ctx.font = '600 13px sans-serif';
+    ctx.fillStyle = '#1E293B';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(headerText, margin + 2, 6, Math.max(120, drawW - 4));
+
+    return encodeCanvasWithinByteBudget(canvas, mimeType, startQuality, maxBytes);
   };
 
-  drawGridLines('rgba(255, 255, 255, 0.45)', gridLineWidth + 1.2, []);
-  drawGridLines('rgba(15, 23, 42, 0.48)', gridLineWidth, [8, 6]);
-  ctx.setLineDash([]);
-  ctx.restore();
+  let edgeLimit = options?.maxOutputEdge;
+  let resultBlob = await renderAtEdgeLimit(edgeLimit, initialQuality);
 
-  // 4. Crisp inner dark frame separating map from coordinate rulers
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(margin, margin, drawW, drawH);
-
-  // 5. High-contrast global coordinate tick labels on all 4 edges
-  const tickFontSize = clamp(Math.round(Math.min(drawW, drawH) * 0.014), 14, 20);
-  const fontStack = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-  ctx.fillStyle = '#0F172A';
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 1.6;
-  ctx.font = `700 ${tickFontSize}px ${fontStack}`;
-
-  // Top & Bottom X-axis ticks
-  ctx.textAlign = 'center';
-  const minHorizontalLabelSpacing = tickFontSize * 3.4;
-  let lastTopLabelX = -Infinity;
-  for (let i = 0; i < xTicks.length; i += 1) {
-    const tx = xTicks[i];
-    const ratio = clamp((tx - wx0) / worldSpanX, 0, 1);
-    const px = margin + ratio * drawW;
-
-    // Tick marks
-    ctx.beginPath();
-    ctx.moveTo(px, margin - 8);
-    ctx.lineTo(px, margin);
-    ctx.moveTo(px, margin + drawH);
-    ctx.lineTo(px, margin + drawH + 8);
-    ctx.stroke();
-
-    const isLast = i === xTicks.length - 1;
-    if (px - lastTopLabelX < minHorizontalLabelSpacing && !isLast) {
-      continue;
+  // ONLY macro overviews (where maxOutputEdge was explicitly provided) may gently step down
+  // edge length if even quality 0.72 still exceeds maxBytes. 1:1 chunks NEVER downscale here.
+  if (
+    maxBytes !== undefined &&
+    edgeLimit !== undefined &&
+    Number.isFinite(edgeLimit) &&
+    edgeLimit > 960 &&
+    resultBlob.size > maxBytes
+  ) {
+    const floorQuality = AI_QUALITY_FALLBACK_LADDER[AI_QUALITY_FALLBACK_LADDER.length - 1];
+    for (let shrinkPass = 0; shrinkPass < 3 && resultBlob.size > maxBytes; shrinkPass += 1) {
+      const nextEdge = Math.max(960, Math.round(edgeLimit * 0.8));
+      if (nextEdge >= edgeLimit) break;
+      edgeLimit = nextEdge;
+      resultBlob = await renderAtEdgeLimit(edgeLimit, Math.min(initialQuality, floorQuality));
     }
-    if (isLast && px - lastTopLabelX < minHorizontalLabelSpacing * 0.72) {
-      continue;
-    }
-    lastTopLabelX = px;
-
-    const label = String(tx);
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(label, px, margin - 12);
-    ctx.textBaseline = 'top';
-    ctx.fillText(label, px, margin + drawH + 12);
   }
 
-  // Left & Right Y-axis ticks (horizontal text for highest Vision-AI OCR accuracy)
-  const yFontSize = Math.min(tickFontSize, 17);
-  ctx.font = `700 ${yFontSize}px ${fontStack}`;
-  ctx.textBaseline = 'middle';
-  const minVerticalLabelSpacing = yFontSize * 1.9;
-  let lastLeftLabelY = -Infinity;
-
-  for (let i = 0; i < yTicks.length; i += 1) {
-    const ty = yTicks[i];
-    const ratio = clamp((ty - wy0) / worldSpanY, 0, 1);
-    const py = margin + ratio * drawH;
-
-    ctx.beginPath();
-    ctx.moveTo(margin - 8, py);
-    ctx.lineTo(margin, py);
-    ctx.moveTo(margin + drawW, py);
-    ctx.lineTo(margin + drawW + 8, py);
-    ctx.stroke();
-
-    const isLast = i === yTicks.length - 1;
-    if (py - lastLeftLabelY < minVerticalLabelSpacing && !isLast) {
-      continue;
-    }
-    if (isLast && py - lastLeftLabelY < minVerticalLabelSpacing * 0.72) {
-      continue;
-    }
-    lastLeftLabelY = py;
-
-    const label = String(ty);
-    ctx.textAlign = 'right';
-    ctx.fillText(label, margin - 11, py);
-    ctx.textAlign = 'left';
-    ctx.fillText(label, margin + drawW + 11, py);
-  }
-
-  // 6. Corner axis legends & concise header title / global range badge
-  ctx.font = '700 12px sans-serif';
-  ctx.fillStyle = '#334155';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('X→ Y↓', margin * 0.5, margin * 0.5);
-
-  const rangeBadge = `全局坐标 X:[${Math.round(wx0)}..${Math.round(wx1)}]  Y:[${Math.round(wy0)}..${Math.round(wy1)}]`;
-  const headerText = options?.title?.trim()
-    ? `${options.title.trim()}  ·  ${rangeBadge}`
-    : rangeBadge;
-
-  ctx.font = '600 13px sans-serif';
-  ctx.fillStyle = '#1E293B';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
-  ctx.fillText(headerText, margin + 2, 6, Math.max(120, drawW - 4));
-
-  return encodeCanvasPngBlob(canvas);
+  return resultBlob;
 }
 
 const BASE64_ALPHABET =

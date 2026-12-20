@@ -28,8 +28,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   AI_MACRO_MAX_OUTPUT_EDGE,
+  AI_VISION_LARGE_UPLOAD_WARN_BYTES,
+  AI_VISION_MAX_IMAGE_BYTES,
   AI_VISION_PROFILES_STORAGE_KEY,
   AI_VISION_STORAGE_KEY,
+  DEFAULT_AI_DIRECT_MIME_TYPE,
+  DEFAULT_AI_DIRECT_QUALITY,
   DEFAULT_AI_VISION_CONFIG,
   DEFAULT_GEMINI_BASE_URL,
   buildAiVisionModelsRequest,
@@ -45,9 +49,11 @@ import {
   packWorldMapZip,
   planAiExtractMergeMutations,
   planAiLosslessGridChunks,
+  renderRuledReferenceImage,
   runAutoAiMapExtraction,
   saveAiVisionConfig,
   saveAiVisionProfile,
+  splitCropRectInto2x2SubChunks,
   testAiVisionConnection,
   translateAiVisionError,
   unpackWorldMapZip,
@@ -1309,5 +1315,312 @@ describe('Phase 4 Task 2: Pure-Browser BYOK Vision AI Client & Full-Auto Extract
 
     expect(clearAllSavedAiVisionProfiles(mockStorage)).toBe(true);
     expect(loadSavedAiVisionProfiles(mockStorage)).toEqual([]);
+  });
+
+  it('encodes direct-AI images with JPEG quality ladder under maxBytes while keeping 1:1 chunks unscaled and macro step-down safe', async () => {
+    const encodeLog: Array<{ w: number; h: number; type: string; quality?: number; size: number }> = [];
+    const originalOffscreen = (globalThis as Record<string, unknown>).OffscreenCanvas;
+
+    const createNoopCtx = () => ({
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'top',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'high',
+      fillRect: () => undefined,
+      strokeRect: () => undefined,
+      save: () => undefined,
+      restore: () => undefined,
+      beginPath: () => undefined,
+      rect: () => undefined,
+      clip: () => undefined,
+      drawImage: () => undefined,
+      setLineDash: () => undefined,
+      moveTo: () => undefined,
+      lineTo: () => undefined,
+      stroke: () => undefined,
+      fillText: () => undefined,
+    });
+
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(width: number, height: number) {
+        this.width = width;
+        this.height = height;
+      }
+      getContext() {
+        return createNoopCtx();
+      }
+      async convertToBlob(opts?: { type?: string; quality?: number }): Promise<Blob> {
+        const type = opts?.type ?? 'image/png';
+        const quality = opts?.quality;
+        // Simulate realistic byte sizes: PNG is huge; JPEG shrinks steeply with quality & canvas dimensions
+        let simulatedBytes: number;
+        if (type === 'image/png') {
+          simulatedBytes = 10_000_000;
+        } else {
+          const areaFactor = (this.width * this.height) / (3000 * 2000);
+          const q = quality ?? 0.92;
+          // At 3600x2800: q=0.92 -> ~5.6MB (>4.5MB), q=0.86 -> ~4.8MB (>4.5MB), q=0.80 -> ~3.9MB (<=4.5MB)
+          simulatedBytes = Math.round(areaFactor * q * q * 4_000_000);
+        }
+        encodeLog.push({ w: this.width, h: this.height, type, quality, size: simulatedBytes });
+        return { size: simulatedBytes, type } as unknown as Blob;
+      }
+    }
+
+    (globalThis as Record<string, unknown>).OffscreenCanvas = MockOffscreenCanvas;
+    try {
+      const fakeSource = { width: 14594, height: 8322 } as unknown as CanvasImageSource;
+
+      // 1. Manual download default stays lossless image/png
+      const pngBlob = await renderRuledReferenceImage(
+        fakeSource,
+        14594,
+        8322,
+        [0, 0, 2000, 1500],
+        [0, 0, 400, 300],
+      );
+      expect(pngBlob.type).toBe('image/png');
+      expect(encodeLog[encodeLog.length - 1].w).toBe(2000 + 128);
+      expect(encodeLog[encodeLog.length - 1].h).toBe(1500 + 128);
+
+      // 2. Direct AI 1:1 chunk uses JPEG + quality ladder (0.92 -> 0.86 -> 0.80) at exact 1:1 pixels
+      encodeLog.length = 0;
+      const chunkBlob = await renderRuledReferenceImage(
+        fakeSource,
+        14594,
+        8322,
+        [0, 0, 3600, 2800],
+        [0, 0, 400, 310],
+        {
+          mimeType: DEFAULT_AI_DIRECT_MIME_TYPE,
+          quality: DEFAULT_AI_DIRECT_QUALITY,
+          maxBytes: AI_VISION_MAX_IMAGE_BYTES,
+        },
+      );
+      expect(chunkBlob.type).toBe('image/jpeg');
+      expect(chunkBlob.size).toBeLessThanOrEqual(AI_VISION_MAX_IMAGE_BYTES);
+      expect(encodeLog.map((e) => e.quality)).toEqual([0.92, 0.86, 0.8]);
+      // Strictly 1:1 native pixels (3600 + 128, 2800 + 128) — ZERO downscaling!
+      expect(encodeLog.every((e) => e.w === 3600 + 128 && e.h === 2800 + 128)).toBe(true);
+
+      // 3. 1:1 chunk that STILL exceeds tight maxBytes at 0.72 must NEVER downscale pixels
+      encodeLog.length = 0;
+      const unscaledOversized = await renderRuledReferenceImage(
+        fakeSource,
+        14594,
+        8322,
+        [0, 0, 3600, 2800],
+        [0, 0, 400, 310],
+        {
+          mimeType: 'image/jpeg',
+          quality: 0.92,
+          maxBytes: 1_500_000,
+        },
+      );
+      expect(unscaledOversized.size).toBeGreaterThan(1_500_000);
+      expect(encodeLog.map((e) => e.quality)).toEqual([0.92, 0.86, 0.8, 0.72]);
+      expect(encodeLog.every((e) => e.w === 3600 + 128 && e.h === 2800 + 128)).toBe(true);
+
+      // 4. Macro overview (maxOutputEdge set) may step down edge length after quality 0.72
+      encodeLog.length = 0;
+      const macroBlob = await renderRuledReferenceImage(
+        fakeSource,
+        14594,
+        8322,
+        [0, 0, 14594, 8322],
+        [0, 0, 1600, 912],
+        {
+          maxOutputEdge: 2800,
+          mimeType: 'image/jpeg',
+          quality: 0.92,
+          maxBytes: 850_000,
+        },
+      );
+      expect(macroBlob.type).toBe('image/jpeg');
+      expect(macroBlob.size).toBeLessThanOrEqual(850_000);
+      const firstMacroW = encodeLog[0].w;
+      const finalMacroW = encodeLog[encodeLog.length - 1].w;
+      expect(finalMacroW).toBeLessThan(firstMacroW);
+    } finally {
+      if (originalOffscreen === undefined) {
+        delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+      } else {
+        (globalThis as Record<string, unknown>).OffscreenCanvas = originalOffscreen;
+      }
+    }
+  });
+
+  it('classifies HTTP 413 / inline-limit errors as payload_too_large and adds gateway 413 diagnosis on >5 MiB Failed to fetch', () => {
+    const err413 = translateAiVisionError(
+      null,
+      413,
+      '{"error":{"message":"attachment size 9.13 MiB exceeds inline limit 8 MiB"}}',
+    );
+    expect(err413.errorKind).toBe('payload_too_large');
+    expect(err413.message).toContain('413');
+    expect(err413.message).toContain('1:1');
+
+    const errInline400 = translateAiVisionError(
+      null,
+      400,
+      '{"error":{"code":"file_too_large","message":"attachment size 13.31 MiB exceeds inline limit 8 MiB"}}',
+    );
+    expect(errInline400.errorKind).toBe('payload_too_large');
+
+    // >5 MiB Failed to fetch must mention gateway 413 without CORS headers
+    const largeDrop = translateAiVisionError(
+      new TypeError('Failed to fetch'),
+      undefined,
+      undefined,
+      { payloadBytes: AI_VISION_LARGE_UPLOAD_WARN_BYTES + 1_200_000 },
+    );
+    expect(largeDrop.errorKind).toBe('cors');
+    expect(largeDrop.message).toContain('413');
+    expect(largeDrop.message).toContain('5 MiB');
+    expect(largeDrop.message).toContain('CORS');
+
+    // Verify 2x2 sub-chunk splitter covers exact parent rect & world bounds with overlap
+    const subs = splitCropRectInto2x2SubChunks([1000, 500, 3600, 2800], [100, 50, 460, 330]);
+    expect(subs).toHaveLength(4);
+    expect(subs[0].pixelRect[0]).toBe(1000);
+    expect(subs[0].pixelRect[1]).toBe(500);
+    expect(subs[3].pixelRect[0] + subs[3].pixelRect[2]).toBe(4600);
+    expect(subs[3].pixelRect[1] + subs[3].pixelRect[3]).toBe(3300);
+    // Overlap exists between left & right columns and top & bottom rows
+    expect(subs[0].pixelRect[0] + subs[0].pixelRect[2]).toBeGreaterThan(subs[1].pixelRect[0]);
+    expect(subs[0].pixelRect[1] + subs[0].pixelRect[3]).toBeGreaterThan(subs[2].pixelRect[1]);
+    expect(subs[0].worldBounds[0]).toBe(100);
+    expect(subs[3].worldBounds[2]).toBe(460);
+    expect(subs[3].worldBounds[3]).toBe(330);
+  });
+
+  it('auto-splits oversized 1:1 chunks and HTTP 413 chunks into 2×2 native sub-chunks with max depth cap (no infinite split)', async () => {
+    const worldBounds: BBox = [0, 0, 1600, 1000];
+    const renderCalls: AiStepImageRenderRequest[] = [];
+    const results: AiAutoExtractionChunkResult[] = [];
+    const progressLog: AiAutoExtractionProgress[] = [];
+
+    // 4000x2000 plans: Step 0 macro + 2 primary 1:1 chunks (R1C1, R1C2)
+    // - R1C1 (depth 0): pre-send byteLength exceeds maxImageBytes -> auto-splits 2x2 BEFORE fetch!
+    // - R1C2 (depth 0): server returns HTTP 413 -> auto-splits 2x2 and retries -> 3 sub-chunks succeed,
+    //   and 1 sub-chunk (depth 1) STILL gets HTTP 413 -> MUST NOT split to depth 2 (bounded depth cap)!
+    let r1c1ParentFetched = false;
+    let r1c2ParentHit413 = false;
+    let r1c2Depth1FailedOnce = false;
+
+    const summary = await runAutoAiMapExtraction({
+      config: {
+        provider: 'openai-compatible',
+        baseUrl: MOCK_RELAY_BASE_URL,
+        apiKey: MOCK_OPENAI_KEY,
+        model: 'gpt-4o',
+        concurrency: 1,
+      },
+      mode: 'hd-chunks',
+      sourceImage: { width: 4000, height: 2000 } as unknown as CanvasImageSource,
+      sourceWidth: 4000,
+      sourceHeight: 2000,
+      worldBounds,
+      maxImageBytes: 4_500_000,
+      maxSubChunkSplitDepth: 1,
+      retryDelaysMs: [1],
+      imageRenderer: async (req) => {
+        renderCalls.push(req);
+        expect(req.mimeType).toBe('image/jpeg');
+        expect(req.quality).toBe(0.92);
+        expect(req.maxBytes).toBe(4_500_000);
+        if (!req.isMacro) {
+          // Strict 1:1 pixels even when subdivided
+          expect(req.maxOutputEdge).toBeUndefined();
+        }
+        // Simulate R1C1 depth-0 still exceeding 4.5 MiB after quality 0.72
+        if (req.chunkLabel.includes('R1C1') && (req.splitDepth ?? 0) === 0) {
+          return {
+            dataUrl: `data:image/jpeg;base64,${TINY_PNG_B64}`,
+            base64: TINY_PNG_B64,
+            mimeType: 'image/jpeg',
+            byteLength: 5_200_000,
+          };
+        }
+        return {
+          dataUrl: `data:image/jpeg;base64,${TINY_PNG_B64}`,
+          base64: TINY_PNG_B64,
+          mimeType: 'image/jpeg',
+          byteLength: 1_800_000,
+        };
+      },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
+        };
+        const promptText =
+          body.messages?.[0]?.content?.find((p) => p.type === 'text')?.text ?? '';
+
+        if (promptText.includes('宏观总览')) {
+          return makeOpenAiOkResponse(
+            JSON.stringify({
+              realms: [],
+              settlements: [{ name: '宏观首都', kind: 'capital', position: [300, 300] }],
+              routes: [],
+            }),
+          );
+        }
+
+        if (promptText.includes('R1C1') && !promptText.includes('子块')) {
+          r1c1ParentFetched = true;
+        }
+
+        if (promptText.includes('R1C2') && !promptText.includes('子块')) {
+          r1c2ParentHit413 = true;
+          return makeJsonResponse(
+            { error: { message: 'attachment size 9.13 MiB exceeds inline limit 8 MiB' } },
+            413,
+          );
+        }
+
+        // Force R1C2 sub-chunk 4/4 (already depth 1) to ALSO return 413 to prove max-depth cap!
+        if (promptText.includes('R1C2') && promptText.includes('(4/4)')) {
+          r1c2Depth1FailedOnce = true;
+          return makeJsonResponse(
+            { error: { message: 'attachment size 8.2 MiB exceeds inline limit 8 MiB' } },
+            413,
+          );
+        }
+
+        const uniqueIdx = results.length + 1;
+        return makeOpenAiOkResponse(
+          JSON.stringify({
+            realms: [],
+            settlements: [
+              { name: `子块城镇_${uniqueIdx}`, kind: 'town', position: [120 + uniqueIdx * 80, 400] },
+            ],
+            routes: [],
+          }),
+        );
+      },
+      onChunkResult: (res) => results.push(res),
+      onProgress: (p) => progressLog.push(p),
+    });
+
+    // R1C1 depth-0 exceeded maxImageBytes -> split 2x2 BEFORE hitting fetch
+    expect(r1c1ParentFetched).toBe(false);
+    // R1C2 depth-0 hit HTTP 413 -> split 2x2 and retried
+    expect(r1c2ParentHit413).toBe(true);
+    expect(r1c2Depth1FailedOnce).toBe(true);
+    // Max split depth strictly capped at 1 (no depth 2 ever created!)
+    expect(Math.max(...renderCalls.map((c) => c.splitDepth ?? 0))).toBe(1);
+    // Total steps: 1 macro + 4 (R1C1 split) + 4 (R1C2 split) = 9 steps; 8 succeeded, 1 failed at depth 1
+    expect(summary.totalSteps).toBe(9);
+    expect(summary.completedSteps).toBe(8);
+    expect(summary.failedSteps).toBe(1);
+    expect(summary.status).toBe('partial_error');
+    expect(summary.errors[0]).toContain('413');
+    expect(progressLog.some((p) => p.statusMessage.includes('2×2'))).toBe(true);
   });
 });
