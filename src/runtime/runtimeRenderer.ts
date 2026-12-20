@@ -43,6 +43,7 @@ import {
   pointInPolygon,
   pointInPolygonWithHoles,
 } from '../engine/geometry';
+import { signedRingArea } from '../engine/polygonBoolean';
 import {
   buildAirLaneGeometry,
   computeRouteScaleComp,
@@ -337,6 +338,30 @@ function traceRing(ctx: CanvasRenderingContext2D, ring: readonly Vec2[]): void {
   ctx.closePath();
 }
 
+function traceOrientedRing(
+  ctx: CanvasRenderingContext2D,
+  ring: readonly Vec2[],
+  expectClockwise: boolean,
+): void {
+  if (ring.length < 3) return;
+  const area = signedRingArea(ring);
+  if (Math.abs(area) <= 1e-6) return;
+  const reverse = expectClockwise ? area < 0 : area > 0;
+  if (!reverse) {
+    ctx.moveTo(ring[0][0], ring[0][1]);
+    for (let i = 1; i < ring.length; i += 1) {
+      ctx.lineTo(ring[i][0], ring[i][1]);
+    }
+  } else {
+    const last = ring.length - 1;
+    ctx.moveTo(ring[last][0], ring[last][1]);
+    for (let i = last - 1; i >= 0; i -= 1) {
+      ctx.lineTo(ring[i][0], ring[i][1]);
+    }
+  }
+  ctx.closePath();
+}
+
 function traceMultiPolygon(
   ctx: CanvasRenderingContext2D,
   polygons: readonly [number, number][][][],
@@ -345,7 +370,7 @@ function traceMultiPolygon(
   for (let p = 0; p < polygons.length; p += 1) {
     const poly = polygons[p];
     for (let r = 0; r < poly.length; r += 1) {
-      traceRing(ctx, poly[r]);
+      traceOrientedRing(ctx, poly[r], r === 0);
     }
   }
 }
@@ -561,7 +586,7 @@ function renderSyntheticBaseMapToContext(
       traceMultiPolygon(ctx, geom.polygons);
       ctx.fillStyle = swatch;
       ctx.globalAlpha = water ? 0.85 : 0.92;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       // Subtle topographic relief rings around each region center
       if (!water) {
@@ -722,9 +747,9 @@ function drawTerritoriesLayer(
       if (isDissolved) {
         ctx.fillStyle = baseColor;
         ctx.globalAlpha = 0.12;
-        ctx.fill('evenodd');
+        ctx.fill('nonzero');
         if (bbox) {
-          ctx.clip('evenodd');
+          ctx.clip('nonzero');
           drawHatchLinesInBBox(
             ctx,
             bbox,
@@ -748,9 +773,9 @@ function drawTerritoriesLayer(
             : theme.id === 'modern-atlas'
               ? theme.realms.fillOpacity
               : 0.25;
-          ctx.fill('evenodd');
+          ctx.fill('nonzero');
           // Luminous inner edge / grand-strategy inner border band
-          ctx.clip('evenodd');
+          ctx.clip('nonzero');
           ctx.strokeStyle = theme.id === 'modern-atlas' ? baseColor : borderColor;
           ctx.globalAlpha = theme.isDark
             ? 0.58
@@ -764,9 +789,9 @@ function drawTerritoriesLayer(
         case 'occupied': {
           ctx.fillStyle = baseColor;
           ctx.globalAlpha = theme.isDark ? 0.22 : 0.16;
-          ctx.fill('evenodd');
+          ctx.fill('nonzero');
           if (bbox) {
-            ctx.clip('evenodd');
+            ctx.clip('nonzero');
             drawHatchLinesInBBox(
               ctx,
               bbox,
@@ -786,9 +811,9 @@ function drawTerritoriesLayer(
             (theme.isDark ? '#f59e0b' : '#b91c1c');
           ctx.fillStyle = baseColor;
           ctx.globalAlpha = theme.isDark ? 0.18 : 0.14;
-          ctx.fill('evenodd');
+          ctx.fill('nonzero');
           if (bbox) {
-            ctx.clip('evenodd');
+            ctx.clip('nonzero');
             const stripeSpacing = 12 * scaleComp * hatchLodBoost;
             drawHatchLinesInBBox(
               ctx,
@@ -816,8 +841,8 @@ function drawTerritoriesLayer(
         case 'vassal': {
           ctx.fillStyle = baseColor;
           ctx.globalAlpha = theme.isDark ? 0.2 : 0.15;
-          ctx.fill('evenodd');
-          ctx.clip('evenodd');
+          ctx.fill('nonzero');
+          ctx.clip('nonzero');
           // Inner dashed suzerain frame
           ctx.strokeStyle = borderColor;
           ctx.globalAlpha = theme.isDark ? 0.78 : 0.68;
@@ -830,7 +855,7 @@ function drawTerritoriesLayer(
         case 'influence': {
           ctx.fillStyle = baseColor;
           ctx.globalAlpha = theme.isDark ? 0.13 : 0.09;
-          ctx.fill('evenodd');
+          ctx.fill('nonzero');
           break;
         }
       }
@@ -993,7 +1018,7 @@ function drawTerrainMutationOp(
       grad.addColorStop(1, 'rgba(168, 84, 42, 0)');
       traceFootprint();
       ctx.fillStyle = grad;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       // Concentric shockwave impact rings
       ctx.strokeStyle = theme.isDark ? '#fb923c' : '#7c2d12';
@@ -1034,9 +1059,9 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(14, 116, 184, ${0.62 * intensity})`
         : `rgba(37, 99, 155, ${0.56 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
       ctx.save();
-      ctx.clip('evenodd');
+      ctx.clip('nonzero');
 
       // Wavy horizontal flood ripples
       ctx.strokeStyle = theme.isDark ? '#7dd3fc' : '#e0f2fe';
@@ -1068,7 +1093,7 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(168, 134, 92, ${0.34 * intensity})`
         : `rgba(154, 114, 62, ${0.32 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       const rings = 3;
       for (let k = 1; k <= rings; k += 1) {
@@ -1098,7 +1123,7 @@ function drawTerrainMutationOp(
       // Jagged tectonic abyssal rift + glowing magma/arcane fault core
       traceFootprint();
       ctx.fillStyle = `rgba(15, 10, 22, ${0.52 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       const angle = ((seed % 60) - 30) * (Math.PI / 180);
       const cos = Math.cos(angle);
@@ -1138,7 +1163,7 @@ function drawTerrainMutationOp(
       grad.addColorStop(1, 'rgba(68, 32, 18, 0)');
       traceFootprint();
       ctx.fillStyle = grad;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       ctx.strokeStyle = '#fb923c';
       ctx.globalAlpha = 0.72 * intensity;
@@ -1163,9 +1188,9 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(100, 116, 139, ${0.36 * intensity})`
         : `rgba(107, 99, 89, ${0.34 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
       ctx.save();
-      ctx.clip('evenodd');
+      ctx.clip('nonzero');
       drawHatchLinesInBBox(
         ctx,
         bbox,
@@ -1204,7 +1229,7 @@ function drawTerrainMutationOp(
       grad.addColorStop(1, 'rgba(52, 211, 153, 0)');
       traceFootprint();
       ctx.fillStyle = grad;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       ctx.strokeStyle = theme.isDark ? '#34d399' : '#047857';
       ctx.lineWidth = 1.6 * scaleComp;
@@ -1227,7 +1252,7 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(132, 204, 22, ${0.28 * intensity})`
         : `rgba(101, 163, 13, ${0.28 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       traceFootprint();
       ctx.strokeStyle = theme.isDark ? '#bef264' : '#4d7c0f';
@@ -1256,7 +1281,7 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(217, 119, 6, ${0.26 * intensity})`
         : `rgba(180, 83, 9, ${0.24 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       const y0 = cy - effRadius * 0.85;
       const y1 = cy + effRadius * 0.85;
@@ -1281,7 +1306,7 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(12, 74, 110, ${0.65 * intensity})`
         : `rgba(30, 64, 115, ${0.58 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       const x0 = cx - effRadius * 0.85;
       const x1 = cx + effRadius * 0.85;
@@ -1313,9 +1338,9 @@ function drawTerrainMutationOp(
       ctx.fillStyle = theme.isDark
         ? `rgba(168, 85, 247, ${0.32 * intensity})`
         : `rgba(126, 34, 206, ${0.24 * intensity})`;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
       ctx.save();
-      ctx.clip('evenodd');
+      ctx.clip('nonzero');
       drawHatchLinesInBBox(
         ctx,
         bbox,

@@ -726,6 +726,7 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     mode: z.enum(['append', 'replace']).optional(),
     smoothPasses: z.number().int().min(0).max(6).optional(),
     updateSettlements: z.boolean().optional(),
+    subtractOthers: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('realm:clearCustomGeometry'),

@@ -66,6 +66,12 @@ import {
 } from './geometry';
 import { createSimplex2D, fbm2D, type SimplexNoise2D } from './noise';
 import { buildAirLaneArc, findTerrainPath } from './pathfinding';
+import {
+  mergeRealmPolygons,
+  normalizeMultiPolygonWinding,
+  normalizePolygonWinding,
+  subtractRealmOverlap,
+} from './polygonBoolean';
 import { createPrng } from './prng';
 import { darkenHexColor, deepClone } from './utils';
 
@@ -205,6 +211,32 @@ function removeRealmExtensionFlag(
   } else {
     realm.extensions = copy;
   }
+}
+
+function areMultiPolygonsEqual(
+  a: readonly Vec2[][][],
+  b: readonly Vec2[][][],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let p = 0; p < a.length; p += 1) {
+    const polyA = a[p];
+    const polyB = b[p];
+    if (polyA.length !== polyB.length) return false;
+    for (let r = 0; r < polyA.length; r += 1) {
+      const ringA = polyA[r];
+      const ringB = polyB[r];
+      if (ringA.length !== ringB.length) return false;
+      for (let i = 0; i < ringA.length; i += 1) {
+        if (
+          Math.abs(ringA[i][0] - ringB[i][0]) > 1e-9 ||
+          Math.abs(ringA[i][1] - ringB[i][1]) > 1e-9
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 function summarizeMutation(mutation: WorldMutation): string {
@@ -966,7 +998,10 @@ function executeSingleMutation(
           hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
             ? realmGeometryToPolygons(targetRealm.geometry)
             : [];
-        const mergedPolys = [...targetPolys, ...sourcePolys];
+        let mergedPolys = normalizeMultiPolygonWinding(targetPolys);
+        for (const sp of sourcePolys) {
+          mergedPolys = mergeRealmPolygons(mergedPolys, sp);
+        }
         const mergedGeometry = polygonsToRealmGeometry(mergedPolys);
         if (mergedGeometry) {
           targetRealm.geometry = mergedGeometry;
@@ -1062,7 +1097,10 @@ function executeSingleMutation(
               hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
                 ? realmGeometryToPolygons(targetRealm.geometry)
                 : [];
-            const mergedPolys = [...targetPolys, ...removedPolys];
+            let mergedPolys = normalizeMultiPolygonWinding(targetPolys);
+            for (const rp of removedPolys) {
+              mergedPolys = mergeRealmPolygons(mergedPolys, rp);
+            }
             const mergedGeometry = polygonsToRealmGeometry(mergedPolys);
             if (mergedGeometry) {
               targetRealm.geometry = mergedGeometry;
@@ -1134,7 +1172,12 @@ function executeSingleMutation(
         }
       }
 
-      const newPolygon: Vec2[][] = [outerRing, ...normalizedHoles];
+      const newPolygon: Vec2[][] = normalizePolygonWinding([
+        outerRing,
+        ...normalizedHoles,
+      ]);
+      if (newPolygon.length === 0) return;
+
       const mode = mutation.mode ?? 'append';
 
       let existingCustomPolys: Vec2[][][] = [];
@@ -1152,7 +1195,9 @@ function executeSingleMutation(
       }
 
       const nextPolys: Vec2[][][] =
-        mode === 'replace' ? [newPolygon] : [...existingCustomPolys, newPolygon];
+        mode === 'replace'
+          ? [newPolygon]
+          : mergeRealmPolygons(existingCustomPolys, newPolygon);
       const nextGeometry = polygonsToRealmGeometry(nextPolys);
       if (!nextGeometry) return;
 
@@ -1165,6 +1210,63 @@ function executeSingleMutation(
           nextPolys,
           realm.labelAnchor,
         );
+      }
+
+      // Cross-realm de-overlap: subtract newly claimed territory from other unlocked custom-polygon realms
+      const subtractOthers = mutation.subtractOthers ?? true;
+      if (subtractOthers) {
+        const cutterPolys: Vec2[][][] = [newPolygon];
+        for (const other of doc.layers.realms) {
+          if (other.id === realm.id || other.locked || !other.geometry) {
+            continue;
+          }
+
+          let otherPolys: Vec2[][][] = [];
+          if (hasCustomRealmGeometry(other)) {
+            otherPolys = normalizeMultiPolygonWinding(
+              realmGeometryToPolygons(other.geometry),
+            );
+          } else if (other.source !== 'generated') {
+            const renderedOther = ensureScene(ctx).realms.find(
+              (r) => r.id === other.id,
+            );
+            if (!renderedOther || renderedOther.cellIds.length === 0) {
+              otherPolys = normalizeMultiPolygonWinding(
+                realmGeometryToPolygons(other.geometry),
+              );
+            }
+          }
+
+          if (otherPolys.length === 0) continue;
+
+          const remainingPolys = subtractRealmOverlap(otherPolys, cutterPolys);
+          if (areMultiPolygonsEqual(otherPolys, remainingPolys)) {
+            continue;
+          }
+
+          if (remainingPolys.length > 0) {
+            const nextOtherGeom = polygonsToRealmGeometry(remainingPolys);
+            if (nextOtherGeom) {
+              other.geometry = nextOtherGeom;
+              other.source = 'edited';
+              setRealmExtensionFlag(doc, other, CUSTOM_GEOMETRY_EXTENSION_KEY);
+              other.labelAnchor = findMultiPolygonInteriorAnchor(
+                remainingPolys,
+                other.labelAnchor,
+              );
+            } else {
+              delete other.geometry;
+              removeRealmExtensionFlag(other, CUSTOM_GEOMETRY_EXTENSION_KEY);
+              other.source = 'edited';
+            }
+          } else {
+            // Completely engulfed: clear geometry while preserving realm metadata
+            delete other.geometry;
+            removeRealmExtensionFlag(other, CUSTOM_GEOMETRY_EXTENSION_KEY);
+            other.source = 'edited';
+          }
+          affectedEntityIds.add(other.id);
+        }
       }
 
       if (mutation.updateSettlements !== false) {

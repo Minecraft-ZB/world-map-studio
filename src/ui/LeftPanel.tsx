@@ -96,6 +96,7 @@ function BackdropImportTabContent({
     removeBackdropImage,
     switchToTracingOverlay,
     openAiExtract,
+    aiAutoState,
     setGenerateDrawerOpen,
   } = studio;
 
@@ -416,20 +417,35 @@ function BackdropImportTabContent({
             {isTracingTheme ? '已启用透明描图风（忠实透出原画）' : '一键切换透明描图风'}
           </button>
 
-          {/* AI Visual Map Extraction Wizard Entry */}
+          {/* Prominent Primary Action Card: Full-Auto AI Map Extraction */}
           {!isReadOnly && (
-            <button
-              type="button"
-              onClick={() => {
-                setGenerateDrawerOpen(false);
-                openAiExtract();
-              }}
-              aria-label="打开 AI 智能识图提取向导"
-              className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
-            >
-              <Sparkles className="h-4 w-4 shrink-0" />
-              AI 智能识图提取（免配 Key）
-            </button>
+            <div className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-accent)]/55 bg-[var(--wms-accent-soft)]/70 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--wms-accent)]">
+                    <Sparkles className="h-4 w-4 shrink-0" />
+                    <span>✨ AI 全自动识图</span>
+                  </div>
+                  <p className="mt-1 mb-0 text-[11.5px] leading-snug text-[var(--wms-text-muted)]">
+                    {aiAutoState.running
+                      ? `正在识图（${aiAutoState.progress?.completedSteps ?? 0}/${aiAutoState.progress?.totalSteps ?? 1} 块），画布正在实时生成...`
+                      : '自动识别国家疆域、城镇与路网，支持 1:1 原图无损分块与单步撤销。'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setGenerateDrawerOpen(false);
+                  openAiExtract();
+                }}
+                aria-label="打开 AI 全自动识图"
+                className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[13px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+              >
+                <Sparkles className="h-4 w-4 shrink-0" />
+                {aiAutoState.running ? '查看全自动识图进度' : '✨ AI 全自动识图'}
+              </button>
+            </div>
           )}
         </div>
       )}

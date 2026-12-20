@@ -92,7 +92,16 @@ export function App() {
           <ToastBanner
             toast={studio.toast}
             onDismiss={studio.dismissToast}
-            offsetForBreadcrumb={studio.atlasBreadcrumb.length > 1}
+            offsetForBreadcrumb={
+              studio.atlasBreadcrumb.length > 1 ||
+              (studio.aiAutoState.running && !studio.aiExtractOpen) ||
+              (!studio.aiExtractOpen &&
+                !studio.backdropAiHintDismissed &&
+                Boolean(studio.document.view.backdrop) &&
+                studio.document.layers.realms.length === 0 &&
+                studio.document.layers.settlements.length === 0 &&
+                studio.document.layers.routes.length === 0)
+            }
           />
         </>
       )}

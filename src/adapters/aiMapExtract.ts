@@ -682,6 +682,66 @@ export async function renderRuledReferenceImage(
   return encodeCanvasPngBlob(canvas);
 }
 
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * Pure-TS, stack-safe RFC 4648 base64 encoder that works identically in browsers,
+ * Web Workers, and headless Node/Vitest without `FileReader` or Node `Buffer`.
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  const chunks: string[] = [];
+  const chunkSize = 12288; // Multiple of 3 so padding only occurs at the very end
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const end = Math.min(bytes.byteLength, offset + chunkSize);
+    let out = '';
+    let i = offset;
+    for (; i + 2 < end; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out +=
+        BASE64_ALPHABET[(n >>> 18) & 63] +
+        BASE64_ALPHABET[(n >>> 12) & 63] +
+        BASE64_ALPHABET[(n >>> 6) & 63] +
+        BASE64_ALPHABET[n & 63];
+    }
+    const remaining = end - i;
+    if (remaining === 1) {
+      const n = bytes[i] << 16;
+      out +=
+        BASE64_ALPHABET[(n >>> 18) & 63] +
+        BASE64_ALPHABET[(n >>> 12) & 63] +
+        '==';
+    } else if (remaining === 2) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+      out +=
+        BASE64_ALPHABET[(n >>> 18) & 63] +
+        BASE64_ALPHABET[(n >>> 12) & 63] +
+        BASE64_ALPHABET[(n >>> 6) & 63] +
+        '=';
+    }
+    chunks.push(out);
+  }
+  return chunks.join('');
+}
+
+/**
+ * Encodes a PNG/WebP/JPEG Blob into a base64 string and full `data:<mime>;base64,...` URL
+ * without relying on `FileReader` (safe in browsers, Workers, and Node tests).
+ */
+export async function blobToBase64DataUrl(
+  blob: Blob,
+): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+  const mimeType = blob.type?.trim() || 'image/png';
+  const buf = await blob.arrayBuffer();
+  const base64 = bytesToBase64(new Uint8Array(buf));
+  return {
+    dataUrl: `data:${mimeType};base64,${base64}`,
+    base64,
+    mimeType,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* 4. Zero-Dependency PKZIP STORE Chunks Packager                             */
 /* -------------------------------------------------------------------------- */
@@ -882,11 +942,13 @@ export function buildAiExtractionPrompt(
     chunkLabel?: string;
     chunkBounds?: BBox;
     worldbookHints?: string;
+    extraInstructions?: string;
   },
 ): string {
   const [gx0, gy0, gx1, gy1] = normalizeBBox(worldBounds);
   const chunkBounds = options?.chunkBounds ? normalizeBBox(options.chunkBounds) : null;
   const hints = options?.worldbookHints?.trim();
+  const extraInstructions = options?.extraInstructions?.trim();
 
   const scopeLines: string[] = [
     `- 整张大世界全局逻辑坐标范围：X 为 [${Math.round(gx0)}, ${Math.round(gx1)}]（自西向东递增），Y 为 [${Math.round(gy0)}, ${Math.round(gy1)}]（自北向南递增，左上角为原点）。`,
@@ -959,6 +1021,10 @@ export function buildAiExtractionPrompt(
       '【已知世界书 / 官方地名校对清单（遇到模糊字体或艺术字时请优先对照采用以下准确写法）】',
       hints,
     );
+  }
+
+  if (extraInstructions) {
+    lines.push('', '【当前批次补充上下文】', extraInstructions);
   }
 
   return lines.join('\n');

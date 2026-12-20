@@ -46,11 +46,16 @@ import {
   type FbmOptions,
   type SimplexNoise2D,
 } from './noise';
+import { buildAirLaneArc, findTerrainPath, type PathfindingTerrain } from './pathfinding';
 import {
-  buildAirLaneArc,
-  findTerrainPath,
-  type PathfindingTerrain,
-} from './pathfinding';
+  mergeRealmPolygons,
+  normalizeMultiPolygonWinding,
+  normalizePolygonWinding,
+  signedRingArea,
+  subtractRealmOverlap,
+  type PolygonBooleanOptions,
+  type PolygonRings,
+} from './polygonBoolean';
 import { createPrng, cyrb128, type Prng } from './prng';
 import {
   getMapGenerator,
@@ -134,6 +139,12 @@ export {
   getOrBuildMesh,
   findTerrainPath,
   buildAirLaneArc,
+  // Pure-memory polygon boolean & winding primitives
+  signedRingArea,
+  normalizePolygonWinding,
+  normalizeMultiPolygonWinding,
+  mergeRealmPolygons,
+  subtractRealmOverlap,
 };
 
 export type {
@@ -154,4 +165,6 @@ export type {
   MaterializeChildNodeOptions,
   MaterializeChildNodeResult,
   ExportAtlasBaseMapsOptions,
+  PolygonRings,
+  PolygonBooleanOptions,
 };

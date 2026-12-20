@@ -3,35 +3,35 @@
 > 唯一进度账本 · 最后更新：2026-12-21
 
 ## 当前阶段
-- **状态**：**底图二次创作与多线程零等待切片升级（Phase 3）**全部完成，通过 `npm run check`（12 套件 / 123 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动）与真实浏览器 8K 干净画布导图、魔棒/多边形/自由画笔圈地、AI 1:1 无损分块提取去重及 WorldLoom 0 回归全流程实测，待用户亲手试玩确认（`driver-accepted`）
+- **状态**：**魔棒/多边形重叠融合修复 + 一键全自动 AI 识图升级（Phase 4）**全部完成，通过 `npm run check`（14 套件 / 136 项单测全绿、`src/bridge/` 与 `package.json` 严守 0 改动）与真实浏览器同势力重叠融合防破洞、跨国自动扣重叠、Mock 视觉 AI 全自动流水线与 WorldLoom 0 回归实测，待用户用自己的视觉 AI API Key 与真实地图亲手试玩确认（`driver-accepted`）
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
 
 ## 已拍板的核心决定
 1. **地图模型与 4 套主力画风**：支持程序化大世界、空白海洋手绘与 70MB+ 超高清图片底图三轨创作，默认逻辑坐标系 `1600 × 1000`；内置 4 套全 Token 驱动主题（`parchment-fantasy` 精品手绘奇幻图册、`modern-atlas` 策略游戏大地图/现代地形图册、`dark-tactical` 深色发光战术沙盘、`tracing-overlay` 透明描图轻风格），零外部字体 CDN 依赖。
-2. **底图二次创作与真多线程超大图管线**：
-   - **零等待原图 1:1 直绘 + Web Worker 并发切片池 + 批量写盘**：导入大图单次解码出 `liveSourceImage` 内存原图，只要当前放大层级所需硬盘瓦片尚未就绪即按视口反算原图精确矩形 `(sx, sy, sw, sh)` 单次直绘 100% 原始像素；后台弹性拉起 2～6 个 Vite 模块 Worker 线程（`tileSlice.worker.ts`）并行切片编码与 SHA-256 校验（最高原生层优先无损 PNG / 0.97 极高画质保真，>48MP 启用行条带零拷贝传输防显存爆表），按 48 块/批通过 `IndexedDbStorageAdapter.putBlobsBatch` 单事务写盘，100% 落盘后通过 `onLiveSourceReleased` 微任务安全交接并 `close()` 释放显存。
-   - **干净底图自由圈地 + 魔棒吸色 + 多边形套索**：导图默认「以该图新建干净画布」（清空假大陆/假实体并自动切 `tracing-overlay`），亦支持「仅替换底图图片」；在底图或空白画布下彻底解除旧大陆陆地锁，支持全画布自由涂抹、橡皮擦全清、多边形套索圈地（含多块飞地 `realm:addPolygon` / `realm:clearCustomGeometry`）与纯 TS 本地魔棒泛洪抽轮廓（`magicWand.ts`，可调容差默认 24 + Douglas-Peucker 简化），自定义多边形直接汇入 `scene.realms[i].polygons`，在 `src/bridge/` 0 改动前提下无损导出给 WorldLoom。
-   - **免配 Key AI 1:1 无损识图流（`aiMapExtract.ts` + `AiExtractModal.tsx`）**：支持导出带全局坐标尺的宏观全局参考图，以及严禁缩图的**原图 1:1 无损网格分块**（默认 8% 重叠防切字，支持单块 PNG 或零依赖一键 `.zip` 打包）与**画布拖框 1:1 局部无损裁切**；内置支持附带世界书/已知地名清单的结构化提示词复制，以及一键粘贴 AI 回复（自动剥离 Markdown 代码块、清洗原型链、增量同名+近距去重合并、保护 `locked` 手动对象、单条 `world:batch` 一步 `Ctrl+Z` 撤销）。
-3. **无限递归图谱树 + 纵向立体层（Z-Layer）+ 二进制资产池**：
-   - `AtlasManifest` / `MapNodeStub` / `BoundaryAnchor` 支持按需懒钻取（`stub → materialized`），自动采集父级外部公路/铁路/航线/水系方位并投影至子图四边路牌，通过可插拔 `MapGeneratorPlugin` 注册表扩展生成能力；
-   - 纵向 `ZLayer`（`surface` / `bathymetry` / `subterranean` / `sky` / 建筑 `floor` `2F/1F/B1`）配合洋葱皮透视参照与连续 5 档海深（`shoal/shelf/slope/basin/trench`），非地表层实体独立存储不污染地表；
-   - 破 20MB 瓶颈：IndexedDB v2 三表存储（`summaries` / `nodes` / `blobs`）+ 零第三方依赖纯 TS `.worldmap.zip` 切片归档（大图片 ZIP `STORE` 无损直存、不进 Base64 / `JSON.parse`）+ 512px 瓦片金字塔与 64 项显存 LRU 回收。
-4. **双模式融合架构（独立工作台 ↔ WorldLoom / SillyTavern 双向桥接）**：
-   - 独立工作室支持双轨导出（高保真 `.worldmap.zip` 完整工程包 + 轻量 `.worldmap.json` / 多节点 WorldLoom `BaseMapDocument[]` 同步包）；
-   - 严守 `src/bridge/` 公开契约 0 字节改动、不透明 `worldKey`/`regionId`/`placeId` 规范、盲玩防剧透铁律（`spoilers: false`）与 0 费用本地 AI 地理简报，并通过 `BaseMapDocument.geometry` 可选增量槽位透传 `backdropImage`、`bathymetry` 与 `stylePreset`（含 `tracing-overlay`）。
-5. **技术栈与安全红线**：`Vite + TypeScript (strict) + React + Tailwind CSS (v4)`；零新增第三方依赖（`package.json` 0 改动）；核心 8 层（`schema / engine / bridge / runtime / renderer / themes / integration / adapters` + 公共出口 `src/sdk.ts`）100% 纯 TS 零 React 依赖；全仓 ESLint + 卫生脚本严禁原生 `alert()` / `confirm()` / `prompt()`、外部 CDN、本机绝对路径与私网 IP。
+2. **几何布尔融合与零破洞渲染（Phase 4）**：
+   - 新增纯 TS 零 React 零 DOM 的局部紧包围盒栅格布尔引擎 `src/engine/polygonBoolean.ts`（`mergeRealmPolygons` / `subtractRealmOverlap` / `signedRingArea` / `normalizePolygonWinding` / `normalizeMultiPolygonWinding`）；
+   - 同势力多次魔棒/多边形重叠追加自动执行 **Union 并集融合**，生成单一干净 CW 外环（及真实 CCW 内孔），彻底消除重叠挖洞与内部交叉乱线；互不相交的飞地零损耗保留精确顶点；
+   - 跨势力圈地默认开启 **「自动扣重叠」**（`RealmAddPolygonMutation.subtractOthers`，默认 `true`），自动对其他未锁定自定义多边形势力执行 **Difference 差集**，实现严丝合缝的相邻国界并支持单步 `Ctrl+Z` 完整还原当前与邻国；
+   - Canvas（`canvasRenderer.ts`）、SVG 导出（`exportSvg.ts`）与 WorldLoom 运行时（`runtimeRenderer.ts`）全部归一化外环 CW / 孔洞 CCW 并统一切换为 **`'nonzero'` / `fill-rule="nonzero"`**（全渲染层 0 处 `evenodd`），形成旧存档零破洞双重保险。
+3. **纯浏览器 BYOK 一键全自动 AI 识图流水线（Phase 4）**：
+   - 新增纯 TS `src/adapters/aiVisionClient.ts`：支持 **OpenAI 兼容接口**（任意 Base URL + Bearer Key + 模型名）与 **Google Gemini 原生接口**（仅经 `x-goog-api-key` 请求头传 Key，绝不暴露于 URL query）；
+   - **严格密钥卫生**：API Key / Base URL 仅保存于本机浏览器 `localStorage`（`wms.byok.aiVisionConfig.v1`），提供显示/隐藏与一键清除 Key，**绝不写入 `MapDocumentV1`、`BaseMapDocument`、`.worldmap.zip`、`eventLog` 或控制台日志**；
+   - 提供一键 **「测试连通」**（返回延迟毫秒与大白话报错翻译，准确区分 `401/403`、限流 `429`、模型不支持看图、浏览器 `CORS` 拦截与网络超时）、**世界书 `.json`/`.txt` 自动抽地名**（兼容 SillyTavern 世界书 `entries` 对象/数组并自动过滤 `[系统]`/规则/状态栏等中文非地名条目）；
+   - **极简「拖图 → 点两下全自动」体验**：导图后在底图面板与画布顶部轻提示条突出 **「✨ AI 全自动识图」**；弹窗默认展示一键全自动主界面（极速宏观模式 vs 先宏观再 1:1 无损网格 2～3 路并发精读模式，原 3 步手动导出/粘贴收纳进底部折叠区 0 倒退）；运行中自动收起弹窗，顶部悬停实时进度浮条让用户看着势力/城镇/路线一块块长出来，支持随时 **「停止并保留已识别成果」**，全部或中途成果合并为单一 `Ctrl+Z` 可撤销检查点。
+4. **底图二次创作、无限地图树、纵向立体层与 WorldLoom 双向桥接**：
+   - 真多线程 Web Worker 切片池（`tileSlice.worker.ts` 弹性 2～6 线程）+ IndexedDB v2 三表批量写盘（`putBlobsBatch`）+ 第 1 秒内存原图 1:1 锐利直绘 + 零依赖 `.worldmap.zip` 破 20MB 归档；
+   - 无限按需懒生成递归地图树（`AtlasManifest` / 四边路口锚点 / 可插拔 `MapGeneratorPlugin` 注册表）、纵向 `ZLayer` 电梯条与 5 档连续海深/洋葱皮透视、`blank-ocean` 分形锯齿画笔、时代预设与机场/高空航线；
+   - 严守 `src/bridge/` 公开契约 0 字节改动、不透明 ID、盲玩防剧透铁律（`spoilers: false`）与 0 费用本地 AI 地理简报，无框架离线 ESM 运行时 `dist/world-map-runtime.mjs` 0 React 符号。
+5. **技术栈与开源红线**：`Vite + TypeScript (strict) + React + Tailwind CSS (v4)`；零新增第三方依赖（`package.json` 0 改动）；核心 8 层（`schema / engine / bridge / runtime / renderer / themes / integration / adapters` + `src/sdk.ts`）100% 纯 TS 零 React；全仓严禁原生 `alert()` / `confirm()` / `prompt()`、硬编码密钥、外部 CDN、本机绝对路径与私网 IP。
 
 ## 里程碑进度
-- [x] Stage 1：架构、算法、UX/UI、接口与活地图需求定案
-- [x] Stage 2A–2C：工程脚手架、纯 TS 引擎/渲染/集成/适配器、独立活地图工作台 v0.1.0 与 First Playable 多端验收
-- [x] Stage 3A–3B：WorldLoom 四层时序桥接契约、无框架 60FPS 离线 ESM 运行时（`dist/world-map-runtime.mjs` + `.css`）、双向文件兼容、0 费用本地 AI 地理简报与联调演示页
-- [x] **第一期改造（Phase 1）全部 5 项交付**：根治联调页沉海与模板防呆；双端共享渲染原语与 3 套画风精修+分层缓存；活地图导演台布局（底部 C 位时间轴、48px 左工具条、`Ctrl+K` 快搜、移动端防打架）；3 档统一 LOD 与高倍局部视口缓存；450ms 属性防抖防撤销栈爆炸与轻量 Undo/Redo。
-- [x] **第二期改造（Phase 2：万能立体底座 + 核心体验升级）全部 6 项交付** + **AVIF & 14K 超清热修**：IndexedDB v2 三表二进制池、纯 TS `.worldmap.zip` 破 20MB 归档、512px 瓦片金字塔、无限递归图谱树与四边路口锚点、`ZLayer` 纵向电梯条与 5 档海深洋葱皮、`tracing-overlay` 透明描图、`blank-ocean` 分形锯齿画笔、时代预设 + 机场/飞行航线、以及全链路 `image/avif` 支持与等比动态 16x 缩放。
-- [x] **底图二次创作与多线程零等待切片升级（Phase 3）全部 3 项交付**：
-  1. **真多线程 Worker 切片池 + 单事务批量写盘 + 第 1 秒 1:1 锐利直绘**：新增 `src/adapters/tileSlice.worker.ts` 弹性 2～6 线程并行切片编码（顶层无损 PNG / `0.97` 高保真、`>48MP` 行条带零拷贝防 OOM、无 Worker 环境安全回退主线程、结束全量 `terminate()`）；`IndexedDbStorageAdapter.putBlobsBatch` 单 `readwrite` 事务批量落盘（将数百次磁盘提交压减至十余次）；`ingestBackdropImage` 同步暴露 `liveSourceImage` 供 `drawBackdropToContext` 在硬盘瓦片就绪前直接输出 100% 原始像素，落盘后无闪切回瓦片并安全释放显存。
-  2. **干净画布导图流 + 全画布自由势力画笔 + 多边形套索 + 本地魔棒吸色**：`LeftPanel.tsx` 导图默认「以该图新建干净画布」（支持切「仅替换底图图片」）；`src/engine/mutations.ts`、`src/engine/generator.ts` 与 `src/renderer/canvasRenderer.ts` 在底图/空白画布下彻底解锁旧大陆限制与裁剪，修复橡皮擦全清涂抹势力残留旧缓存多边形的缺陷；新增 `realm:addPolygon` / `realm:clearCustomGeometry` 与纯 TS 魔棒 `src/adapters/magicWand.ts`，左侧势力工具条集成 `涂抹画笔 | 多边形圈地 | 魔棒吸色 | 橡皮擦` 四模式，自定义多边形经 `src/bridge/converter.ts` 0 改动直出 WorldLoom。
-  3. **免配 Key AI 1:1 无损分块坐标尺导出 + 一键粘贴去重落位**：新增纯 TS `src/adapters/aiMapExtract.ts` 与三步向导弹窗 `src/ui/AiExtractModal.tsx`（在「新建 / 底图」与「导入导出」双入口可达），支持宏观全局坐标尺参考图、严禁缩图的原图 1:1 无损网格分块（8% 重叠、四边印整图全局坐标尺、单块下载或零依赖 `.zip` 打包）与画布拖框 1:1 局部无损裁切；支持附带世界书清单的提示词复制、Markdown 围栏/原型链容错解析、跨分块同名+近距增量去重合并（保留 `locked` 对象）以及单步 `Ctrl+Z` 完整撤销。
-- [ ] 用户试用验收（`driver-accepted`）：等待用户用真实超清原图亲手试玩魔棒/多边形圈地、多线程秒开与 AI 1:1 分块落位并确认收口
+- [x] Stage 1–3：架构定案、纯 TS 核心引擎与独立活地图工作台、WorldLoom 四层时序契约与无框架 60FPS 离线运行包
+- [x] Phase 1–2 + AVIF/14K 热修：活地图导演台、3 档 LOD、IndexedDB v2 二进制池 + `.worldmap.zip` + 512px 金字塔、无限地图树与四边路口锚点、纵向立体层与海深洋葱皮、`tracing-overlay`、`blank-ocean`、现代时代预设 + 机场/航线、AVIF 全链路与 16x 动态缩放
+- [x] Phase 3：Web Worker 并发切片池 + 单事务批量写盘 + 第 1 秒原图 1:1 直绘、干净画布导图、全画布势力画笔/多边形套索/本地魔棒吸色、免配 Key AI 1:1 无损分块坐标尺导出与增量去重落位
+- [x] **Phase 4（魔棒/多边形重叠融合修复 + 一键全自动 AI 识图升级）全部 2 项交付**：
+  1. **根治重叠破洞与乱线 Bug**：新建 `src/engine/polygonBoolean.ts` 纯内存紧包围盒掩膜布尔引擎（同势力并集融合 + 跨势力默认 `subtractOthers: true` 差集扣重叠 + 飞地零损耗 + CW/CCW 绕向归一化），并在 `ToolDock.tsx` 补齐「自动扣重叠」开关；`canvasRenderer.ts` / `exportSvg.ts` / `runtimeRenderer.ts` 全部切换为 `'nonzero'` 渲染（0 处残留 `evenodd`）。
+  2. **纯浏览器 BYOK 一键全自动 AI 识图**：新建 `src/adapters/aiVisionClient.ts` 支持 OpenAI 兼容与 Gemini 原生直连、仅存 `localStorage` 独立 Key、一键测试连通与大白话报错、SillyTavern 世界书 `.json`/`.txt` 自动抽地名过滤系统条目、宏观 + 1:1 无损分块 2～3 路并发重试与 `AbortSignal` 取消；重构 `AiExtractModal.tsx`、`LeftPanel.tsx`、`MapViewport.tsx`、`useMapStudio.ts` 为两步直达全自动主界面、顶部实时流式进度浮条、「停止并保留」、底部折叠手动模式及单步 `Ctrl+Z` 统一撤销检查点。
+- [ ] 用户试用验收（`driver-accepted`）：等待用户用自己的视觉 AI API Key 与真实高清原图亲手试玩并确认收口
 
 ## 实测证据汇总
 
@@ -40,22 +40,27 @@
 - `git diff -- package.json`：**严格 0 字节改动**（零新增第三方依赖）
 - `npm run typecheck`（`tsc --noEmit`）：通过（0 errors）
 - `npm run lint`（`eslint .`）：通过（0 errors, 0 warnings；核心 8 层零 React 导入与全仓禁用原生弹窗均受检）
-- `npm test`（`vitest run`）：**12 个测试文件 / 123 项单测 123/123 全绿**（新增 `tests/adapters/phase3-worker-wand-ai.test.ts` 11 用例与 `tests/engine/phase3-backdrop-realms.test.ts` 3 用例，覆盖 `putBlobsBatch` 单事务批写、`liveSourceImage` 1:1 裁切直绘与交接释放、无 Worker 安全回退、空白底图全画布涂抹与橡皮擦全清、`realm:addPolygon` 飞地/孔洞/清除与 `mapDocumentToBaseMap` 导出保真、`magicWand` 离线泛洪抽轮廓、以及 `aiMapExtract` 14K/8K/小图 1:1 分块换算、ZIP 魔数、原型链清洗、增量去重、`locked` 保护与一步 `undo()`）
-- `npm run hygiene`（`node scripts/check-hygiene.mjs`）：通过（124 files / 0 违规）
-- `npm run build` + `build:runtime`：通过，完整产出 `dist/index.html`、`dist/assets/tileSlice.worker-*.js`、`dist/world-map-runtime.mjs`（0 React / `react-dom` 签名）、`dist/world-map-runtime.css`、`dist/examples/worldloom-bridge-demo.html`、`dist/examples/embed-host-demo.html`。
+- `npm test`（`vitest run`）：**14 个测试文件 / 136 项单测 136/136 全绿**（新增 `tests/engine/phase4-polygon-boolean.test.ts` 6 用例与 `tests/adapters/phase4-ai-vision-auto.test.ts` 7 用例，覆盖同势力重叠并集无破洞、飞地零损耗、多岛桥接、环形甜甜圈抽孔、跨国差集与 `locked` 保护、Canvas/SVG `nonzero`、单步撤销还原邻国；OpenAI/Gemini 请求构造、CORS/401/429/模型不支持看图大白话翻译、世界书中文系统标题过滤、并发队列重试、`AbortSignal` 取消、流式合并去重与单步撤销、以及 API Key 零泄露审计）
+- `npm run hygiene`（`node scripts/check-hygiene.mjs`）：通过（128 files / 0 违规）
+- `npm run build` + `build:runtime`：通过，完整产出 `dist/index.html`、`dist/assets/tileSlice.worker-*.js`、`dist/world-map-runtime.mjs`（0 React 符号）、`dist/world-map-runtime.css`、`dist/examples/worldloom-bridge-demo.html`、`dist/examples/embed-host-demo.html`。
 
-### 2. 真实浏览器全流程验收（`vite preview`，5/5 全部通过，0 console errors / 0 page errors）
-- **8K 干净画布导图与秒开锐度**：导入 `8192×4608` 多色测试地图（默认模式 A「以该图新建干净画布」），确认清空旧假大陆与假实体（`Ctrl+K` 0 残留）并自动切换 `tracing-overlay`；后台多线程 Worker 切片仅约 **`701 ms`** 即达 `100%`；放大至 **`800%`** 查看 `18pt` 微字与细线清晰锐利无模糊。
-- **魔棒吸色 + 多边形圈地 + 自由势力画笔/橡皮擦 + WorldLoom 导出**：左侧势力工具四模式子条正常；魔棒吸色（默认容差 24）一键提取黄色大区为封闭势力多边形；多边形套索点击 4 点「闭合完成」建新势力；自由画笔可在深蓝海面自由涂抹（确认无陆地锁）并可用橡皮擦局部擦除；导出 WorldLoom `BaseMapDocument`（`147,982` 字节）无报错。
-- **AI 智能识图提取（免配 Key）全链路**：验证宏观全局图与 `8192×4608` 自动规划 `3×2` 共 6 块（8% 重叠）1:1 无损分块，一键导出 `.zip`（`1,520,697` 字节）成功；填入已知地名清单复制提示词成功；粘贴 Markdown 包裹的模拟 AI JSON 一次性精准落位 1 势力 + 2 城 + 1 铁路；二次粘贴重叠分块 JSON 正确提示 `+1 新增 / 1 去重保护` 不建重复港口；按 1 次 `撤销 (Ctrl+Z)` 干净撤回整批新增城镇且保留首批数据。
-- **WorldLoom 联调演示页 0 回归**：`/examples/worldloom-bridge-demo.html` HTTP 200 且 0 报错，深色大陆、海岸微光、5 国版图与水系清晰可见，拖动时间轴 `Layer 0` 底图重建恒定为 `1`、`onTimeCursorChange` 恒定为 `0`，盲玩防剧透开关正常。
+### 2. 真实浏览器端到端验收（`vite preview`，Parts A / B / C 全通，0 console errors / 0 page errors）
+- **Part A · 重叠融合与跨国扣重叠（`test_phase4_colored_map.png`）**：
+  - 同势力连续魔棒点击红色大区 + 重叠紫色桥区 + 多边形套索大幅重叠覆盖后，实测融合为单一干净外轮廓，**0 透明破洞、0 内部交叉乱线、锐利直角保留完好**；
+  - 跨势力开启默认「自动扣重叠」后，新势力干净切走邻国被覆盖边缘无双层叠色，按 1 次 `撤销 (Ctrl+Z)` 同步移除新势力并还原邻国被切边缘。
+- **Part B · 两步直达全自动 AI 识图（本地回环 OpenAI 兼容 Mock 服务真 `fetch` 实测）**：
+  - 导入底图后提示条避让顶部 `已导入高清底图` 引导条无遮挡；点顶部 `✨ AI 全自动识图` 直达全自动主界面，手动导出/粘贴默认折叠在底部且展开可用；
+  - 填写接口配置点「测试连通」返回绿色 `连通成功（20 ms）`，刷新页面自动折叠回显已存配置，导出 `.worldmap.json`（`85,170` 字节）核验 0 密钥泄露；
+  - 上传真实 SillyTavern 世界书样本 `test_worldbook.json` 精准提取 6 个地名并过滤掉 `系统：角色状态栏` 与 `写作规则与文风提示词`；
+  - 启动「高清全细节模式（1 宏观 + 2 块 1:1 无损分块）」后弹窗自动收起露出画布，顶部实时进度浮条正常显示进度/计数/`展开详情`/`停止并保留`，3 步全部跑通并实时完成跨分块势力融合与城镇去重；按 1 次 `撤销 (Ctrl+Z)` 一次性撤空全部 3 步成果、按 1 次 `重做 (Ctrl+Y)` 完整恢复；再次启动并中途点击 `停止并保留` 正常中止并保留已有实体。
+- **Part C · WorldLoom 联调演示页 0 回归**：
+  - `/examples/worldloom-bridge-demo.html` HTTP 200 且 0 报错，深色大陆清晰，拖动时间轴 `Layer 0` 底图重建恒定为 `1`、`onTimeCursorChange` 恒定为 `0`，防剧透开关正常。
 
 ### 3. 未测项与明确边界（Coverage Gaps）
-- 真实浏览器截图复核时发现多边形套索、魔棒与 AI 落位默认启用了 `smoothPasses: 1` 导致直角边界被轻度切角，已在截屏后调整为 `smoothPasses: 0`（保留精准顶点）并重跑全量 `npm run check` 门禁验证，未再单独重跑二次截屏。
-- 真实浏览器测试样本为 `8192×4608` PNG；超大规模 `14K+`（`14594×8322` / 76MB+ PNG）与真实编码 `.avif` 在真实浏览器内的最终内存峰值、Worker 切片耗时及视觉锐度，需待用户用本地真实原图亲手复测（14K 四层金字塔、行条带传输、批量写盘与 AVIF 魔数/ZIP 往返已由离线单测覆盖）。
-- AI 识图向导的画布拖框 1:1 局部裁切仅验证了按钮入口与 `computeCropPixelRectFromWorldBounds` 离线单测精度，未在浏览器中模拟实际鼠标拖拽选框导出。
+- 真实浏览器中的全自动 AI 识图是连接临时本地回环 OpenAI 兼容 Mock 服务完成真 `fetch` 实测（验证了连通测试、世界书、实时浮条、3 步并发、去重融合、单步撤销与中途停止，测完已关闭该临时服务）；**真实公网 OpenAI / 中转站 / Google Gemini 原生端点的实盘识图准确度、实际跨域 CORS 放行情况与耗时**需由用户填入自己的 API Key 亲手实测验证（Gemini 请求头 `x-goog-api-key`、`inline_data` 与错误分类已由离线单测覆盖）。
+- 浏览器测试期间临时 Mock 服务对 R1C1/R1C2 分块返回了与宏观相同的重合结构（重点验证了浏览器端跨块势力并集融合与城镇去重），跨分块返回完全不同新城镇并合入多国版图的全链路去重合并已由离线单测 `tests/adapters/phase4-ai-vision-auto.test.ts` 完整覆盖。
 - 尚未执行 `git push` 或公网部署；尚未获得用户本人确认（`driver-accepted` 仍为未勾选项）。
 
 ## 下一道门（Next Gate）
-- **当前停止点**：等待用户亲手打开本地预览（`/` 与 `/examples/worldloom-bridge-demo.html`），用真实超高清 PNG / AVIF 原图实测干净画布导图、秒开锐度、魔棒/多边形圈地与 AI 1:1 无损分块识图，并确认 `driver-accepted` 或提出微调意见。
+- **当前停止点**：等待用户打开本地预览（`/` 与 `/examples/worldloom-bridge-demo.html`），亲手实测魔棒/多边形重叠融合与填入自己视觉 AI Key 后的一键全自动识图效果，并确认 `driver-accepted` 或提出微调意见。
 - **约束**：在收到用户明确试用确认或新需求指令前，不推进后续规划，不执行 `git push` 或公网部署。

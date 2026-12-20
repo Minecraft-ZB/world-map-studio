@@ -58,7 +58,6 @@ import {
   chaikinSmoothOpen,
   clamp,
   clamp01,
-  closeRing,
   computeBBox,
   dist,
   distSq,
@@ -87,6 +86,7 @@ import {
   normalizeContinentTemplate,
 } from './noise';
 import { findTerrainPath, type PathfindingTerrain } from './pathfinding';
+import { normalizeMultiPolygonWinding } from './polygonBoolean';
 import { createPrng, cyrb128 } from './prng';
 import { REALM_COLOR_PALETTE, darkenHexColor, deepClone } from './utils';
 
@@ -301,8 +301,8 @@ export function hasFreeCanvasRealm(realm: RealmEntity): boolean {
 }
 
 /**
- * Converts a `RealmGeometry` (Polygon or MultiPolygon) into normalized closed rings
- * `[polygonIdx][ringIdx][vertexIdx]`, filtering degenerate rings.
+ * Converts a `RealmGeometry` (Polygon or MultiPolygon) into winding-normalized closed rings
+ * `[polygonIdx][ringIdx][vertexIdx]` (outer CW, holes CCW), filtering degenerate rings.
  */
 export function realmGeometryToPolygons(
   geometry: RealmGeometry | undefined,
@@ -310,21 +310,7 @@ export function realmGeometryToPolygons(
   if (!geometry) return [];
   const rawPolys =
     geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
-  const result: Vec2[][][] = [];
-  for (const poly of rawPolys) {
-    if (!Array.isArray(poly) || poly.length === 0) continue;
-    const outer = closeRing(poly[0]);
-    if (outer.length < 4 || polygonArea(outer) <= 1e-4) continue;
-    const rings: Vec2[][] = [outer];
-    for (let h = 1; h < poly.length; h += 1) {
-      const hole = closeRing(poly[h]);
-      if (hole.length >= 4 && polygonArea(hole) > 1e-4) {
-        rings.push(hole);
-      }
-    }
-    result.push(rings);
-  }
-  return result;
+  return normalizeMultiPolygonWinding(rawPolys);
 }
 
 export function polygonWithHolesNetArea(poly: readonly Vec2[][]): number {
@@ -1778,7 +1764,9 @@ function resolveRenderedRealms(
         .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
         .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
 
-      cellPolygons = assembleMultiPolygon(smoothedOuters, smoothedHoles);
+      cellPolygons = normalizeMultiPolygonWinding(
+        assembleMultiPolygon(smoothedOuters, smoothedHoles),
+      );
       for (const poly of cellPolygons) {
         for (let rIdx = 0; rIdx < poly.length; rIdx++) {
           const ring = poly[rIdx];
@@ -1790,7 +1778,10 @@ function resolveRenderedRealms(
       cellArea = Math.max(0, cellArea);
     }
 
-    const polygons: Vec2[][][] = [...customPolygons, ...cellPolygons];
+    const polygons: Vec2[][][] = normalizeMultiPolygonWinding([
+      ...customPolygons,
+      ...cellPolygons,
+    ]);
     const borderSegments: Vec2[][] = [...customBorders, ...cellBorders];
     const totalArea = Math.max(0, customArea + cellArea);
 
@@ -1826,14 +1817,12 @@ function resolveRenderedRealms(
 }
 
 /**
- * Converts `RenderedRealm.polygons` into a valid Zod/GeoJSON `RealmGeometry`.
+ * Converts `RenderedRealm.polygons` into a valid, winding-normalized Zod/GeoJSON `RealmGeometry`.
  */
 export function polygonsToRealmGeometry(
   polygons: Vec2[][][],
 ): RealmGeometry | undefined {
-  const validPolys = polygons
-    .map((poly) => poly.map((ring) => closeRing(ring)).filter((r) => r.length >= 4))
-    .filter((poly) => poly.length > 0);
+  const validPolys = normalizeMultiPolygonWinding(polygons);
 
   if (validPolys.length === 0) {
     return undefined;

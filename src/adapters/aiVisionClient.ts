@@ -1,0 +1,2012 @@
+/**
+ * World Map Studio — Pure-Browser BYOK Vision AI Client & Full-Auto Extraction Pipeline
+ *
+ * Pure TypeScript, zero React / third-party dependencies.
+ *
+ * Implements Shared Contract #88 ②:
+ *  - Isolated localStorage BYOK config (`AI_VISION_STORAGE_KEY`), NEVER written to map docs / ZIP / logs
+ *  - OpenAI-compatible & Google Gemini native multimodal request builders & tolerant response text extraction
+ *  - Plain-language Chinese error classification (`auth` / `cors` / `rate_limit` / `model_unsupported` / `network` / `invalid_config` / `unknown`)
+ *  - Lightweight 1×1 PNG vision connectivity probe (`testAiVisionConnection`)
+ *  - SillyTavern Worldbook (`.json` / `.txt`) place-name extractor (`extractKnownPlacesFromWorldbookText`)
+ *  - Full-auto concurrent extraction pipeline (`runAutoAiMapExtraction`):
+ *      - `macro` mode: single 2800px ruled overview request
+ *      - `hd-chunks` mode: Step 0 macro overview (`maxOutputEdge: 2800`) followed by concurrent
+ *        1:1 native-pixel lossless grid chunks (`maxOutputEdge: undefined`) with exponential backoff retries,
+ *        immediate per-chunk streaming callbacks, partial-error resilience, and clean AbortSignal cancellation.
+ */
+
+import type { BBox } from '../schema';
+import {
+  blobToBase64DataUrl,
+  buildAiExtractionPrompt,
+  parseAiMapExtractResponse,
+  planAiLosslessGridChunks,
+  renderRuledReferenceImage,
+  type AiMapExtractPayload,
+} from './aiMapExtract';
+
+/* -------------------------------------------------------------------------- */
+/* 1. Public Contract Constants & Types                                       */
+/* -------------------------------------------------------------------------- */
+
+export const AI_VISION_STORAGE_KEY = 'wms.byok.aiVisionConfig.v1';
+export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+export const AI_MACRO_MAX_OUTPUT_EDGE = 2800;
+export const MAX_WORLDBOOK_PLACES = 120;
+
+export type AiVisionProviderKind = 'openai-compatible' | 'gemini';
+export type AiAutoExtractionMode = 'macro' | 'hd-chunks';
+
+export type AiVisionErrorKind =
+  | 'auth'
+  | 'cors'
+  | 'rate_limit'
+  | 'model_unsupported'
+  | 'network'
+  | 'invalid_config'
+  | 'unknown';
+
+export interface AiVisionProviderConfig {
+  provider: AiVisionProviderKind;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  concurrency: number;
+}
+
+export const DEFAULT_AI_VISION_CONFIG: AiVisionProviderConfig = {
+  provider: 'openai-compatible',
+  baseUrl: DEFAULT_OPENAI_BASE_URL,
+  apiKey: '',
+  model: 'gpt-4o',
+  concurrency: 2,
+};
+
+export interface AiVisionStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface AiVisionHttpRequest<TBody = Record<string, unknown>> {
+  url: string;
+  method: 'POST';
+  headers: Record<string, string>;
+  body: TBody;
+}
+
+export interface OpenAiVisionRequestBody {
+  model: string;
+  temperature: number;
+  messages: Array<{
+    role: 'user';
+    content: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image_url'; image_url: { url: string; detail: 'high' } }
+    >;
+  }>;
+}
+
+export interface GeminiVisionRequestBody {
+  contents: Array<{
+    role: 'user';
+    parts: Array<
+      | { text: string }
+      | { inline_data: { mime_type: string; data: string } }
+    >;
+  }>;
+  generationConfig: {
+    temperature: number;
+  };
+}
+
+export interface TranslatedAiVisionError {
+  errorKind: AiVisionErrorKind;
+  message: string;
+  retryable: boolean;
+}
+
+export interface AiVisionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  errorKind?: AiVisionErrorKind;
+}
+
+export interface TestAiVisionConnectionOptions {
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface AiAutoExtractionProgress {
+  phase: 'preparing' | 'macro' | 'chunks' | 'completed' | 'aborted' | 'error';
+  completedSteps: number;
+  totalSteps: number;
+  activeChunkLabels: string[];
+  failedChunks: number;
+  retriedChunks: number;
+  discoveredRealms: number;
+  discoveredSettlements: number;
+  discoveredRoutes: number;
+  statusMessage: string;
+  lastError?: string;
+}
+
+export interface AiAutoExtractionChunkResult {
+  stepIndex: number;
+  totalSteps: number;
+  chunkLabel: string;
+  isMacro: boolean;
+  payload: AiMapExtractPayload;
+  rawText: string;
+  warnings: string[];
+}
+
+export interface AiStepImagePayload {
+  dataUrl: string;
+  base64: string;
+  mimeType: string;
+}
+
+export interface AiStepImageRenderRequest {
+  stepIndex: number;
+  totalSteps: number;
+  chunkLabel: string;
+  isMacro: boolean;
+  cropPixelRect: [number, number, number, number];
+  worldBounds: BBox;
+  /** `2800` for macro overview, `undefined` for strict 1:1 native-pixel lossless chunks. */
+  maxOutputEdge?: number;
+}
+
+export type AiStepImageRenderer = (
+  request: AiStepImageRenderRequest,
+) => Promise<Blob | AiStepImagePayload | string>;
+
+export interface RunAutoAiMapExtractionOptions {
+  config: AiVisionProviderConfig;
+  mode: AiAutoExtractionMode;
+  sourceImage: CanvasImageSource;
+  sourceWidth: number;
+  sourceHeight: number;
+  worldBounds: BBox;
+  knownPlaces?: string[];
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  onChunkResult?: (result: AiAutoExtractionChunkResult) => void;
+  onProgress?: (progress: AiAutoExtractionProgress) => void;
+  /**
+   * Optional offline/test hook to bypass browser Canvas rendering.
+   * When omitted in browser runtime, `renderRuledReferenceImage` + `blobToBase64DataUrl` are used directly.
+   */
+  imageRenderer?: AiStepImageRenderer;
+  /** Optional override for exponential retry delays in ms (defaults to `[800, 2000]`). */
+  retryDelaysMs?: readonly number[];
+  /** Optional per-request timeout in ms (defaults to `120000`). */
+  requestTimeoutMs?: number;
+}
+
+export interface RunAutoAiMapExtractionSummary {
+  status: 'completed' | 'aborted' | 'partial_error';
+  completedSteps: number;
+  totalSteps: number;
+  failedSteps: number;
+  discoveredRealms: number;
+  discoveredSettlements: number;
+  discoveredRoutes: number;
+  errors: string[];
+}
+
+export interface WorldbookPlaceExtractionResult {
+  places: string[];
+  sourceFormat: 'sillytavern-worldbook' | 'json-array' | 'json-generic' | 'plain-text';
+  entryCount: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Internal Security, Timing & Validation Helpers                          */
+/* -------------------------------------------------------------------------- */
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [800, 2000];
+const DEFAULT_TEST_TIMEOUT_MS = 20_000;
+const DEFAULT_STEP_TIMEOUT_MS = 120_000;
+
+/**
+ * Valid 68-byte 1×1 PNG used as an ultra-light multimodal probe in `testAiVisionConnection`
+ * so text-only models immediately report `model_unsupported` while vision models return quickly.
+ */
+const TINY_PROBE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+const TINY_PROBE_PNG_DATA_URL = `data:image/png;base64,${TINY_PROBE_PNG_BASE64}`;
+
+function nowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+function normalizeConcurrency(value: unknown): number {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_AI_VISION_CONFIG.concurrency;
+  const rounded = Math.round(numeric);
+  if (rounded < 1) return 1;
+  if (rounded > 3) return 3;
+  return rounded;
+}
+
+function sanitizeConfigObject(raw: unknown): AiVisionProviderConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_AI_VISION_CONFIG };
+  }
+  const rec = raw as Record<string, unknown>;
+  const provider: AiVisionProviderKind =
+    rec.provider === 'gemini' ? 'gemini' : 'openai-compatible';
+
+  const defaultBaseUrl =
+    provider === 'gemini' ? DEFAULT_GEMINI_BASE_URL : DEFAULT_OPENAI_BASE_URL;
+  const defaultModel = provider === 'gemini' ? 'gemini-2.5-flash' : DEFAULT_AI_VISION_CONFIG.model;
+
+  const baseUrl =
+    typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : defaultBaseUrl;
+  const apiKey = typeof rec.apiKey === 'string' ? rec.apiKey.trim() : '';
+  const model = typeof rec.model === 'string' ? rec.model.trim() : defaultModel;
+  const concurrency = normalizeConcurrency(rec.concurrency);
+
+  return {
+    provider,
+    baseUrl,
+    apiKey,
+    model,
+    concurrency,
+  };
+}
+
+function isValidHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function validateAiVisionConfig(config: AiVisionProviderConfig | null | undefined): string | null {
+  if (!config || typeof config !== 'object') {
+    return '请先配置视觉 AI 接口信息（API Key、模型名称与 Base URL）。';
+  }
+  const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
+  if (!apiKey) {
+    return '请先填写 API Key。';
+  }
+  const model = typeof config.model === 'string' ? config.model.trim() : '';
+  if (!model) {
+    return '请先填写支持看图的模型名称（如 gpt-4o 或 gemini-2.5-flash）。';
+  }
+  const provider: AiVisionProviderKind =
+    config.provider === 'gemini' ? 'gemini' : 'openai-compatible';
+  const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
+
+  if (provider === 'openai-compatible') {
+    if (!isValidHttpUrl(rawBaseUrl)) {
+      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
+    }
+  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
+    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+  }
+
+  return null;
+}
+
+function redactSecrets(text: string, knownKey?: string): string {
+  let out = text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{6,}/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, '[REDACTED]')
+    .replace(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, '$1[REDACTED]');
+
+  const trimmedKey = knownKey?.trim() ?? '';
+  if (trimmedKey.length >= 6 && out.includes(trimmedKey)) {
+    out = out.split(trimmedKey).join('[REDACTED]');
+  }
+  return out;
+}
+
+function createAbortError(): Error {
+  const err = new Error('Operation aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown };
+  return rec.name === 'AbortError';
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function createLinkedTimeoutSignal(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => {
+    controller.abort();
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TEST_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, safeTimeout);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+function stripDataUrlPrefix(raw: string): { base64: string; detectedMime?: string } {
+  const trimmed = raw.trim();
+  const match = /^data:([^;,]+);base64,(.*)$/is.exec(trimmed);
+  if (match) {
+    return {
+      detectedMime: match[1].trim(),
+      base64: match[2].trim(),
+    };
+  }
+  return { base64: trimmed };
+}
+
+function normalizeNameKey(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s·\-—_]+/g, '');
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Isolated Local BYOK Storage (`localStorage` Only)                       */
+/* -------------------------------------------------------------------------- */
+
+function resolveBrowserLocalStorage(): AiVisionStorageLike | null {
+  try {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      const candidate = (globalThis as unknown as { localStorage?: AiVisionStorageLike })
+        .localStorage;
+      if (
+        candidate &&
+        typeof candidate.getItem === 'function' &&
+        typeof candidate.setItem === 'function' &&
+        typeof candidate.removeItem === 'function'
+      ) {
+        return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Loads BYOK vision API config from isolated browser `localStorage` (`AI_VISION_STORAGE_KEY`).
+ * Gracefully degrades to `DEFAULT_AI_VISION_CONFIG` in headless / private / restricted environments.
+ */
+export function loadAiVisionConfig(
+  storage?: AiVisionStorageLike | null,
+): AiVisionProviderConfig {
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) {
+    return { ...DEFAULT_AI_VISION_CONFIG };
+  }
+  try {
+    const raw = target.getItem(AI_VISION_STORAGE_KEY);
+    if (!raw) {
+      return { ...DEFAULT_AI_VISION_CONFIG };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeConfigObject(parsed);
+  } catch {
+    return { ...DEFAULT_AI_VISION_CONFIG };
+  }
+}
+
+/**
+ * Persists BYOK vision API config strictly in isolated `localStorage` (`AI_VISION_STORAGE_KEY`),
+ * clamping `concurrency` to `1..3` and degrading gracefully without throwing if storage is unavailable.
+ */
+export function saveAiVisionConfig(
+  config: AiVisionProviderConfig,
+  storage?: AiVisionStorageLike | null,
+): boolean {
+  const sanitized = sanitizeConfigObject(config);
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) return false;
+  try {
+    target.setItem(AI_VISION_STORAGE_KEY, JSON.stringify(sanitized));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clears the stored BYOK vision API config from `localStorage` without throwing in restricted environments.
+ */
+export function clearAiVisionConfig(storage?: AiVisionStorageLike | null): boolean {
+  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  if (!target) return false;
+  try {
+    target.removeItem(AI_VISION_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. OpenAI-Compatible & Google Gemini Native Request Builders & Parsers     */
+/* -------------------------------------------------------------------------- */
+
+function normalizeOpenAiCompletionsUrl(rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim() || DEFAULT_OPENAI_BASE_URL;
+  const queryIdx = trimmed.indexOf('?');
+  const pathPart = queryIdx >= 0 ? trimmed.slice(0, queryIdx) : trimmed;
+  const queryPart = queryIdx >= 0 ? trimmed.slice(queryIdx) : '';
+  const cleanPath = pathPart.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(cleanPath)) {
+    return `${cleanPath}${queryPart}`;
+  }
+  return `${cleanPath}/chat/completions${queryPart}`;
+}
+
+function normalizeGeminiGenerateContentUrl(rawBaseUrl: string, rawModel: string): string {
+  const trimmedBase = rawBaseUrl.trim() || DEFAULT_GEMINI_BASE_URL;
+  const queryIdx = trimmedBase.indexOf('?');
+  const pathPart = queryIdx >= 0 ? trimmedBase.slice(0, queryIdx) : trimmedBase;
+  const queryPart = queryIdx >= 0 ? trimmedBase.slice(queryIdx) : '';
+  const cleanPath = pathPart.replace(/\/+$/, '');
+
+  if (/:generateContent$/i.test(cleanPath)) {
+    return `${cleanPath}${queryPart}`;
+  }
+
+  const cleanModel = rawModel.trim().replace(/^models\//i, '') || 'gemini-2.5-flash';
+  const encodedModel = encodeURIComponent(cleanModel);
+
+  if (/\/models$/i.test(cleanPath)) {
+    return `${cleanPath}/${encodedModel}:generateContent${queryPart}`;
+  }
+  return `${cleanPath}/models/${encodedModel}:generateContent${queryPart}`;
+}
+
+/**
+ * Builds an OpenAI-compatible Chat Completions multimodal vision HTTP request.
+ * Normalizes `baseUrl` without duplicating `/chat/completions` and passes the key via `Authorization: Bearer`.
+ */
+export function buildOpenAiVisionRequest(
+  config: AiVisionProviderConfig,
+  imageDataUrl: string,
+  prompt: string,
+): AiVisionHttpRequest<OpenAiVisionRequestBody> {
+  const url = normalizeOpenAiCompletionsUrl(config.baseUrl);
+  const apiKey = config.apiKey.trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const trimmedImg = imageDataUrl.trim();
+  const normalizedImageUrl =
+    /^data:|^https?:\/\//i.test(trimmedImg)
+      ? trimmedImg
+      : `data:image/png;base64,${trimmedImg}`;
+
+  return {
+    url,
+    method: 'POST',
+    headers,
+    body: {
+      model: config.model.trim() || DEFAULT_AI_VISION_CONFIG.model,
+      temperature: 0.1,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            {
+              type: 'image_url',
+              image_url: {
+                url: normalizedImageUrl,
+                detail: 'high',
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Builds a Google Gemini native `generateContent` multimodal vision HTTP request.
+ * Always passes the API key via `x-goog-api-key` header (never in the URL query string).
+ */
+export function buildGeminiVisionRequest(
+  config: AiVisionProviderConfig,
+  imageBase64: string,
+  mimeType: string,
+  prompt: string,
+): AiVisionHttpRequest<GeminiVisionRequestBody> {
+  const url = normalizeGeminiGenerateContentUrl(config.baseUrl, config.model);
+  const apiKey = config.apiKey.trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['x-goog-api-key'] = apiKey;
+  }
+
+  const stripped = stripDataUrlPrefix(imageBase64);
+  const resolvedMime = mimeType.trim() || stripped.detectedMime || 'image/png';
+
+  return {
+    url,
+    method: 'POST',
+    headers,
+    body: {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inline_data: {
+                mime_type: resolvedMime,
+                data: stripped.base64,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.1,
+      },
+    },
+  };
+}
+
+function extractOpenAiText(json: unknown): string {
+  if (!json || typeof json !== 'object') return '';
+  const root = json as Record<string, unknown>;
+
+  if (Array.isArray(root.choices) && root.choices.length > 0) {
+    const first = root.choices[0] as Record<string, unknown> | null;
+    if (first && typeof first === 'object') {
+      const msg = first.message as Record<string, unknown> | null | undefined;
+      if (msg && typeof msg === 'object') {
+        const content = msg.content;
+        if (typeof content === 'string') return content;
+        if (Array.isArray(content)) {
+          const pieces: string[] = [];
+          for (const part of content) {
+            if (typeof part === 'string') {
+              pieces.push(part);
+            } else if (part && typeof part === 'object') {
+              const partRec = part as Record<string, unknown>;
+              if (typeof partRec.text === 'string') {
+                pieces.push(partRec.text);
+              } else if (typeof partRec.content === 'string') {
+                pieces.push(partRec.content);
+              }
+            }
+          }
+          if (pieces.length > 0) return pieces.join('\n');
+        }
+      }
+      if (typeof first.text === 'string') return first.text;
+    }
+  }
+
+  if (typeof root.output_text === 'string') return root.output_text;
+
+  // Fallback for proxies exposing `{ message: { content } }`
+  const directMsg = root.message as Record<string, unknown> | null | undefined;
+  if (directMsg && typeof directMsg === 'object' && typeof directMsg.content === 'string') {
+    return directMsg.content;
+  }
+
+  return '';
+}
+
+function extractGeminiText(json: unknown): string {
+  if (!json || typeof json !== 'object') return '';
+  const root = json as Record<string, unknown>;
+  if (!Array.isArray(root.candidates) || root.candidates.length === 0) return '';
+
+  for (const candidate of root.candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const content = (candidate as Record<string, unknown>).content as
+      | Record<string, unknown>
+      | undefined;
+    if (!content || typeof content !== 'object' || !Array.isArray(content.parts)) continue;
+
+    const normalParts: string[] = [];
+    const allParts: string[] = [];
+    for (const part of content.parts) {
+      if (!part || typeof part !== 'object') continue;
+      const partRec = part as Record<string, unknown>;
+      if (typeof partRec.text === 'string') {
+        allParts.push(partRec.text);
+        if (partRec.thought !== true) {
+          normalParts.push(partRec.text);
+        }
+      }
+    }
+    if (normalParts.length > 0) return normalParts.join('\n');
+    if (allParts.length > 0) return allParts.join('\n');
+  }
+
+  return '';
+}
+
+/**
+ * Fault-tolerantly extracts plain text from OpenAI-compatible (string or content-part array)
+ * or Google Gemini (`candidates[0].content.parts[].text`) JSON responses.
+ */
+export function extractAiVisionResponseText(
+  provider: AiVisionProviderKind,
+  responseJson: unknown,
+): string {
+  if (provider === 'gemini') {
+    return extractGeminiText(responseJson) || extractOpenAiText(responseJson);
+  }
+  return extractOpenAiText(responseJson) || extractGeminiText(responseJson);
+}
+
+function detectGeminiBlockReason(responseJson: unknown): string | null {
+  if (!responseJson || typeof responseJson !== 'object') return null;
+  const root = responseJson as Record<string, unknown>;
+  const feedback = root.promptFeedback as Record<string, unknown> | undefined;
+  if (feedback && typeof feedback.blockReason === 'string' && feedback.blockReason) {
+    return feedback.blockReason;
+  }
+  if (Array.isArray(root.candidates) && root.candidates.length > 0) {
+    const first = root.candidates[0] as Record<string, unknown> | undefined;
+    if (first && typeof first.finishReason === 'string') {
+      const reason = first.finishReason.toUpperCase();
+      if (reason === 'SAFETY' || reason === 'RECITATION' || reason === 'PROHIBITED_CONTENT') {
+        return reason;
+      }
+    }
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Plain-Language Error Translation & Connection Test                      */
+/* -------------------------------------------------------------------------- */
+
+function extractErrorMessageFromBody(responseBody?: string): string {
+  if (!responseBody) return '';
+  const trimmed = responseBody.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      const root = parsed as Record<string, unknown>;
+      const nestedErr = root.error;
+      if (typeof nestedErr === 'string') return nestedErr;
+      if (nestedErr && typeof nestedErr === 'object') {
+        const errRec = nestedErr as Record<string, unknown>;
+        const parts = [errRec.message, errRec.code, errRec.status, errRec.type]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        if (parts.length > 0) return parts.join(' ');
+      }
+      if (typeof root.message === 'string') return root.message;
+      if (typeof root.detail === 'string') return root.detail;
+    }
+  } catch {
+    // Plain text / HTML error body
+  }
+  return trimmed.slice(0, 400);
+}
+
+/**
+ * Translates technical HTTP / Fetch / Provider errors into plain Chinese user messages
+ * with accurate `errorKind` classification and retryability flags.
+ */
+export function translateAiVisionError(
+  err: unknown,
+  status?: number,
+  responseBody?: string,
+): TranslatedAiVisionError {
+  const errMsg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && typeof (err as Record<string, unknown>).message === 'string'
+          ? String((err as Record<string, unknown>).message)
+          : '';
+  const errName =
+    err && typeof err === 'object' && typeof (err as Record<string, unknown>).name === 'string'
+      ? String((err as Record<string, unknown>).name)
+      : '';
+  const bodyMsg = extractErrorMessageFromBody(responseBody);
+  const combined = `${errName} ${errMsg} ${bodyMsg} ${responseBody ?? ''}`.toLowerCase();
+
+  // 1. Auth / permission errors (401, 403, or Gemini 400 API_KEY_INVALID)
+  if (
+    status === 401 ||
+    status === 403 ||
+    /\b(?:api_key_invalid|invalid_api_key|incorrect api key|api key not valid|unauthorized|permission_denied)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'auth',
+      message: 'API Key 无效、过期或没有该模型权限，请检查 Key 是否复制完整。',
+      retryable: false,
+    };
+  }
+
+  // 2. Rate limit / quota exhausted (429)
+  if (
+    status === 429 ||
+    /\b(?:rate_limit|rate limit|too many requests|insufficient_quota|quota exceeded|resource_exhausted)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'rate_limit',
+      message: '触发接口限流或余额不足，请稍后重试或调低并发数。',
+      retryable: true,
+    };
+  }
+
+  // 3. Model does not support vision / image input (typically 400/422, or unsupported model name)
+  if (
+    /does not support image|doesn'?t support image|not support image|unsupported.*image|image_url|inline_data|multimodal|does not support vision|vision.*not supported|not a vision model|image input|cannot read image|invalid content type/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'model_unsupported',
+      message:
+        '当前所选模型不支持看图，请改用支持视觉的多模态模型（如 gpt-4o / gemini-2.5-flash）。',
+      retryable: false,
+    };
+  }
+
+  if (
+    (status === 404 || status === 400) &&
+    /\bmodel\b.*\b(?:not found|does not exist|not supported|invalid)\b/i.test(combined)
+  ) {
+    return {
+      errorKind: 'model_unsupported',
+      message:
+        '当前接口找不到该模型或不支持该模型名称，请检查模型名是否拼写正确（如 gpt-4o / gemini-2.5-flash）。',
+      retryable: false,
+    };
+  }
+
+  // 4. Server transient errors (5xx) -> retryable network/service error
+  if (typeof status === 'number' && status >= 500 && status < 600) {
+    return {
+      errorKind: 'network',
+      message: `模型服务端暂时异常（HTTP ${status}），请稍后重试。`,
+      retryable: true,
+    };
+  }
+
+  // 5. Explicit timeout / abort / socket disconnect -> network error
+  if (
+    errName === 'TimeoutError' ||
+    /\b(?:timed out|timeout|etimedout|econnreset|econnrefused|enotfound|ehostunreach|socket hang up|err_connection|err_internet_disconnected|offline)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'network',
+      message: '请求超时或网络连接中断，请检查网络与代理设置后重试。',
+      retryable: true,
+    };
+  }
+
+  // 6. Browser CORS block or unreachable endpoint (`TypeError: Failed to fetch` / `Load failed`)
+  const isBrowserOffline =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.onLine === 'boolean' &&
+    navigator.onLine === false;
+
+  const isFetchTypeError =
+    err instanceof TypeError &&
+    /failed to fetch|load failed|fetch failed|networkerror when attempting to fetch/i.test(errMsg);
+
+  if (
+    !isBrowserOffline &&
+    (/\b(?:cors|cross-origin|access-control-allow-origin)\b/i.test(combined) ||
+      isFetchTypeError ||
+      /failed to fetch/i.test(errMsg))
+  ) {
+    return {
+      errorKind: 'cors',
+      message:
+        '浏览器直连被跨域（CORS）拦截或地址无法访问：请检查 Base URL 是否正确，或确认该中转站已开启浏览器 CORS 允许跨域。',
+      retryable: false,
+    };
+  }
+
+  if (isBrowserOffline || errName === 'AbortError' || /\bnetwork\b/i.test(combined)) {
+    return {
+      errorKind: 'network',
+      message: '网络连接断开或请求被中断，请检查网络连接后重试。',
+      retryable: true,
+    };
+  }
+
+  // 7. Generic HTTP 404 (likely wrong Base URL path)
+  if (status === 404) {
+    return {
+      errorKind: 'unknown',
+      message: '接口路径不存在（HTTP 404），请检查 Base URL 是否填写正确。',
+      retryable: false,
+    };
+  }
+
+  // 8. Fallback sanitized error
+  const rawDetail = redactSecrets(bodyMsg || errMsg).replace(/\s+/g, ' ').trim();
+  const shortDetail = rawDetail.length > 140 ? `${rawDetail.slice(0, 140)}…` : rawDetail;
+  const statusTag = typeof status === 'number' && status > 0 ? `（HTTP ${status}）` : '';
+
+  return {
+    errorKind: 'unknown',
+    message: shortDetail ? `接口请求失败${statusTag}：${shortDetail}` : `接口请求失败${statusTag}，请稍后重试。`,
+    retryable: false,
+  };
+}
+
+/**
+ * Validates BYOK configuration and sends a lightweight 1×1 PNG vision probe
+ * to verify API key, CORS reachability, and model vision capability, returning latency & plain-language feedback.
+ */
+export async function testAiVisionConnection(
+  config: AiVisionProviderConfig,
+  opts?: TestAiVisionConnectionOptions,
+): Promise<AiVisionTestResult> {
+  const sanitized = sanitizeConfigObject(config);
+  const validationError = validateAiVisionConfig(sanitized);
+  if (validationError) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: validationError,
+      errorKind: 'invalid_config',
+    };
+  }
+
+  if (opts?.signal?.aborted) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '连接测试已取消。',
+      errorKind: 'network',
+    };
+  }
+
+  const fetchFn =
+    opts?.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '当前运行环境不支持 fetch 网络请求。',
+      errorKind: 'network',
+    };
+  }
+
+  const probePrompt = '请回复 OK（仅用于检测视觉接口连通性）。';
+  const req =
+    sanitized.provider === 'gemini'
+      ? buildGeminiVisionRequest(sanitized, TINY_PROBE_PNG_BASE64, 'image/png', probePrompt)
+      : buildOpenAiVisionRequest(sanitized, TINY_PROBE_PNG_DATA_URL, probePrompt);
+
+  const startedAt = nowMs();
+  const linked = createLinkedTimeoutSignal(
+    opts?.signal,
+    opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS,
+  );
+
+  try {
+    const response = await fetchFn(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      signal: linked.signal,
+    });
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      const translated = translateAiVisionError(null, response.status, bodyText);
+      return {
+        ok: false,
+        latencyMs,
+        message: redactSecrets(translated.message, sanitized.apiKey),
+        errorKind: translated.errorKind,
+      };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = await response.json();
+    } catch {
+      return {
+        ok: false,
+        latencyMs,
+        message: '接口返回了非 JSON 内容（可能填写了网页地址而非 API 端点），请检查 Base URL。',
+        errorKind: 'unknown',
+      };
+    }
+
+    const extracted = extractAiVisionResponseText(sanitized.provider, parsedJson);
+    const hasExpectedEnvelope =
+      parsedJson !== null &&
+      typeof parsedJson === 'object' &&
+      (Array.isArray((parsedJson as Record<string, unknown>).choices) ||
+        Array.isArray((parsedJson as Record<string, unknown>).candidates) ||
+        typeof (parsedJson as Record<string, unknown>).output_text === 'string');
+
+    if (!extracted.trim() && !hasExpectedEnvelope) {
+      return {
+        ok: false,
+        latencyMs,
+        message: '接口响应缺少模型输出字段，请确认协议类型（OpenAI 兼容 / Gemini 原生）与 Base URL 匹配。',
+        errorKind: 'unknown',
+      };
+    }
+
+    return {
+      ok: true,
+      latencyMs,
+      message: `连接成功！模型「${sanitized.model}」支持看图（响应耗时 ${latencyMs} ms）。`,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+    if (opts?.signal?.aborted) {
+      return {
+        ok: false,
+        latencyMs,
+        message: '连接测试已取消。',
+        errorKind: 'network',
+      };
+    }
+    if (linked.didTimeout()) {
+      return {
+        ok: false,
+        latencyMs,
+        message: '连接测试超时，请检查网络、代理或 Base URL 是否可访问。',
+        errorKind: 'network',
+      };
+    }
+    const translated = translateAiVisionError(err);
+    return {
+      ok: false,
+      latencyMs,
+      message: redactSecrets(translated.message, sanitized.apiKey),
+      errorKind: translated.errorKind,
+    };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. Worldbook (`.json` / `.txt`) Known Place-Name Extractor                 */
+/* -------------------------------------------------------------------------- */
+
+const SYSTEM_ENTRY_ZH_SUBSTRING_RE =
+  /(?:状态栏|属性栏|任务栏|状态面板|提示词|写作规则|写作要求|输出格式|输出规则|格式说明|格式要求|规则说明|设定说明|注意事项|作者说明|更新日志|思维链|防抢话|系统提示|系统设定|系统指令|系统规则|变量模板|变量更新|前端美化|正则脚本|文风)/;
+
+const SYSTEM_ENTRY_ZH_BOUNDED_RE =
+  /(?:^|[\s[\]【】()（）_:/：\-—、，,])(?:系统|规则|指令|格式|变量|前端|美化|正则|模板|预设)(?:$|[\s[\]【】()（）_:/：\-—、，,])|(?:写作|角色|聊天|回复|输出|全局|通用|基础|底层|核心|战斗|检定|叙事|面板|界面)(?:系统|规则|指令|格式|变量|前端|美化|正则|模板|预设)|(?:系统|规则|指令|格式|变量|前端|美化|正则|模板|预设)(?:说明|要求|约束|规范|设置|配置|协议|脚本|样式|面板|界面|更新|管理|提示)/;
+
+const SYSTEM_ENTRY_EN_RE =
+  /(?:^|[^a-zA-Z])(?:mvu|ooc|nsfw|cot|system|prompt|rules?|status\s*bar|format|meta|template|regex|script|changelog|css|html)(?:$|[^a-zA-Z])/i;
+
+const SYSTEM_NOISE_WORDS = new Set([
+  '系统',
+  '规则',
+  '状态栏',
+  '状态',
+  '提示词',
+  '指令',
+  '格式',
+  '输出',
+  '输出格式',
+  '写作规则',
+  '写作要求',
+  '文风',
+  '注意事项',
+  '简介',
+  '说明',
+  '目录',
+  '总览',
+  '世界观',
+  '背景设定',
+  '通用设定',
+  '人物',
+  '人物列表',
+  '角色',
+  '主角',
+  '配角',
+  'npc',
+  '好感度',
+  '属性',
+  '属性栏',
+  '面板',
+  '背包',
+  '装备',
+  '物品',
+  '道具',
+  '技能',
+  '魔法体系',
+  '力量体系',
+  '等级',
+  '货币',
+  '历法',
+  '时间',
+  '日期',
+  '天气',
+  '任务',
+  '任务栏',
+  '变量',
+  '前端',
+  '美化',
+  '正则',
+  '模板',
+  '更新日志',
+  'system',
+  'rule',
+  'rules',
+  'status',
+  'statusbar',
+  'prompt',
+  'ooc',
+  'meta',
+  'config',
+  'variable',
+  'variables',
+  'template',
+  'regex',
+  'script',
+  'html',
+  'css',
+  'ui',
+  'mvu',
+  'cot',
+  'nsfw',
+  'character',
+  'characters',
+  'inventory',
+  'stats',
+  'quest',
+  'quests',
+]);
+
+const GEO_TITLE_PREFIX_RE =
+  /^(?:[[【(（]\s*(?:地点|地名|地理|地区|区域|城镇|城市|势力|国家|王国|帝国|地标|位置|场景|地图|城邦|港口|要塞|区域设定|势力设定|地理设定)\s*[\]】)）]\s*[:：\-—]?\s*|(?:地点|地名|地理|地区|区域|城镇|城市|势力|国家|地标|位置|场景)\s*[:：]\s*)/;
+
+const MARKDOWN_LIST_PREFIX_RE = /^\s*(?:[-*+•·]|#{1,6}|\d+[.、)）])\s+/;
+const PURE_SYMBOL_OR_NUMBER_RE = /^[\d\s.,:;!?@#$%^&*()_+\-=[\]{}|\\/<>~`'"—–·•…，。！？；：、（）【】《》「」『』“”‘’]+$/;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
+
+function isSystemEntryTitle(rawTitle: string): boolean {
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return false;
+  if (/^[[【]\s*(?:系统|规则|状态栏|提示|指令|变量|前端|美化|正则|system|meta|ooc|mvu|prompt|ui)(?:$|[\s\]】:/：_-])/i.test(trimmed)) {
+    return true;
+  }
+  return (
+    SYSTEM_ENTRY_ZH_SUBSTRING_RE.test(trimmed) ||
+    SYSTEM_ENTRY_ZH_BOUNDED_RE.test(trimmed) ||
+    SYSTEM_ENTRY_EN_RE.test(trimmed)
+  );
+}
+
+function cleanPlaceCandidate(raw: string): string | null {
+  let candidate = raw.replace(/\uFEFF/g, '').trim();
+  if (!candidate) return null;
+
+  // Strip Markdown bullets and surrounding quotes
+  candidate = candidate.replace(MARKDOWN_LIST_PREFIX_RE, '').trim();
+  candidate = candidate.replace(/^[「『“"'`]+|[」』”"'`]+$/g, '').trim();
+
+  // Reject explicit system/meta tag prefixes before stripping benign geo tags
+  if (isSystemEntryTitle(candidate)) return null;
+
+  // Strip benign geography category prefixes (e.g. "[地点] 铁关王城" -> "铁关王城")
+  candidate = candidate.replace(GEO_TITLE_PREFIX_RE, '').trim();
+  candidate = candidate.replace(/^[「『“"'`]+|[」』”"'`]+$/g, '').trim();
+
+  if (candidate.length < 2) return null;
+  if (/[\r\n。！？!?]/.test(candidate)) return null;
+
+  // Reject SillyTavern regex keys (/foo|bar/i), HTML tags, macros, URLs
+  if (/^\/.+\/[gimsuy]*$/.test(candidate)) return null;
+  if (/<\/?[a-z][^>]*>/i.test(candidate)) return null;
+  if (/\{\{[^}]+\}\}|\$\{[^}]+\}/.test(candidate)) return null;
+  if (/^https?:\/\//i.test(candidate)) return null;
+
+  // Reject pure punctuation / digits
+  if (PURE_SYMBOL_OR_NUMBER_RE.test(candidate)) return null;
+
+  // Reject overlong prose descriptions
+  const hasCjk = CJK_CHAR_RE.test(candidate);
+  if ((hasCjk && candidate.length > 20) || candidate.length > 36) return null;
+
+  // Reject common non-place system words
+  const lower = candidate.toLowerCase();
+  const compactLower = lower.replace(/[\s_-]+/g, '');
+  if (SYSTEM_NOISE_WORDS.has(lower) || SYSTEM_NOISE_WORDS.has(compactLower)) return null;
+
+  return candidate;
+}
+
+function isRegexKeyword(text: string): boolean {
+  const trimmed = text.trim();
+  return /^\/.+\/[gimsuy]*$/.test(trimmed);
+}
+
+function splitDelimitedTokens(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed || isRegexKeyword(trimmed)) return [];
+  return trimmed
+    .split(/[\r\n,，、;；\t|]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !isRegexKeyword(s));
+}
+
+function collectPlaceCollector() {
+  const places: string[] = [];
+  const seen = new Set<string>();
+
+  const add = (raw: string): void => {
+    if (places.length >= MAX_WORLDBOOK_PLACES) return;
+    const cleaned = cleanPlaceCandidate(raw);
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    places.push(cleaned);
+  };
+
+  const addKeywordField = (val: unknown): void => {
+    if (typeof val === 'string') {
+      for (const token of splitDelimitedTokens(val)) {
+        add(token);
+      }
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string') {
+          for (const token of splitDelimitedTokens(item)) {
+            add(token);
+          }
+        }
+      }
+    }
+  };
+
+  return { places, add, addKeywordField };
+}
+
+function extractEntryObjectPlaces(
+  entry: Record<string, unknown>,
+  collector: ReturnType<typeof collectPlaceCollector>,
+): void {
+  const titleFields = [entry.comment, entry.name, entry.title, entry.label].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+
+  // Skip the entire entry when its title explicitly identifies a system/rule/status-bar entry
+  if (titleFields.some((t) => isSystemEntryTitle(t))) {
+    return;
+  }
+
+  for (const title of titleFields) {
+    // Allow titles that list multiple names separated by "/" or "、"
+    if (/[、/|]/.test(title)) {
+      for (const part of title.split(/[、/|]+/)) {
+        collector.add(part);
+      }
+    } else {
+      collector.add(title);
+    }
+  }
+
+  collector.addKeywordField(entry.key);
+  collector.addKeywordField(entry.keys);
+  collector.addKeywordField(entry.secondary_keys);
+  collector.addKeywordField(entry.keysecondary);
+  collector.addKeywordField(entry.aliases);
+}
+
+function extractSillyTavernEntriesList(root: Record<string, unknown>): unknown[] | null {
+  const unwrapEntries = (candidate: unknown): unknown[] | null => {
+    if (Array.isArray(candidate)) {
+      return candidate;
+    }
+    if (candidate && typeof candidate === 'object') {
+      const rec = candidate as Record<string, unknown>;
+      const keys = Object.keys(rec).filter((k) => !FORBIDDEN_KEYS.has(k));
+      if (keys.length === 0) return [];
+      const values = keys.map((k) => rec[k]);
+      const hasWorldbookEntryShape = values.some(
+        (v) =>
+          v &&
+          typeof v === 'object' &&
+          !Array.isArray(v) &&
+          ('key' in (v as Record<string, unknown>) ||
+            'keys' in (v as Record<string, unknown>) ||
+            'comment' in (v as Record<string, unknown>) ||
+            'content' in (v as Record<string, unknown>) ||
+            'uid' in (v as Record<string, unknown>)),
+      );
+      if (hasWorldbookEntryShape) {
+        return values;
+      }
+    }
+    return null;
+  };
+
+  if ('entries' in root) {
+    const direct = unwrapEntries(root.entries);
+    if (direct !== null) return direct;
+  }
+
+  const charBook = root.character_book as Record<string, unknown> | undefined;
+  if (charBook && typeof charBook === 'object' && 'entries' in charBook) {
+    const fromBook = unwrapEntries(charBook.entries);
+    if (fromBook !== null) return fromBook;
+  }
+
+  const dataNode = root.data as Record<string, unknown> | undefined;
+  if (dataNode && typeof dataNode === 'object') {
+    const nestedBook = dataNode.character_book as Record<string, unknown> | undefined;
+    if (nestedBook && typeof nestedBook === 'object' && 'entries' in nestedBook) {
+      const fromNested = unwrapEntries(nestedBook.entries);
+      if (fromNested !== null) return fromNested;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a deduplicated, noise-filtered list of known place names (up to 120)
+ * from SillyTavern Worldbook JSON (`entries` map or array), generic JSON arrays/objects,
+ * or delimiter-separated plain text (`.txt`).
+ */
+export function extractKnownPlacesFromWorldbookText(
+  rawText: string,
+  fileName?: string,
+): WorldbookPlaceExtractionResult {
+  const cleanedRaw = typeof rawText === 'string' ? rawText.replace(/^\uFEFF/, '').trim() : '';
+  const looksJsonName = Boolean(fileName && /\.json$/i.test(fileName.trim()));
+
+  if (!cleanedRaw) {
+    return {
+      places: [],
+      sourceFormat: looksJsonName ? 'json-generic' : 'plain-text',
+      entryCount: 0,
+    };
+  }
+
+  const collector = collectPlaceCollector();
+
+  if (cleanedRaw.startsWith('{') || cleanedRaw.startsWith('[')) {
+    let parsed: unknown = undefined;
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(cleanedRaw);
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+
+    if (parsedOk && parsed !== null && typeof parsed === 'object') {
+      // 1. JSON Array: ["铁关王城", "翡翠港"] or [{ name, title, comment, key }]
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string') {
+            collector.add(item);
+          } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+            extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+          }
+        }
+        return {
+          places: collector.places,
+          sourceFormat: 'json-array',
+          entryCount: parsed.length,
+        };
+      }
+
+      const root = parsed as Record<string, unknown>;
+
+      // 2. SillyTavern Worldbook (`entries` object map or array, or Character Card `character_book`)
+      const stEntries = extractSillyTavernEntriesList(root);
+      if (stEntries !== null) {
+        for (const entry of stEntries) {
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            extractEntryObjectPlaces(entry as Record<string, unknown>, collector);
+          } else if (typeof entry === 'string') {
+            collector.add(entry);
+          }
+        }
+        return {
+          places: collector.places,
+          sourceFormat: 'sillytavern-worldbook',
+          entryCount: stEntries.length,
+        };
+      }
+
+      // 3. Generic JSON object (e.g. { places: [...], realms: [...], settlements: [...] })
+      let genericEntryCount = 0;
+      const walkGeneric = (node: unknown, depth: number): void => {
+        if (depth > 4 || collector.places.length >= MAX_WORLDBOOK_PLACES) return;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            if (typeof item === 'string') {
+              genericEntryCount += 1;
+              collector.add(item);
+            } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+              genericEntryCount += 1;
+              extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+            } else if (Array.isArray(item)) {
+              walkGeneric(item, depth + 1);
+            }
+          }
+          return;
+        }
+        if (node && typeof node === 'object') {
+          const rec = node as Record<string, unknown>;
+          const ownKeys = Object.keys(rec).filter((k) => !FORBIDDEN_KEYS.has(k));
+          const hasDirectNameFields =
+            typeof rec.name === 'string' ||
+            typeof rec.title === 'string' ||
+            typeof rec.comment === 'string';
+          if (hasDirectNameFields) {
+            genericEntryCount += 1;
+            extractEntryObjectPlaces(rec, collector);
+          }
+          for (const key of ownKeys) {
+            const val = rec[key];
+            if (Array.isArray(val) || (val && typeof val === 'object')) {
+              walkGeneric(val, depth + 1);
+            }
+          }
+        }
+      };
+
+      walkGeneric(root, 0);
+      return {
+        places: collector.places,
+        sourceFormat: 'json-generic',
+        entryCount: genericEntryCount,
+      };
+    }
+  }
+
+  // 4. Plain text (`.txt` or freeform newline/comma/Chinese-comma separated list)
+  const rawTokens = splitDelimitedTokens(cleanedRaw);
+  for (const token of rawTokens) {
+    collector.add(token);
+  }
+  return {
+    places: collector.places,
+    sourceFormat: 'plain-text',
+    entryCount: rawTokens.length,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7. Full-Auto Concurrent 1:1 Vision Extraction Pipeline                     */
+/* -------------------------------------------------------------------------- */
+
+interface PlannedExtractionStep {
+  stepIndex: number;
+  chunkLabel: string;
+  isMacro: boolean;
+  cropPixelRect: [number, number, number, number];
+  worldBounds: BBox;
+  /** `2800` for macro overview; strictly `undefined` for 1:1 native lossless chunks. */
+  maxOutputEdge?: number;
+}
+
+function isExplicitEmptyMapJson(rawText: string): boolean {
+  const fenceMatch = /```(?:json|JSON)?\s*([\s\S]*?)```/.exec(rawText);
+  const candidate = (fenceMatch ? fenceMatch[1] : rawText).trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) return false;
+  try {
+    const parsed: unknown = JSON.parse(candidate.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const rec = parsed as Record<string, unknown>;
+    const hasAtLeastOneKey =
+      Array.isArray(rec.realms) || Array.isArray(rec.settlements) || Array.isArray(rec.routes);
+    if (!hasAtLeastOneKey) return false;
+    const realmsEmpty = !Array.isArray(rec.realms) || rec.realms.length === 0;
+    const settlementsEmpty = !Array.isArray(rec.settlements) || rec.settlements.length === 0;
+    const routesEmpty = !Array.isArray(rec.routes) || rec.routes.length === 0;
+    return realmsEmpty && settlementsEmpty && routesEmpty;
+  } catch {
+    return false;
+  }
+}
+
+async function normalizeStepImage(
+  rendered: Blob | AiStepImagePayload | string,
+): Promise<AiStepImagePayload> {
+  if (typeof rendered === 'string') {
+    const stripped = stripDataUrlPrefix(rendered);
+    const mimeType = stripped.detectedMime || 'image/png';
+    return {
+      dataUrl: `data:${mimeType};base64,${stripped.base64}`,
+      base64: stripped.base64,
+      mimeType,
+    };
+  }
+  if (typeof Blob !== 'undefined' && rendered instanceof Blob) {
+    return blobToBase64DataUrl(rendered);
+  }
+  const obj = rendered as AiStepImagePayload;
+  const stripped = stripDataUrlPrefix(obj.base64 || obj.dataUrl || '');
+  const mimeType = obj.mimeType?.trim() || stripped.detectedMime || 'image/png';
+  return {
+    dataUrl: obj.dataUrl?.startsWith('data:')
+      ? obj.dataUrl
+      : `data:${mimeType};base64,${stripped.base64}`,
+    base64: stripped.base64,
+    mimeType,
+  };
+}
+
+/**
+ * Runs the pure-browser BYOK full-auto vision AI map extraction pipeline:
+ *
+ * - `mode === 'macro'`: renders 1 ruled macro overview (`maxOutputEdge: 2800`) and invokes `onChunkResult` immediately.
+ * - `mode === 'hd-chunks'`:
+ *   1. Runs Step 0 macro overview (`maxOutputEdge: 2800`) first so major realm borders & trunk routes appear right away.
+ *   2. Plans 1:1 native-pixel lossless grid chunks (`planAiLosslessGridChunks`) and dispatches them through a
+ *      bounded concurrency pool (`1..3`, default `2`) with `maxOutputEdge: undefined` (ZERO downscaling!).
+ *   3. Retries `429` / `5xx` / transient network errors up to 2 times with exponential backoff (`800ms`, `2000ms`),
+ *      aborting immediately if `signal.aborted` triggers.
+ *   4. Streams each completed chunk immediately via `onChunkResult` + `onProgress`, preserves completed chunks on
+ *      partial failure (`partial_error`) or user cancellation (`aborted`).
+ */
+export async function runAutoAiMapExtraction(
+  options: RunAutoAiMapExtractionOptions,
+): Promise<RunAutoAiMapExtractionSummary> {
+  const sanitizedConfig = sanitizeConfigObject(options.config);
+  const signal = options.signal;
+  const retryDelays =
+    options.retryDelaysMs && options.retryDelaysMs.length > 0
+      ? options.retryDelaysMs
+      : DEFAULT_RETRY_DELAYS_MS;
+  const stepTimeoutMs = options.requestTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+
+  const discoveredRealmKeys = new Set<string>();
+  const discoveredSettlementKeys = new Set<string>();
+  const discoveredRouteKeys = new Set<string>();
+  const discoveredRealmDisplayNames: string[] = [];
+  const activeChunkLabels = new Set<string>();
+  const errors: string[] = [];
+
+  let completedSteps = 0;
+  let failedChunks = 0;
+  let retriedChunks = 0;
+  let lastError: string | undefined;
+  let totalSteps = 0;
+
+  const emitProgress = (
+    phase: AiAutoExtractionProgress['phase'],
+    statusMessage: string,
+  ): void => {
+    options.onProgress?.({
+      phase,
+      completedSteps,
+      totalSteps,
+      activeChunkLabels: Array.from(activeChunkLabels),
+      failedChunks,
+      retriedChunks,
+      discoveredRealms: discoveredRealmKeys.size,
+      discoveredSettlements: discoveredSettlementKeys.size,
+      discoveredRoutes: discoveredRouteKeys.size,
+      statusMessage,
+      lastError,
+    });
+  };
+
+  if (signal?.aborted) {
+    emitProgress('aborted', '已取消 AI 全自动识图。');
+    return {
+      status: 'aborted',
+      completedSteps: 0,
+      totalSteps: 0,
+      failedSteps: 0,
+      discoveredRealms: 0,
+      discoveredSettlements: 0,
+      discoveredRoutes: 0,
+      errors: [],
+    };
+  }
+
+  const validationError = validateAiVisionConfig(sanitizedConfig);
+  if (validationError) {
+    lastError = validationError;
+    errors.push(validationError);
+    emitProgress('error', validationError);
+    return {
+      status: 'partial_error',
+      completedSteps: 0,
+      totalSteps: 0,
+      failedSteps: 1,
+      discoveredRealms: 0,
+      discoveredSettlements: 0,
+      discoveredRoutes: 0,
+      errors,
+    };
+  }
+
+  const fetchFn =
+    options.fetchImpl ??
+    (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    const noFetchMsg = '当前运行环境不支持 fetch 网络请求，无法执行全自动识图。';
+    lastError = noFetchMsg;
+    errors.push(noFetchMsg);
+    emitProgress('error', noFetchMsg);
+    return {
+      status: 'partial_error',
+      completedSteps: 0,
+      totalSteps: 0,
+      failedSteps: 1,
+      discoveredRealms: 0,
+      discoveredSettlements: 0,
+      discoveredRoutes: 0,
+      errors,
+    };
+  }
+
+  const safeW = Math.max(1, Math.round(Number.isFinite(options.sourceWidth) ? options.sourceWidth : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(options.sourceHeight) ? options.sourceHeight : 1));
+
+  // Deduplicate & cap optional known place hints
+  const hintCollector = collectPlaceCollector();
+  if (Array.isArray(options.knownPlaces)) {
+    for (const p of options.knownPlaces) {
+      if (typeof p === 'string') {
+        const trimmed = p.trim();
+        if (trimmed && hintCollector.places.length < MAX_WORLDBOOK_PLACES) {
+          hintCollector.add(trimmed);
+        }
+      }
+    }
+  }
+  const worldbookHints =
+    hintCollector.places.length > 0 ? hintCollector.places.join('、') : undefined;
+
+  // Build planned extraction steps
+  const macroStep: PlannedExtractionStep = {
+    stepIndex: 0,
+    chunkLabel: '宏观总图',
+    isMacro: true,
+    cropPixelRect: [0, 0, safeW, safeH],
+    worldBounds: options.worldBounds,
+    maxOutputEdge: AI_MACRO_MAX_OUTPUT_EDGE,
+  };
+
+  const chunkSteps: PlannedExtractionStep[] =
+    options.mode === 'hd-chunks'
+      ? planAiLosslessGridChunks(safeW, safeH, options.worldBounds).map((chunk, idx) => ({
+          stepIndex: idx + 1,
+          chunkLabel: chunk.label,
+          isMacro: false,
+          cropPixelRect: chunk.pixelRect,
+          worldBounds: chunk.worldBounds,
+          // Strictly undefined => 1:1 native lossless pixels with zero downscaling!
+          maxOutputEdge: undefined,
+        }))
+      : [];
+
+  totalSteps = 1 + chunkSteps.length;
+
+  emitProgress(
+    'preparing',
+    options.mode === 'macro'
+      ? '正在生成宏观总图坐标尺参考图...'
+      : `已规划 1 张宏观总图 + ${chunkSteps.length} 块 1:1 无损分块，即将开始识图...`,
+  );
+
+  const recordDiscoveredPayload = (payload: AiMapExtractPayload, stepIndex: number): void => {
+    for (const realm of payload.realms) {
+      const key = normalizeNameKey(realm.name);
+      if (key && !discoveredRealmKeys.has(key)) {
+        discoveredRealmKeys.add(key);
+        if (discoveredRealmDisplayNames.length < 40) {
+          discoveredRealmDisplayNames.push(realm.name.trim());
+        }
+      }
+    }
+    for (const stl of payload.settlements) {
+      const key = normalizeNameKey(stl.name);
+      if (key) discoveredSettlementKeys.add(key);
+    }
+    for (let i = 0; i < payload.routes.length; i += 1) {
+      const route = payload.routes[i];
+      const kind = route.kind ?? 'road';
+      if (route.fromName && route.toName) {
+        const pair = [normalizeNameKey(route.fromName), normalizeNameKey(route.toName)]
+          .sort()
+          .join('::');
+        discoveredRouteKeys.add(`ep:${pair}:${kind}`);
+      } else if (route.name?.trim()) {
+        discoveredRouteKeys.add(`nm:${normalizeNameKey(route.name)}:${kind}`);
+      } else {
+        discoveredRouteKeys.add(`anon:${stepIndex}:${i}`);
+      }
+    }
+  };
+
+  const renderImageForStep = async (step: PlannedExtractionStep): Promise<AiStepImagePayload> => {
+    if (options.imageRenderer) {
+      const customRendered = await options.imageRenderer({
+        stepIndex: step.stepIndex,
+        totalSteps,
+        chunkLabel: step.chunkLabel,
+        isMacro: step.isMacro,
+        cropPixelRect: step.cropPixelRect,
+        worldBounds: step.worldBounds,
+        maxOutputEdge: step.maxOutputEdge,
+      });
+      return normalizeStepImage(customRendered);
+    }
+
+    const blob = await renderRuledReferenceImage(
+      options.sourceImage,
+      safeW,
+      safeH,
+      step.cropPixelRect,
+      step.worldBounds,
+      {
+        title: step.chunkLabel,
+        maxOutputEdge: step.maxOutputEdge,
+      },
+    );
+    return blobToBase64DataUrl(blob);
+  };
+
+  const buildPromptForStep = (step: PlannedExtractionStep): string => {
+    if (step.isMacro) {
+      const extraInstructions =
+        options.mode === 'hd-chunks'
+          ? '当前为第 1 步【宏观总览】，请优先勾勒主要国家/势力的整体疆域边界、重要首都大城与跨区域主干路线；后续 1:1 高清分块会继续补全细小城镇。'
+          : undefined;
+      return buildAiExtractionPrompt(options.worldBounds, {
+        worldbookHints,
+        extraInstructions,
+      });
+    }
+
+    const macroHint =
+      discoveredRealmDisplayNames.length > 0
+        ? `已在宏观总图识别出的主要势力名称（遇到同名领土或城镇归属时请优先沿用相同名称便于自动融合）：${discoveredRealmDisplayNames.join('、')}`
+        : undefined;
+
+    return buildAiExtractionPrompt(options.worldBounds, {
+      chunkLabel: step.chunkLabel,
+      chunkBounds: step.worldBounds,
+      worldbookHints,
+      extraInstructions: macroHint,
+    });
+  };
+
+  const executeSingleStep = async (step: PlannedExtractionStep): Promise<void> => {
+    if (signal?.aborted) return;
+
+    const phase: AiAutoExtractionProgress['phase'] = step.isMacro ? 'macro' : 'chunks';
+    activeChunkLabels.add(step.chunkLabel);
+    emitProgress(
+      phase,
+      step.isMacro
+        ? '正在识别宏观总图，勾勒主要势力疆域与干线...'
+        : `正在精读 ${step.chunkLabel}（已完成 ${completedSteps}/${totalSteps}）...`,
+    );
+
+    try {
+      const imagePayload = await renderImageForStep(step);
+      if (signal?.aborted) return;
+
+      const prompt = buildPromptForStep(step);
+      const req =
+        sanitizedConfig.provider === 'gemini'
+          ? buildGeminiVisionRequest(
+              sanitizedConfig,
+              imagePayload.base64,
+              imagePayload.mimeType,
+              prompt,
+            )
+          : buildOpenAiVisionRequest(sanitizedConfig, imagePayload.dataUrl, prompt);
+
+      const maxRetries = retryDelays.length;
+      let rawText = '';
+
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        if (signal?.aborted) return;
+
+        const linked = createLinkedTimeoutSignal(signal, stepTimeoutMs);
+        let response: Response;
+        try {
+          response = await fetchFn(req.url, {
+            method: req.method,
+            headers: req.headers,
+            body: JSON.stringify(req.body),
+            signal: linked.signal,
+          });
+        } catch (fetchErr) {
+          const timedOut = linked.didTimeout();
+          linked.cleanup();
+          if (signal?.aborted) return;
+
+          const translated = timedOut
+            ? {
+                errorKind: 'network' as const,
+                message: '单块识图请求超时，网络连接不稳定或模型响应过慢。',
+                retryable: true,
+              }
+            : translateAiVisionError(fetchErr);
+
+          if (translated.retryable && attempt < maxRetries) {
+            retriedChunks += 1;
+            emitProgress(
+              phase,
+              `${step.chunkLabel} 网络波动，正在等待第 ${attempt + 1} 次自动重试...`,
+            );
+            await sleepWithAbort(retryDelays[attempt], signal);
+            continue;
+          }
+          throw new Error(redactSecrets(translated.message, sanitizedConfig.apiKey));
+        }
+
+        if (signal?.aborted) {
+          linked.cleanup();
+          return;
+        }
+
+        if (!response.ok) {
+          const bodyText = await response.text().catch(() => '');
+          linked.cleanup();
+          if (signal?.aborted) return;
+
+          const translated = translateAiVisionError(null, response.status, bodyText);
+          const isRetryableHttp =
+            response.status === 429 || (response.status >= 500 && response.status < 600);
+
+          if (isRetryableHttp && attempt < maxRetries) {
+            retriedChunks += 1;
+            emitProgress(
+              phase,
+              `${step.chunkLabel} 触发限流或服务繁忙（HTTP ${response.status}），正在进行第 ${attempt + 1} 次重试...`,
+            );
+            await sleepWithAbort(retryDelays[attempt], signal);
+            continue;
+          }
+          throw new Error(redactSecrets(translated.message, sanitizedConfig.apiKey));
+        }
+
+        let responseJson: unknown;
+        try {
+          responseJson = await response.json();
+        } catch {
+          linked.cleanup();
+          throw new Error('视觉接口返回了无法解析的响应内容（非 JSON）。');
+        }
+        linked.cleanup();
+        if (signal?.aborted) return;
+
+        rawText = extractAiVisionResponseText(sanitizedConfig.provider, responseJson);
+        if (!rawText.trim()) {
+          const blockReason = detectGeminiBlockReason(responseJson);
+          if (blockReason) {
+            throw new Error(`模型因安全策略拦截了该分块输出（${blockReason}）。`);
+          }
+          throw new Error('模型返回了空白结果，未能提取出地图 JSON。');
+        }
+        break;
+      }
+
+      if (signal?.aborted) return;
+
+      const parsed = parseAiMapExtractResponse(rawText, options.worldBounds);
+      let payload: AiMapExtractPayload;
+      let warnings: string[];
+
+      if (parsed.ok) {
+        payload = parsed.payload;
+        warnings = parsed.warnings;
+      } else if (!step.isMacro && isExplicitEmptyMapJson(rawText)) {
+        // An ocean or blank-margin 1:1 chunk validly returned empty arrays
+        payload = { realms: [], settlements: [], routes: [] };
+        warnings = [`${step.chunkLabel} 未发现可识别的势力、城镇或路线（可能为海域或空白区域）。`];
+      } else {
+        throw new Error(parsed.error);
+      }
+
+      if (signal?.aborted) return;
+
+      recordDiscoveredPayload(payload, step.stepIndex);
+      completedSteps += 1;
+      activeChunkLabels.delete(step.chunkLabel);
+
+      options.onChunkResult?.({
+        stepIndex: step.stepIndex,
+        totalSteps,
+        chunkLabel: step.chunkLabel,
+        isMacro: step.isMacro,
+        payload,
+        rawText,
+        warnings,
+      });
+
+      emitProgress(
+        step.isMacro && options.mode === 'hd-chunks' ? 'chunks' : phase,
+        `已完成 ${step.chunkLabel}（${completedSteps}/${totalSteps}）· 已识别 ${discoveredRealmKeys.size} 势力 / ${discoveredSettlementKeys.size} 城镇 / ${discoveredRouteKeys.size} 路线`,
+      );
+    } catch (stepErr) {
+      activeChunkLabels.delete(step.chunkLabel);
+      if (signal?.aborted || isAbortLikeError(stepErr)) {
+        return;
+      }
+      const rawMessage =
+        stepErr instanceof Error ? stepErr.message : translateAiVisionError(stepErr).message;
+      const safeMessage = redactSecrets(rawMessage, sanitizedConfig.apiKey);
+      const taggedError = `${step.chunkLabel}：${safeMessage}`;
+      failedChunks += 1;
+      lastError = taggedError;
+      errors.push(taggedError);
+      emitProgress(
+        phase,
+        `${step.chunkLabel} 识别失败（已跳过，继续处理其余分块）：${safeMessage}`,
+      );
+    } finally {
+      activeChunkLabels.delete(step.chunkLabel);
+    }
+  };
+
+  // Phase 1: Always execute Step 0 Macro Overview first
+  await executeSingleStep(macroStep);
+
+  // Phase 2: In `hd-chunks` mode, run 1:1 lossless chunks via bounded concurrency worker pool (1..3)
+  if (options.mode === 'hd-chunks' && chunkSteps.length > 0 && !signal?.aborted) {
+    const workerCount = Math.min(sanitizedConfig.concurrency, chunkSteps.length);
+    let cursor = 0;
+
+    const runWorker = async (): Promise<void> => {
+      while (!signal?.aborted) {
+        const idx = cursor;
+        if (idx >= chunkSteps.length) break;
+        cursor += 1;
+        await executeSingleStep(chunkSteps[idx]);
+      }
+    };
+
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < workerCount; w += 1) {
+      workers.push(runWorker());
+    }
+    await Promise.all(workers);
+  }
+
+  activeChunkLabels.clear();
+
+  if (signal?.aborted) {
+    emitProgress(
+      'aborted',
+      completedSteps > 0
+        ? `已停止识图，完整保留已完成的 ${completedSteps}/${totalSteps} 块识别成果。`
+        : '已取消 AI 全自动识图。',
+    );
+    return {
+      status: 'aborted',
+      completedSteps,
+      totalSteps,
+      failedSteps: failedChunks,
+      discoveredRealms: discoveredRealmKeys.size,
+      discoveredSettlements: discoveredSettlementKeys.size,
+      discoveredRoutes: discoveredRouteKeys.size,
+      errors,
+    };
+  }
+
+  if (failedChunks > 0) {
+    const finalPhase: AiAutoExtractionProgress['phase'] =
+      completedSteps > 0 ? 'completed' : 'error';
+    emitProgress(
+      finalPhase,
+      completedSteps > 0
+        ? `全自动识图部分完成：成功 ${completedSteps}/${totalSteps} 块，失败 ${failedChunks} 块（已保留全部成功识别成果）。`
+        : `全自动识图未能完成（${failedChunks} 块均失败）：${lastError ?? '请检查配置与网络'}`,
+    );
+    return {
+      status: 'partial_error',
+      completedSteps,
+      totalSteps,
+      failedSteps: failedChunks,
+      discoveredRealms: discoveredRealmKeys.size,
+      discoveredSettlements: discoveredSettlementKeys.size,
+      discoveredRoutes: discoveredRouteKeys.size,
+      errors,
+    };
+  }
+
+  emitProgress(
+    'completed',
+    `全自动识图完成！共完成 ${completedSteps}/${totalSteps} 块，提取 ${discoveredRealmKeys.size} 个势力、${discoveredSettlementKeys.size} 座城镇、${discoveredRouteKeys.size} 条路线。`,
+  );
+
+  return {
+    status: 'completed',
+    completedSteps,
+    totalSteps,
+    failedSteps: 0,
+    discoveredRealms: discoveredRealmKeys.size,
+    discoveredSettlements: discoveredSettlementKeys.size,
+    discoveredRoutes: discoveredRouteKeys.size,
+    errors: [],
+  };
+}

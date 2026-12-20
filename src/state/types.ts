@@ -3,6 +3,11 @@
  */
 
 import type {
+  AiAutoExtractionMode,
+  AiAutoExtractionProgress,
+  RunAutoAiMapExtractionSummary,
+} from '../adapters';
+import type {
   AnnotationKind,
   AppMode,
   BathymetryZone,
@@ -116,7 +121,31 @@ export interface ToolSettings {
   realmBrushRadius: number;
   realmToolMode: RealmToolMode;
   wandTolerance: number;
+  realmSubtractOthers: boolean;
   touchDrawLocked: boolean;
+}
+
+export interface AiAutoChunkLogEntry {
+  id: string;
+  stepIndex: number;
+  totalSteps: number;
+  chunkLabel: string;
+  isMacro: boolean;
+  realmsAdded: number;
+  realmsUpdated: number;
+  settlementsAdded: number;
+  routesAdded: number;
+  warnings: string[];
+  timestamp: string;
+}
+
+export interface AiAutoExtractionState {
+  running: boolean;
+  mode: AiAutoExtractionMode;
+  progress: AiAutoExtractionProgress | null;
+  summary: RunAutoAiMapExtractionSummary | null;
+  knownPlaces: string[];
+  worldbookName: string | null;
 }
 
 export interface StudioRuntimeConfig {

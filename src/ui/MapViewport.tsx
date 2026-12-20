@@ -14,10 +14,22 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Crop, Maximize2, Minus, Plus, Waves, X } from 'lucide-react';
+import {
+  Crop,
+  Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  Sparkles,
+  Square,
+  Upload,
+  Waves,
+  X,
+} from 'lucide-react';
 import { hitTest } from '../engine';
 import {
   MapCanvasRenderer,
@@ -432,7 +444,9 @@ export function MapViewport({ studio }: MapViewportProps) {
     mode,
     isEmbed,
     controls,
+    atlasBreadcrumb,
     generateDrawerOpen,
+    setGenerateDrawerOpen,
     layersSearchOpen,
     panelsHidden,
     activeTool,
@@ -443,6 +457,12 @@ export function MapViewport({ studio }: MapViewportProps) {
     appendPolygonDraftPoint,
     commitPolygonDraft,
     runMagicWandAtPoint,
+    aiExtractOpen,
+    openAiExtract,
+    aiAutoState,
+    stopAutoAiExtraction,
+    backdropAiHintDismissed,
+    dismissBackdropAiHint,
     aiCropMode,
     completeAiCropSelection,
     cancelAiCropSelection,
@@ -458,6 +478,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     backdropLiveImage,
     backdropVersion,
     resolveBackdropTileImage,
+    importBackdropImage,
     zLayers,
     activeZLayerId,
     activeZLayer,
@@ -489,6 +510,8 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [dragSettlement, setDragSettlement] = useState<DragSettlementState | null>(null);
   const [bathymetryHover, setBathymetryHover] = useState<BathymetryHoverInfo | null>(null);
   const [aiCropDraft, setAiCropDraft] = useState<BBox | null>(null);
+  const [canvasImageDragOver, setCanvasImageDragOver] = useState<boolean>(false);
+  const dragDepthRef = useRef<number>(0);
 
   useEffect(() => {
     if (activeZLayer.kind !== 'bathymetry') {
@@ -1684,6 +1707,126 @@ export function MapViewport({ studio }: MapViewportProps) {
   const zoomLodTier = getZoomLodTier(viewport.scale);
   const zoomLodLabel = ZOOM_LOD_LABELS_ZH[zoomLodTier];
 
+  const isCanvasEmptyOfEntities =
+    doc.layers.realms.length === 0 &&
+    doc.layers.settlements.length === 0 &&
+    doc.layers.routes.length === 0 &&
+    doc.layers.annotations.length === 0;
+
+  const showAutoRunningBar =
+    !isEmbed &&
+    !panelsHidden &&
+    !aiCropMode &&
+    aiAutoState.running &&
+    !aiExtractOpen;
+
+  const showEmptyBackdropAiHint =
+    !isEmbed &&
+    !panelsHidden &&
+    !aiCropMode &&
+    mode === 'editor' &&
+    !aiAutoState.running &&
+    !aiExtractOpen &&
+    activeBackdrop !== null &&
+    !backdropAiHintDismissed &&
+    isCanvasEmptyOfEntities;
+
+  const topBannerOffsetClass =
+    atlasBreadcrumb.length > 1
+      ? 'top-[96px] sm:top-[102px] md:top-[108px]'
+      : 'top-[94px] sm:top-[100px] md:top-[64px]';
+
+  const autoProgress = aiAutoState.progress;
+  const autoTotalSteps = Math.max(1, autoProgress?.totalSteps ?? 1);
+  const autoCompletedSteps = Math.min(autoTotalSteps, autoProgress?.completedSteps ?? 0);
+  const autoCurrentStep = Math.min(
+    autoTotalSteps,
+    Math.max(
+      1,
+      autoCompletedSteps + ((autoProgress?.activeChunkLabels.length ?? 0) > 0 ? 1 : 0),
+    ),
+  );
+  const autoPercent =
+    autoProgress?.phase === 'preparing'
+      ? 8
+      : Math.max(
+          10,
+          Math.min(
+            98,
+            Math.round(
+              ((autoCompletedSteps +
+                ((autoProgress?.activeChunkLabels.length ?? 0) > 0 ? 0.35 : 0)) /
+                autoTotalSteps) *
+                100,
+            ),
+          ),
+        );
+  const autoLiveRealms = Math.max(
+    autoProgress?.discoveredRealms ?? 0,
+    doc.layers.realms.length,
+  );
+  const autoLiveSettlements = Math.max(
+    autoProgress?.discoveredSettlements ?? 0,
+    doc.layers.settlements.length,
+  );
+  const autoLiveRoutes = Math.max(
+    autoProgress?.discoveredRoutes ?? 0,
+    doc.layers.routes.length,
+  );
+
+  const handleCanvasDragEnter = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (isEmbed || mode !== 'editor') return;
+      if (!e.dataTransfer.types.includes('Files')) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setCanvasImageDragOver(true);
+    },
+    [isEmbed, mode],
+  );
+
+  const handleCanvasDragOver = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (isEmbed || mode !== 'editor') return;
+      if (!e.dataTransfer.types.includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (!canvasImageDragOver) {
+        setCanvasImageDragOver(true);
+      }
+    },
+    [canvasImageDragOver, isEmbed, mode],
+  );
+
+  const handleCanvasDragLeave = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setCanvasImageDragOver(false);
+    }
+  }, []);
+
+  const handleCanvasDrop = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      dragDepthRef.current = 0;
+      setCanvasImageDragOver(false);
+      if (isEmbed || mode !== 'editor') return;
+      const file = e.dataTransfer.files?.[0];
+      if (!file) return;
+      const isImageFile =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|avif)$/i.test(file.name);
+      if (!isImageFile) return;
+      e.preventDefault();
+      setGenerateDrawerOpen(false);
+      void importBackdropImage(file, {
+        mode: 'clean-canvas',
+        autoSwitchTracing: true,
+      });
+    },
+    [importBackdropImage, isEmbed, mode, setGenerateDrawerOpen],
+  );
+
   const handleDoubleClick = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
       if (aiCropMode) return;
@@ -1738,6 +1881,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       onPointerUp={(e) => finishPointer(e, false)}
       onPointerCancel={(e) => finishPointer(e, true)}
       onDoubleClick={handleDoubleClick}
+      onDragEnter={handleCanvasDragEnter}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDrop={handleCanvasDrop}
       onPointerLeave={() => {
         setPointerScreen(null);
         setHoveredEntityId(null);
@@ -2050,6 +2197,110 @@ export function MapViewport({ studio }: MapViewportProps) {
           )}
         </g>
       </svg>
+
+      {/* Direct Canvas Image Drag-and-Drop Overlay */}
+      {canvasImageDragOver && !isEmbed && mode === 'editor' && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-[var(--wms-accent)] bg-[var(--wms-surface)]/80 backdrop-blur-xs"
+        >
+          <div className="wms-glass-elevated flex flex-col items-center gap-2 rounded-2xl border border-[var(--wms-accent)]/50 px-6 py-4 text-center shadow-lg">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]">
+              <Upload className="h-5 w-5" />
+            </div>
+            <div className="text-[14px] font-semibold text-[var(--wms-text)]">
+              松开鼠标，导入高清地图底图
+            </div>
+            <div className="text-[12px] text-[var(--wms-text-muted)]">
+              导入后即可点两下启动「✨ AI 全自动识图」
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Auto AI Live Streaming Progress Banner (shown when watching canvas live) */}
+      {showAutoRunningBar && (
+        <div
+          role="status"
+          aria-live="polite"
+          onPointerDown={(e) => e.stopPropagation()}
+          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-30 flex w-[min(640px,calc(100vw-20px))] -translate-x-1/2 flex-col gap-1.5 rounded-2xl border border-[var(--wms-accent)]/60 px-3.5 py-2.5 text-[12.5px] text-[var(--wms-text)] shadow-md ${topBannerOffsetClass}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--wms-accent)]" />
+              <span className="truncate font-medium">
+                {autoProgress?.phase === 'preparing'
+                  ? '🔍 正在准备高清底图原图...'
+                  : aiAutoState.mode === 'macro'
+                    ? `🔍 正在宏观全图识图 · 已识别 ${autoLiveRealms} 势力 / ${autoLiveSettlements} 城镇 / ${autoLiveRoutes} 路线`
+                    : `🔍 正在精读第 ${autoCurrentStep} / ${autoTotalSteps} 块 · 已识别 ${autoLiveRealms} 势力 / ${autoLiveSettlements} 城镇 / ${autoLiveRoutes} 路线`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={openAiExtract}
+                aria-label="展开 AI 识图详细进度"
+                className="inline-flex min-h-[28px] items-center rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+              >
+                展开详情
+              </button>
+              <button
+                type="button"
+                onClick={stopAutoAiExtraction}
+                aria-label="停止全自动识图并保留已识别成果"
+                className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-danger)]/45 bg-[var(--wms-danger-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-danger)] transition-opacity hover:opacity-90"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                停止并保留
+              </button>
+            </div>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--wms-surface-hover)]">
+            <div
+              className="h-full rounded-full bg-[var(--wms-accent)] transition-[width] duration-300"
+              style={{ width: `${autoPercent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Gentle Empty-Backdrop Auto AI Prompt Bar */}
+      {showEmptyBackdropAiHint && (
+        <div
+          role="region"
+          aria-label="高清底图 AI 识图引导"
+          onPointerDown={(e) => e.stopPropagation()}
+          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-30 flex max-w-[calc(100vw-20px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[var(--wms-accent)]/55 px-3.5 py-2 text-[12.5px] text-[var(--wms-text)] shadow-md sm:flex-nowrap sm:rounded-full ${topBannerOffsetClass}`}
+        >
+          <Sparkles className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
+          <span className="truncate font-medium">
+            已导入高清底图，想自动提取国家、城镇和路网吗？
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setGenerateDrawerOpen(false);
+              openAiExtract();
+            }}
+            aria-label="立即打开 AI 全自动识图"
+            className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-full bg-[var(--wms-accent)] px-3 py-1 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            ✨ AI 全自动识图
+          </button>
+          <button
+            type="button"
+            onClick={dismissBackdropAiHint}
+            aria-label="关闭 AI 识图提示"
+            title="不再提示"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* AI 1:1 Drag-Crop Mode Banner */}
       {aiCropMode && (

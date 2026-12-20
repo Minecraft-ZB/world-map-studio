@@ -12,3 +12,4 @@ export * from './localFileStorage';
 export * from './memoryAsset';
 export * from './magicWand';
 export * from './aiMapExtract';
+export * from './aiVisionClient';

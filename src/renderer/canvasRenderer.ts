@@ -283,6 +283,42 @@ function resolveActiveZLayerKind(
   return 'surface';
 }
 
+function signedRingAreaScreen(ring: readonly Vec2[]): number {
+  const n = ring.length;
+  if (n < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+function traceOrientedPolygonRing(
+  ctx: CanvasRenderingContext2D,
+  ring: readonly Vec2[],
+  expectClockwise: boolean,
+): void {
+  if (ring.length < 3) return;
+  const area = signedRingAreaScreen(ring);
+  if (Math.abs(area) <= 1e-6) return;
+  const reverse = expectClockwise ? area < 0 : area > 0;
+  if (!reverse) {
+    ctx.moveTo(ring[0][0], ring[0][1]);
+    for (let i = 1; i < ring.length; i += 1) {
+      ctx.lineTo(ring[i][0], ring[i][1]);
+    }
+  } else {
+    const last = ring.length - 1;
+    ctx.moveTo(ring[last][0], ring[last][1]);
+    for (let i = last - 1; i >= 0; i -= 1) {
+      ctx.lineTo(ring[i][0], ring[i][1]);
+    }
+  }
+  ctx.closePath();
+}
+
 function tracePolygonRing(ctx: CanvasRenderingContext2D, ring: readonly Vec2[]): void {
   if (ring.length < 3) return;
   ctx.moveTo(ring[0][0], ring[0][1]);
@@ -1604,18 +1640,18 @@ export function renderRealmsToContext(
       ctx.save();
       ctx.beginPath();
       for (const poly of realm.polygons) {
-        for (const ring of poly) {
-          tracePolygonRing(ctx, ring);
+        for (let rIdx = 0; rIdx < poly.length; rIdx += 1) {
+          traceOrientedPolygonRing(ctx, poly[rIdx], rIdx === 0);
         }
       }
 
       // Translucent realm wash letting relief hillshade & biomes breathe underneath
       ctx.fillStyle = fillColor;
       ctx.globalAlpha = theme.realms.fillOpacity;
-      ctx.fill('evenodd');
+      ctx.fill('nonzero');
 
       // Theme-tailored inner border finish (clipped strictly inside each realm polygon)
-      ctx.clip('evenodd');
+      ctx.clip('nonzero');
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 

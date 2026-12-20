@@ -26,12 +26,16 @@ import {
   importWorldMapFile,
   ingestBackdropImage,
   planAiExtractMergeMutations,
+  runAutoAiMapExtraction,
   sanitizeDownloadFilename,
   triggerWorldMapFileOpen,
+  type AiAutoExtractionMode,
   type AiExtractMergePlan,
   type AiMapExtractPayload,
+  type AiVisionProviderConfig,
   type ImportFileLike,
   type ImportableWorldMapFile,
+  type RunAutoAiMapExtractionSummary,
   type TileImageCache,
   type WorldMapImportResult,
 } from '../adapters';
@@ -136,6 +140,8 @@ import {
 } from '../schema';
 import { DEFAULT_THEME_ID, getThemeTokens } from '../themes';
 import type {
+  AiAutoChunkLogEntry,
+  AiAutoExtractionState,
   BackdropImportMode,
   BackdropImportState,
   EntitySelection,
@@ -504,6 +510,21 @@ export interface UseMapStudioReturn {
     options?: { proximityThreshold?: number },
   ) => AiExtractMergePlan;
 
+  // Full-Auto BYOK AI Vision Extraction & Top Banner Prompt
+  aiAutoState: AiAutoExtractionState;
+  aiAutoChunkLogs: AiAutoChunkLogEntry[];
+  startAutoAiExtraction: (
+    config: AiVisionProviderConfig,
+    mode: AiAutoExtractionMode,
+    knownPlaces?: string[],
+  ) => Promise<RunAutoAiMapExtractionSummary | null>;
+  stopAutoAiExtraction: () => void;
+  setAiAutoMode: (mode: AiAutoExtractionMode) => void;
+  setAiAutoKnownPlaces: (places: string[], worldbookName: string | null) => void;
+  clearAiAutoSummary: () => void;
+  backdropAiHintDismissed: boolean;
+  dismissBackdropAiHint: () => void;
+
   // Vertical Z-Layers & Onion Skin
   zLayers: ZLayer[];
   activeZLayerId: string;
@@ -713,11 +734,21 @@ export function useMapStudio(): UseMapStudioReturn {
     useState<CanvasImageSource | null>(null);
   const [backdropVersion, setBackdropVersion] = useState<number>(0);
 
-  // Realm polygon draft & AI extraction modal / 1:1 crop state
+  // Realm polygon draft & AI extraction modal / 1:1 crop / full-auto state
   const [polygonDraft, setPolygonDraft] = useState<Vec2[]>([]);
   const [aiExtractOpen, setAiExtractOpen] = useState<boolean>(false);
   const [aiCropMode, setAiCropMode] = useState<boolean>(false);
   const [aiCropRect, setAiCropRect] = useState<BBox | null>(null);
+  const [aiAutoState, setAiAutoState] = useState<AiAutoExtractionState>(() => ({
+    running: false,
+    mode: 'macro',
+    progress: null,
+    summary: null,
+    knownPlaces: [],
+    worldbookName: null,
+  }));
+  const [aiAutoChunkLogs, setAiAutoChunkLogs] = useState<AiAutoChunkLogEntry[]>([]);
+  const [backdropAiHintDismissed, setBackdropAiHintDismissed] = useState<boolean>(false);
 
   // Desktop director's desk: both drawers closed by default so map canvas >= 85%
   const [generateDrawerOpen, setGenerateDrawerOpen] = useState<boolean>(false);
@@ -766,6 +797,7 @@ export function useMapStudio(): UseMapStudioReturn {
     realmBrushRadius: 56,
     realmToolMode: 'brush',
     wandTolerance: 24,
+    realmSubtractOthers: true,
     touchDrawLocked: true,
   }));
   const [routeDraft, setRouteDraft] = useState<RouteDraftState | null>(null);
@@ -828,6 +860,11 @@ export function useMapStudio(): UseMapStudioReturn {
   toolSettingsRef.current = toolSettings;
   const polygonDraftRef = useRef<Vec2[]>(polygonDraft);
   polygonDraftRef.current = polygonDraft;
+  const aiAutoStateRef = useRef<AiAutoExtractionState>(aiAutoState);
+  aiAutoStateRef.current = aiAutoState;
+  const aiAutoAbortRef = useRef<AbortController | null>(null);
+  const aiAutoRunIdRef = useRef<number>(0);
+  const aiAutoRunningRef = useRef<boolean>(false);
 
   const idbRef = useRef<IndexedDbStorageAdapter | null>(null);
   const localFileRef = useRef<LocalFileStorageAdapter | null>(null);
@@ -1502,6 +1539,10 @@ export function useMapStudio(): UseMapStudioReturn {
   }, [scheduleAutoSave, syncUndoFlags]);
 
   const undo = useCallback(() => {
+    if (aiAutoRunningRef.current) {
+      showToast('AI 全自动识图进行中，请先点击「停止并保留」后再撤销', 'warning');
+      return;
+    }
     setTimelinePlaying(false);
     const prevDoc = undoManagerRef.current.undo();
     if (!prevDoc) return;
@@ -1520,6 +1561,10 @@ export function useMapStudio(): UseMapStudioReturn {
   }, [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
 
   const redo = useCallback(() => {
+    if (aiAutoRunningRef.current) {
+      showToast('AI 全自动识图进行中，请先点击「停止并保留」后再重做', 'warning');
+      return;
+    }
     setTimelinePlaying(false);
     const nextDoc = undoManagerRef.current.redo();
     if (!nextDoc) return;
@@ -1674,6 +1719,13 @@ export function useMapStudio(): UseMapStudioReturn {
           : shouldCleanCanvas;
 
       const liveSeq = ++liveBackdropSeqRef.current;
+      if (aiAutoAbortRef.current) {
+        aiAutoRunIdRef.current += 1;
+        aiAutoAbortRef.current.abort();
+        aiAutoAbortRef.current = null;
+        aiAutoRunningRef.current = false;
+        setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
+      }
       liveBackdropSourceRef.current = null;
       liveBackdropHashRef.current = null;
       setBackdropLiveImage(null);
@@ -1936,6 +1988,7 @@ export function useMapStudio(): UseMapStudioReturn {
           setScene(nextScene);
           setNodesById(nextNodes);
           setRevision(revisionRef.current);
+          setBackdropAiHintDismissed(false);
           setBackdropOverviewSafely(overviewDrawable);
           scheduleAutoSave(baseDoc);
         } else {
@@ -2071,6 +2124,14 @@ export function useMapStudio(): UseMapStudioReturn {
     setDocument(nextDoc);
     setRevision(revisionRef.current);
     clearLiveBackdropReference();
+    if (aiAutoAbortRef.current) {
+      aiAutoRunIdRef.current += 1;
+      aiAutoAbortRef.current.abort();
+      aiAutoAbortRef.current = null;
+      aiAutoRunningRef.current = false;
+      setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
+    }
+    setBackdropAiHintDismissed(false);
     setBackdropOverviewSafely(null);
     setBackdropImportState({ stage: 'idle', percent: 0 });
     setAiCropRect(null);
@@ -2091,6 +2152,7 @@ export function useMapStudio(): UseMapStudioReturn {
       if (ring.length < 3) return null;
       const curDoc = docRef.current;
       const targetId = toolSettingsRef.current.realmBrushTargetId;
+      const subtractOthers = toolSettingsRef.current.realmSubtractOthers;
       const existingRealm = targetId
         ? curDoc.layers.realms.find((r) => r.id === targetId)
         : undefined;
@@ -2104,6 +2166,7 @@ export function useMapStudio(): UseMapStudioReturn {
             mode: 'append',
             smoothPasses: 0,
             updateSettlements: true,
+            subtractOthers,
           },
           { actor: 'user', summary: `${actionVerb}「${existingRealm.name}」疆域` },
         );
@@ -2152,6 +2215,7 @@ export function useMapStudio(): UseMapStudioReturn {
           mode: 'append',
           smoothPasses: 0,
           updateSettlements: true,
+          subtractOthers,
         },
       ];
 
@@ -2342,6 +2406,408 @@ export function useMapStudio(): UseMapStudioReturn {
       return plan;
     },
     [runMutation, showToast],
+  );
+
+  const dismissBackdropAiHint = useCallback(() => {
+    setBackdropAiHintDismissed(true);
+  }, []);
+
+  const setAiAutoMode = useCallback((mode: AiAutoExtractionMode) => {
+    setAiAutoState((prev) => (prev.mode === mode ? prev : { ...prev, mode }));
+  }, []);
+
+  const setAiAutoKnownPlaces = useCallback(
+    (places: string[], worldbookName: string | null) => {
+      setAiAutoState((prev) => ({
+        ...prev,
+        knownPlaces: places,
+        worldbookName,
+      }));
+    },
+    [],
+  );
+
+  const clearAiAutoSummary = useCallback(() => {
+    setAiAutoState((prev) => ({
+      ...prev,
+      summary: null,
+      progress: prev.running ? prev.progress : null,
+    }));
+    setAiAutoChunkLogs([]);
+  }, []);
+
+  const stopAutoAiExtraction = useCallback(() => {
+    if (aiAutoAbortRef.current && !aiAutoAbortRef.current.signal.aborted) {
+      aiAutoAbortRef.current.abort();
+      setAiAutoState((prev) =>
+        prev.running && prev.progress
+          ? {
+              ...prev,
+              progress: {
+                ...prev.progress,
+                statusMessage: '正在停止并保留已识别成果...',
+              },
+            }
+          : prev,
+      );
+    }
+  }, []);
+
+  const startAutoAiExtraction = useCallback(
+    async (
+      config: AiVisionProviderConfig,
+      mode: AiAutoExtractionMode,
+      knownPlaces?: string[],
+    ): Promise<RunAutoAiMapExtractionSummary | null> => {
+      if (aiAutoRunningRef.current) {
+        showToast('AI 全自动识图正在进行中，请等待完成或先点击停止', 'info');
+        return null;
+      }
+
+      const curDoc = docRef.current;
+      const curLayer = resolveActiveZLayer(curDoc);
+      const curBackdrop = resolveActiveBackdrop(curDoc, curLayer);
+      if (!curBackdrop) {
+        showToast('请先导入高清地图底图后再启动全自动识图', 'warning');
+        return null;
+      }
+
+      const controller = new AbortController();
+      const runId = ++aiAutoRunIdRef.current;
+      aiAutoAbortRef.current = controller;
+      aiAutoRunningRef.current = true;
+
+      const effectivePlaces =
+        knownPlaces !== undefined ? knownPlaces : aiAutoStateRef.current.knownPlaces;
+
+      setAiAutoChunkLogs([]);
+      setAiAutoState((prev) => ({
+        ...prev,
+        running: true,
+        mode,
+        summary: null,
+        knownPlaces: effectivePlaces,
+        progress: {
+          phase: 'preparing',
+          completedSteps: 0,
+          totalSteps: 1,
+          activeChunkLabels: [],
+          failedChunks: 0,
+          retriedChunks: 0,
+          discoveredRealms: 0,
+          discoveredSettlements: 0,
+          discoveredRoutes: 0,
+          statusMessage: '正在准备底图高清原图...',
+        },
+      }));
+
+      const handle = await loadBackdropHighResImage();
+      if (!handle || controller.signal.aborted || runId !== aiAutoRunIdRef.current) {
+        handle?.release();
+        if (runId === aiAutoRunIdRef.current) {
+          aiAutoRunningRef.current = false;
+          aiAutoAbortRef.current = null;
+          setAiAutoState((prev) => ({
+            ...prev,
+            running: false,
+            progress: controller.signal.aborted
+              ? {
+                  phase: 'aborted',
+                  completedSteps: 0,
+                  totalSteps: 1,
+                  activeChunkLabels: [],
+                  failedChunks: 0,
+                  retriedChunks: 0,
+                  discoveredRealms: 0,
+                  discoveredSettlements: 0,
+                  discoveredRoutes: 0,
+                  statusMessage: '已取消全自动识图',
+                }
+              : {
+                  phase: 'error',
+                  completedSteps: 0,
+                  totalSteps: 1,
+                  activeChunkLabels: [],
+                  failedChunks: 0,
+                  retriedChunks: 0,
+                  discoveredRealms: 0,
+                  discoveredSettlements: 0,
+                  discoveredRoutes: 0,
+                  statusMessage: '无法读取当前底图高清原图，请重新导入底图后再试',
+                  lastError: '无法读取当前底图高清原图',
+                },
+          }));
+          if (!controller.signal.aborted) {
+            showToast('无法读取当前底图高清原图，请重新导入底图后再试', 'error');
+          }
+        }
+        return null;
+      }
+
+      // Snapshot pre-run document so the entire multi-chunk run becomes 1 clean undo checkpoint
+      const preAutoDoc = deepClone(docRef.current);
+      const targetNodeId = activeNodeIdRef.current;
+      const worldBounds = resolveBackdropBounds(
+        curBackdrop,
+        sceneRef.current.width,
+        sceneRef.current.height,
+      );
+
+      let appliedRealmsCreated = 0;
+      let appliedRealmsUpdated = 0;
+      let appliedSettlementsCreated = 0;
+      let appliedRoutesCreated = 0;
+      const collectedMutations: SingleWorldMutation[] = [];
+
+      const commitSingleUndoCheckpoint = (
+        status: RunAutoAiMapExtractionSummary['status'],
+      ): string | null => {
+        if (
+          collectedMutations.length === 0 ||
+          activeNodeIdRef.current !== targetNodeId ||
+          docRef.current.meta.id !== preAutoDoc.meta.id
+        ) {
+          return null;
+        }
+
+        const modeLabel = mode === 'hd-chunks' ? '高清全细节' : '极速宏观';
+        const statusSuffix =
+          status === 'aborted'
+            ? '（已停止并保留成果）'
+            : status === 'partial_error'
+              ? '（部分分块失败，已保留成果）'
+              : '';
+        const statParts: string[] = [];
+        if (appliedRealmsCreated > 0) statParts.push(`新增 ${appliedRealmsCreated} 个势力`);
+        if (appliedRealmsUpdated > 0) statParts.push(`融合 ${appliedRealmsUpdated} 处势力边界`);
+        if (appliedSettlementsCreated > 0) {
+          statParts.push(`新增 ${appliedSettlementsCreated} 座城镇`);
+        }
+        if (appliedRoutesCreated > 0) statParts.push(`新增 ${appliedRoutesCreated} 条路线`);
+        const summaryText = `AI 全自动识图（${modeLabel}）${statusSuffix}：${statParts.join('、') || '已增量更新地图'}`;
+
+        // Security invariant: summary & eventLog strictly exclude API keys and base URLs
+        const finalDoc = deepClone(docRef.current);
+        finalDoc.timeline.eventLog.push({
+          id: `evt_ai_auto_${Date.now().toString(36)}`,
+          timestamp: new Date().toISOString(),
+          snapshotId: finalDoc.timeline.activeSnapshotId,
+          actor: 'user',
+          summary: summaryText,
+          mutation: {
+            type: 'world:batch',
+            mutations: collectedMutations.slice(0, 200),
+            summary: summaryText,
+          },
+        });
+
+        docRef.current = finalDoc;
+        revisionRef.current += 1;
+        const nextRev = revisionRef.current;
+
+        undoManagerRef.current.push(finalDoc);
+        syncUndoFlags();
+        setDocument(finalDoc);
+        setRevision(nextRev);
+        scheduleAutoSave(finalDoc);
+
+        bridgeRef.current?.emit('document:change', {
+          mapId: finalDoc.meta.id,
+          revision: nextRev,
+          reason: 'edit',
+          dirty: true,
+          changedLayers: ['realms', 'settlements', 'routes', 'labels'],
+        });
+
+        return summaryText;
+      };
+
+      try {
+        const summary = await runAutoAiMapExtraction({
+          config,
+          mode,
+          sourceImage: handle.source,
+          sourceWidth: curBackdrop.width,
+          sourceHeight: curBackdrop.height,
+          worldBounds,
+          knownPlaces: effectivePlaces.length > 0 ? effectivePlaces : undefined,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (runId !== aiAutoRunIdRef.current) return;
+            setAiAutoState((prev) => ({
+              ...prev,
+              progress,
+            }));
+          },
+          onChunkResult: (result) => {
+            if (
+              runId !== aiAutoRunIdRef.current ||
+              activeNodeIdRef.current !== targetNodeId ||
+              docRef.current.meta.id !== preAutoDoc.meta.id
+            ) {
+              return;
+            }
+            const plan = planAiExtractMergeMutations(
+              docRef.current,
+              sceneRef.current,
+              result.payload,
+            );
+
+            setAiAutoChunkLogs((prev) => [
+              ...prev,
+              {
+                id: `chunk_${runId}_${result.stepIndex}_${prev.length}`,
+                stepIndex: result.stepIndex,
+                totalSteps: result.totalSteps,
+                chunkLabel: result.chunkLabel,
+                isMacro: result.isMacro,
+                realmsAdded: plan.stats.realmsCreated,
+                realmsUpdated: plan.stats.realmsUpdated,
+                settlementsAdded: plan.stats.settlementsCreated,
+                routesAdded: plan.stats.routesCreated,
+                warnings: [...result.warnings, ...plan.warnings].slice(0, 5),
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+
+            if (plan.mutation.mutations.length === 0) {
+              return;
+            }
+
+            // Stream-merge directly onto the canvas without creating fragmented undo entries
+            hasUserActedRef.current = true;
+            setTimelinePlaying(false);
+            const mutRes = applyMutation(docRef.current, plan.mutation, {
+              actor: 'user',
+              summary: `AI 识图块「${result.chunkLabel}」`,
+              recordLog: false,
+            });
+            docRef.current = mutRes.document;
+            sceneRef.current = mutRes.scene;
+            revisionRef.current += 1;
+            setDocument(mutRes.document);
+            setScene(mutRes.scene);
+            setRevision(revisionRef.current);
+            syncRealmBrushDefault(mutRes.document);
+
+            appliedRealmsCreated += plan.stats.realmsCreated;
+            appliedRealmsUpdated += plan.stats.realmsUpdated;
+            appliedSettlementsCreated += plan.stats.settlementsCreated;
+            appliedRoutesCreated += plan.stats.routesCreated;
+            for (const m of plan.mutation.mutations) {
+              if (collectedMutations.length < 200) {
+                collectedMutations.push(m);
+              }
+            }
+          },
+        });
+
+        const checkpointSummary = commitSingleUndoCheckpoint(summary.status);
+
+        if (runId === aiAutoRunIdRef.current) {
+          setAiAutoState((prev) => ({
+            ...prev,
+            running: false,
+            summary,
+            progress: prev.progress
+              ? {
+                  ...prev.progress,
+                  phase:
+                    summary.status === 'aborted'
+                      ? 'aborted'
+                      : summary.status === 'partial_error' && summary.completedSteps === 0
+                        ? 'error'
+                        : 'completed',
+                  completedSteps: summary.completedSteps,
+                  totalSteps: summary.totalSteps,
+                  failedChunks: summary.failedSteps,
+                  activeChunkLabels: [],
+                }
+              : null,
+          }));
+
+          if (summary.status === 'aborted') {
+            showToast(
+              checkpointSummary
+                ? `${checkpointSummary}（按 Ctrl+Z 可一键还原）`
+                : '已停止全自动识图（未改动当前画布）',
+              'info',
+            );
+          } else if (checkpointSummary) {
+            showToast(
+              `${checkpointSummary}（按 Ctrl+Z 可一键还原）`,
+              summary.status === 'partial_error' ? 'warning' : 'success',
+            );
+          } else if (summary.errors.length > 0) {
+            showToast(`全自动识图失败：${summary.errors[0]}`, 'error');
+          } else {
+            showToast('全自动识图完成，当前画面未检测到需要新增的实体', 'info');
+          }
+        }
+
+        return summary;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '全自动识图执行出现意外中断';
+        const fallbackStatus: RunAutoAiMapExtractionSummary['status'] = controller.signal.aborted
+          ? 'aborted'
+          : 'partial_error';
+        const checkpointSummary = commitSingleUndoCheckpoint(fallbackStatus);
+
+        const fallbackSummary: RunAutoAiMapExtractionSummary = {
+          status: fallbackStatus,
+          completedSteps: aiAutoStateRef.current.progress?.completedSteps ?? 0,
+          totalSteps: aiAutoStateRef.current.progress?.totalSteps ?? 1,
+          failedSteps: 1,
+          discoveredRealms: appliedRealmsCreated,
+          discoveredSettlements: appliedSettlementsCreated,
+          discoveredRoutes: appliedRoutesCreated,
+          errors: [msg],
+        };
+
+        if (runId === aiAutoRunIdRef.current) {
+          setAiAutoState((prev) => ({
+            ...prev,
+            running: false,
+            summary: fallbackSummary,
+            progress: {
+              phase: fallbackStatus === 'aborted' ? 'aborted' : 'error',
+              completedSteps: fallbackSummary.completedSteps,
+              totalSteps: fallbackSummary.totalSteps,
+              activeChunkLabels: [],
+              failedChunks: 1,
+              retriedChunks: prev.progress?.retriedChunks ?? 0,
+              discoveredRealms: appliedRealmsCreated,
+              discoveredSettlements: appliedSettlementsCreated,
+              discoveredRoutes: appliedRoutesCreated,
+              statusMessage: checkpointSummary
+                ? '已保留已识别成果'
+                : msg,
+              lastError: msg,
+            },
+          }));
+          showToast(
+            checkpointSummary
+              ? `${checkpointSummary}（按 Ctrl+Z 可一键还原）`
+              : `全自动识图中断：${msg}`,
+            checkpointSummary ? 'warning' : 'error',
+          );
+        }
+        return fallbackSummary;
+      } finally {
+        handle.release();
+        if (runId === aiAutoRunIdRef.current) {
+          aiAutoRunningRef.current = false;
+          aiAutoAbortRef.current = null;
+        }
+      }
+    },
+    [
+      loadBackdropHighResImage,
+      scheduleAutoSave,
+      showToast,
+      syncRealmBrushDefault,
+      syncUndoFlags,
+    ],
   );
 
   /* ---- Vertical Z-Layers & Onion Skin ---- */
@@ -2749,6 +3215,13 @@ export function useMapStudio(): UseMapStudioReturn {
       setRouteDraft(null);
       setPolygonDraft([]);
       setAiCropRect(null);
+      if (aiAutoAbortRef.current) {
+        aiAutoRunIdRef.current += 1;
+        aiAutoAbortRef.current.abort();
+        aiAutoAbortRef.current = null;
+        aiAutoRunningRef.current = false;
+        setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
+      }
       clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
       syncUndoFlags();
@@ -3409,6 +3882,13 @@ export function useMapStudio(): UseMapStudioReturn {
     ) => {
       hasUserActedRef.current = true;
       setTimelinePlaying(false);
+      if (aiAutoAbortRef.current) {
+        aiAutoRunIdRef.current += 1;
+        aiAutoAbortRef.current.abort();
+        aiAutoAbortRef.current = null;
+        aiAutoRunningRef.current = false;
+        setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
+      }
       const cleanSeed = seed.trim() || generateRandomSeed();
       const nextDoc = generateDocument(cleanSeed, params, {
         themeId: docRef.current.view.themeId,
@@ -4872,6 +5352,12 @@ export function useMapStudio(): UseMapStudioReturn {
   useEffect(() => {
     const cache = tileCacheRef.current;
     return () => {
+      if (aiAutoAbortRef.current) {
+        aiAutoRunIdRef.current += 1;
+        aiAutoAbortRef.current.abort();
+        aiAutoAbortRef.current = null;
+        aiAutoRunningRef.current = false;
+      }
       cancelViewportAnimation();
       if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
@@ -4945,6 +5431,15 @@ export function useMapStudio(): UseMapStudioReturn {
     cancelAiCropSelection,
     clearAiCropRect,
     applyAiExtractPayload,
+    aiAutoState,
+    aiAutoChunkLogs,
+    startAutoAiExtraction,
+    stopAutoAiExtraction,
+    setAiAutoMode,
+    setAiAutoKnownPlaces,
+    clearAiAutoSummary,
+    backdropAiHintDismissed,
+    dismissBackdropAiHint,
     zLayers,
     activeZLayerId,
     activeZLayer,

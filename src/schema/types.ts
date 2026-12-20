@@ -518,6 +518,8 @@ export interface RealmAddPolygonMutation {
   mode?: 'append' | 'replace';
   smoothPasses?: number;
   updateSettlements?: boolean;
+  /** Subtract overlapping regions from other unlocked custom-polygon realms (default true). */
+  subtractOthers?: boolean;
 }
 
 export interface RealmClearCustomGeometryMutation {

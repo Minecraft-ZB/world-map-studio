@@ -631,6 +631,29 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </div>
           )}
 
+          {(activeSubMode === 'polygon' || activeSubMode === 'wand') && (
+            <label
+              title="跨势力圈地时自动扣除邻国被覆盖的重叠区域，边界严丝合缝"
+              className="flex min-h-[30px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <input
+                  type="checkbox"
+                  aria-label="自动扣重叠"
+                  checked={toolSettings.realmSubtractOthers}
+                  onChange={(e) =>
+                    updateToolSettings({ realmSubtractOthers: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 rounded accent-[var(--wms-accent)]"
+                />
+                <span>自动扣重叠</span>
+              </span>
+              <span className="text-[10.5px] text-[var(--wms-text-muted)]">
+                {toolSettings.realmSubtractOthers ? '已开启' : '已关闭'}
+              </span>
+            </label>
+          )}
+
           {/* Target Realm Swatch Picker (hidden only in pure Eraser mode) */}
           {activeSubMode !== 'eraser' && (
             <>

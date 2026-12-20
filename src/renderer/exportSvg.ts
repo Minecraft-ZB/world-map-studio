@@ -113,6 +113,42 @@ function createFormatter(precision: number): (n: number) => string {
   };
 }
 
+function signedRingAreaScreen(ring: readonly Vec2[]): number {
+  const n = ring.length;
+  if (n < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+function orientedPolygonRingToPath(
+  ring: readonly Vec2[],
+  expectClockwise: boolean,
+  fmt: (n: number) => string,
+): string {
+  if (ring.length < 3) return '';
+  const area = signedRingAreaScreen(ring);
+  if (Math.abs(area) <= 1e-6) return '';
+  const reverse = expectClockwise ? area < 0 : area > 0;
+  if (!reverse) {
+    let d = `M${fmt(ring[0][0])},${fmt(ring[0][1])}`;
+    for (let i = 1; i < ring.length; i += 1) {
+      d += `L${fmt(ring[i][0])},${fmt(ring[i][1])}`;
+    }
+    return `${d}Z`;
+  }
+  const last = ring.length - 1;
+  let d = `M${fmt(ring[last][0])},${fmt(ring[last][1])}`;
+  for (let i = last - 1; i >= 0; i -= 1) {
+    d += `L${fmt(ring[i][0])},${fmt(ring[i][1])}`;
+  }
+  return `${d}Z`;
+}
+
 function polygonRingToPath(
   ring: readonly Vec2[],
   fmt: (n: number) => string,
@@ -1037,14 +1073,17 @@ export function exportToSvg(
 
       const polyD = realm.polygons
         .map((poly) =>
-          poly.map((ring) => polygonRingToPath(ring, fmt)).filter(Boolean).join(''),
+          poly
+            .map((ring, rIdx) => orientedPolygonRingToPath(ring, rIdx === 0, fmt))
+            .filter(Boolean)
+            .join(''),
         )
         .filter(Boolean)
         .join('');
 
       if (polyD) {
         rPieces.push(
-          `<path d="${polyD}" fill="${fill}" fill-opacity="${fmt(activeTheme.realms.fillOpacity)}" fill-rule="evenodd"${!isBackdropTracingSvg && landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
+          `<path d="${polyD}" fill="${fill}" fill-opacity="${fmt(activeTheme.realms.fillOpacity)}" fill-rule="nonzero"${!isBackdropTracingSvg && landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
         );
       }
 
