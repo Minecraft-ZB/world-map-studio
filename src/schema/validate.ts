@@ -53,7 +53,7 @@ import {
 
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export const MAX_DOCUMENT_JSON_BYTES = 20 * 1024 * 1024; // 20 MB DoS guard for light-shell JSON
-const SAFE_DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
 const SAFE_HTTP_OR_RELATIVE_URL_REGEX = /^(https?:\/\/|\/|\.\.?\/)/i;
 const SAFE_BLOB_PREVIEW_URL_REGEX = /^blob:(?:https?:\/\/|null\/|nodedata:)[^\s<>"']+$/i;
 const DANGEROUS_SCHEME_REGEX =

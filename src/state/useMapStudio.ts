@@ -71,6 +71,7 @@ import {
   type HostBridge,
 } from '../integration';
 import {
+  computeDynamicMaxZoom,
   exportToPng,
   exportToSvg,
   fitSceneToViewport,
@@ -766,7 +767,7 @@ export function useMapStudio(): UseMapStudioReturn {
   // Backdrop overview & 512px tile LRU cache (GPU memory bounded)
   const backdropOverviewRef = useRef<CanvasImageSource | null>(null);
   const backdropHydrateSeqRef = useRef<number>(0);
-  const tileCacheRef = useRef<TileImageCache>(createTileImageCache(64));
+  const tileCacheRef = useRef<TileImageCache>(createTileImageCache(96));
   const pendingTileHashesRef = useRef<Set<string>>(new Set());
   const backdropRepaintRafRef = useRef<number | null>(null);
 
@@ -1143,7 +1144,19 @@ export function useMapStudio(): UseMapStudioReturn {
         vp.viewportWidth * 0.5,
         vp.viewportHeight * 0.5,
       ];
-      const next = zoomAtPoint(vp, focal, factor, 0.35, 6);
+      const activeLayer = resolveActiveZLayer(docRef.current);
+      const currentBackdrop =
+        activeLayer.kind === 'surface'
+          ? docRef.current.view.backdrop ?? null
+          : activeLayer.backdrop ?? null;
+      const maxZoom = computeDynamicMaxZoom(
+        sceneRef.current.width,
+        sceneRef.current.height,
+        currentBackdrop,
+        6,
+        16,
+      );
+      const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
       commitViewport(next, true);
     },
     [cancelViewportAnimation, commitViewport],
@@ -1518,8 +1531,82 @@ export function useMapStudio(): UseMapStudioReturn {
 
       try {
         const adapter = getIdbAdapter();
+        const targetSceneDoc = nodesByIdRef.current[targetNodeId] ?? docRef.current;
+
+        let cleanAssetId = '';
+        let cleanBackdropHash = '';
+        let lastSavedLevel = -1;
+
+        const applyTilePyramidToTarget = (
+          pyramid: ImageTilePyramidMeta,
+          completedLevel: number,
+          isComplete: boolean,
+        ) => {
+          if (!cleanAssetId || !cleanBackdropHash) return;
+          const sourceDoc = nodesByIdRef.current[targetNodeId] ?? docRef.current;
+          const nextAssets = sourceDoc.assets[cleanAssetId]
+            ? {
+                ...sourceDoc.assets,
+                [cleanAssetId]: {
+                  ...sourceDoc.assets[cleanAssetId],
+                  tilePyramid: pyramid,
+                },
+              }
+            : sourceDoc.assets;
+
+          let nextView = sourceDoc.view;
+          let nextZLayers = sourceDoc.zLayers;
+
+          if (
+            targetZLayerId === 'surface' &&
+            sourceDoc.view.backdrop?.hash === cleanBackdropHash
+          ) {
+            nextView = {
+              ...sourceDoc.view,
+              backdrop: {
+                ...sourceDoc.view.backdrop,
+                tilePyramid: pyramid,
+              },
+            };
+          } else if (targetZLayerId !== 'surface' && sourceDoc.zLayers) {
+            nextZLayers = sourceDoc.zLayers.map((l) =>
+              l.id === targetZLayerId && l.backdrop?.hash === cleanBackdropHash
+                ? { ...l, backdrop: { ...l.backdrop, tilePyramid: pyramid } }
+                : l,
+            );
+          }
+
+          const latestDoc: MapDocumentV1 = {
+            ...sourceDoc,
+            assets: nextAssets,
+            view: nextView,
+            ...(nextZLayers ? { zLayers: nextZLayers } : {}),
+          };
+
+          const updatedNodes = {
+            ...nodesByIdRef.current,
+            [targetNodeId]: latestDoc,
+          };
+          nodesByIdRef.current = updatedNodes;
+
+          if (activeNodeIdRef.current === targetNodeId) {
+            docRef.current = latestDoc;
+            setDocument(latestDoc);
+            setNodesById(updatedNodes);
+            setBackdropVersion((v) => v + 1);
+            if (isComplete || completedLevel > lastSavedLevel) {
+              lastSavedLevel = Math.max(lastSavedLevel, completedLevel);
+              scheduleAutoSave(latestDoc);
+            }
+          } else {
+            setNodesById(updatedNodes);
+          }
+        };
+
         const result = await ingestBackdropImage(file, adapter, {
           filename: file.name,
+          sceneWidth: targetSceneDoc.coordinateSystem.width,
+          sceneHeight: targetSceneDoc.coordinateSystem.height,
           onProgress: (stage, percent) => {
             setBackdropImportState((prev) => ({
               ...prev,
@@ -1527,6 +1614,19 @@ export function useMapStudio(): UseMapStudioReturn {
               percent,
               fileName: file.name,
             }));
+          },
+          onPartialPyramid: (partialPyramid, completedLevel, isComplete) => {
+            applyTilePyramidToTarget(partialPyramid, completedLevel, isComplete);
+          },
+          getPriorityViewport: () => {
+            if (activeNodeIdRef.current !== targetNodeId) return null;
+            const vp = viewportRef.current;
+            if (!vp || vp.viewportWidth <= 0 || vp.viewportHeight <= 0) return null;
+            return {
+              visibleWorldBounds: getVisibleWorldBounds(vp),
+              scale: vp.scale,
+              dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+            };
           },
         });
 
@@ -1537,6 +1637,8 @@ export function useMapStudio(): UseMapStudioReturn {
         };
         const cleanAssetRecord = { ...result.assetRecord };
         delete cleanAssetRecord.dataUrl;
+        cleanAssetId = cleanAssetRecord.id;
+        cleanBackdropHash = cleanBackdrop.hash;
 
         const baseDoc = deepClone(
           nodesByIdRef.current[targetNodeId] ?? docRef.current,
@@ -1563,14 +1665,17 @@ export function useMapStudio(): UseMapStudioReturn {
         }
         baseDoc.meta.updatedAt = new Date().toISOString();
 
-        // Immediately decode <=2048px overview so user sees the image in <1s
+        // Immediately decode <=2560px overview so user sees the image in <1s
         const overviewDrawable = await decodeBlobToCanvasSource(result.overviewBlob);
         if (activeNodeIdRef.current === targetNodeId) {
           docRef.current = baseDoc;
+          const nextNodes = { ...nodesByIdRef.current, [targetNodeId]: baseDoc };
+          nodesByIdRef.current = nextNodes;
           revisionRef.current += 1;
           undoManagerRef.current.push(baseDoc);
           syncUndoFlags();
           setDocument(baseDoc);
+          setNodesById(nextNodes);
           setRevision(revisionRef.current);
           setBackdropOverviewSafely(overviewDrawable);
           scheduleAutoSave(baseDoc);
@@ -1582,48 +1687,14 @@ export function useMapStudio(): UseMapStudioReturn {
         }
 
         showToast(
-          `底图「${file.name}」概览已就绪，后台正在静默切 512px 高清瓦片`,
+          `底图「${file.name}」高清概览已就绪，正在后台逐层切片（放大即刻按视口优先高清）`,
           'success',
         );
 
-        // Background silent 512px tile pyramid completion (never blocks main thread)
+        // Background silent 512px tile pyramid completion (progressive batches already pushed live)
         void result.tilingPromise
           .then((pyramid) => {
-            const latestDoc = deepClone(
-              nodesByIdRef.current[targetNodeId] ?? docRef.current,
-            );
-            if (latestDoc.assets[cleanAssetRecord.id]) {
-              latestDoc.assets[cleanAssetRecord.id] = {
-                ...latestDoc.assets[cleanAssetRecord.id],
-                tilePyramid: pyramid,
-              };
-            }
-            if (targetZLayerId === 'surface' && latestDoc.view.backdrop?.hash === cleanBackdrop.hash) {
-              latestDoc.view = {
-                ...latestDoc.view,
-                backdrop: {
-                  ...latestDoc.view.backdrop,
-                  tilePyramid: pyramid,
-                },
-              };
-            } else if (targetZLayerId !== 'surface' && latestDoc.zLayers) {
-              latestDoc.zLayers = latestDoc.zLayers.map((l) =>
-                l.id === targetZLayerId && l.backdrop?.hash === cleanBackdrop.hash
-                  ? { ...l, backdrop: { ...l.backdrop, tilePyramid: pyramid } }
-                  : l,
-              );
-            }
-
-            if (activeNodeIdRef.current === targetNodeId) {
-              docRef.current = latestDoc;
-              setDocument(latestDoc);
-              setBackdropVersion((v) => v + 1);
-              scheduleAutoSave(latestDoc);
-            } else {
-              const nextNodes = { ...nodesByIdRef.current, [targetNodeId]: latestDoc };
-              nodesByIdRef.current = nextNodes;
-              setNodesById(nextNodes);
-            }
+            applyTilePyramidToTarget(pyramid, pyramid.maxZoomLevel, true);
             setBackdropImportState({
               stage: 'done',
               percent: 100,
@@ -2209,6 +2280,58 @@ export function useMapStudio(): UseMapStudioReturn {
         let ingestedBackdrop: BackdropImageConfig | null = null;
         let tilingPromise: Promise<ImageTilePyramidMeta> | null = null;
 
+        let childNodeIdForPartial: string | null = null;
+        let childAssetIdForPartial = '';
+        let childBackdropHashForPartial = '';
+
+        const applyChildTilePyramid = (
+          pyramid: ImageTilePyramidMeta,
+          isComplete: boolean,
+        ) => {
+          if (!childNodeIdForPartial || !childAssetIdForPartial || !childBackdropHashForPartial) {
+            return;
+          }
+          const targetId = childNodeIdForPartial;
+          const sourceChild = nodesByIdRef.current[targetId] ?? docRef.current;
+          const nextAssets = sourceChild.assets[childAssetIdForPartial]
+            ? {
+                ...sourceChild.assets,
+                [childAssetIdForPartial]: {
+                  ...sourceChild.assets[childAssetIdForPartial],
+                  tilePyramid: pyramid,
+                },
+              }
+            : sourceChild.assets;
+          const nextView =
+            sourceChild.view.backdrop?.hash === childBackdropHashForPartial
+              ? {
+                  ...sourceChild.view,
+                  backdrop: {
+                    ...sourceChild.view.backdrop,
+                    tilePyramid: pyramid,
+                  },
+                }
+              : sourceChild.view;
+          const latestChild: MapDocumentV1 = {
+            ...sourceChild,
+            assets: nextAssets,
+            view: nextView,
+          };
+          const updatedNodes = { ...nodesByIdRef.current, [targetId]: latestChild };
+          nodesByIdRef.current = updatedNodes;
+          if (activeNodeIdRef.current === targetId) {
+            docRef.current = latestChild;
+            setDocument(latestChild);
+            setNodesById(updatedNodes);
+            setBackdropVersion((v) => v + 1);
+            if (isComplete) {
+              scheduleAutoSave(latestChild);
+            }
+          } else {
+            setNodesById(updatedNodes);
+          }
+        };
+
         if (options?.backdropFile) {
           setBackdropImportState({
             stage: 'reading',
@@ -2217,6 +2340,8 @@ export function useMapStudio(): UseMapStudioReturn {
           });
           const res = await ingestBackdropImage(options.backdropFile, getIdbAdapter(), {
             filename: options.backdropFile.name,
+            sceneWidth: parentDoc.coordinateSystem.width,
+            sceneHeight: parentDoc.coordinateSystem.height,
             onProgress: (stage, percent) => {
               setBackdropImportState({
                 stage,
@@ -2224,10 +2349,27 @@ export function useMapStudio(): UseMapStudioReturn {
                 fileName: options.backdropFile?.name,
               });
             },
+            onPartialPyramid: (partialPyramid, _lvl, isComplete) => {
+              applyChildTilePyramid(partialPyramid, isComplete);
+            },
+            getPriorityViewport: () => {
+              if (!childNodeIdForPartial || activeNodeIdRef.current !== childNodeIdForPartial) {
+                return null;
+              }
+              const vp = viewportRef.current;
+              if (!vp || vp.viewportWidth <= 0 || vp.viewportHeight <= 0) return null;
+              return {
+                visibleWorldBounds: getVisibleWorldBounds(vp),
+                scale: vp.scale,
+                dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+              };
+            },
           });
           ingestedBackdrop = { ...res.backdrop, previewUrl: undefined };
           ingestedAssetRecord = { ...res.assetRecord };
           delete ingestedAssetRecord.dataUrl;
+          childAssetIdForPartial = ingestedAssetRecord.id;
+          childBackdropHashForPartial = ingestedBackdrop.hash;
           ingestedOverview = await decodeBlobToCanvasSource(res.overviewBlob);
           tilingPromise = res.tilingPromise;
         }
@@ -2266,6 +2408,7 @@ export function useMapStudio(): UseMapStudioReturn {
         }
 
         const childId = materialized.node.nodeId;
+        childNodeIdForPartial = childId;
         const nextNodes: Record<string, MapDocumentV1> = {
           ...nodesByIdRef.current,
           [parentNodeId]: parentDoc,

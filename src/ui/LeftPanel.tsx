@@ -139,11 +139,11 @@ function BackdropImportTabContent({
 
   return (
     <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
-      {/* Hidden native file input (accepts large PNG/JPG/WebP with zero size blocking) */}
+      {/* Hidden native file input (accepts large PNG/JPG/WebP/AVIF with zero size blocking) */}
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/*"
+        accept="image/png,image/jpeg,image/webp,image/avif,.avif,image/*"
         aria-label="选择本地地图原图文件"
         className="hidden"
         onChange={(e) => {
@@ -174,7 +174,7 @@ function BackdropImportTabContent({
             拖放或选择现成地图图片
           </div>
           <p className="mt-1 mb-0 text-[12px] leading-relaxed text-[var(--wms-text-muted)]">
-            支持 70MB+ 超高清 PNG / JPG / WebP，先秒出预览图再后台静默切 512px 瓦片，零卡顿直存本地资产池。
+            支持 70MB+ 超高清 PNG / JPG / WebP / AVIF，单次解码秒出高清概览，后台逐层优先切片 512px 瓦片，放大至原图 1:1 依然锐利。
           </p>
         </div>
         {!isReadOnly && (

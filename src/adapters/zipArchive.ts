@@ -121,6 +121,7 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
   'image/webp': 'webp',
+  'image/avif': 'avif',
   'image/gif': 'gif',
   'application/json': 'json',
 };
@@ -130,6 +131,7 @@ const EXT_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
+  avif: 'image/avif',
   gif: 'image/gif',
   json: 'application/json',
 };

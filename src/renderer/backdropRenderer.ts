@@ -44,11 +44,52 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
+ * Computes aspect-ratio-preserving world bounds centered inside `[0, 0, sceneWidth, sceneHeight]`.
+ */
+export function computeAspectFitBackdropBounds(
+  imageWidth: number,
+  imageHeight: number,
+  sceneWidth: number,
+  sceneHeight: number,
+): BBox {
+  const sw = Math.max(1, Number.isFinite(sceneWidth) ? sceneWidth : 1600);
+  const sh = Math.max(1, Number.isFinite(sceneHeight) ? sceneHeight : 1000);
+  const iw = Math.max(1, Number.isFinite(imageWidth) ? imageWidth : sw);
+  const ih = Math.max(1, Number.isFinite(imageHeight) ? imageHeight : sh);
+
+  const imgAspect = iw / ih;
+  const sceneAspect = sw / sh;
+  if (Math.abs(imgAspect - sceneAspect) <= 0.002) {
+    return [0, 0, sw, sh];
+  }
+
+  let fitW = sw;
+  let fitH = sh;
+  if (imgAspect > sceneAspect) {
+    fitW = sw;
+    fitH = sw / imgAspect;
+  } else {
+    fitH = sh;
+    fitW = sh * imgAspect;
+  }
+  const offsetX = (sw - fitW) * 0.5;
+  const offsetY = (sh - fitH) * 0.5;
+  return [
+    Math.round(offsetX * 100) / 100,
+    Math.round(offsetY * 100) / 100,
+    Math.round((offsetX + fitW) * 100) / 100,
+    Math.round((offsetY + fitH) * 100) / 100,
+  ];
+}
+
+/**
  * Resolves the world-space bounding box [minX, minY, maxX, maxY] of a backdrop image.
- * Defaults to the full logical scene bounds `[0, 0, sceneWidth, sceneHeight]`.
+ * When `config.bounds` is omitted, preserves the image's native aspect ratio centered
+ * inside `[0, 0, sceneWidth, sceneHeight]` if `width`/`height` are known.
  */
 export function resolveBackdropBounds(
-  config: Pick<BackdropImageConfig, 'bounds'>,
+  config: Pick<BackdropImageConfig, 'bounds'> &
+    Partial<Pick<BackdropImageConfig, 'width' | 'height'>>,
   sceneWidth: number,
   sceneHeight: number,
 ): BBox {
@@ -61,6 +102,16 @@ export function resolveBackdropBounds(
     b[3] > b[1]
   ) {
     return [b[0], b[1], b[2], b[3]];
+  }
+  if (
+    typeof config.width === 'number' &&
+    typeof config.height === 'number' &&
+    Number.isFinite(config.width) &&
+    Number.isFinite(config.height) &&
+    config.width > 0 &&
+    config.height > 0
+  ) {
+    return computeAspectFitBackdropBounds(config.width, config.height, sceneWidth, sceneHeight);
   }
   return [0, 0, Math.max(1, sceneWidth), Math.max(1, sceneHeight)];
 }
@@ -126,51 +177,22 @@ function lookupTileHash(
   );
 }
 
-/**
- * Pure headless 512px tile pyramid level selector & viewport frustum culler.
- * Picks the tightest pyramid level matching `viewportScale * dpr` and returns ONLY
- * tiles intersecting `visibleWorldBounds` (with optional prefetch tile margin).
- */
-export function selectVisibleBackdropTiles(
-  meta: ImageTilePyramidMeta,
-  backdropBounds: BBox,
-  visibleWorldBounds: BBox,
-  viewportScale: number,
-  devicePixelRatio = 1,
-  prefetchMarginTiles = 0,
-): VisibleBackdropTile[] {
-  if (!meta.levels || meta.levels.length === 0) return [];
+function hasAnyTiles(level: ImageTilePyramidLevel): boolean {
+  return level.tiles !== undefined && Object.keys(level.tiles).length > 0;
+}
 
+function collectVisibleTilesForLevel(
+  chosen: ImageTilePyramidLevel,
+  tileSize: number,
+  backdropBounds: BBox,
+  intersection: BBox,
+  prefetchMarginTiles: number,
+): VisibleBackdropTile[] {
   const [bx0, by0, bx1, by1] = backdropBounds;
   const bw = bx1 - bx0;
   const bh = by1 - by0;
-  if (bw <= 0 || bh <= 0) return [];
+  const [ix0, iy0, ix1, iy1] = intersection;
 
-  const [vx0, vy0, vx1, vy1] = visibleWorldBounds;
-  const ix0 = Math.max(bx0, vx0);
-  const iy0 = Math.max(by0, vy0);
-  const ix1 = Math.min(bx1, vx1);
-  const iy1 = Math.min(by1, vy1);
-  if (ix1 <= ix0 || iy1 <= iy0) return [];
-
-  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0 ? viewportScale : 1;
-  const safeDpr = clamp(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 3);
-  const desiredPixelW = bw * safeScale * safeDpr;
-  const desiredPixelH = bh * safeScale * safeDpr;
-
-  const sortedLevels = [...meta.levels].sort(
-    (a, b) => a.width - b.width || a.level - b.level,
-  );
-  let chosen = sortedLevels[sortedLevels.length - 1];
-  for (let i = 0; i < sortedLevels.length; i += 1) {
-    const lvl = sortedLevels[i];
-    if (lvl.width >= desiredPixelW * 0.88 && lvl.height >= desiredPixelH * 0.88) {
-      chosen = lvl;
-      break;
-    }
-  }
-
-  const tileSize = Math.max(1, meta.tileSize || 512);
   const levelW = Math.max(1, chosen.width);
   const levelH = Math.max(1, chosen.height);
   const cols = Math.max(1, chosen.cols || Math.ceil(levelW / tileSize));
@@ -215,6 +237,96 @@ export function selectVisibleBackdropTiles(
   }
 
   return visible;
+}
+
+/**
+ * Pure headless 512px tile pyramid level selector & viewport frustum culler.
+ * Picks the tightest pyramid level whose native pixel resolution meets or exceeds
+ * `viewportScale * dpr` (threshold >= 1.0 so lower levels are never stretched blurry),
+ * falling back cleanly to the nearest populated level while progressive slicing runs.
+ */
+export function selectVisibleBackdropTiles(
+  meta: ImageTilePyramidMeta,
+  backdropBounds: BBox,
+  visibleWorldBounds: BBox,
+  viewportScale: number,
+  devicePixelRatio = 1,
+  prefetchMarginTiles = 0,
+): VisibleBackdropTile[] {
+  if (!meta.levels || meta.levels.length === 0) return [];
+
+  const [bx0, by0, bx1, by1] = backdropBounds;
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  if (bw <= 0 || bh <= 0) return [];
+
+  const [vx0, vy0, vx1, vy1] = visibleWorldBounds;
+  const ix0 = Math.max(bx0, vx0);
+  const iy0 = Math.max(by0, vy0);
+  const ix1 = Math.min(bx1, vx1);
+  const iy1 = Math.min(by1, vy1);
+  if (ix1 <= ix0 || iy1 <= iy0) return [];
+
+  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0 ? viewportScale : 1;
+  const safeDpr = clamp(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 3);
+  const desiredPixelW = bw * safeScale * safeDpr;
+  const desiredPixelH = bh * safeScale * safeDpr;
+
+  const sortedLevels = [...meta.levels].sort(
+    (a, b) => a.width - b.width || a.level - b.level,
+  );
+  let targetIdx = sortedLevels.length - 1;
+  for (let i = 0; i < sortedLevels.length; i += 1) {
+    const lvl = sortedLevels[i];
+    if (lvl.width >= desiredPixelW && lvl.height >= desiredPixelH) {
+      targetIdx = i;
+      break;
+    }
+  }
+
+  const tileSize = Math.max(1, meta.tileSize || 512);
+  const intersection: BBox = [ix0, iy0, ix1, iy1];
+
+  // Try ideal level first; if unsliced for this viewport, fall back to closest populated level
+  const idealTiles = hasAnyTiles(sortedLevels[targetIdx])
+    ? collectVisibleTilesForLevel(
+        sortedLevels[targetIdx],
+        tileSize,
+        backdropBounds,
+        intersection,
+        prefetchMarginTiles,
+      )
+    : [];
+  if (idealTiles.length > 0) {
+    return idealTiles;
+  }
+
+  for (let offset = 1; offset < sortedLevels.length; offset += 1) {
+    const lowerIdx = targetIdx - offset;
+    if (lowerIdx >= 0 && hasAnyTiles(sortedLevels[lowerIdx])) {
+      const lowerTiles = collectVisibleTilesForLevel(
+        sortedLevels[lowerIdx],
+        tileSize,
+        backdropBounds,
+        intersection,
+        prefetchMarginTiles,
+      );
+      if (lowerTiles.length > 0) return lowerTiles;
+    }
+    const upperIdx = targetIdx + offset;
+    if (upperIdx < sortedLevels.length && hasAnyTiles(sortedLevels[upperIdx])) {
+      const upperTiles = collectVisibleTilesForLevel(
+        sortedLevels[upperIdx],
+        tileSize,
+        backdropBounds,
+        intersection,
+        prefetchMarginTiles,
+      );
+      if (upperTiles.length > 0) return upperTiles;
+    }
+  }
+
+  return [];
 }
 
 /**
@@ -276,11 +388,13 @@ export function drawBackdropToContext(
     drewOverview = true;
   }
 
-  // 2. Overlay only viewport-visible 512×512 HD tiles matching current zoom * dpr
+  // 2. Overlay viewport-visible 512×512 HD tiles matching current zoom * dpr,
+  //    with graceful next-lower-level fallback so zooming stays crisp while top-tier tiles stream in
   if (source.config.tilePyramid && typeof source.resolveTileImage === 'function') {
+    const pyramid = source.config.tilePyramid;
     const visibleWorld = getVisibleWorldBounds(viewport);
     const tiles = selectVisibleBackdropTiles(
-      source.config.tilePyramid,
+      pyramid,
       bounds,
       visibleWorld,
       viewport.scale,
@@ -292,10 +406,67 @@ export function drawBackdropToContext(
     // Tiny sub-screen-pixel pad prevents hairline gaps between adjacent tiles at fractional zoom
     const seamPad = 0.4 / Math.max(0.25, viewport.scale);
 
+    // Pre-resolve target tiles and detect whether any visible target tile is still loading/missing
+    const resolvedTarget: Array<{ tile: VisibleBackdropTile; img: CanvasImageSource | null }> = [];
+    let missingCount = 0;
     for (let i = 0; i < tiles.length; i += 1) {
       const tile = tiles[i];
       const img = source.resolveTileImage(tile.hash);
-      if (!isDrawableImageSource(img)) continue;
+      if (isDrawableImageSource(img)) {
+        resolvedTarget.push({ tile, img });
+      } else {
+        resolvedTarget.push({ tile, img: null });
+        missingCount += 1;
+      }
+    }
+
+    // If some target tiles aren't decoded yet (or level is partially sliced), paint ready lower-level tiles first
+    const targetLevelNum = tiles.length > 0 ? tiles[0].level : -1;
+    const ix0 = Math.max(bx, visibleWorld[0]);
+    const iy0 = Math.max(by, visibleWorld[1]);
+    const ix1 = Math.min(bx1, visibleWorld[2]);
+    const iy1 = Math.min(by1, visibleWorld[3]);
+    if (
+      (missingCount > 0 || tiles.length === 0) &&
+      ix1 > ix0 &&
+      iy1 > iy0 &&
+      pyramid.levels.length > 1
+    ) {
+      const intersection: BBox = [ix0, iy0, ix1, iy1];
+      const tileSize = Math.max(1, pyramid.tileSize || 512);
+      const lowerLevels = [...pyramid.levels]
+        .filter((lvl) => (targetLevelNum < 0 || lvl.level < targetLevelNum) && hasAnyTiles(lvl))
+        .sort((a, b) => a.level - b.level);
+
+      for (let li = 0; li < lowerLevels.length; li += 1) {
+        const fallbackTiles = collectVisibleTilesForLevel(
+          lowerLevels[li],
+          tileSize,
+          bounds,
+          intersection,
+          0,
+        );
+        for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
+          const ft = fallbackTiles[fi];
+          const fImg = source.resolveTileImage(ft.hash);
+          if (!isDrawableImageSource(fImg)) continue;
+          const [fx0, fy0, fx1, fy1] = ft.worldBounds;
+          ctx.drawImage(
+            fImg,
+            fx0,
+            fy0,
+            fx1 - fx0 + seamPad,
+            fy1 - fy0 + seamPad,
+          );
+          tilesDrawn += 1;
+        }
+      }
+    }
+
+    // Finally draw crisp target-level tiles on top
+    for (let i = 0; i < resolvedTarget.length; i += 1) {
+      const { tile, img } = resolvedTarget[i];
+      if (!img) continue;
       const [tx0, ty0, tx1, ty1] = tile.worldBounds;
       ctx.drawImage(
         img,

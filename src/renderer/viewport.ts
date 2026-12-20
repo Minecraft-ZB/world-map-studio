@@ -16,6 +16,47 @@ import type {
 
 export const DEFAULT_MIN_SCALE = 0.25;
 export const DEFAULT_MAX_SCALE = 8;
+export const DEFAULT_BACKDROP_MAX_SCALE = 16;
+
+/**
+ * Dynamically widens maximum zoom ceiling when a super-HD backdrop image is active
+ * (e.g. a 14K 14594×8322 image fitted into 1600×912 needs ~9.1x for 1:1 native detail,
+ * allowing up to `capMaxZoom` = 16x for crisp inspection).
+ */
+export function computeDynamicMaxZoom(
+  sceneWidth: number,
+  sceneHeight: number,
+  backdrop?: {
+    width?: number;
+    height?: number;
+    bounds?: BBox;
+  } | null,
+  baseMaxZoom = 6,
+  capMaxZoom = DEFAULT_BACKDROP_MAX_SCALE,
+): number {
+  const safeBase = Math.max(1, Number.isFinite(baseMaxZoom) ? baseMaxZoom : 6);
+  const safeCap = Math.max(safeBase, Number.isFinite(capMaxZoom) ? capMaxZoom : DEFAULT_BACKDROP_MAX_SCALE);
+  if (!backdrop || !backdrop.width || !backdrop.height) {
+    return safeBase;
+  }
+  const bw =
+    backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[2] > backdrop.bounds[0]
+      ? backdrop.bounds[2] - backdrop.bounds[0]
+      : Math.max(1, sceneWidth);
+  const bh =
+    backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[3] > backdrop.bounds[1]
+      ? backdrop.bounds[3] - backdrop.bounds[1]
+      : Math.max(1, sceneHeight);
+  const nativeScaleX = backdrop.width / Math.max(1, bw);
+  const nativeScaleY = backdrop.height / Math.max(1, bh);
+  const nativeScale = Math.max(nativeScaleX, nativeScaleY);
+  if (!Number.isFinite(nativeScale) || nativeScale <= 0) {
+    return safeBase;
+  }
+  // Allow 1.5x over 1:1 native pixel ratio so fine text and coastline details inspect comfortably
+  const recommended = Math.ceil(nativeScale * 1.5);
+  return Math.max(safeBase, Math.min(safeCap, recommended));
+}
 
 export type ZoomLodTier = 'world' | 'region' | 'detail';
 

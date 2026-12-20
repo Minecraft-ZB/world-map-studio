@@ -24,6 +24,7 @@ import {
   ZOOM_LOD_LABELS_ZH,
   buildInteractiveOverlayModel,
   buildStarPolygon,
+  computeDynamicMaxZoom,
   getZoomLodTier,
   panViewport,
   screenToWorld,
@@ -54,7 +55,8 @@ interface DragSettlementState {
 }
 
 const MIN_ZOOM = 0.35;
-const MAX_ZOOM = 6;
+const BASE_MAX_ZOOM = 6;
+const BACKDROP_MAX_ZOOM_CAP = 16;
 const DRAG_THRESHOLD_PX = 5;
 const TERRAIN_BRUSH_THROTTLE_MS = 18;
 const REALM_BRUSH_THROTTLE_MS = 72;
@@ -574,7 +576,21 @@ export function MapViewport({ studio }: MapViewportProps) {
     };
   }, []);
 
-  // Non-passive wheel listener for cursor-centered zooming (0.35x .. 6x)
+  const dynamicMaxZoom = useMemo(
+    () =>
+      computeDynamicMaxZoom(
+        scene.width,
+        scene.height,
+        activeBackdrop,
+        BASE_MAX_ZOOM,
+        BACKDROP_MAX_ZOOM_CAP,
+      ),
+    [activeBackdrop, scene.height, scene.width],
+  );
+  const maxZoomRef = useRef<number>(dynamicMaxZoom);
+  maxZoomRef.current = dynamicMaxZoom;
+
+  // Non-passive wheel listener for cursor-centered zooming (0.35x .. dynamicMaxZoom up to 16x for 14K maps)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -585,7 +601,13 @@ export function MapViewport({ studio }: MapViewportProps) {
       const localPoint: Vec2 = [e.clientX - rect.left, e.clientY - rect.top];
       const delta = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaY;
       const factor = Math.exp(-delta * 0.00145);
-      const next = zoomAtPoint(viewportRef.current, localPoint, factor, MIN_ZOOM, MAX_ZOOM);
+      const next = zoomAtPoint(
+        viewportRef.current,
+        localPoint,
+        factor,
+        MIN_ZOOM,
+        maxZoomRef.current,
+      );
       setViewportDirect(next);
     };
 
@@ -1199,7 +1221,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const ratio = dist / prev.lastDist;
 
         let nextVp = panViewport(viewportRef.current, dx, dy);
-        nextVp = zoomAtPoint(nextVp, mid, ratio, MIN_ZOOM, MAX_ZOOM);
+        nextVp = zoomAtPoint(nextVp, mid, ratio, MIN_ZOOM, maxZoomRef.current);
         setViewportDirect(nextVp);
 
         pinchStateRef.current = { lastDist: dist, lastMid: mid };
@@ -1728,7 +1750,7 @@ export function MapViewport({ studio }: MapViewportProps) {
             onClick={() => fitToScreen(true)}
             aria-label="重置缩放并适配全图 (0)"
             title="点击适配全图 (快捷键 0)"
-            className="min-w-[46px] rounded-full px-1.5 py-0.5 text-center font-mono text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:min-w-[50px] md:px-2 md:py-1 md:text-[13px]"
+            className="min-w-[46px] whitespace-nowrap rounded-full px-1.5 py-0.5 text-center font-mono text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:min-w-[54px] md:px-2 md:py-1 md:text-[13px]"
           >
             {zoomPercent}%
           </button>

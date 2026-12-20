@@ -858,7 +858,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         <input
           ref={childBackdropInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/*"
+          accept="image/png,image/jpeg,image/webp,image/avif,.avif,image/*"
           aria-label="选择现成内部详图图片"
           className="hidden"
           onChange={(e) => {
