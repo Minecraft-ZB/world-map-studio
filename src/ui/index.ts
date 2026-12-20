@@ -7,6 +7,7 @@ export * from './ToolDock';
 export * from './TimelineBar';
 export * from './InspectorDrawer';
 export * from './ImportExportModal';
+export * from './AiExtractModal';
 export * from './MobileSheet';
 export * from './ConfirmDialog';
 export * from './ToastBanner';

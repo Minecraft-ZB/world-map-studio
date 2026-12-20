@@ -64,7 +64,9 @@ import {
   distSq,
   extractBoundaryRings,
   pointInPolygonWithHoles,
+  pointToSegmentDistance,
   polygonArea,
+  polygonCentroid,
   stripClosingDuplicate,
   vertexKey,
 } from './geometry';
@@ -285,6 +287,183 @@ export function clearEngineCaches(): void {
   entityRevisionCache.clear();
 }
 
+export const CUSTOM_GEOMETRY_EXTENSION_KEY = 'wms.customGeometry' as const;
+export const FREE_CANVAS_EXTENSION_KEY = 'wms.freeCanvas' as const;
+
+export function hasCustomRealmGeometry(realm: RealmEntity): boolean {
+  const ext = realm.extensions?.[CUSTOM_GEOMETRY_EXTENSION_KEY];
+  return Boolean(ext && ext.enabled === true);
+}
+
+export function hasFreeCanvasRealm(realm: RealmEntity): boolean {
+  const ext = realm.extensions?.[FREE_CANVAS_EXTENSION_KEY];
+  return Boolean(ext && ext.enabled === true);
+}
+
+/**
+ * Converts a `RealmGeometry` (Polygon or MultiPolygon) into normalized closed rings
+ * `[polygonIdx][ringIdx][vertexIdx]`, filtering degenerate rings.
+ */
+export function realmGeometryToPolygons(
+  geometry: RealmGeometry | undefined,
+): Vec2[][][] {
+  if (!geometry) return [];
+  const rawPolys =
+    geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+  const result: Vec2[][][] = [];
+  for (const poly of rawPolys) {
+    if (!Array.isArray(poly) || poly.length === 0) continue;
+    const outer = closeRing(poly[0]);
+    if (outer.length < 4 || polygonArea(outer) <= 1e-4) continue;
+    const rings: Vec2[][] = [outer];
+    for (let h = 1; h < poly.length; h += 1) {
+      const hole = closeRing(poly[h]);
+      if (hole.length >= 4 && polygonArea(hole) > 1e-4) {
+        rings.push(hole);
+      }
+    }
+    result.push(rings);
+  }
+  return result;
+}
+
+export function polygonWithHolesNetArea(poly: readonly Vec2[][]): number {
+  if (poly.length === 0) return 0;
+  let net = polygonArea(poly[0]);
+  for (let i = 1; i < poly.length; i += 1) {
+    net -= polygonArea(poly[i]);
+  }
+  return Math.max(0, net);
+}
+
+function minDistanceToPolygonRings(point: Vec2, poly: readonly Vec2[][]): number {
+  let minD = Infinity;
+  for (let r = 0; r < poly.length; r += 1) {
+    const ring = poly[r];
+    const len = ring.length;
+    if (len < 2) continue;
+    for (let i = 0; i < len; i += 1) {
+      const a = ring[i];
+      const b = ring[(i + 1) % len];
+      if (Math.abs(a[0] - b[0]) < 1e-9 && Math.abs(a[1] - b[1]) < 1e-9) continue;
+      const d = pointToSegmentDistance(point, a, b);
+      if (d < minD) minD = d;
+    }
+  }
+  return minD;
+}
+
+/**
+ * Finds a deterministic deep interior visual anchor point inside a polygon with optional holes
+ * (approximate pole of inaccessibility via 2-stage grid search + scanline fallback for slivers).
+ */
+export function findPolygonInteriorPoint(
+  poly: readonly Vec2[][],
+  fallback: Vec2,
+): Vec2 {
+  const outer = poly[0];
+  if (!outer || outer.length < 3) {
+    return [fallback[0], fallback[1]];
+  }
+
+  const [minX, minY, maxX, maxY] = computeBBox(outer);
+  const w = maxX - minX;
+  const h = maxY - minY;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 1e-6 || h <= 1e-6) {
+    return [fallback[0], fallback[1]];
+  }
+
+  const best: { pt: Vec2 | null; dist: number } = { pt: null, dist: -1 };
+
+  const consider = (pt: Vec2): void => {
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return;
+    if (!pointInPolygonWithHoles(pt, poly)) return;
+    const d = minDistanceToPolygonRings(pt, poly);
+    if (d > best.dist) {
+      best.dist = d;
+      best.pt = [pt[0], pt[1]];
+    }
+  };
+
+  const openOuter = stripClosingDuplicate(outer);
+  const centroid = polygonCentroid(openOuter);
+  consider(centroid);
+  consider([(minX + maxX) * 0.5, (minY + maxY) * 0.5]);
+
+  const coarseSteps = 9;
+  const cellW = w / coarseSteps;
+  const cellH = h / coarseSteps;
+  for (let gy = 0; gy < coarseSteps; gy += 1) {
+    const py = minY + (gy + 0.5) * cellH;
+    for (let gx = 0; gx < coarseSteps; gx += 1) {
+      consider([minX + (gx + 0.5) * cellW, py]);
+    }
+  }
+
+  // Horizontal scanline fallback for very thin/sliver polygons
+  if (!best.pt) {
+    const scanCount = 7;
+    for (let s = 1; s <= scanCount; s += 1) {
+      const scanY = minY + (h * s) / (scanCount + 1);
+      const xs: number[] = [];
+      for (let i = 0; i < openOuter.length; i += 1) {
+        const a = openOuter[i];
+        const b = openOuter[(i + 1) % openOuter.length];
+        if ((a[1] > scanY) !== (b[1] > scanY)) {
+          const x = a[0] + ((scanY - a[1]) * (b[0] - a[0])) / (b[1] - a[1]);
+          if (Number.isFinite(x)) xs.push(x);
+        }
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        consider([(xs[k] + xs[k + 1]) * 0.5, scanY]);
+      }
+    }
+  }
+
+  if (best.pt) {
+    const [bx, by] = best.pt;
+    const fineSteps = 5;
+    const halfW = cellW * 0.6;
+    const halfH = cellH * 0.6;
+    for (let fy = 0; fy < fineSteps; fy += 1) {
+      const ty = (fy / (fineSteps - 1)) * 2 - 1;
+      for (let fx = 0; fx < fineSteps; fx += 1) {
+        const tx = (fx / (fineSteps - 1)) * 2 - 1;
+        consider([bx + tx * halfW, by + ty * halfH]);
+      }
+    }
+    return best.pt;
+  }
+
+  if (Number.isFinite(centroid[0]) && Number.isFinite(centroid[1])) {
+    return centroid;
+  }
+  return [fallback[0], fallback[1]];
+}
+
+/**
+ * Picks the largest-area polygon block in a MultiPolygon and computes a guaranteed interior anchor.
+ */
+export function findMultiPolygonInteriorAnchor(
+  polygons: readonly Vec2[][][],
+  fallback: Vec2,
+): Vec2 {
+  if (polygons.length === 0) {
+    return [fallback[0], fallback[1]];
+  }
+  let largestPoly = polygons[0];
+  let largestArea = polygonWithHolesNetArea(largestPoly);
+  for (let i = 1; i < polygons.length; i += 1) {
+    const a = polygonWithHolesNetArea(polygons[i]);
+    if (a > largestArea) {
+      largestArea = a;
+      largestPoly = polygons[i];
+    }
+  }
+  return findPolygonInteriorPoint(largestPoly, fallback);
+}
+
 function fingerprintRealmState(
   realmCells: Record<string, string | null>,
   realms: readonly RealmEntity[],
@@ -299,11 +478,13 @@ function fingerprintRealmState(
   acc += `|r=${realms.length}:`;
   for (let i = 0; i < realms.length; i++) {
     const r = realms[i];
-    const manualGeomSig =
-      r.source === 'manual' && r.geometry
+    const isCustomGeom = hasCustomRealmGeometry(r);
+    const isFreeCanvas = hasFreeCanvasRealm(r);
+    const geomSig =
+      (isCustomGeom || r.source === 'manual') && r.geometry
         ? JSON.stringify(r.geometry)
         : '';
-    acc += `${r.id},${r.name},${r.type},${r.color},${r.borderColor ?? ''},${r.capitalId ?? ''},${r.locked ? '1' : '0'},${r.labelAnchor[0].toFixed(1)},${r.labelAnchor[1].toFixed(1)},${r.source},${manualGeomSig};`;
+    acc += `${r.id},${r.name},${r.type},${r.color},${r.borderColor ?? ''},${r.capitalId ?? ''},${r.locked ? '1' : '0'},${r.labelAnchor[0].toFixed(1)},${r.labelAnchor[1].toFixed(1)},${r.source},cg=${isCustomGeom ? '1' : '0'},fc=${isFreeCanvas ? '1' : '0'},${geomSig};`;
   }
   return acc;
 }
@@ -1463,20 +1644,27 @@ function resolveRenderedRealms(
   }
 
   // 2. Apply sparse realmCells overrides (explicit territory transfers / creations / removals)
+  // In backdrop mode, landless maps, or realms flagged with `wms.freeCanvas`, allow painting across the full canvas.
+  const allowAnyCanvasGlobal =
+    Boolean(doc.view.backdrop) || hydro.landmasses.length === 0;
   const realmOverrides = doc.overrides.realmCells;
   for (const key of Object.keys(realmOverrides)) {
     const cid = Number(key);
     if (!Number.isInteger(cid) || cid < 0 || cid >= n) continue;
-    if (isLand[cid] === 0) {
-      cellRealmIds[cid] = null;
-      continue;
-    }
     const target = realmOverrides[key];
     if (target === null) {
       cellRealmIds[cid] = null;
-    } else if (realmById.has(target)) {
-      cellRealmIds[cid] = target;
+      continue;
     }
+    const targetRealm = realmById.get(target);
+    if (!targetRealm) continue;
+    const allowWaterForTarget =
+      allowAnyCanvasGlobal || hasFreeCanvasRealm(targetRealm);
+    if (isLand[cid] === 0 && !allowWaterForTarget) {
+      cellRealmIds[cid] = null;
+      continue;
+    }
+    cellRealmIds[cid] = target;
   }
 
   // Group cells by realmId
@@ -1492,9 +1680,17 @@ function resolveRenderedRealms(
   }
 
   // 3. Fallback for imported handcrafted realms that carry explicit geometry but 0 assigned cells
+  // (skipped for exact custom-geometry realms and backdrop/landless canvases to preserve vector crispness)
   for (const realm of doc.layers.realms) {
     const list = cellsByRealm.get(realm.id);
-    if (list && list.length === 0 && realm.geometry && realm.source === 'manual') {
+    if (
+      list &&
+      list.length === 0 &&
+      realm.geometry &&
+      realm.source === 'manual' &&
+      !hasCustomRealmGeometry(realm) &&
+      !allowAnyCanvasGlobal
+    ) {
       const polys =
         realm.geometry.type === 'Polygon'
           ? [realm.geometry.coordinates]
@@ -1517,7 +1713,12 @@ function resolveRenderedRealms(
   // so pinned Chaikin smoothing makes shared realm borders fit identically.
   const vertexOwners = new Map<string, Set<string>>();
   for (let i = 0; i < n; i++) {
-    const ownerTag = isLand[i] === 0 ? '__WATER__' : cellRealmIds[i] ?? '__UNCLAIMED__';
+    const ownerTag =
+      cellRealmIds[i] !== null
+        ? cellRealmIds[i]!
+        : isLand[i] === 0
+          ? '__WATER__'
+          : '__UNCLAIMED__';
     const poly = mesh.cellPolygons[i];
     for (let k = 0; k < poly.length; k++) {
       const vk = vertexKey(poly[k]);
@@ -1538,72 +1739,72 @@ function resolveRenderedRealms(
   }
 
   // 5. Stitch smoothed MultiPolygons & borderSegments for each realm
+  // Merges authoritative custom vector polygons (`wms.customGeometry` or cell-less `realm.geometry`)
+  // with Voronoi brush-painted `overrides.realmCells` seamlessly.
   const renderedRealms: RenderedRealm[] = [];
 
   for (const realm of doc.layers.realms) {
     const cellIds = cellsByRealm.get(realm.id) ?? [];
     const borderColor = realm.borderColor ?? darkenHexColor(realm.color, 0.65);
+    const useCustomGeometry =
+      hasCustomRealmGeometry(realm) ||
+      (cellIds.length === 0 &&
+        realm.geometry !== undefined &&
+        realm.source !== 'generated');
 
-    if (cellIds.length === 0) {
-      // Preserve explicit geometry if provided on a landless/imported realm
-      let fallbackPolys: Vec2[][][] = [];
-      let fallbackArea = 0;
-      const fallbackBorders: Vec2[][] = [];
-      if (realm.geometry) {
-        fallbackPolys =
-          realm.geometry.type === 'Polygon'
-            ? [realm.geometry.coordinates.map((r) => closeRing(r))]
-            : realm.geometry.coordinates.map((p) => p.map((r) => closeRing(r)));
-        for (const poly of fallbackPolys) {
-          if (poly[0]) {
-            fallbackArea += polygonArea(poly[0]);
-            fallbackBorders.push(poly[0]);
-          }
+    const customPolygons = useCustomGeometry
+      ? realmGeometryToPolygons(realm.geometry)
+      : [];
+    const customBorders: Vec2[][] = [];
+    let customArea = 0;
+    for (const poly of customPolygons) {
+      customArea += polygonWithHolesNetArea(poly);
+      for (const ring of poly) {
+        customBorders.push(ring);
+      }
+    }
+
+    let cellPolygons: Vec2[][][] = [];
+    const cellBorders: Vec2[][] = [];
+    let cellArea = 0;
+
+    if (cellIds.length > 0) {
+      const raw = extractBoundaryRings(cellIds, mesh.cellPolygons);
+      const smoothedOuters = raw.outerRings
+        .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
+        .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
+
+      const smoothedHoles = raw.holeRings
+        .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
+        .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
+
+      cellPolygons = assembleMultiPolygon(smoothedOuters, smoothedHoles);
+      for (const poly of cellPolygons) {
+        for (let rIdx = 0; rIdx < poly.length; rIdx++) {
+          const ring = poly[rIdx];
+          const a = polygonArea(ring);
+          cellArea += rIdx === 0 ? a : -a;
+          cellBorders.push(ring);
         }
       }
-      renderedRealms.push({
-        id: realm.id,
-        name: realm.name,
-        type: realm.type,
-        color: realm.color,
-        borderColor,
-        capitalId: realm.capitalId ?? null,
-        labelAnchor: [realm.labelAnchor[0], realm.labelAnchor[1]],
-        polygons: fallbackPolys,
-        borderSegments: fallbackBorders,
-        area: fallbackArea,
-        cellIds: [],
-        source: realm.source,
-      });
-      continue;
+      cellArea = Math.max(0, cellArea);
     }
 
-    const raw = extractBoundaryRings(cellIds, mesh.cellPolygons);
-    const smoothedOuters = raw.outerRings
-      .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
-      .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
+    const polygons: Vec2[][][] = [...customPolygons, ...cellPolygons];
+    const borderSegments: Vec2[][] = [...customBorders, ...cellBorders];
+    const totalArea = Math.max(0, customArea + cellArea);
 
-    const smoothedHoles = raw.holeRings
-      .map((ring) => chaikinSmoothClosed(ring, 1, width, height, pinnedKeys))
-      .filter((ring) => ring.length >= 4 && polygonArea(ring) > 4);
-
-    const polygons = assembleMultiPolygon(smoothedOuters, smoothedHoles);
-    const borderSegments: Vec2[][] = [];
-    let totalArea = 0;
-
-    for (const poly of polygons) {
-      for (let rIdx = 0; rIdx < poly.length; rIdx++) {
-        const ring = poly[rIdx];
-        const a = polygonArea(ring);
-        totalArea += rIdx === 0 ? a : -a;
-        borderSegments.push(ring);
-      }
+    let labelAnchor: Vec2;
+    if (realm.locked) {
+      labelAnchor = [realm.labelAnchor[0], realm.labelAnchor[1]];
+    } else if (customPolygons.length > 0 && customArea >= cellArea) {
+      labelAnchor = findMultiPolygonInteriorAnchor(customPolygons, realm.labelAnchor);
+    } else if (cellIds.length > 0) {
+      const cellSet = new Set<number>(cellIds);
+      labelAnchor = findInteriorAnchor(cellIds, cellSet, mesh, realm.labelAnchor);
+    } else {
+      labelAnchor = [realm.labelAnchor[0], realm.labelAnchor[1]];
     }
-
-    const cellSet = new Set<number>(cellIds);
-    const labelAnchor = realm.locked
-      ? ([realm.labelAnchor[0], realm.labelAnchor[1]] as Vec2)
-      : findInteriorAnchor(cellIds, cellSet, mesh, realm.labelAnchor);
 
     renderedRealms.push({
       id: realm.id,
@@ -1615,7 +1816,7 @@ function resolveRenderedRealms(
       labelAnchor,
       polygons,
       borderSegments,
-      area: Math.max(0, totalArea),
+      area: totalArea,
       cellIds,
       source: realm.source,
     });
@@ -1665,12 +1866,16 @@ export function syncMaterializedRealmsToDocument(
   doc.layers.realms = doc.layers.realms.map((realm) => {
     const rr = renderedMap.get(realm.id);
     if (!rr) return realm;
-    const geometry = polygonsToRealmGeometry(rr.polygons);
     const next: RealmEntity = {
       ...realm,
       borderColor: realm.borderColor ?? rr.borderColor,
       labelAnchor: realm.locked ? realm.labelAnchor : [rr.labelAnchor[0], rr.labelAnchor[1]],
     };
+    // Keep authoritative custom vector geometry intact so brush cell merges never duplicate it
+    if (hasCustomRealmGeometry(realm)) {
+      return next;
+    }
+    const geometry = polygonsToRealmGeometry(rr.polygons);
     if (geometry) {
       next.geometry = geometry;
     } else {
@@ -2395,7 +2600,8 @@ export function buildRenderScene(
     );
   }
 
-  const resolvedKey = `${hydroPrefix}|rc=${params.realmCount}|${fingerprintRealmState(doc.overrides.realmCells, doc.layers.realms)}`;
+  const hasBackdropFlag = doc.view.backdrop ? 1 : 0;
+  const resolvedKey = `${hydroPrefix}|bd=${hasBackdropFlag}|rc=${params.realmCount}|${fingerprintRealmState(doc.overrides.realmCells, doc.layers.realms)}`;
   let resolved = skipHydrology ? undefined : resolvedRealmCache.get(resolvedKey);
   if (!resolved) {
     resolved = resolveRenderedRealms(doc, hydro, procRealms);

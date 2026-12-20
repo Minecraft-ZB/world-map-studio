@@ -17,7 +17,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Maximize2, Minus, Plus, Waves } from 'lucide-react';
+import { Crop, Maximize2, Minus, Plus, Waves, X } from 'lucide-react';
 import { hitTest } from '../engine';
 import {
   MapCanvasRenderer,
@@ -35,7 +35,7 @@ import {
   type OverlayPinNode,
   type OverlaySettlementNode,
 } from '../renderer';
-import type { Vec2, ViewportTransform } from '../schema';
+import type { BBox, Vec2, ViewportTransform } from '../schema';
 import type { BathymetryHoverInfo, UseMapStudioReturn } from '../state';
 import {
   BATHYMETRY_ZONE_LABELS,
@@ -439,6 +439,13 @@ export function MapViewport({ studio }: MapViewportProps) {
     toolSettings,
     routeDraft,
     setRouteDraft,
+    polygonDraft,
+    appendPolygonDraftPoint,
+    commitPolygonDraft,
+    runMagicWandAtPoint,
+    aiCropMode,
+    completeAiCropSelection,
+    cancelAiCropSelection,
     selection,
     setSelection,
     hoveredEntityId,
@@ -448,6 +455,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     allOverlays,
     activeBackdrop,
     backdropOverviewImage,
+    backdropLiveImage,
     backdropVersion,
     resolveBackdropTileImage,
     zLayers,
@@ -480,12 +488,19 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [pointerScreen, setPointerScreen] = useState<Vec2 | null>(null);
   const [dragSettlement, setDragSettlement] = useState<DragSettlementState | null>(null);
   const [bathymetryHover, setBathymetryHover] = useState<BathymetryHoverInfo | null>(null);
+  const [aiCropDraft, setAiCropDraft] = useState<BBox | null>(null);
 
   useEffect(() => {
     if (activeZLayer.kind !== 'bathymetry') {
       setBathymetryHover(null);
     }
   }, [activeZLayer.kind]);
+
+  useEffect(() => {
+    if (!aiCropMode) {
+      setAiCropDraft(null);
+    }
+  }, [aiCropMode]);
 
   // Refs for low-latency pointer handling without re-subscribing listeners
   const viewportRef = useRef<ViewportTransform>(viewport);
@@ -513,6 +528,12 @@ export function MapViewport({ studio }: MapViewportProps) {
   const lastBrushWorldRef = useRef<Vec2 | null>(null);
   const dragSettleRef = useRef<DragSettlementState | null>(null);
   dragSettleRef.current = dragSettlement;
+  const aiCropDragRef = useRef<{
+    pointerId: number;
+    startScreen: Vec2;
+    startWorld: Vec2;
+    currentWorld: Vec2;
+  } | null>(null);
 
   // Initialize Canvas renderer once
   useEffect(() => {
@@ -650,9 +671,12 @@ export function MapViewport({ studio }: MapViewportProps) {
     return {
       config: activeBackdrop,
       overviewImage: backdropOverviewImage,
+      liveSourceImage: backdropLiveImage,
+      liveSourceWidth: activeBackdrop.width,
+      liveSourceHeight: activeBackdrop.height,
       resolveTileImage: resolveBackdropTileImage,
     };
-  }, [activeBackdrop, backdropOverviewImage, resolveBackdropTileImage]);
+  }, [activeBackdrop, backdropLiveImage, backdropOverviewImage, resolveBackdropTileImage]);
 
   const onionSkinOption = useMemo(() => {
     if (!onionSkin.enabled) return null;
@@ -806,9 +830,11 @@ export function MapViewport({ studio }: MapViewportProps) {
           );
         }
       } else if (activeTool === 'realm') {
-        const targetRealm = toolSettings.realmBrushTargetId
-          ? doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId)
-          : null;
+        const isEraser = toolSettings.realmToolMode === 'eraser';
+        const targetRealm =
+          !isEraser && toolSettings.realmBrushTargetId
+            ? doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId)
+            : null;
         applyBrushStep(
           {
             type: 'territory:transfer',
@@ -816,8 +842,9 @@ export function MapViewport({ studio }: MapViewportProps) {
             center: worldPt,
             radius,
             updateSettlements: true,
+            allowAnyCanvas: true,
           },
-          targetRealm ? `扩划「${targetRealm.name}」疆域` : '清除势力疆域为无主之地',
+          targetRealm ? `扩划「${targetRealm.name}」疆域` : '擦除势力疆域为无主之地',
         );
       }
     },
@@ -1058,6 +1085,44 @@ export function MapViewport({ studio }: MapViewportProps) {
           setSelection({ layer: 'annotations', entityId: createdId });
         }
         showToast('已添加地图标注，可在右侧面板修改文字', 'success');
+        return;
+      }
+
+      if (activeTool === 'realm') {
+        if (toolSettings.realmToolMode === 'polygon') {
+          const polyPoint: Vec2 = [
+            Math.round(clamp(worldPt[0], 0, scene.width) * 10) / 10,
+            Math.round(clamp(worldPt[1], 0, scene.height) * 10) / 10,
+          ];
+          if (polygonDraft.length >= 3) {
+            const firstScreen = worldToScreen(polygonDraft[0], viewportRef.current);
+            if (
+              Math.hypot(screenPt[0] - firstScreen[0], screenPt[1] - firstScreen[1]) <= 14
+            ) {
+              commitPolygonDraft();
+              return;
+            }
+          }
+          if (polygonDraft.length > 0) {
+            const lastScreen = worldToScreen(
+              polygonDraft[polygonDraft.length - 1],
+              viewportRef.current,
+            );
+            if (
+              Math.hypot(screenPt[0] - lastScreen[0], screenPt[1] - lastScreen[1]) < 4
+            ) {
+              // Avoid duplicate tail vertex right before a closing double-click
+              return;
+            }
+          }
+          appendPolygonDraftPoint(polyPoint);
+          return;
+        }
+
+        if (toolSettings.realmToolMode === 'wand') {
+          void runMagicWandAtPoint(worldPt);
+          return;
+        }
       }
     },
     [
@@ -1065,12 +1130,16 @@ export function MapViewport({ studio }: MapViewportProps) {
       activeZLayer,
       activeZLayerId,
       allOverlays,
+      appendPolygonDraftPoint,
+      commitPolygonDraft,
       doc.layers.routes.length,
       doc.layers.settlements,
       doc.view.layerVisibility,
       mode,
       notifyMapClick,
+      polygonDraft,
       routeDraft,
+      runMagicWandAtPoint,
       runMutation,
       scene,
       setRouteDraft,
@@ -1108,6 +1177,8 @@ export function MapViewport({ studio }: MapViewportProps) {
         pinchStateRef.current = { lastDist: Math.max(1, dist), lastMid: mid };
         panStateRef.current = null;
         pendingTouchBrushRef.current = null;
+        aiCropDragRef.current = null;
+        setAiCropDraft(null);
         if (brushActivePointerRef.current !== null) {
           brushActivePointerRef.current = null;
           endBrushStroke();
@@ -1118,8 +1189,29 @@ export function MapViewport({ studio }: MapViewportProps) {
 
       const worldPt = screenToWorld(screenPt, viewportRef.current);
       const isForcePan = e.button === 1 || spacePressed;
+
+      // AI 1:1 local drag-crop selection mode
+      if (aiCropMode && !isForcePan && e.button === 0) {
+        const startWorld: Vec2 = [
+          clamp(worldPt[0], 0, scene.width),
+          clamp(worldPt[1], 0, scene.height),
+        ];
+        aiCropDragRef.current = {
+          pointerId: e.pointerId,
+          startScreen: screenPt,
+          startWorld,
+          currentWorld: startWorld,
+        };
+        setAiCropDraft([startWorld[0], startWorld[1], startWorld[0], startWorld[1]]);
+        return;
+      }
+
+      const isRealmDragBrush =
+        activeTool === 'realm' &&
+        (toolSettings.realmToolMode === 'brush' ||
+          toolSettings.realmToolMode === 'eraser');
       const isBrushTool =
-        mode === 'editor' && (activeTool === 'terrain' || activeTool === 'realm');
+        mode === 'editor' && (activeTool === 'terrain' || isRealmDragBrush);
       const canBrushWithPointer =
         isBrushTool &&
         !isForcePan &&
@@ -1186,6 +1278,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      aiCropMode,
       allOverlays,
       applyBrushAtWorld,
       beginBrushStroke,
@@ -1196,6 +1289,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       mode,
       scene,
       spacePressed,
+      toolSettings.realmToolMode,
       toolSettings.touchDrawLocked,
     ],
   );
@@ -1225,6 +1319,24 @@ export function MapViewport({ studio }: MapViewportProps) {
         setViewportDirect(nextVp);
 
         pinchStateRef.current = { lastDist: dist, lastMid: mid };
+        return;
+      }
+
+      // Active AI 1:1 local drag-crop selection
+      const cropDrag = aiCropDragRef.current;
+      if (cropDrag && cropDrag.pointerId === e.pointerId) {
+        const wp = screenToWorld(screenPt, viewportRef.current);
+        const clamped: Vec2 = [
+          clamp(wp[0], 0, scene.width),
+          clamp(wp[1], 0, scene.height),
+        ];
+        cropDrag.currentWorld = clamped;
+        setAiCropDraft([
+          Math.min(cropDrag.startWorld[0], clamped[0]),
+          Math.min(cropDrag.startWorld[1], clamped[1]),
+          Math.max(cropDrag.startWorld[0], clamped[0]),
+          Math.max(cropDrag.startWorld[1], clamped[1]),
+        ]);
         return;
       }
 
@@ -1287,12 +1399,16 @@ export function MapViewport({ studio }: MapViewportProps) {
           screenPt[0] - pan.startScreen[0],
           screenPt[1] - pan.startScreen[1],
         );
+        const isRealmDragBrush =
+          activeTool === 'realm' &&
+          (toolSettings.realmToolMode === 'brush' ||
+            toolSettings.realmToolMode === 'eraser');
         const allowPan =
           pan.button === 1 ||
           spacePressed ||
           mode !== 'editor' ||
           activeTool === 'select' ||
-          ((activeTool === 'terrain' || activeTool === 'realm') &&
+          ((activeTool === 'terrain' || isRealmDragBrush) &&
             e.pointerType === 'touch' &&
             !toolSettings.touchDrawLocked);
 
@@ -1359,6 +1475,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       setHoveredEntityId,
       setViewportDirect,
       spacePressed,
+      toolSettings.realmToolMode,
       toolSettings.touchDrawLocked,
     ],
   );
@@ -1370,6 +1487,32 @@ export function MapViewport({ studio }: MapViewportProps) {
 
       if (activePointersRef.current.size < 2) {
         pinchStateRef.current = null;
+      }
+
+      const cropDrag = aiCropDragRef.current;
+      if (cropDrag && cropDrag.pointerId === e.pointerId) {
+        aiCropDragRef.current = null;
+        setAiCropDraft(null);
+        if (!cancelled) {
+          const dxScreen = Math.abs(screenPt[0] - cropDrag.startScreen[0]);
+          const dyScreen = Math.abs(screenPt[1] - cropDrag.startScreen[1]);
+          if (dxScreen < 12 || dyScreen < 12) {
+            showToast('框选区域过小，请按住左键拖出更大范围', 'warning');
+          } else {
+            const wp = screenToWorld(screenPt, viewportRef.current);
+            const endWorld: Vec2 = [
+              clamp(wp[0], 0, scene.width),
+              clamp(wp[1], 0, scene.height),
+            ];
+            completeAiCropSelection([
+              Math.round(Math.min(cropDrag.startWorld[0], endWorld[0]) * 10) / 10,
+              Math.round(Math.min(cropDrag.startWorld[1], endWorld[1]) * 10) / 10,
+              Math.round(Math.max(cropDrag.startWorld[0], endWorld[0]) * 10) / 10,
+              Math.round(Math.max(cropDrag.startWorld[1], endWorld[1]) * 10) / 10,
+            ]);
+          }
+        }
+        return;
       }
 
       const pendingTouch = pendingTouchBrushRef.current;
@@ -1444,17 +1587,22 @@ export function MapViewport({ studio }: MapViewportProps) {
     [
       applyBrushAtWorld,
       beginBrushStroke,
+      completeAiCropSelection,
       endBrushStroke,
       getLocalScreenPoint,
       handleEditorToolClick,
       runMutation,
+      scene.height,
+      scene.width,
       setSelection,
+      showToast,
       spacePressed,
     ],
   );
 
   const cursorClass = useMemo(() => {
     if (isPanning || spacePressed) return isPanning ? 'cursor-grabbing' : 'cursor-grab';
+    if (aiCropMode) return 'cursor-crosshair';
     if (dragSettlement?.active) return 'cursor-move';
     if (mode !== 'editor') return hoveredEntityId ? 'cursor-pointer' : 'cursor-grab';
     if (activeTool === 'terrain' || activeTool === 'realm') return 'cursor-crosshair';
@@ -1462,11 +1610,23 @@ export function MapViewport({ studio }: MapViewportProps) {
       return 'cursor-crosshair';
     }
     return hoveredEntityId ? 'cursor-pointer' : 'cursor-grab';
-  }, [activeTool, dragSettlement?.active, hoveredEntityId, isPanning, mode, spacePressed]);
+  }, [
+    activeTool,
+    aiCropMode,
+    dragSettlement?.active,
+    hoveredEntityId,
+    isPanning,
+    mode,
+    spacePressed,
+  ]);
 
   const showBrushPreview =
+    !aiCropMode &&
     mode === 'editor' &&
-    (activeTool === 'terrain' || activeTool === 'realm') &&
+    (activeTool === 'terrain' ||
+      (activeTool === 'realm' &&
+        (toolSettings.realmToolMode === 'brush' ||
+          toolSettings.realmToolMode === 'eraser'))) &&
     pointerScreen !== null &&
     !spacePressed &&
     !isPanning;
@@ -1480,6 +1640,45 @@ export function MapViewport({ studio }: MapViewportProps) {
     ? worldToScreen(routeDraft.fromPoint, viewport)
     : null;
 
+  const polygonDraftScreenPoints = useMemo<Vec2[]>(
+    () =>
+      mode === 'editor' &&
+      activeTool === 'realm' &&
+      toolSettings.realmToolMode === 'polygon' &&
+      polygonDraft.length > 0
+        ? polygonDraft.map((pt) => worldToScreen(pt, viewport))
+        : [],
+    [activeTool, mode, polygonDraft, toolSettings.realmToolMode, viewport],
+  );
+
+  const polygonDraftColor = useMemo(() => {
+    if (toolSettings.realmBrushTargetId) {
+      const target = doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId);
+      if (target) return target.color;
+    }
+    return theme.ui.accent;
+  }, [doc.layers.realms, theme.ui.accent, toolSettings.realmBrushTargetId]);
+
+  const hoveringPolygonCloseAnchor =
+    polygonDraftScreenPoints.length >= 3 &&
+    pointerScreen !== null &&
+    Math.hypot(
+      pointerScreen[0] - polygonDraftScreenPoints[0][0],
+      pointerScreen[1] - polygonDraftScreenPoints[0][1],
+    ) <= 14;
+
+  const aiCropScreenRect = useMemo(() => {
+    if (!aiCropDraft) return null;
+    const tl = worldToScreen([aiCropDraft[0], aiCropDraft[1]], viewport);
+    const br = worldToScreen([aiCropDraft[2], aiCropDraft[3]], viewport);
+    return {
+      x: Math.min(tl[0], br[0]),
+      y: Math.min(tl[1], br[1]),
+      w: Math.abs(br[0] - tl[0]),
+      h: Math.abs(br[1] - tl[1]),
+    };
+  }, [aiCropDraft, viewport]);
+
   const showZoomControls = !(isEmbed && controls === 'none');
   const zoomPercent = Math.round(viewport.scale * 100);
   const zoomLodTier = getZoomLodTier(viewport.scale);
@@ -1487,6 +1686,17 @@ export function MapViewport({ studio }: MapViewportProps) {
 
   const handleDoubleClick = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (aiCropMode) return;
+      if (
+        mode === 'editor' &&
+        activeTool === 'realm' &&
+        toolSettings.realmToolMode === 'polygon'
+      ) {
+        if (polygonDraft.length >= 3) {
+          commitPolygonDraft();
+        }
+        return;
+      }
       if (activeTool !== 'select' && mode === 'editor') return;
       if (activeZLayerId !== 'surface') return;
       const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
@@ -1506,12 +1716,16 @@ export function MapViewport({ studio }: MapViewportProps) {
     [
       activeTool,
       activeZLayerId,
+      aiCropMode,
+      commitPolygonDraft,
       doc.view.layerVisibility,
       enterChildNode,
       getChildNodeForEntity,
       getLocalScreenPoint,
       mode,
+      polygonDraft.length,
       scene,
+      toolSettings.realmToolMode,
     ],
   );
 
@@ -1653,16 +1867,152 @@ export function MapViewport({ studio }: MapViewportProps) {
               cy={pointerScreen[1]}
               r={Math.max(8, brushScreenRadius)}
               fill={
-                activeTool === 'realm' && toolSettings.realmBrushTargetId
+                activeTool === 'realm' &&
+                toolSettings.realmToolMode !== 'eraser' &&
+                toolSettings.realmBrushTargetId
                   ? (doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId)
                       ?.color ?? theme.ui.accent)
-                  : theme.ui.accent
+                  : activeTool === 'realm' && toolSettings.realmToolMode === 'eraser'
+                    ? '#ef4444'
+                    : theme.ui.accent
               }
               fillOpacity={0.14}
-              stroke={theme.ui.accent}
+              stroke={
+                activeTool === 'realm' && toolSettings.realmToolMode === 'eraser'
+                  ? '#ef4444'
+                  : theme.ui.accent
+              }
               strokeWidth={1.6}
               strokeDasharray="5 4"
             />
+          </g>
+        )}
+
+        {/* 2.6b Realm Polygon Drawing Live Preview */}
+        {polygonDraftScreenPoints.length > 0 && (
+          <g id="wms-ov-realm-polygon-draft">
+            {(polygonDraftScreenPoints.length >= 2 && pointerScreen) ||
+            polygonDraftScreenPoints.length >= 3 ? (
+              <polygon
+                points={pointsToSvgAttr(
+                  pointerScreen && !hoveringPolygonCloseAnchor
+                    ? [...polygonDraftScreenPoints, pointerScreen]
+                    : polygonDraftScreenPoints,
+                )}
+                fill={polygonDraftColor}
+                fillOpacity={0.18}
+                stroke="none"
+              />
+            ) : null}
+
+            {polygonDraftScreenPoints.length >= 2 && (
+              <polyline
+                points={pointsToSvgAttr(polygonDraftScreenPoints)}
+                fill="none"
+                stroke={polygonDraftColor}
+                strokeWidth={2.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+
+            {pointerScreen && (
+              <>
+                <line
+                  x1={polygonDraftScreenPoints[polygonDraftScreenPoints.length - 1][0]}
+                  y1={polygonDraftScreenPoints[polygonDraftScreenPoints.length - 1][1]}
+                  x2={
+                    hoveringPolygonCloseAnchor
+                      ? polygonDraftScreenPoints[0][0]
+                      : pointerScreen[0]
+                  }
+                  y2={
+                    hoveringPolygonCloseAnchor
+                      ? polygonDraftScreenPoints[0][1]
+                      : pointerScreen[1]
+                  }
+                  stroke={polygonDraftColor}
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                />
+                {polygonDraftScreenPoints.length >= 2 && !hoveringPolygonCloseAnchor && (
+                  <line
+                    x1={pointerScreen[0]}
+                    y1={pointerScreen[1]}
+                    x2={polygonDraftScreenPoints[0][0]}
+                    y2={polygonDraftScreenPoints[0][1]}
+                    stroke={polygonDraftColor}
+                    strokeWidth={1.4}
+                    strokeOpacity={0.55}
+                    strokeDasharray="4 4"
+                  />
+                )}
+              </>
+            )}
+
+            {polygonDraftScreenPoints.map((pt, idx) => {
+              const isStart = idx === 0;
+              const showCloseRing = isStart && polygonDraftScreenPoints.length >= 3;
+              return (
+                <g key={idx}>
+                  {showCloseRing && (
+                    <circle
+                      cx={pt[0]}
+                      cy={pt[1]}
+                      r={hoveringPolygonCloseAnchor ? 12 : 9.5}
+                      fill={polygonDraftColor}
+                      fillOpacity={hoveringPolygonCloseAnchor ? 0.28 : 0.14}
+                      stroke={polygonDraftColor}
+                      strokeWidth={hoveringPolygonCloseAnchor ? 2.4 : 1.6}
+                    />
+                  )}
+                  <circle
+                    cx={pt[0]}
+                    cy={pt[1]}
+                    r={isStart ? 5 : 3.8}
+                    fill={isStart ? polygonDraftColor : '#ffffff'}
+                    stroke={isStart ? '#ffffff' : polygonDraftColor}
+                    strokeWidth={2}
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {/* 2.6c AI 1:1 Local Crop Drag Box */}
+        {aiCropMode && aiCropScreenRect && aiCropDraft && (
+          <g id="wms-ov-ai-crop-rect">
+            <rect
+              x={aiCropScreenRect.x}
+              y={aiCropScreenRect.y}
+              width={Math.max(1, aiCropScreenRect.w)}
+              height={Math.max(1, aiCropScreenRect.h)}
+              fill={theme.ui.accent}
+              fillOpacity={0.14}
+              stroke={theme.ui.accent}
+              strokeWidth={2.2}
+              strokeDasharray="8 5"
+            />
+            <rect
+              x={aiCropScreenRect.x + 6}
+              y={Math.max(8, aiCropScreenRect.y - 24)}
+              width={166}
+              height={20}
+              rx={6}
+              fill="#0f172a"
+              fillOpacity={0.86}
+            />
+            <text
+              x={aiCropScreenRect.x + 14}
+              y={Math.max(8, aiCropScreenRect.y - 24) + 13}
+              fontSize={11}
+              fontFamily="ui-monospace, monospace"
+              fill="#f8fafc"
+            >
+              {`X:${Math.round(aiCropDraft[0])}..${Math.round(aiCropDraft[2])} Y:${Math.round(aiCropDraft[1])}..${Math.round(aiCropDraft[3])}`}
+            </text>
           </g>
         )}
 
@@ -1700,6 +2050,30 @@ export function MapViewport({ studio }: MapViewportProps) {
           )}
         </g>
       </svg>
+
+      {/* AI 1:1 Drag-Crop Mode Banner */}
+      {aiCropMode && (
+        <div
+          role="status"
+          aria-live="polite"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="wms-glass-elevated pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-[var(--wms-accent)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--wms-text)] shadow-md"
+        >
+          <Crop className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
+          <span className="truncate">
+            按住左键拖框选择局部区域，松手即回弹窗导出 1:1 原像素参考图
+          </span>
+          <button
+            type="button"
+            onClick={cancelAiCropSelection}
+            aria-label="取消框选并返回 AI 识图窗口"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wms-surface-hover)] px-2.5 py-1 text-[12px] text-[var(--wms-text)] hover:opacity-85"
+          >
+            <X className="h-3.5 w-3.5" />
+            取消 (Esc)
+          </button>
+        </div>
+      )}
 
       {/* Live Bathymetry Depth Readout Pill (visible only while hovering ocean in Bathymetry layer) */}
       {activeZLayer.kind === 'bathymetry' && bathymetryHover && (

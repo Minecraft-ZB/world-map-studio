@@ -76,8 +76,15 @@ export interface StoredBlobEntry {
 
 export type StoredBlobMeta = Omit<StoredBlobEntry, 'blob'>;
 
+export interface BinaryBlobBatchEntry {
+  hash: string;
+  blob: Blob;
+  meta?: BlobAssetMeta;
+}
+
 export interface BinaryBlobStore {
   putBlob(hash: string, blob: Blob, meta?: BlobAssetMeta): Promise<void>;
+  putBlobsBatch(entries: readonly BinaryBlobBatchEntry[]): Promise<void>;
   getBlob(hash: string): Promise<Blob | null>;
   hasBlob(hash: string): Promise<boolean>;
   deleteBlob(hash: string): Promise<void>;
@@ -361,6 +368,39 @@ export class MemoryBlobStore implements BinaryBlobStore {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
+  }
+
+  async putBlobsBatch(entries: readonly BinaryBlobBatchEntry[]): Promise<void> {
+    if (!entries || entries.length === 0) {
+      return;
+    }
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || !entry.hash || typeof entry.hash !== 'string') {
+        throw new StorageAdapterError('INVALID_ASSET', '资产哈希标识不能为空。');
+      }
+      if (!entry.blob || typeof entry.blob.size !== 'number') {
+        throw new StorageAdapterError('INVALID_ASSET', '无效的二进制 Blob 对象。');
+      }
+    }
+
+    const now = new Date().toISOString();
+    for (let i = 0; i < entries.length; i += 1) {
+      const { hash, blob, meta } = entries[i];
+      const existing = this.entries.get(hash);
+      this.entries.set(hash, {
+        hash,
+        blob,
+        mimeType: meta?.mimeType || blob.type || existing?.mimeType || 'application/octet-stream',
+        byteSize: meta?.byteSize ?? blob.size,
+        purpose: meta?.purpose ?? existing?.purpose,
+        width: meta?.width ?? existing?.width,
+        height: meta?.height ?? existing?.height,
+        filename: meta?.filename ?? existing?.filename,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      });
+    }
   }
 
   async getBlob(hash: string): Promise<Blob | null> {
@@ -1125,6 +1165,53 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     };
 
     store.put(record);
+    await transactionComplete(tx);
+  }
+
+  async putBlobsBatch(entries: readonly BinaryBlobBatchEntry[]): Promise<void> {
+    if (!entries || entries.length === 0) {
+      return;
+    }
+
+    // Validate entire batch upfront before opening a transaction, deduplicating identical hashes (last-write-wins)
+    const deduped = new Map<string, BinaryBlobBatchEntry>();
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || !entry.hash || typeof entry.hash !== 'string') {
+        throw new StorageAdapterError('INVALID_ASSET', '资产哈希标识不能为空。');
+      }
+      if (!entry.blob || typeof entry.blob.size !== 'number') {
+        throw new StorageAdapterError('INVALID_ASSET', '无效的二进制 Blob 对象。');
+      }
+      deduped.set(entry.hash, entry);
+    }
+
+    const db = await this.openDb();
+    if (!db) {
+      return this.fallbackBlobStore!.putBlobsBatch(entries);
+    }
+
+    const now = new Date().toISOString();
+    // Single `readwrite` transaction for the entire batch (cuts 600+ tile transactions down to ~10-15)
+    const tx = db.transaction(BLOBS_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(BLOBS_STORE_NAME);
+
+    for (const { hash, blob, meta } of deduped.values()) {
+      const record: StoredBlobEntry = {
+        hash,
+        blob,
+        mimeType: meta?.mimeType || blob.type || 'application/octet-stream',
+        byteSize: meta?.byteSize ?? blob.size,
+        purpose: meta?.purpose,
+        width: meta?.width,
+        height: meta?.height,
+        filename: meta?.filename,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.put(record);
+    }
+
     await transactionComplete(tx);
   }
 

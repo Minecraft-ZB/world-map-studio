@@ -22,10 +22,14 @@ import {
   downloadTextFile,
   estimateExportSizes,
   exportWorldMapZip,
+  extractMagicWandPolygonFromImage,
   importWorldMapFile,
   ingestBackdropImage,
+  planAiExtractMergeMutations,
   sanitizeDownloadFilename,
   triggerWorldMapFileOpen,
+  type AiExtractMergePlan,
+  type AiMapExtractPayload,
   type ImportFileLike,
   type ImportableWorldMapFile,
   type TileImageCache,
@@ -78,6 +82,7 @@ import {
   focusBoundsInViewport,
   focusPointInViewport,
   getVisibleWorldBounds,
+  resolveBackdropBounds,
   viewportTransformToState,
   zoomAtPoint,
 } from '../renderer';
@@ -87,6 +92,8 @@ import {
   WMS_PROTOCOL_VERSION,
   createDefaultBuildingZLayers,
   createDefaultWorldZLayers,
+  createEmptyLayers,
+  createEmptyOverrides,
   exportToGeoJSON,
   serializeDocument,
   validateAtlasManifest,
@@ -95,6 +102,7 @@ import {
   type AppMode,
   type ApplyMutationOptions,
   type AtlasManifest,
+  type BBox,
   type BackdropImageConfig,
   type CreateSnapshotInput,
   type EraPresetId,
@@ -116,6 +124,7 @@ import {
   type RenderScene,
   type RouteEntity,
   type SettlementEntity,
+  type SingleWorldMutation,
   type ThemeId,
   type ThemeTokens,
   type TransientOverlayPin,
@@ -127,6 +136,7 @@ import {
 } from '../schema';
 import { DEFAULT_THEME_ID, getThemeTokens } from '../themes';
 import type {
+  BackdropImportMode,
   BackdropImportState,
   EntitySelection,
   ImportExportTab,
@@ -446,11 +456,19 @@ export interface UseMapStudioReturn {
   activeBackdrop: BackdropImageConfig | null;
   backdropImportState: BackdropImportState;
   backdropOverviewImage: CanvasImageSource | null;
+  backdropLiveImage: CanvasImageSource | null;
   backdropVersion: number;
   resolveBackdropTileImage: (hash: string) => CanvasImageSource | null;
+  loadBackdropHighResImage: () => Promise<{
+    source: CanvasImageSource;
+    width: number;
+    height: number;
+    isNativeFullRes: boolean;
+    release: () => void;
+  } | null>;
   importBackdropImage: (
     file: File,
-    options?: { autoSwitchTracing?: boolean },
+    options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
   ) => Promise<void>;
   updateBackdropConfig: (
     patch: Partial<
@@ -462,6 +480,29 @@ export interface UseMapStudioReturn {
   ) => void;
   removeBackdropImage: () => void;
   switchToTracingOverlay: () => void;
+
+  // Realm Polygon & Magic Wand Drawing
+  polygonDraft: Vec2[];
+  appendPolygonDraftPoint: (point: Vec2) => void;
+  popPolygonDraftPoint: () => void;
+  clearPolygonDraft: () => void;
+  commitPolygonDraft: () => boolean;
+  runMagicWandAtPoint: (worldPoint: Vec2) => Promise<boolean>;
+
+  // AI Visual Map Extraction Modal & 1:1 Drag-Crop
+  aiExtractOpen: boolean;
+  openAiExtract: () => void;
+  closeAiExtract: () => void;
+  aiCropMode: boolean;
+  aiCropRect: BBox | null;
+  startAiCropSelection: () => void;
+  completeAiCropSelection: (worldRect: BBox) => void;
+  cancelAiCropSelection: () => void;
+  clearAiCropRect: () => void;
+  applyAiExtractPayload: (
+    payload: AiMapExtractPayload,
+    options?: { proximityThreshold?: number },
+  ) => AiExtractMergePlan;
 
   // Vertical Z-Layers & Onion Skin
   zLayers: ZLayer[];
@@ -668,7 +709,15 @@ export function useMapStudio(): UseMapStudioReturn {
   });
   const [backdropOverviewImage, setBackdropOverviewImage] =
     useState<CanvasImageSource | null>(null);
+  const [backdropLiveImage, setBackdropLiveImage] =
+    useState<CanvasImageSource | null>(null);
   const [backdropVersion, setBackdropVersion] = useState<number>(0);
+
+  // Realm polygon draft & AI extraction modal / 1:1 crop state
+  const [polygonDraft, setPolygonDraft] = useState<Vec2[]>([]);
+  const [aiExtractOpen, setAiExtractOpen] = useState<boolean>(false);
+  const [aiCropMode, setAiCropMode] = useState<boolean>(false);
+  const [aiCropRect, setAiCropRect] = useState<BBox | null>(null);
 
   // Desktop director's desk: both drawers closed by default so map canvas >= 85%
   const [generateDrawerOpen, setGenerateDrawerOpen] = useState<boolean>(false);
@@ -715,6 +764,8 @@ export function useMapStudio(): UseMapStudioReturn {
     terrainBrushJaggedStrength: 0.65,
     realmBrushTargetId: initialBundle.document.layers.realms[0]?.id ?? null,
     realmBrushRadius: 56,
+    realmToolMode: 'brush',
+    wandTolerance: 24,
     touchDrawLocked: true,
   }));
   const [routeDraft, setRouteDraft] = useState<RouteDraftState | null>(null);
@@ -764,12 +815,19 @@ export function useMapStudio(): UseMapStudioReturn {
     undoManagersByNodeRef.current.get(initialBundle.atlasManifest.rootNodeId)!,
   );
 
-  // Backdrop overview & 512px tile LRU cache (GPU memory bounded)
+  // Backdrop overview, zero-wait live source & 512px tile LRU cache (GPU memory bounded)
   const backdropOverviewRef = useRef<CanvasImageSource | null>(null);
+  const liveBackdropSourceRef = useRef<CanvasImageSource | null>(null);
+  const liveBackdropHashRef = useRef<string | null>(null);
+  const liveBackdropSeqRef = useRef<number>(0);
   const backdropHydrateSeqRef = useRef<number>(0);
   const tileCacheRef = useRef<TileImageCache>(createTileImageCache(96));
   const pendingTileHashesRef = useRef<Set<string>>(new Set());
   const backdropRepaintRafRef = useRef<number | null>(null);
+  const toolSettingsRef = useRef<ToolSettings>(toolSettings);
+  toolSettingsRef.current = toolSettings;
+  const polygonDraftRef = useRef<Vec2[]>(polygonDraft);
+  polygonDraftRef.current = polygonDraft;
 
   const idbRef = useRef<IndexedDbStorageAdapter | null>(null);
   const localFileRef = useRef<LocalFileStorageAdapter | null>(null);
@@ -1518,11 +1576,109 @@ export function useMapStudio(): UseMapStudioReturn {
     showToast('已切换至「透明描图」风格，原图细节将忠实透出', 'success');
   }, [setTheme, showToast]);
 
+  const clearLiveBackdropReference = useCallback(() => {
+    liveBackdropSeqRef.current += 1;
+    liveBackdropSourceRef.current = null;
+    liveBackdropHashRef.current = null;
+    setBackdropLiveImage(null);
+  }, []);
+
+  const loadBackdropHighResImage = useCallback(async (): Promise<{
+    source: CanvasImageSource;
+    width: number;
+    height: number;
+    isNativeFullRes: boolean;
+    release: () => void;
+  } | null> => {
+    const curDoc = docRef.current;
+    const curLayer = resolveActiveZLayer(curDoc);
+    const curBd = resolveActiveBackdrop(curDoc, curLayer);
+    if (!curBd) return null;
+
+    // 1. Reuse in-memory 1:1 liveSourceImage when still active for this backdrop
+    if (
+      liveBackdropSourceRef.current &&
+      liveBackdropHashRef.current === curBd.hash
+    ) {
+      return {
+        source: liveBackdropSourceRef.current,
+        width: curBd.width,
+        height: curBd.height,
+        isNativeFullRes: true,
+        release: () => {},
+      };
+    }
+
+    // 2. Decode lossless original binary Blob from IndexedDB for exact 1:1 native pixels
+    if (curBd.hash) {
+      try {
+        const originalBlob = await getIdbAdapter().getBlob(curBd.hash);
+        if (originalBlob) {
+          const decoded = await decodeBlobToCanvasSource(originalBlob);
+          if (decoded) {
+            return {
+              source: decoded,
+              width: curBd.width,
+              height: curBd.height,
+              isNativeFullRes: true,
+              release: () => closeCanvasSource(decoded),
+            };
+          }
+        }
+      } catch {
+        // Fall through to overview fallback if browser cannot decode giant image
+      }
+    }
+
+    // 3. Fallback to in-memory overview image (e.g. lightweight JSON import without original blob)
+    if (backdropOverviewRef.current) {
+      const rec = backdropOverviewRef.current as unknown as Record<string, unknown>;
+      const w =
+        typeof rec.naturalWidth === 'number' && rec.naturalWidth > 0
+          ? rec.naturalWidth
+          : typeof rec.width === 'number' && rec.width > 0
+            ? rec.width
+            : curBd.width;
+      const h =
+        typeof rec.naturalHeight === 'number' && rec.naturalHeight > 0
+          ? rec.naturalHeight
+          : typeof rec.height === 'number' && rec.height > 0
+            ? rec.height
+            : curBd.height;
+      return {
+        source: backdropOverviewRef.current,
+        width: w,
+        height: h,
+        isNativeFullRes: false,
+        release: () => {},
+      };
+    }
+
+    return null;
+  }, [getIdbAdapter]);
+
   const importBackdropImage = useCallback(
-    async (file: File, options?: { autoSwitchTracing?: boolean }) => {
+    async (
+      file: File,
+      options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
+    ) => {
       hasUserActedRef.current = true;
       const targetNodeId = activeNodeIdRef.current;
       const targetZLayerId = resolveActiveZLayer(docRef.current).id;
+      const importMode: BackdropImportMode = options?.mode ?? 'clean-canvas';
+      const shouldCleanCanvas =
+        targetZLayerId === 'surface' && importMode === 'clean-canvas';
+      const shouldSwitchTracing =
+        options?.autoSwitchTracing !== undefined
+          ? options.autoSwitchTracing
+          : shouldCleanCanvas;
+
+      const liveSeq = ++liveBackdropSeqRef.current;
+      liveBackdropSourceRef.current = null;
+      liveBackdropHashRef.current = null;
+      setBackdropLiveImage(null);
+      let liveSourceReleased = false;
+
       setBackdropImportState({
         stage: 'reading',
         percent: 5,
@@ -1618,6 +1774,15 @@ export function useMapStudio(): UseMapStudioReturn {
           onPartialPyramid: (partialPyramid, completedLevel, isComplete) => {
             applyTilePyramidToTarget(partialPyramid, completedLevel, isComplete);
           },
+          onLiveSourceReleased: () => {
+            liveSourceReleased = true;
+            if (liveBackdropSeqRef.current === liveSeq) {
+              liveBackdropSourceRef.current = null;
+              liveBackdropHashRef.current = null;
+              setBackdropLiveImage(null);
+              setBackdropVersion((v) => v + 1);
+            }
+          },
           getPriorityViewport: () => {
             if (activeNodeIdRef.current !== targetNodeId) return null;
             const vp = viewportRef.current;
@@ -1640,41 +1805,135 @@ export function useMapStudio(): UseMapStudioReturn {
         cleanAssetId = cleanAssetRecord.id;
         cleanBackdropHash = cleanBackdrop.hash;
 
+        // Wire zero-wait 1:1 liveSourceImage immediately before overview decode
+        if (
+          !liveSourceReleased &&
+          result.liveSourceImage &&
+          activeNodeIdRef.current === targetNodeId &&
+          liveBackdropSeqRef.current === liveSeq
+        ) {
+          liveBackdropSourceRef.current = result.liveSourceImage;
+          liveBackdropHashRef.current = cleanBackdrop.hash;
+          setBackdropLiveImage(result.liveSourceImage);
+        }
+
+        const nowIso = new Date().toISOString();
         const baseDoc = deepClone(
           nodesByIdRef.current[targetNodeId] ?? docRef.current,
         );
-        baseDoc.assets = {
-          ...baseDoc.assets,
-          [cleanAssetRecord.id]: cleanAssetRecord,
-        };
 
-        if (targetZLayerId === 'surface') {
+        if (shouldCleanCanvas) {
+          const cleanTitle = file.name.replace(/\.[^.]+$/, '').trim();
+          if (cleanTitle) {
+            baseDoc.meta.title = cleanTitle;
+          }
+          baseDoc.generator = {
+            ...baseDoc.generator,
+            params: {
+              ...baseDoc.generator.params,
+              template: 'blank-ocean',
+              realmCount: 0,
+              settlementDensity: 0,
+            },
+          };
+          baseDoc.overrides = createEmptyOverrides();
+          baseDoc.layers = createEmptyLayers();
+          baseDoc.assets = {
+            [cleanAssetRecord.id]: cleanAssetRecord,
+          };
           baseDoc.view = {
             ...baseDoc.view,
             backdrop: cleanBackdrop,
-            ...(options?.autoSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
+            activeZLayerId: 'surface',
+            layerVisibility: {
+              ...baseDoc.view.layerVisibility,
+              realms: true,
+              settlements: true,
+              routes: true,
+              labels: true,
+              annotations: true,
+            },
+            ...(shouldSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
+          };
+          baseDoc.timeline = {
+            base: {
+              id: 'base',
+              label: '初版底图',
+              era: baseDoc.timeline.base.era,
+              description: `基于底图「${file.name}」新建的干净画布`,
+              createdAt: nowIso,
+              parentSnapshotId: null,
+              state: {
+                overrides: createEmptyOverrides(),
+                layers: createEmptyLayers(),
+              },
+            },
+            snapshots: [],
+            activeSnapshotId: 'base',
+            eventLog: [],
           };
         } else {
-          const layers = ensureDocZLayers(baseDoc).map((l) =>
-            l.id === targetZLayerId ? { ...l, backdrop: cleanBackdrop } : l,
-          );
-          baseDoc.zLayers = layers;
-          if (options?.autoSwitchTracing) {
-            baseDoc.view = { ...baseDoc.view, themeId: 'tracing-overlay' };
+          baseDoc.assets = {
+            ...baseDoc.assets,
+            [cleanAssetRecord.id]: cleanAssetRecord,
+          };
+          if (targetZLayerId === 'surface') {
+            baseDoc.view = {
+              ...baseDoc.view,
+              backdrop: cleanBackdrop,
+              ...(shouldSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
+            };
+          } else {
+            const layers = ensureDocZLayers(baseDoc).map((l) =>
+              l.id === targetZLayerId ? { ...l, backdrop: cleanBackdrop } : l,
+            );
+            baseDoc.zLayers = layers;
+            if (shouldSwitchTracing) {
+              baseDoc.view = { ...baseDoc.view, themeId: 'tracing-overlay' };
+            }
           }
         }
-        baseDoc.meta.updatedAt = new Date().toISOString();
+        baseDoc.meta.updatedAt = nowIso;
 
-        // Immediately decode <=2560px overview so user sees the image in <1s
+        // Immediately decode <=2560px overview fallback while liveSourceImage delivers instant 1:1 clarity
         const overviewDrawable = await decodeBlobToCanvasSource(result.overviewBlob);
         if (activeNodeIdRef.current === targetNodeId) {
+          const nextScene = buildRenderScene(baseDoc);
           docRef.current = baseDoc;
+          sceneRef.current = nextScene;
           const nextNodes = { ...nodesByIdRef.current, [targetNodeId]: baseDoc };
           nodesByIdRef.current = nextNodes;
           revisionRef.current += 1;
-          undoManagerRef.current.push(baseDoc);
+
+          if (shouldCleanCanvas) {
+            undoManagerRef.current.reset(baseDoc);
+            setSelection(null);
+            setRouteDraft(null);
+            setPolygonDraft([]);
+            setAiCropRect(null);
+            highlightsRef.current = new Set();
+            highlightColorsRef.current = new Map();
+            setHighlightedEntityIds(new Set());
+            setHighlightColors(new Map());
+            const vp = viewportRef.current;
+            if (vp.viewportWidth > 0 && vp.viewportHeight > 0) {
+              const fitted = fitSceneToViewport(
+                nextScene.width,
+                nextScene.height,
+                vp.viewportWidth,
+                vp.viewportHeight,
+                24,
+              );
+              animateViewportTo(fitted, false);
+            }
+          } else {
+            undoManagerRef.current.push(baseDoc);
+          }
+
           syncUndoFlags();
+          syncRealmBrushDefault(baseDoc);
           setDocument(baseDoc);
+          setScene(nextScene);
           setNodesById(nextNodes);
           setRevision(revisionRef.current);
           setBackdropOverviewSafely(overviewDrawable);
@@ -1687,7 +1946,9 @@ export function useMapStudio(): UseMapStudioReturn {
         }
 
         showToast(
-          `底图「${file.name}」高清概览已就绪，正在后台逐层切片（放大即刻按视口优先高清）`,
+          shouldCleanCanvas
+            ? `已以「${file.name}」新建干净画布（透明描图就绪），可直接圈地标注或使用 AI 智能识图`
+            : `已替换底图「${file.name}」（原有势力、城镇与标注均已完整保留）`,
           'success',
         );
 
@@ -1721,10 +1982,12 @@ export function useMapStudio(): UseMapStudioReturn {
       }
     },
     [
+      animateViewportTo,
       getIdbAdapter,
       scheduleAutoSave,
       setBackdropOverviewSafely,
       showToast,
+      syncRealmBrushDefault,
       syncUndoFlags,
     ],
   );
@@ -1807,11 +2070,279 @@ export function useMapStudio(): UseMapStudioReturn {
     syncUndoFlags();
     setDocument(nextDoc);
     setRevision(revisionRef.current);
+    clearLiveBackdropReference();
     setBackdropOverviewSafely(null);
     setBackdropImportState({ stage: 'idle', percent: 0 });
+    setAiCropRect(null);
     scheduleAutoSave(nextDoc);
     showToast('已移除当前底图图片', 'info');
-  }, [scheduleAutoSave, setBackdropOverviewSafely, showToast, syncUndoFlags]);
+  }, [
+    clearLiveBackdropReference,
+    scheduleAutoSave,
+    setBackdropOverviewSafely,
+    showToast,
+    syncUndoFlags,
+  ]);
+
+  /* ---- Realm Polygon Drawing, Local Magic Wand & AI Visual Extraction ---- */
+
+  const commitRingToActiveRealm = useCallback(
+    (ring: Vec2[], actionVerb: string): { realmId: string; realmName: string } | null => {
+      if (ring.length < 3) return null;
+      const curDoc = docRef.current;
+      const targetId = toolSettingsRef.current.realmBrushTargetId;
+      const existingRealm = targetId
+        ? curDoc.layers.realms.find((r) => r.id === targetId)
+        : undefined;
+
+      if (existingRealm) {
+        runMutation(
+          {
+            type: 'realm:addPolygon',
+            realmId: existingRealm.id,
+            ring,
+            mode: 'append',
+            smoothPasses: 0,
+            updateSettlements: true,
+          },
+          { actor: 'user', summary: `${actionVerb}「${existingRealm.name}」疆域` },
+        );
+        return { realmId: existingRealm.id, realmName: existingRealm.name };
+      }
+
+      // Auto-create a new realm atomically alongside its first polygon on clean canvases
+      const usedIds = new Set(curDoc.layers.realms.map((r) => r.id));
+      let idx = curDoc.layers.realms.length + 1;
+      while (usedIds.has(`realm_${idx}`)) {
+        idx += 1;
+      }
+      const newRealmId = `realm_${idx}`;
+      const newRealmName = `新势力 ${curDoc.layers.realms.length + 1}`;
+      const color =
+        REALM_COLOR_PALETTE[curDoc.layers.realms.length % REALM_COLOR_PALETTE.length];
+
+      let cx = 0;
+      let cy = 0;
+      for (const pt of ring) {
+        cx += pt[0];
+        cy += pt[1];
+      }
+      const anchor: Vec2 = [
+        Math.round((cx / ring.length) * 10) / 10,
+        Math.round((cy / ring.length) * 10) / 10,
+      ];
+
+      const batchMutations: SingleWorldMutation[] = [
+        {
+          type: 'realm:create',
+          realm: {
+            id: newRealmId,
+            name: newRealmName,
+            type: 'kingdom',
+            color,
+            labelAnchor: anchor,
+            source: 'manual',
+            allowAnyCanvas: true,
+          },
+        },
+        {
+          type: 'realm:addPolygon',
+          realmId: newRealmId,
+          ring,
+          mode: 'append',
+          smoothPasses: 0,
+          updateSettlements: true,
+        },
+      ];
+
+      runMutation(
+        {
+          type: 'world:batch',
+          mutations: batchMutations,
+          summary: `${actionVerb}并新建势力「${newRealmName}」`,
+        },
+        { actor: 'user', summary: `${actionVerb}并新建势力「${newRealmName}」` },
+      );
+
+      setToolSettings((prev) => ({ ...prev, realmBrushTargetId: newRealmId }));
+      return { realmId: newRealmId, realmName: newRealmName };
+    },
+    [runMutation],
+  );
+
+  const appendPolygonDraftPoint = useCallback((point: Vec2) => {
+    setPolygonDraft((prev) => [...prev, [Math.round(point[0] * 10) / 10, Math.round(point[1] * 10) / 10]]);
+  }, []);
+
+  const popPolygonDraftPoint = useCallback(() => {
+    setPolygonDraft((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
+  }, []);
+
+  const clearPolygonDraft = useCallback(() => {
+    setPolygonDraft([]);
+  }, []);
+
+  const commitPolygonDraft = useCallback((): boolean => {
+    const pts = polygonDraftRef.current;
+    if (pts.length < 3) {
+      showToast('多边形至少需要 3 个顶点才能闭合', 'warning');
+      return false;
+    }
+    const committed = commitRingToActiveRealm(pts, '多边形圈地');
+    setPolygonDraft([]);
+    if (committed) {
+      showToast(
+        `已为「${committed.realmName}」写入多边形疆域（${pts.length} 个顶点，可 Ctrl+Z 撤销）`,
+        'success',
+      );
+      return true;
+    }
+    return false;
+  }, [commitRingToActiveRealm, showToast]);
+
+  const runMagicWandAtPoint = useCallback(
+    async (worldPoint: Vec2): Promise<boolean> => {
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+      const curLayer = resolveActiveZLayer(curDoc);
+      const curBd = resolveActiveBackdrop(curDoc, curLayer);
+      if (!curBd) {
+        showToast('请先在「新建 / 底图」导入地图图片，再使用魔棒吸色圈地', 'warning');
+        return false;
+      }
+
+      const bounds = resolveBackdropBounds(curBd, curScene.width, curScene.height);
+      if (
+        worldPoint[0] < bounds[0] ||
+        worldPoint[0] > bounds[2] ||
+        worldPoint[1] < bounds[1] ||
+        worldPoint[1] > bounds[3]
+      ) {
+        showToast('请点击底图图片区域内部的色块', 'warning');
+        return false;
+      }
+
+      const tolerance = toolSettingsRef.current.wandTolerance;
+      let source: CanvasImageSource | null = null;
+      let releaseTemp = () => {};
+
+      // Prefer zero-latency in-memory image (liveSourceImage or <=2560px overview) since wand samples <=1024px
+      if (
+        liveBackdropSourceRef.current &&
+        liveBackdropHashRef.current === curBd.hash
+      ) {
+        source = liveBackdropSourceRef.current;
+      } else if (backdropOverviewRef.current) {
+        source = backdropOverviewRef.current;
+      } else if (curBd.hash) {
+        const blob = await getIdbAdapter().getBlob(curBd.hash);
+        if (blob) {
+          const decoded = await decodeBlobToCanvasSource(blob);
+          if (decoded) {
+            source = decoded;
+            releaseTemp = () => closeCanvasSource(decoded);
+          }
+        }
+      }
+
+      if (!source) {
+        showToast('底图图像尚未就绪，请稍候重试', 'warning');
+        return false;
+      }
+
+      try {
+        const res = extractMagicWandPolygonFromImage(source, worldPoint, bounds, {
+          tolerance,
+        });
+        if (!res || res.ring.length < 3) {
+          showToast(
+            `未识别到封闭色块（当前容差 ${tolerance}），请点击色块内部或适当调高容差`,
+            'warning',
+          );
+          return false;
+        }
+        const committed = commitRingToActiveRealm(res.ring, '魔棒吸色圈地');
+        if (committed) {
+          showToast(
+            `魔棒已圈选「${committed.realmName}」疆域（${res.ring.length} 个边界点，可 Ctrl+Z 撤销）`,
+            'success',
+          );
+          return true;
+        }
+        return false;
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : '魔棒色块提取失败，请适当调整容差重试',
+          'error',
+        );
+        return false;
+      } finally {
+        releaseTemp();
+      }
+    },
+    [commitRingToActiveRealm, getIdbAdapter, showToast],
+  );
+
+  const openAiExtract = useCallback(() => {
+    setAiCropMode(false);
+    setAiExtractOpen(true);
+  }, []);
+
+  const closeAiExtract = useCallback(() => {
+    setAiExtractOpen(false);
+  }, []);
+
+  const startAiCropSelection = useCallback(() => {
+    setAiExtractOpen(false);
+    setAiCropMode(true);
+    setPolygonDraft([]);
+    setRouteDraft(null);
+    showToast('请在画布上按住左键拖框选择要 1:1 裁切的局部区域（按 Esc 取消）', 'info');
+  }, [showToast]);
+
+  const completeAiCropSelection = useCallback(
+    (worldRect: BBox) => {
+      setAiCropRect(worldRect);
+      setAiCropMode(false);
+      setAiExtractOpen(true);
+      showToast('已框选局部区域，可直接导出 1:1 原像素参考图与提示词', 'success');
+    },
+    [showToast],
+  );
+
+  const cancelAiCropSelection = useCallback(() => {
+    setAiCropMode(false);
+    setAiExtractOpen(true);
+  }, []);
+
+  const clearAiCropRect = useCallback(() => {
+    setAiCropRect(null);
+  }, []);
+
+  const applyAiExtractPayload = useCallback(
+    (
+      payload: AiMapExtractPayload,
+      options?: { proximityThreshold?: number },
+    ): AiExtractMergePlan => {
+      const plan = planAiExtractMergeMutations(
+        docRef.current,
+        sceneRef.current,
+        payload,
+        options,
+      );
+      if (plan.mutation.mutations.length > 0) {
+        runMutation(plan.mutation, {
+          actor: 'user',
+          summary: plan.summary,
+        });
+        showToast(`${plan.summary}（支持一键 Ctrl+Z 整步撤销）`, 'success');
+      } else {
+        showToast(plan.summary, 'info');
+      }
+      return plan;
+    },
+    [runMutation, showToast],
+  );
 
   /* ---- Vertical Z-Layers & Onion Skin ---- */
 
@@ -2084,10 +2615,13 @@ export function useMapStudio(): UseMapStudioReturn {
       setAtlasManifest(nextManifest);
       setNodesById(nextNodes);
       setActiveNodeId(nextManifest.rootNodeId);
+      clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
+      setPolygonDraft([]);
+      setAiCropRect(null);
       hydrateBackdropForDoc(nextDoc);
     },
-    [hydrateBackdropForDoc],
+    [clearLiveBackdropReference, hydrateBackdropForDoc],
   );
 
   const replaceAtlasState = useCallback(
@@ -2123,7 +2657,10 @@ export function useMapStudio(): UseMapStudioReturn {
       setAtlasManifest(normalizedManifest);
       setNodesById({ ...nextNodes });
       setActiveNodeId(resolvedId);
+      clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
+      setPolygonDraft([]);
+      setAiCropRect(null);
 
       const nextScene = buildRenderScene(activeDoc);
       replaceDocumentState(activeDoc, nextScene, reason, {
@@ -2132,7 +2669,7 @@ export function useMapStudio(): UseMapStudioReturn {
       });
       hydrateBackdropForDoc(activeDoc);
     },
-    [hydrateBackdropForDoc, replaceDocumentState],
+    [clearLiveBackdropReference, hydrateBackdropForDoc, replaceDocumentState],
   );
 
   const getChildNodeForEntity = useCallback(
@@ -2210,6 +2747,9 @@ export function useMapStudio(): UseMapStudioReturn {
       setRevision(revisionRef.current);
       setSelection(null);
       setRouteDraft(null);
+      setPolygonDraft([]);
+      setAiCropRect(null);
+      clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
       syncUndoFlags();
       syncRealmBrushDefault(targetDoc);
@@ -2229,6 +2769,7 @@ export function useMapStudio(): UseMapStudioReturn {
     },
     [
       animateViewportTo,
+      clearLiveBackdropReference,
       hydrateBackdropForDoc,
       scheduleAutoSave,
       showToast,
@@ -2332,7 +2873,15 @@ export function useMapStudio(): UseMapStudioReturn {
           }
         };
 
+        let childLiveImage: CanvasImageSource | null = null;
+        let childLiveSeq = 0;
+        let childLiveReleased = false;
+
         if (options?.backdropFile) {
+          childLiveSeq = ++liveBackdropSeqRef.current;
+          liveBackdropSourceRef.current = null;
+          liveBackdropHashRef.current = null;
+          setBackdropLiveImage(null);
           setBackdropImportState({
             stage: 'reading',
             percent: 5,
@@ -2352,6 +2901,15 @@ export function useMapStudio(): UseMapStudioReturn {
             onPartialPyramid: (partialPyramid, _lvl, isComplete) => {
               applyChildTilePyramid(partialPyramid, isComplete);
             },
+            onLiveSourceReleased: () => {
+              childLiveReleased = true;
+              if (liveBackdropSeqRef.current === childLiveSeq) {
+                liveBackdropSourceRef.current = null;
+                liveBackdropHashRef.current = null;
+                setBackdropLiveImage(null);
+                setBackdropVersion((v) => v + 1);
+              }
+            },
             getPriorityViewport: () => {
               if (!childNodeIdForPartial || activeNodeIdRef.current !== childNodeIdForPartial) {
                 return null;
@@ -2370,6 +2928,7 @@ export function useMapStudio(): UseMapStudioReturn {
           delete ingestedAssetRecord.dataUrl;
           childAssetIdForPartial = ingestedAssetRecord.id;
           childBackdropHashForPartial = ingestedBackdrop.hash;
+          childLiveImage = !childLiveReleased ? (res.liveSourceImage ?? null) : null;
           ingestedOverview = await decodeBlobToCanvasSource(res.overviewBlob);
           tilingPromise = res.tilingPromise;
         }
@@ -2439,8 +2998,19 @@ export function useMapStudio(): UseMapStudioReturn {
         syncRealmBrushDefault(childDoc);
 
         if (ingestedOverview) {
+          if (
+            childLiveImage &&
+            !childLiveReleased &&
+            liveBackdropSeqRef.current === childLiveSeq &&
+            ingestedBackdrop
+          ) {
+            liveBackdropSourceRef.current = childLiveImage;
+            liveBackdropHashRef.current = ingestedBackdrop.hash;
+            setBackdropLiveImage(childLiveImage);
+          }
           setBackdropOverviewSafely(ingestedOverview);
         } else {
+          clearLiveBackdropReference();
           setBackdropOverviewSafely(null);
         }
 
@@ -2507,6 +3077,7 @@ export function useMapStudio(): UseMapStudioReturn {
     },
     [
       animateViewportTo,
+      clearLiveBackdropReference,
       getIdbAdapter,
       scheduleAutoSave,
       setBackdropOverviewSafely,
@@ -2970,10 +3541,16 @@ export function useMapStudio(): UseMapStudioReturn {
   const setActiveTool = useCallback((tool: StudioTool) => {
     setActiveToolState(tool);
     setRouteDraft(null);
+    if (tool !== 'realm') {
+      setPolygonDraft([]);
+    }
   }, []);
 
   const updateToolSettings = useCallback((patch: Partial<ToolSettings>) => {
     setToolSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.realmToolMode && patch.realmToolMode !== 'polygon') {
+      setPolygonDraft([]);
+    }
   }, []);
 
   const setMode = useCallback((nextMode: AppMode) => {
@@ -2983,6 +3560,8 @@ export function useMapStudio(): UseMapStudioReturn {
     if (nextMode === 'viewer') {
       setActiveToolState('select');
       setRouteDraft(null);
+      setPolygonDraft([]);
+      setAiCropMode(false);
       setGenerateDrawerOpen(false);
     }
   }, []);
@@ -4107,6 +4686,14 @@ export function useMapStudio(): UseMapStudioReturn {
       }
 
       if (e.key === 'Escape') {
+        if (aiCropMode) {
+          cancelAiCropSelection();
+          return;
+        }
+        if (aiExtractOpen) {
+          setAiExtractOpen(false);
+          return;
+        }
         if (pendingSnapshotSwitch) {
           setPendingSnapshotSwitch(null);
           return;
@@ -4127,6 +4714,10 @@ export function useMapStudio(): UseMapStudioReturn {
           setGenerateDrawerOpen(false);
           return;
         }
+        if (polygonDraftRef.current.length > 0) {
+          setPolygonDraft([]);
+          return;
+        }
         if (routeDraft) {
           setRouteDraft(null);
           return;
@@ -4143,6 +4734,22 @@ export function useMapStudio(): UseMapStudioReturn {
       }
 
       if (isEditable) return;
+
+      // Enter in realm polygon mode closes & commits draft polygon
+      if (
+        e.key === 'Enter' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        modeRef.current === 'editor' &&
+        activeTool === 'realm' &&
+        toolSettingsRef.current.realmToolMode === 'polygon' &&
+        polygonDraftRef.current.length >= 3
+      ) {
+        e.preventDefault();
+        commitPolygonDraft();
+        return;
+      }
 
       // Undo / Redo
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -4169,12 +4776,29 @@ export function useMapStudio(): UseMapStudioReturn {
         return;
       }
 
+      // Backspace in realm polygon mode pops the last vertex
+      if (
+        e.key === 'Backspace' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        modeRef.current === 'editor' &&
+        activeTool === 'realm' &&
+        toolSettingsRef.current.realmToolMode === 'polygon' &&
+        polygonDraftRef.current.length > 0
+      ) {
+        e.preventDefault();
+        popPolygonDraftPoint();
+        return;
+      }
+
       // Backspace (outside editable inputs & modals): return to parent atlas node
       if (
         e.key === 'Backspace' &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
+        !aiExtractOpen &&
         !importExportOpen &&
         !pendingRegenerate &&
         !pendingSnapshotSwitch
@@ -4223,6 +4847,10 @@ export function useMapStudio(): UseMapStudioReturn {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeTool,
+    aiCropMode,
+    aiExtractOpen,
+    cancelAiCropSelection,
+    commitPolygonDraft,
     fitToScreen,
     generateDrawerOpen,
     importExportOpen,
@@ -4231,6 +4859,7 @@ export function useMapStudio(): UseMapStudioReturn {
     openLayersSearch,
     pendingRegenerate,
     pendingSnapshotSwitch,
+    popPolygonDraftPoint,
     redo,
     requestMobileSheetTab,
     routeDraft,
@@ -4253,6 +4882,8 @@ export function useMapStudio(): UseMapStudioReturn {
         cancelAnimationFrame(backdropRepaintRafRef.current);
         backdropRepaintRafRef.current = null;
       }
+      liveBackdropSourceRef.current = null;
+      liveBackdropHashRef.current = null;
       closeCanvasSource(backdropOverviewRef.current);
       backdropOverviewRef.current = null;
       cache.clear();
@@ -4290,12 +4921,30 @@ export function useMapStudio(): UseMapStudioReturn {
     activeBackdrop,
     backdropImportState,
     backdropOverviewImage,
+    backdropLiveImage,
     backdropVersion,
     resolveBackdropTileImage,
+    loadBackdropHighResImage,
     importBackdropImage,
     updateBackdropConfig,
     removeBackdropImage,
     switchToTracingOverlay,
+    polygonDraft,
+    appendPolygonDraftPoint,
+    popPolygonDraftPoint,
+    clearPolygonDraft,
+    commitPolygonDraft,
+    runMagicWandAtPoint,
+    aiExtractOpen,
+    openAiExtract,
+    closeAiExtract,
+    aiCropMode,
+    aiCropRect,
+    startAiCropSelection,
+    completeAiCropSelection,
+    cancelAiCropSelection,
+    clearAiCropRect,
+    applyAiExtractPayload,
     zLayers,
     activeZLayerId,
     activeZLayer,

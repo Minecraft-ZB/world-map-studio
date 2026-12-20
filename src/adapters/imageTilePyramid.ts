@@ -19,14 +19,35 @@ import type {
   ImageTilePyramidMeta,
 } from '../schema';
 import { StorageAdapterError } from './errors';
-import { computeBlobHash, type BinaryBlobStore } from './indexedDbStorage';
+import {
+  computeBlobHash,
+  type BinaryBlobBatchEntry,
+  type BinaryBlobStore,
+} from './indexedDbStorage';
+import type {
+  SlicedTileOutput,
+  TileSliceTaskItem,
+  TileSliceWorkerBatchMessage,
+  TileSliceWorkerDisposeMessage,
+  TileSliceWorkerInitMessage,
+  TileSliceWorkerRequest,
+  TileSliceWorkerResponse,
+} from './tileSlice.worker';
 
 export const DEFAULT_TILE_SIZE = 512;
 export const DEFAULT_MAX_OVERVIEW_EDGE = 2560;
 export const DEFAULT_MAX_PYRAMID_BASE_EDGE = 2048;
 export const DEFAULT_OVERVIEW_QUALITY = 0.92;
 export const DEFAULT_TILE_QUALITY = 0.94;
+export const DEFAULT_TOP_TILE_QUALITY = 0.97;
 export const DEFAULT_TILE_CACHE_ENTRIES = 96;
+export const DEFAULT_WORKER_BATCH_SIZE = 10;
+export const DEFAULT_BLOB_BATCH_FLUSH_SIZE = 48;
+
+const WORKER_POOL_MIN_TILES = 16;
+const TOP_LEVEL_LOSSLESS_PNG_MAX_TILES = 128;
+/** Above 48MP (e.g. 14K 14594x8322 = 121MP), transfer compact row-strip bitmaps to workers instead of decoding 6 full 485MB copies. */
+const GIANT_IMAGE_STRIP_PIXEL_THRESHOLD = 48_000_000;
 
 export const ALLOWED_BACKDROP_MIME_TYPES = new Set([
   'image/png',
@@ -110,6 +131,11 @@ export interface IngestBackdropOptions {
   ) => void;
   /** Optional live viewport supplier so zoomed-in visible tiles are sliced first (1-2s instant 1:1 sharpness). */
   getPriorityViewport?: () => PriorityViewportSnapshot | null;
+  /**
+   * Invoked once 100% of pyramid tiles are persisted to `blobStore` so the caller can drop
+   * its `liveSourceImage` reference before the upfront `ImageBitmap` is closed on the next microtask.
+   */
+  onLiveSourceReleased?: () => void;
 }
 
 /**
@@ -156,6 +182,8 @@ export interface IngestBackdropResult {
   assetRecord: AssetRecord;
   backdrop: BackdropImageConfig;
   overviewBlob: Blob;
+  /** Upfront single-decoded original source bitmap for instant 1:1 zoomed rendering before slicing finishes. */
+  liveSourceImage?: CanvasImageSource | null;
   tilingPromise: Promise<ImageTilePyramidMeta>;
 }
 
@@ -698,18 +726,28 @@ async function canvasToEncodedBlob(
   canvas: OffscreenCanvas | HTMLCanvasElement,
   preferredMime: string,
   quality: number,
+  isTopLevel = false,
 ): Promise<Blob | null> {
-  const candidates = [preferredMime, 'image/jpeg', 'image/png'];
+  const candidates = isTopLevel
+    ? preferredMime === 'image/png'
+      ? ['image/png']
+      : [preferredMime, 'image/png']
+    : preferredMime === 'image/png'
+      ? ['image/png']
+      : [preferredMime, 'image/jpeg', 'image/png'];
+
   for (const mime of candidates) {
     try {
       if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
-        const blob = await canvas.convertToBlob({ type: mime, quality });
+        const blob = await canvas.convertToBlob(
+          mime === 'image/png' ? { type: mime } : { type: mime, quality },
+        );
         if (blob && blob.size > 0) {
           return blob;
         }
       } else if ('toBlob' in canvas && typeof canvas.toBlob === 'function') {
         const blob = await new Promise<Blob | null>((resolve) => {
-          canvas.toBlob((res) => resolve(res), mime, quality);
+          canvas.toBlob((res) => resolve(res), mime, mime === 'image/png' ? undefined : quality);
         });
         if (blob && blob.size > 0) {
           return blob;
@@ -991,6 +1029,623 @@ function pickIdealLevelIndex(
   return Math.max(0, levels.length - 1);
 }
 
+export interface TileEncodingSpec {
+  mimeType: string;
+  quality: number;
+  isTopLevel: boolean;
+}
+
+/**
+ * Resolves encoding format & quality for a pyramid level:
+ *  - Highest native level (`maxZoomLevel`): lossless `image/png` (for <=128 top-level tiles)
+ *    or ultra-high-fidelity `image/webp` at quality >= 0.97 (fallback strictly lossless `image/png`)
+ *    so 1px map lines and tiny cartographic labels stay razor-sharp.
+ *  - Intermediate levels: `image/webp` at `tileQuality` (default 0.94).
+ */
+export function resolveTileEncodingSpec(
+  level: number,
+  maxZoomLevel: number,
+  topLevelTileCount: number,
+  tileQuality = DEFAULT_TILE_QUALITY,
+): TileEncodingSpec {
+  const isTopLevel = level === maxZoomLevel;
+  if (isTopLevel) {
+    if (topLevelTileCount <= TOP_LEVEL_LOSSLESS_PNG_MAX_TILES) {
+      return { mimeType: 'image/png', quality: 1, isTopLevel: true };
+    }
+    return {
+      mimeType: 'image/webp',
+      quality: Math.max(DEFAULT_TOP_TILE_QUALITY, Math.min(1, tileQuality)),
+      isTopLevel: true,
+    };
+  }
+  return {
+    mimeType: 'image/webp',
+    quality: Math.min(1, Math.max(0.1, tileQuality)),
+    isTopLevel: false,
+  };
+}
+
+/**
+ * Computes elastic Web Worker pool size (`2..6` threads) based on CPU concurrency.
+ * Returns `0` when total tile count is `<= 16` or when Worker / OffscreenCanvas are unavailable.
+ */
+export function computeTileWorkerPoolSize(totalTiles: number): number {
+  if (
+    totalTiles <= WORKER_POOL_MIN_TILES ||
+    typeof Worker !== 'function' ||
+    typeof OffscreenCanvas !== 'function'
+  ) {
+    return 0;
+  }
+  const hw =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.hardwareConcurrency === 'number' &&
+    Number.isFinite(navigator.hardwareConcurrency) &&
+    navigator.hardwareConcurrency > 0
+      ? navigator.hardwareConcurrency
+      : 4;
+  return Math.min(6, Math.max(2, Math.floor(hw / 2) || 2));
+}
+
+function buildTileSliceTask(
+  lvl: ImageTilePyramidLevel,
+  col: number,
+  row: number,
+  tileSize: number,
+  nativeWidth: number,
+  nativeHeight: number,
+  encoding: TileEncodingSpec,
+): TileSliceTaskItem {
+  const scaleX = nativeWidth / lvl.width;
+  const scaleY = nativeHeight / lvl.height;
+  const tileW = Math.min(tileSize, lvl.width - col * tileSize);
+  const tileH = Math.min(tileSize, lvl.height - row * tileSize);
+  const sx = Math.floor(col * tileSize * scaleX);
+  const sy = Math.floor(row * tileSize * scaleY);
+  const sw = Math.max(1, Math.min(nativeWidth - sx, Math.ceil(tileW * scaleX)));
+  const sh = Math.max(1, Math.min(nativeHeight - sy, Math.ceil(tileH * scaleY)));
+  return {
+    level: lvl.level,
+    col,
+    row,
+    sx,
+    sy,
+    sw,
+    sh,
+    tileW,
+    tileH,
+    mimeType: encoding.mimeType,
+    quality: encoding.quality,
+    isTopLevel: encoding.isTopLevel,
+  };
+}
+
+async function persistTilesBatch(
+  tiles: readonly SlicedTileOutput[],
+  blobStore: BinaryBlobStore,
+): Promise<void> {
+  if (tiles.length === 0) return;
+  const entries: BinaryBlobBatchEntry[] = tiles.map((tile) => ({
+    hash: tile.hash,
+    blob: tile.blob,
+    meta: {
+      mimeType: tile.mimeType,
+      purpose: 'tile',
+      width: tile.width,
+      height: tile.height,
+      byteSize: tile.blob.size,
+    },
+  }));
+  if (typeof blobStore.putBlobsBatch === 'function') {
+    await blobStore.putBlobsBatch(entries);
+    return;
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    await blobStore.putBlob(entry.hash, entry.blob, entry.meta);
+  }
+}
+
+interface WorkerPoolSlot {
+  worker: Worker;
+  alive: boolean;
+  resolvePending: ((res: TileSliceWorkerResponse) => void) | null;
+  rejectPending: ((err: Error) => void) | null;
+}
+
+function sendWorkerMessage(
+  slot: WorkerPoolSlot,
+  msg: TileSliceWorkerRequest,
+  transfer: Transferable[] = [],
+): Promise<TileSliceWorkerResponse> {
+  return new Promise<TileSliceWorkerResponse>((resolve, reject) => {
+    if (!slot.alive) {
+      reject(new Error('Tile worker is no longer alive.'));
+      return;
+    }
+    slot.resolvePending = resolve;
+    slot.rejectPending = reject;
+    try {
+      if (transfer.length > 0) {
+        slot.worker.postMessage(msg, transfer);
+      } else {
+        slot.worker.postMessage(msg);
+      }
+    } catch (err) {
+      slot.alive = false;
+      slot.resolvePending = null;
+      slot.rejectPending = null;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+async function tryCropBatchStripBitmap(
+  sharedSourceBitmap: ImageBitmap,
+  tasks: readonly TileSliceTaskItem[],
+  lvl: ImageTilePyramidLevel,
+  nativeWidth: number,
+  nativeHeight: number,
+): Promise<{
+  bitmap: ImageBitmap;
+  originX: number;
+  originY: number;
+  srcW: number;
+  srcH: number;
+} | null> {
+  if (tasks.length === 0 || typeof createImageBitmap !== 'function') {
+    return null;
+  }
+  const bmW = sharedSourceBitmap.width;
+  const bmH = sharedSourceBitmap.height;
+  if (bmW <= 0 || bmH <= 0) return null;
+
+  let minSx = tasks[0].sx;
+  let minSy = tasks[0].sy;
+  let maxSx1 = tasks[0].sx + tasks[0].sw;
+  let maxSy1 = tasks[0].sy + tasks[0].sh;
+  for (let i = 1; i < tasks.length; i += 1) {
+    const t = tasks[i];
+    if (t.sx < minSx) minSx = t.sx;
+    if (t.sy < minSy) minSy = t.sy;
+    if (t.sx + t.sw > maxSx1) maxSx1 = t.sx + t.sw;
+    if (t.sy + t.sh > maxSy1) maxSy1 = t.sy + t.sh;
+  }
+
+  minSx = Math.max(0, Math.min(bmW - 1, Math.floor(minSx)));
+  minSy = Math.max(0, Math.min(bmH - 1, Math.floor(minSy)));
+  maxSx1 = Math.max(minSx + 1, Math.min(bmW, Math.ceil(maxSx1)));
+  maxSy1 = Math.max(minSy + 1, Math.min(bmH, Math.ceil(maxSy1)));
+  const srcW = maxSx1 - minSx;
+  const srcH = maxSy1 - minSy;
+
+  try {
+    if (tasks[0].isTopLevel || (lvl.width === nativeWidth && lvl.height === nativeHeight)) {
+      const bitmap = await createImageBitmap(sharedSourceBitmap, minSx, minSy, srcW, srcH);
+      return { bitmap, originX: minSx, originY: minSy, srcW, srcH };
+    }
+
+    const dstW = Math.max(1, Math.min(srcW, Math.round((srcW * lvl.width) / nativeWidth)));
+    const dstH = Math.max(1, Math.min(srcH, Math.round((srcH * lvl.height) / nativeHeight)));
+    try {
+      const bitmap = await createImageBitmap(sharedSourceBitmap, minSx, minSy, srcW, srcH, {
+        resizeWidth: dstW,
+        resizeHeight: dstH,
+        resizeQuality: 'high',
+      });
+      return { bitmap, originX: minSx, originY: minSy, srcW, srcH };
+    } catch {
+      const bitmap = await createImageBitmap(sharedSourceBitmap, minSx, minSy, srcW, srcH);
+      return { bitmap, originX: minSx, originY: minSy, srcW, srcH };
+    }
+  } catch {
+    return null;
+  }
+}
+
+function areAllPyramidTilesPopulated(tilePyramid: ImageTilePyramidMeta): boolean {
+  for (let i = 0; i < tilePyramid.levels.length; i += 1) {
+    const lvl = tilePyramid.levels[i];
+    if (Object.keys(lvl.tiles).length < lvl.cols * lvl.rows) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function slicePyramidWithWorkerPool(
+  file: Blob,
+  nativeWidth: number,
+  nativeHeight: number,
+  tilePyramid: ImageTilePyramidMeta,
+  backdropBounds: BBox,
+  blobStore: BinaryBlobStore,
+  tileQuality: number,
+  sharedSourceBitmap: ImageBitmap | null,
+  workerCount: number,
+  totalTiles: number,
+  onProgress?: (stage: IngestProgressStage, percent: number) => void,
+  onPartialPyramid?: (
+    partialMeta: ImageTilePyramidMeta,
+    completedLevel: number,
+    isComplete: boolean,
+  ) => void,
+  getPriorityViewport?: () => PriorityViewportSnapshot | null,
+): Promise<boolean> {
+  const allSlots: WorkerPoolSlot[] = [];
+
+  try {
+    for (let i = 0; i < workerCount; i += 1) {
+      let worker: Worker;
+      try {
+        worker = new Worker(new URL('./tileSlice.worker.ts', import.meta.url), {
+          type: 'module',
+        });
+      } catch {
+        break;
+      }
+
+      const slot: WorkerPoolSlot = {
+        worker,
+        alive: true,
+        resolvePending: null,
+        rejectPending: null,
+      };
+
+      worker.onmessage = (event: MessageEvent<TileSliceWorkerResponse>) => {
+        const res = event.data;
+        const resolve = slot.resolvePending;
+        const reject = slot.rejectPending;
+        slot.resolvePending = null;
+        slot.rejectPending = null;
+        if (!resolve || !reject) return;
+        if (res && res.type === 'error') {
+          reject(new Error(res.message || 'Worker tile slicing error'));
+          return;
+        }
+        resolve(res);
+      };
+
+      const handleWorkerFailure = (reason: string) => {
+        slot.alive = false;
+        const reject = slot.rejectPending;
+        slot.resolvePending = null;
+        slot.rejectPending = null;
+        reject?.(new Error(reason));
+      };
+
+      worker.onerror = (ev) => {
+        handleWorkerFailure(ev?.message || 'Worker runtime error');
+      };
+      worker.onmessageerror = () => {
+        handleWorkerFailure('Worker message deserialization error');
+      };
+
+      allSlots.push(slot);
+    }
+
+    if (allSlots.length === 0) {
+      return false;
+    }
+
+    const useStripTransfer =
+      sharedSourceBitmap !== null &&
+      nativeWidth * nativeHeight > GIANT_IMAGE_STRIP_PIXEL_THRESHOLD;
+    const initMsg: TileSliceWorkerInitMessage = {
+      type: 'init',
+      file,
+      nativeWidth,
+      nativeHeight,
+      lazyDecode: useStripTransfer || nativeWidth * nativeHeight > GIANT_IMAGE_STRIP_PIXEL_THRESHOLD,
+    };
+
+    const initResults = await Promise.allSettled(
+      allSlots.map((slot) => sendWorkerMessage(slot, initMsg)),
+    );
+    const readySlots = allSlots.filter(
+      (slot, idx) =>
+        slot.alive &&
+        initResults[idx].status === 'fulfilled' &&
+        initResults[idx].value?.type === 'ready',
+    );
+
+    if (readySlots.length === 0) {
+      return false;
+    }
+
+    const tileSize = tilePyramid.tileSize;
+    const topLevel = tilePyramid.levels.find((l) => l.level === tilePyramid.maxZoomLevel);
+    const topLevelTileCount = topLevel ? topLevel.cols * topLevel.rows : totalTiles;
+    const levelByNum = new Map<number, ImageTilePyramidLevel>();
+    const encodingByLevel = new Map<number, TileEncodingSpec>();
+    const stagedCountByLevel = new Map<number, number>();
+    const expectedCountByLevel = new Map<number, number>();
+
+    for (const lvl of tilePyramid.levels) {
+      levelByNum.set(lvl.level, lvl);
+      encodingByLevel.set(
+        lvl.level,
+        resolveTileEncodingSpec(
+          lvl.level,
+          tilePyramid.maxZoomLevel,
+          topLevelTileCount,
+          tileQuality,
+        ),
+      );
+      stagedCountByLevel.set(lvl.level, Object.keys(lvl.tiles).length);
+      expectedCountByLevel.set(lvl.level, lvl.cols * lvl.rows);
+    }
+
+    const scheduled = new Set<string>();
+    for (const lvl of tilePyramid.levels) {
+      for (const key of Object.keys(lvl.tiles)) {
+        scheduled.add(`${lvl.level}_${key}`);
+      }
+    }
+
+    const retryTasks: TileSliceTaskItem[] = [];
+    let cursorLevelIdx = 0;
+    let cursorRow = 0;
+    let cursorCol = 0;
+    let nextJobId = 1;
+    let completedTiles = tilePyramid.levels.reduce(
+      (sum, lvl) => sum + Object.keys(lvl.tiles).length,
+      0,
+    );
+
+    const stagedTiles: SlicedTileOutput[] = [];
+    let flushChain: Promise<void> = Promise.resolve();
+    let inFlightFlushes = 0;
+
+    const scheduleFlush = async (emitLevel: number): Promise<void> => {
+      if (stagedTiles.length === 0) return;
+      if (inFlightFlushes >= 2) {
+        await flushChain;
+      }
+      const batchToWrite = stagedTiles.splice(0, stagedTiles.length);
+      if (batchToWrite.length === 0) return;
+      inFlightFlushes += 1;
+      flushChain = flushChain.then(async () => {
+        try {
+          await persistTilesBatch(batchToWrite, blobStore);
+          for (let i = 0; i < batchToWrite.length; i += 1) {
+            const tile = batchToWrite[i];
+            const lvl = levelByNum.get(tile.level);
+            if (lvl) {
+              lvl.tiles[makeTileKey(tile.col, tile.row)] = tile.hash;
+            }
+          }
+          onPartialPyramid?.(clonePyramidMeta(tilePyramid), emitLevel, false);
+        } finally {
+          inFlightFlushes -= 1;
+        }
+      });
+    };
+
+    const pullNextBatch = (): { tasks: TileSliceTaskItem[]; isPriority: boolean } | null => {
+      // 1. Re-dispatch any tasks recovered from a failed worker
+      if (retryTasks.length > 0) {
+        const first = retryTasks[0];
+        const batch: TileSliceTaskItem[] = [];
+        for (let i = 0; i < retryTasks.length && batch.length < DEFAULT_WORKER_BATCH_SIZE; ) {
+          const candidate = retryTasks[i];
+          if (
+            candidate.level === first.level &&
+            (!useStripTransfer || candidate.row === first.row)
+          ) {
+            batch.push(candidate);
+            retryTasks.splice(i, 1);
+          } else {
+            i += 1;
+          }
+        }
+        if (batch.length > 0) {
+          return { tasks: batch, isPriority: false };
+        }
+      }
+
+      // 2. Prioritize visible zoomed-in viewport tiles dynamically
+      if (getPriorityViewport) {
+        const vp = getPriorityViewport();
+        if (vp && Number.isFinite(vp.scale) && vp.scale > 1.05) {
+          const idealIdx = pickIdealLevelIndex(tilePyramid.levels, backdropBounds, vp);
+          const idealLvl = tilePyramid.levels[idealIdx];
+          if (idealLvl) {
+            const coords = pickPriorityCoordsForLevel(idealLvl, tileSize, backdropBounds, vp);
+            const encoding = encodingByLevel.get(idealLvl.level)!;
+            const batch: TileSliceTaskItem[] = [];
+            let anchorRow: number | null = null;
+            for (let i = 0; i < coords.length && batch.length < DEFAULT_WORKER_BATCH_SIZE; i += 1) {
+              const { col, row } = coords[i];
+              const schedKey = `${idealLvl.level}_${col}_${row}`;
+              if (scheduled.has(schedKey)) continue;
+              if (useStripTransfer) {
+                if (anchorRow === null) {
+                  anchorRow = row;
+                } else if (row !== anchorRow) {
+                  continue;
+                }
+              }
+              scheduled.add(schedKey);
+              batch.push(
+                buildTileSliceTask(
+                  idealLvl,
+                  col,
+                  row,
+                  tileSize,
+                  nativeWidth,
+                  nativeHeight,
+                  encoding,
+                ),
+              );
+            }
+            if (batch.length > 0) {
+              return { tasks: batch, isPriority: true };
+            }
+          }
+        }
+      }
+
+      // 3. Progressive level 0 -> maxZoomLevel row-grouped batches
+      while (cursorLevelIdx < tilePyramid.levels.length) {
+        const lvl = tilePyramid.levels[cursorLevelIdx];
+        const encoding = encodingByLevel.get(lvl.level)!;
+        const batch: TileSliceTaskItem[] = [];
+        const targetRow = cursorRow;
+
+        while (cursorRow === targetRow && cursorCol < lvl.cols && batch.length < DEFAULT_WORKER_BATCH_SIZE) {
+          const col = cursorCol;
+          cursorCol += 1;
+          const schedKey = `${lvl.level}_${col}_${targetRow}`;
+          if (scheduled.has(schedKey)) continue;
+          scheduled.add(schedKey);
+          batch.push(
+            buildTileSliceTask(lvl, col, targetRow, tileSize, nativeWidth, nativeHeight, encoding),
+          );
+        }
+
+        if (cursorCol >= lvl.cols) {
+          cursorCol = 0;
+          cursorRow += 1;
+          if (cursorRow >= lvl.rows) {
+            cursorRow = 0;
+            cursorLevelIdx += 1;
+          }
+        }
+
+        if (batch.length > 0) {
+          return { tasks: batch, isPriority: false };
+        }
+      }
+
+      return null;
+    };
+
+    const runWorkerLoop = async (slot: WorkerPoolSlot): Promise<void> => {
+      while (slot.alive) {
+        const nextBatch = pullNextBatch();
+        if (!nextBatch) break;
+
+        const jobId = nextJobId;
+        nextJobId += 1;
+
+        let stripBitmap: ImageBitmap | undefined;
+        let bitmapOriginX: number | undefined;
+        let bitmapOriginY: number | undefined;
+        let bitmapSrcW: number | undefined;
+        let bitmapSrcH: number | undefined;
+
+        if (useStripTransfer && sharedSourceBitmap) {
+          const lvl = levelByNum.get(nextBatch.tasks[0].level);
+          if (lvl) {
+            const strip = await tryCropBatchStripBitmap(
+              sharedSourceBitmap,
+              nextBatch.tasks,
+              lvl,
+              nativeWidth,
+              nativeHeight,
+            );
+            if (strip) {
+              stripBitmap = strip.bitmap;
+              bitmapOriginX = strip.originX;
+              bitmapOriginY = strip.originY;
+              bitmapSrcW = strip.srcW;
+              bitmapSrcH = strip.srcH;
+            }
+          }
+        }
+
+        const msg: TileSliceWorkerBatchMessage = {
+          type: 'sliceBatch',
+          jobId,
+          tasks: nextBatch.tasks,
+          ...(stripBitmap
+            ? {
+                bitmap: stripBitmap,
+                bitmapOriginX,
+                bitmapOriginY,
+                bitmapSrcW,
+                bitmapSrcH,
+              }
+            : {}),
+        };
+        const transfer: Transferable[] = stripBitmap ? [stripBitmap] : [];
+
+        let res: TileSliceWorkerResponse;
+        try {
+          res = await sendWorkerMessage(slot, msg, transfer);
+          stripBitmap = undefined;
+        } catch {
+          releaseDrawable(stripBitmap);
+          slot.alive = false;
+          for (let i = 0; i < nextBatch.tasks.length; i += 1) {
+            const task = nextBatch.tasks[i];
+            const lvl = levelByNum.get(task.level);
+            if (lvl && !lvl.tiles[makeTileKey(task.col, task.row)]) {
+              retryTasks.push(task);
+            }
+          }
+          break;
+        }
+
+        if (res.type === 'batchResult' && res.tiles.length > 0) {
+          let completedLevelCandidate: number | null = null;
+          for (let i = 0; i < res.tiles.length; i += 1) {
+            const t = res.tiles[i];
+            stagedTiles.push(t);
+            const nextLvlCount = (stagedCountByLevel.get(t.level) ?? 0) + 1;
+            stagedCountByLevel.set(t.level, nextLvlCount);
+            if (nextLvlCount >= (expectedCountByLevel.get(t.level) ?? 0)) {
+              completedLevelCandidate = t.level;
+            }
+          }
+          completedTiles += res.tiles.length;
+          if (totalTiles > 0) {
+            const pct = Math.min(99, 50 + Math.round((completedTiles / totalTiles) * 49));
+            onProgress?.('tiling', pct);
+          }
+
+          if (
+            stagedTiles.length >= DEFAULT_BLOB_BATCH_FLUSH_SIZE ||
+            nextBatch.isPriority ||
+            completedLevelCandidate !== null
+          ) {
+            const emitLevel =
+              completedLevelCandidate ?? res.tiles[res.tiles.length - 1].level;
+            await scheduleFlush(emitLevel);
+          }
+        }
+      }
+    };
+
+    await Promise.all(readySlots.map((slot) => runWorkerLoop(slot)));
+
+    if (stagedTiles.length > 0) {
+      const lastLvl = stagedTiles[stagedTiles.length - 1].level;
+      await scheduleFlush(lastLvl);
+    }
+    await flushChain;
+
+    return areAllPyramidTilesPopulated(tilePyramid);
+  } finally {
+    const disposeMsg: TileSliceWorkerDisposeMessage = { type: 'dispose' };
+    for (let i = 0; i < allSlots.length; i += 1) {
+      const slot = allSlots[i];
+      try {
+        slot.worker.postMessage(disposeMsg);
+      } catch {
+        // Ignore already-closed worker
+      }
+      try {
+        slot.worker.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+  }
+}
+
 async function slicePyramidInBackground(
   file: Blob,
   nativeWidth: number,
@@ -1001,6 +1656,7 @@ async function slicePyramidInBackground(
   blobStore: BinaryBlobStore,
   tileQuality: number,
   initialSharedBitmap: ImageBitmap | null,
+  initialDecodeAttempted: boolean,
   onProgress?: (stage: IngestProgressStage, percent: number) => void,
   onPartialPyramid?: (
     partialMeta: ImageTilePyramidMeta,
@@ -1008,9 +1664,25 @@ async function slicePyramidInBackground(
     isComplete: boolean,
   ) => void,
   getPriorityViewport?: () => PriorityViewportSnapshot | null,
+  onLiveSourceReleased?: () => void,
 ): Promise<ImageTilePyramidMeta> {
   // Yield one microtask so `ingestBackdropImage` always resolves before the first `onPartialPyramid` fires.
   await Promise.resolve();
+
+  let sharedSourceBitmap: ImageBitmap | null = initialSharedBitmap;
+  let liveSourceReleased = false;
+  const releaseLiveSourceSafely = async (): Promise<void> => {
+    if (liveSourceReleased) return;
+    liveSourceReleased = true;
+    try {
+      onLiveSourceReleased?.();
+    } catch {
+      // Never allow consumer callback error to leak GPU ImageBitmap VRAM
+    }
+    await Promise.resolve();
+    releaseDrawable(sharedSourceBitmap ?? undefined);
+    sharedSourceBitmap = null;
+  };
 
   const totalTiles = tilePyramid.levels.reduce((sum, lvl) => sum + lvl.cols * lvl.rows, 0);
   const tileSize = tilePyramid.tileSize;
@@ -1027,177 +1699,266 @@ async function slicePyramidInBackground(
     const finalSnapshot = clonePyramidMeta(tilePyramid);
     onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
     onProgress?.('done', 100);
+    await releaseLiveSourceSafely();
     return finalSnapshot;
   }
-
-  const scratch = createScratchCanvas(tileSize, tileSize);
-  if (!scratch) {
-    releaseDrawable(initialSharedBitmap ?? undefined);
-    const finalSnapshot = clonePyramidMeta(tilePyramid);
-    onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
-    onProgress?.('done', 100);
-    return finalSnapshot;
-  }
-
-  let completedTiles = 0;
-  let sharedSourceBitmap: ImageBitmap | null = initialSharedBitmap;
-  let singleDecodeFailed = false;
-  let supportsSubRectCrop = true;
-
-  // Prefer ONE single full decode upfront (300x faster than decoding a 76MB file per tile!).
-  // Only if GPU/VRAM rejects single full decode do we fall back to sub-rect crop decoding.
-  if (!sharedSourceBitmap) {
-    try {
-      sharedSourceBitmap = await createImageBitmap(file);
-    } catch {
-      singleDecodeFailed = true;
-    }
-  }
-
-  const sliceSingleTile = async (
-    lvl: ImageTilePyramidLevel,
-    col: number,
-    row: number,
-  ): Promise<boolean> => {
-    const key = makeTileKey(col, row);
-    if (lvl.tiles[key]) {
-      return false;
-    }
-
-    const scaleX = nativeWidth / lvl.width;
-    const scaleY = nativeHeight / lvl.height;
-    const tileW = Math.min(tileSize, lvl.width - col * tileSize);
-    const tileH = Math.min(tileSize, lvl.height - row * tileSize);
-    const sx = Math.floor(col * tileSize * scaleX);
-    const sy = Math.floor(row * tileSize * scaleY);
-    const sw = Math.max(1, Math.min(nativeWidth - sx, Math.ceil(tileW * scaleX)));
-    const sh = Math.max(1, Math.min(nativeHeight - sy, Math.ceil(tileH * scaleY)));
-
-    if (scratch.canvas.width !== tileW || scratch.canvas.height !== tileH) {
-      scratch.canvas.width = tileW;
-      scratch.canvas.height = tileH;
-    }
-    scratch.ctx.imageSmoothingEnabled = true;
-    if ('imageSmoothingQuality' in scratch.ctx) {
-      scratch.ctx.imageSmoothingQuality = 'high';
-    }
-    scratch.ctx.clearRect(0, 0, tileW, tileH);
-
-    let drew = false;
-    if (sharedSourceBitmap) {
-      scratch.ctx.drawImage(sharedSourceBitmap, sx, sy, sw, sh, 0, 0, tileW, tileH);
-      drew = true;
-    } else if (singleDecodeFailed && supportsSubRectCrop) {
-      let cropBitmap: ImageBitmap | null = null;
-      try {
-        cropBitmap = await createImageBitmap(file, sx, sy, sw, sh, {
-          resizeWidth: tileW,
-          resizeHeight: tileH,
-          resizeQuality: 'high',
-        });
-        scratch.ctx.drawImage(cropBitmap, 0, 0, tileW, tileH);
-        drew = true;
-      } catch {
-        supportsSubRectCrop = false;
-      } finally {
-        releaseDrawable(cropBitmap ?? undefined);
-      }
-    }
-
-    if (!drew) {
-      return false;
-    }
-
-    const tileBlob = await canvasToEncodedBlob(scratch.canvas, 'image/webp', tileQuality);
-    if (tileBlob) {
-      const tileHash = await computeBlobHash(tileBlob);
-      await blobStore.putBlob(tileHash, tileBlob, {
-        mimeType: tileBlob.type || 'image/webp',
-        purpose: 'tile',
-        width: tileW,
-        height: tileH,
-        byteSize: tileBlob.size,
-      });
-      lvl.tiles[key] = tileHash;
-    }
-
-    completedTiles += 1;
-    if (totalTiles > 0) {
-      const pct = Math.min(99, 50 + Math.round((completedTiles / totalTiles) * 49));
-      onProgress?.('tiling', pct);
-    }
-    return true;
-  };
-
-  const runPriorityViewportBurst = async (): Promise<void> => {
-    if (!getPriorityViewport) return;
-    const vp = getPriorityViewport();
-    if (!vp || !Number.isFinite(vp.scale) || vp.scale <= 1.05) return;
-
-    const idealIdx = pickIdealLevelIndex(tilePyramid.levels, backdropBounds, vp);
-    const idealLvl = tilePyramid.levels[idealIdx];
-    if (!idealLvl) return;
-
-    const priorityCoords = pickPriorityCoordsForLevel(idealLvl, tileSize, backdropBounds, vp);
-    if (priorityCoords.length === 0) return;
-
-    let slicedInBurst = 0;
-    // Cap burst to 16 visible tiles so zoomed region snaps sharp immediately (<1s)
-    const burstLimit = Math.min(priorityCoords.length, 16);
-    for (let i = 0; i < burstLimit; i += 1) {
-      const { col, row } = priorityCoords[i];
-      const didSlice = await sliceSingleTile(idealLvl, col, row);
-      if (didSlice) {
-        slicedInBurst += 1;
-        if (slicedInBurst % 4 === 0) {
-          await yieldToMainThread();
-        }
-      }
-    }
-    if (slicedInBurst > 0) {
-      onPartialPyramid?.(clonePyramidMeta(tilePyramid), idealLvl.level, false);
-    }
-  };
 
   try {
+    // Primary fast path: multi-threaded Web Worker tile slicing pool (2..6 threads)
+    const workerCount = computeTileWorkerPoolSize(totalTiles);
+    if (workerCount > 0) {
+      const completedViaWorkers = await slicePyramidWithWorkerPool(
+        file,
+        nativeWidth,
+        nativeHeight,
+        tilePyramid,
+        backdropBounds,
+        blobStore,
+        tileQuality,
+        sharedSourceBitmap,
+        workerCount,
+        totalTiles,
+        onProgress,
+        onPartialPyramid,
+        getPriorityViewport,
+      );
+      if (completedViaWorkers) {
+        const finalSnapshot = clonePyramidMeta(tilePyramid);
+        onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
+        onProgress?.('done', 100);
+        await releaseLiveSourceSafely();
+        return finalSnapshot;
+      }
+    }
+
+    // Graceful main-thread single-decode fallback (Node tests, <=16 tiles, or Worker unavailable)
+    const scratch = createScratchCanvas(tileSize, tileSize);
+    if (!scratch) {
+      const finalSnapshot = clonePyramidMeta(tilePyramid);
+      onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
+      onProgress?.('done', 100);
+      await releaseLiveSourceSafely();
+      return finalSnapshot;
+    }
+
+    let completedTiles = tilePyramid.levels.reduce(
+      (sum, lvl) => sum + Object.keys(lvl.tiles).length,
+      0,
+    );
+    let singleDecodeFailed = initialDecodeAttempted && sharedSourceBitmap === null;
+    let supportsSubRectCrop = true;
+
+    // Prefer ONE single full decode upfront (300x faster than decoding a 76MB file per tile!).
+    // Only if GPU/VRAM rejects single full decode do we fall back to sub-rect crop decoding.
+    if (!sharedSourceBitmap && !singleDecodeFailed) {
+      try {
+        sharedSourceBitmap = await createImageBitmap(file);
+      } catch {
+        singleDecodeFailed = true;
+      }
+    }
+
+    const topLevel = tilePyramid.levels.find((l) => l.level === tilePyramid.maxZoomLevel);
+    const topLevelTileCount = topLevel ? topLevel.cols * topLevel.rows : totalTiles;
+    const levelByNum = new Map<number, ImageTilePyramidLevel>();
+    for (const lvl of tilePyramid.levels) {
+      levelByNum.set(lvl.level, lvl);
+    }
+
+    const pendingBatch: SlicedTileOutput[] = [];
+    const pendingKeySet = new Set<string>();
+
+    const flushMainBatch = async (emitLevel: number): Promise<void> => {
+      if (pendingBatch.length === 0) return;
+      const toWrite = pendingBatch.splice(0, pendingBatch.length);
+      await persistTilesBatch(toWrite, blobStore);
+      for (let i = 0; i < toWrite.length; i += 1) {
+        const t = toWrite[i];
+        const lvl = levelByNum.get(t.level);
+        if (lvl) {
+          lvl.tiles[makeTileKey(t.col, t.row)] = t.hash;
+        }
+      }
+      onPartialPyramid?.(clonePyramidMeta(tilePyramid), emitLevel, false);
+    };
+
+    const sliceSingleTile = async (
+      lvl: ImageTilePyramidLevel,
+      col: number,
+      row: number,
+    ): Promise<boolean> => {
+      const key = makeTileKey(col, row);
+      const fullKey = `${lvl.level}_${key}`;
+      if (lvl.tiles[key] || pendingKeySet.has(fullKey)) {
+        return false;
+      }
+
+      const encoding = resolveTileEncodingSpec(
+        lvl.level,
+        tilePyramid.maxZoomLevel,
+        topLevelTileCount,
+        tileQuality,
+      );
+      const task = buildTileSliceTask(
+        lvl,
+        col,
+        row,
+        tileSize,
+        nativeWidth,
+        nativeHeight,
+        encoding,
+      );
+
+      if (scratch.canvas.width !== task.tileW || scratch.canvas.height !== task.tileH) {
+        scratch.canvas.width = task.tileW;
+        scratch.canvas.height = task.tileH;
+      }
+      const isExactOneToOne =
+        task.isTopLevel && task.sw === task.tileW && task.sh === task.tileH;
+      scratch.ctx.imageSmoothingEnabled = !isExactOneToOne;
+      if (!isExactOneToOne && 'imageSmoothingQuality' in scratch.ctx) {
+        scratch.ctx.imageSmoothingQuality = 'high';
+      }
+      scratch.ctx.clearRect(0, 0, task.tileW, task.tileH);
+
+      let drew = false;
+      if (sharedSourceBitmap) {
+        scratch.ctx.drawImage(
+          sharedSourceBitmap,
+          task.sx,
+          task.sy,
+          task.sw,
+          task.sh,
+          0,
+          0,
+          task.tileW,
+          task.tileH,
+        );
+        drew = true;
+      } else if (singleDecodeFailed && supportsSubRectCrop) {
+        let cropBitmap: ImageBitmap | null = null;
+        try {
+          cropBitmap = await createImageBitmap(file, task.sx, task.sy, task.sw, task.sh, {
+            resizeWidth: task.tileW,
+            resizeHeight: task.tileH,
+            resizeQuality: 'high',
+          });
+          scratch.ctx.drawImage(cropBitmap, 0, 0, task.tileW, task.tileH);
+          drew = true;
+        } catch {
+          supportsSubRectCrop = false;
+        } finally {
+          releaseDrawable(cropBitmap ?? undefined);
+        }
+      }
+
+      if (!drew) {
+        return false;
+      }
+
+      const tileBlob = await canvasToEncodedBlob(
+        scratch.canvas,
+        task.mimeType,
+        task.quality,
+        task.isTopLevel,
+      );
+      if (tileBlob) {
+        const tileHash = await computeBlobHash(tileBlob);
+        pendingKeySet.add(fullKey);
+        pendingBatch.push({
+          level: lvl.level,
+          col,
+          row,
+          hash: tileHash,
+          blob: tileBlob,
+          mimeType: tileBlob.type || task.mimeType,
+          width: task.tileW,
+          height: task.tileH,
+        });
+      }
+
+      completedTiles += 1;
+      if (totalTiles > 0) {
+        const pct = Math.min(99, 50 + Math.round((completedTiles / totalTiles) * 49));
+        onProgress?.('tiling', pct);
+      }
+      return true;
+    };
+
+    const runPriorityViewportBurst = async (): Promise<void> => {
+      if (!getPriorityViewport) return;
+      const vp = getPriorityViewport();
+      if (!vp || !Number.isFinite(vp.scale) || vp.scale <= 1.05) return;
+
+      const idealIdx = pickIdealLevelIndex(tilePyramid.levels, backdropBounds, vp);
+      const idealLvl = tilePyramid.levels[idealIdx];
+      if (!idealLvl) return;
+
+      const priorityCoords = pickPriorityCoordsForLevel(idealLvl, tileSize, backdropBounds, vp);
+      if (priorityCoords.length === 0) return;
+
+      let slicedInBurst = 0;
+      const burstLimit = Math.min(priorityCoords.length, 16);
+      for (let i = 0; i < burstLimit; i += 1) {
+        const { col, row } = priorityCoords[i];
+        const didSlice = await sliceSingleTile(idealLvl, col, row);
+        if (didSlice) {
+          slicedInBurst += 1;
+          if (slicedInBurst % 4 === 0) {
+            await yieldToMainThread();
+          }
+        }
+      }
+      if (slicedInBurst > 0) {
+        await flushMainBatch(idealLvl.level);
+      }
+    };
+
     // Pass 0: If user is already zoomed in, immediately sharpen their visible viewport first
     await runPriorityViewportBurst();
 
     // Pass 1: Slice progressively from Level 0 -> Level 1 -> ... -> highest native level
     for (const lvl of tilePyramid.levels) {
-      let sinceLastPartial = 0;
+      let sinceLastCheck = 0;
       for (let row = 0; row < lvl.rows; row += 1) {
         for (let col = 0; col < lvl.cols; col += 1) {
-          // Periodically check if user zoomed into a high-res region and prioritize it
-          if (sinceLastPartial > 0 && sinceLastPartial % 8 === 0) {
+          if (sinceLastCheck > 0 && sinceLastCheck % 8 === 0) {
             await runPriorityViewportBurst();
           }
 
           const didSlice = await sliceSingleTile(lvl, col, row);
           if (!didSlice) continue;
 
-          sinceLastPartial += 1;
+          sinceLastCheck += 1;
           if (completedTiles % 4 === 0) {
             await yieldToMainThread();
           }
-          if (sinceLastPartial >= 12) {
-            sinceLastPartial = 0;
-            onPartialPyramid?.(clonePyramidMeta(tilePyramid), lvl.level, false);
+          if (pendingBatch.length >= DEFAULT_BLOB_BATCH_FLUSH_SIZE) {
+            await flushMainBatch(lvl.level);
           }
         }
       }
-      // Emit immediately on every completed level so canvas steps up in sharpness!
-      onPartialPyramid?.(clonePyramidMeta(tilePyramid), lvl.level, false);
+      // Flush and emit immediately on every completed level so canvas steps up in sharpness
+      if (pendingBatch.length > 0) {
+        await flushMainBatch(lvl.level);
+      } else {
+        onPartialPyramid?.(clonePyramidMeta(tilePyramid), lvl.level, false);
+      }
       await yieldToMainThread();
     }
-  } finally {
-    releaseDrawable(sharedSourceBitmap ?? undefined);
-  }
 
-  const finalSnapshot = clonePyramidMeta(tilePyramid);
-  onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
-  onProgress?.('done', 100);
-  return finalSnapshot;
+    if (pendingBatch.length > 0) {
+      await flushMainBatch(tilePyramid.maxZoomLevel);
+    }
+
+    const finalSnapshot = clonePyramidMeta(tilePyramid);
+    onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
+    onProgress?.('done', 100);
+    await releaseLiveSourceSafely();
+    return finalSnapshot;
+  } finally {
+    await releaseLiveSourceSafely();
+  }
 }
 
 function clonePyramidMeta(meta: ImageTilePyramidMeta): ImageTilePyramidMeta {
@@ -1245,6 +2006,7 @@ export async function ingestBackdropImage(
   const onProgress = options?.onProgress;
   const onPartialPyramid = options?.onPartialPyramid;
   const getPriorityViewport = options?.getPriorityViewport;
+  const onLiveSourceReleased = options?.onLiveSourceReleased;
 
   const filename =
     options?.filename ??
@@ -1255,7 +2017,8 @@ export async function ingestBackdropImage(
   // Stage 1: Single upfront decode (if browser supports it) + metadata + hash + lossless raw blob persistence
   onProgress?.('reading', 5);
   let sharedSourceBitmap: ImageBitmap | null = null;
-  if (typeof createImageBitmap === 'function') {
+  const initialDecodeAttempted = typeof createImageBitmap === 'function';
+  if (initialDecodeAttempted) {
     try {
       sharedSourceBitmap = await createImageBitmap(file);
     } catch {
@@ -1379,7 +2142,7 @@ export async function ingestBackdropImage(
 
   onProgress?.('overview', 50);
 
-  // Stage 3: Async non-blocking background 512px pyramid slicing (reusing single decoded bitmap + progressive emit)
+  // Stage 3: Async non-blocking background 512px pyramid slicing (multi-threaded Web Worker pool + batch IDB writes)
   const tilingPromise = slicePyramidInBackground(
     file,
     width,
@@ -1390,15 +2153,18 @@ export async function ingestBackdropImage(
     blobStore,
     tileQuality,
     sharedSourceBitmap,
+    initialDecodeAttempted,
     onProgress,
     onPartialPyramid,
     getPriorityViewport,
+    onLiveSourceReleased,
   );
 
   return {
     assetRecord,
     backdrop,
     overviewBlob,
+    liveSourceImage: sharedSourceBitmap,
     tilingPromise,
   };
 }

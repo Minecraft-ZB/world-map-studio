@@ -11,18 +11,22 @@
 
 import { useEffect, useState } from 'react';
 import {
+  Check,
   ChevronDown,
+  Eraser,
   Hand,
   MapPinPlus,
   Mountain,
   MousePointer2,
   Paintbrush,
+  Pentagon,
   Plus,
   Redo2,
   Route,
   Sparkles,
   StickyNote,
   Undo2,
+  Wand2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -35,12 +39,14 @@ import {
 import {
   REALM_COLOR_PALETTE,
   type AnnotationPresetKind,
+  type RealmToolMode,
   type StudioTool,
   type UseMapStudioReturn,
 } from '../state';
 import {
   ERA_PRESET_LABELS,
   PAINTABLE_BIOMES,
+  REALM_TOOL_MODE_LABELS,
   ROUTE_KIND_LABELS,
   SETTLEMENT_KIND_LABELS,
 } from './labelsZh';
@@ -87,6 +93,10 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     dismissTouchBrushHint,
     routeDraft,
     setRouteDraft,
+    polygonDraft,
+    popPolygonDraftPoint,
+    clearPolygonDraft,
+    commitPolygonDraft,
     canUndo,
     canRedo,
     undo,
@@ -112,7 +122,11 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   const activeToolMeta =
     CORE_TOOLS.find((t) => t.id === activeTool) ?? CORE_TOOLS[0];
   const ActiveToolIcon = activeToolMeta.icon;
-  const isBrushTool = activeTool === 'terrain' || activeTool === 'realm';
+  const isBrushTool =
+    activeTool === 'terrain' ||
+    (activeTool === 'realm' &&
+      (toolSettings.realmToolMode === 'brush' ||
+        toolSettings.realmToolMode === 'eraser'));
 
   const handleCreateNewRealm = () => {
     const idx = doc.layers.realms.length;
@@ -128,15 +142,19 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
           color,
           labelAnchor: anchor,
           source: 'manual',
+          allowAnyCanvas: true,
         },
       },
       { actor: 'user', summary: `建立新势力「${name}」` },
     );
     const createdId = res.affectedEntityIds[0];
     if (createdId) {
-      // Select directly as brush target WITHOUT opening InspectorDrawer / MobileSheet
-      updateToolSettings({ realmBrushTargetId: createdId });
-      showToast(`已创建「${name}」，可直接继续涂抹疆域（随时可在右侧编辑名称）`, 'success');
+      // Select directly as target WITHOUT opening InspectorDrawer / MobileSheet
+      updateToolSettings({
+        realmBrushTargetId: createdId,
+        ...(toolSettings.realmToolMode === 'eraser' ? { realmToolMode: 'brush' } : {}),
+      });
+      showToast(`已创建「${name}」，可直接开始圈地或涂色（随时可在右侧改名）`, 'success');
     }
   };
 
@@ -470,80 +488,215 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     }
 
     if (activeTool === 'realm') {
+      const realmSubModes: Array<{
+        id: RealmToolMode;
+        label: string;
+        icon: typeof Paintbrush;
+      }> = [
+        { id: 'brush', label: REALM_TOOL_MODE_LABELS.brush.label, icon: Paintbrush },
+        { id: 'polygon', label: REALM_TOOL_MODE_LABELS.polygon.label, icon: Pentagon },
+        { id: 'wand', label: REALM_TOOL_MODE_LABELS.wand.label, icon: Wand2 },
+        { id: 'eraser', label: REALM_TOOL_MODE_LABELS.eraser.label, icon: Eraser },
+      ];
+      const activeSubMode = toolSettings.realmToolMode;
+      const isBrushOrEraser = activeSubMode === 'brush' || activeSubMode === 'eraser';
+
       return (
         <div className="flex flex-col gap-2">
+          {/* 4 Realm Editing Sub-Modes */}
           <div
-            className={`wms-scroll flex gap-1 ${
-              isDesktop
-                ? 'max-h-36 flex-col overflow-y-auto pr-0.5'
-                : 'max-w-full flex-row items-center overflow-x-auto pb-0.5'
-            }`}
+            role="group"
+            aria-label="势力编辑子模式"
+            className="grid grid-cols-2 gap-1"
           >
-            {doc.layers.realms.map((realm) => {
-              const selected = toolSettings.realmBrushTargetId === realm.id;
+            {realmSubModes.map((m) => {
+              const ModeIcon = m.icon;
+              const active = activeSubMode === m.id;
               return (
                 <button
-                  key={realm.id}
+                  key={m.id}
                   type="button"
-                  onClick={() => updateToolSettings({ realmBrushTargetId: realm.id })}
-                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
-                    selected
-                      ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
-                      : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
+                  aria-pressed={active}
+                  aria-label={`切换势力模式：${m.label}`}
+                  onClick={() => updateToolSettings({ realmToolMode: m.id })}
+                  className={`inline-flex min-h-[30px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    active
+                      ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
+                      : 'border-[var(--wms-border)] bg-[var(--wms-surface)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
                   }`}
                 >
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: realm.color }}
-                  />
-                  <span className={isDesktop ? 'truncate' : 'max-w-[88px] truncate'}>
-                    {realm.name}
-                  </span>
+                  <ModeIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{m.label}</span>
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => updateToolSettings({ realmBrushTargetId: null })}
-              className={`shrink-0 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
-                toolSettings.realmBrushTargetId === null
-                  ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
-                  : 'border-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
-              }`}
-            >
-              无主之地
-            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handleCreateNewRealm}
-            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--wms-surface-hover)]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新建势力并直接涂色
-          </button>
+          {/* Mode-Specific Controls */}
+          {isBrushOrEraser && (
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">
+                {activeSubMode === 'eraser' ? '擦除' : '笔刷'}
+              </span>
+              <input
+                type="range"
+                aria-label="势力画笔半径"
+                min={22}
+                max={130}
+                step={4}
+                value={toolSettings.realmBrushRadius}
+                onChange={(e) =>
+                  updateToolSettings({ realmBrushRadius: Number(e.target.value) })
+                }
+                className="wms-range flex-1"
+              />
+              <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
+                {toolSettings.realmBrushRadius}
+              </span>
+            </div>
+          )}
 
-          <div className="flex items-center gap-2">
-            <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">笔刷</span>
-            <input
-              type="range"
-              aria-label="势力画笔半径"
-              min={22}
-              max={130}
-              step={4}
-              value={toolSettings.realmBrushRadius}
-              onChange={(e) =>
-                updateToolSettings({ realmBrushRadius: Number(e.target.value) })
-              }
-              className="wms-range flex-1"
-            />
-            <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
-              {toolSettings.realmBrushRadius}
-            </span>
-          </div>
+          {activeSubMode === 'polygon' && (
+            <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-2">
+              <div className="flex items-center justify-between text-[11px] text-[var(--wms-text-muted)]">
+                <span>多边形勾勒</span>
+                <span className="font-mono font-medium text-[var(--wms-accent)]">
+                  已点 {polygonDraft.length} 点
+                </span>
+              </div>
+              <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+                {REALM_TOOL_MODE_LABELS.polygon.hint}
+              </p>
+              <div className="grid grid-cols-2 gap-1 pt-0.5">
+                <button
+                  type="button"
+                  disabled={polygonDraft.length === 0}
+                  onClick={popPolygonDraftPoint}
+                  aria-label="撤销上一个多边形顶点"
+                  className="inline-flex min-h-[28px] items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] hover:bg-[var(--wms-surface-hover)] disabled:opacity-40"
+                >
+                  <Undo2 className="h-3 w-3" />
+                  撤一点
+                </button>
+                <button
+                  type="button"
+                  disabled={polygonDraft.length < 3}
+                  onClick={() => {
+                    commitPolygonDraft();
+                  }}
+                  aria-label="闭合完成多边形疆域"
+                  className="inline-flex min-h-[28px] items-center justify-center gap-1 rounded-lg bg-[var(--wms-accent)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-accent-text)] hover:opacity-90 disabled:opacity-40"
+                >
+                  <Check className="h-3 w-3" />
+                  闭合完成
+                </button>
+              </div>
+              {polygonDraft.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearPolygonDraft}
+                  className="w-full rounded-lg py-0.5 text-center text-[11px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
+                >
+                  放弃当前勾勒 (Esc)
+                </button>
+              )}
+            </div>
+          )}
 
-          {!isDesktop && (
+          {activeSubMode === 'wand' && (
+            <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-2">
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">
+                  容差
+                </span>
+                <input
+                  type="range"
+                  aria-label="魔棒吸色容差"
+                  min={5}
+                  max={80}
+                  step={1}
+                  value={toolSettings.wandTolerance}
+                  onChange={(e) =>
+                    updateToolSettings({ wandTolerance: Number(e.target.value) })
+                  }
+                  className="wms-range flex-1"
+                />
+                <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-accent)]">
+                  {toolSettings.wandTolerance}
+                </span>
+              </div>
+              <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+                {REALM_TOOL_MODE_LABELS.wand.hint}
+              </p>
+            </div>
+          )}
+
+          {/* Target Realm Swatch Picker (hidden only in pure Eraser mode) */}
+          {activeSubMode !== 'eraser' && (
+            <>
+              <div
+                className={`wms-scroll flex gap-1 ${
+                  isDesktop
+                    ? 'max-h-32 flex-col overflow-y-auto pr-0.5'
+                    : 'max-w-full flex-row items-center overflow-x-auto pb-0.5'
+                }`}
+              >
+                {doc.layers.realms.map((realm) => {
+                  const selected = toolSettings.realmBrushTargetId === realm.id;
+                  return (
+                    <button
+                      key={realm.id}
+                      type="button"
+                      onClick={() => updateToolSettings({ realmBrushTargetId: realm.id })}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
+                        selected
+                          ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
+                          : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
+                      }`}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: realm.color }}
+                      />
+                      <span className={isDesktop ? 'truncate' : 'max-w-[88px] truncate'}>
+                        {realm.name}
+                      </span>
+                    </button>
+                  );
+                })}
+                {activeSubMode === 'brush' && (
+                  <button
+                    type="button"
+                    onClick={() => updateToolSettings({ realmBrushTargetId: null })}
+                    className={`shrink-0 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
+                      toolSettings.realmBrushTargetId === null
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
+                        : 'border-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    无主之地
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCreateNewRealm}
+                className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--wms-surface-hover)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建势力
+              </button>
+            </>
+          )}
+
+          {activeSubMode === 'eraser' && (
+            <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+              {REALM_TOOL_MODE_LABELS.eraser.hint}
+            </p>
+          )}
+
+          {!isDesktop && isBrushOrEraser && (
             <div className="flex items-center justify-between gap-2 pt-0.5">
               <button
                 type="button"

@@ -173,7 +173,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
+        "pattern": "^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$"
       }
     },
     "extensions": { "$ref": "#/$defs/ExtensionMap" }
@@ -203,7 +203,7 @@
     "ExtensionMap": {
       "type": "object",
       "patternProperties": {
-        "^[a-z0-9-]+(\\.[a-z0-9-]+)+$": { "type": "object" }
+        "^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$": { "type": "object" }
       },
       "additionalProperties": false
     },
@@ -481,6 +481,8 @@
                 "realm:update",
                 "realm:merge",
                 "realm:remove",
+                "realm:addPolygon",
+                "realm:clearCustomGeometry",
                 "territory:transfer",
                 "region:upsert",
                 "region:remove",
@@ -490,9 +492,73 @@
                 "world:batch"
               ]
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "type": { "const": "realm:addPolygon" } } },
+              "then": { "$ref": "#/$defs/RealmAddPolygonMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:clearCustomGeometry" } } },
+              "then": { "$ref": "#/$defs/RealmClearCustomGeometryMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "territory:transfer" } } },
+              "then": {
+                "properties": {
+                  "allowAnyCanvas": { "type": "boolean" }
+                }
+              }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:create" } } },
+              "then": {
+                "properties": {
+                  "realm": {
+                    "type": "object",
+                    "properties": {
+                      "allowAnyCanvas": { "type": "boolean" }
+                    }
+                  }
+                }
+              }
+            }
+          ]
         },
         "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "RealmAddPolygonMutation": {
+      "type": "object",
+      "required": ["type", "realmId", "ring"],
+      "properties": {
+        "type": { "const": "realm:addPolygon" },
+        "realmId": { "type": "string", "minLength": 1 },
+        "ring": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "$ref": "#/$defs/Vec2" }
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "items": { "$ref": "#/$defs/Vec2" }
+          }
+        },
+        "mode": { "enum": ["append", "replace"] },
+        "smoothPasses": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "updateSettlements": { "type": "boolean" }
+      }
+    },
+    "RealmClearCustomGeometryMutation": {
+      "type": "object",
+      "required": ["type", "realmId"],
+      "properties": {
+        "type": { "const": "realm:clearCustomGeometry" },
+        "realmId": { "type": "string", "minLength": 1 },
+        "polygonIndex": { "type": "integer", "minimum": 0 }
       }
     },
     "AssetRecord": {

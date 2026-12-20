@@ -24,6 +24,7 @@ import {
   Globe,
   Image as ImageIcon,
   Layers,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -69,16 +70,19 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     allOverlays,
     activeBackdrop,
     backdropOverviewImage,
+    backdropLiveImage,
     resolveBackdropTileImage,
     zLayers,
     activeZLayer,
     onionSkin,
     materializedNodes,
     activeNodeId,
+    isReadOnly,
     importExportOpen,
     importExportTab,
     openImportExport,
     closeImportExport,
+    openAiExtract,
     savedDrafts,
     loadSavedDraft,
     deleteSavedDraft,
@@ -240,6 +244,9 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
         ? {
             config: activeBackdrop,
             overviewImage: backdropOverviewImage,
+            liveSourceImage: backdropLiveImage,
+            liveSourceWidth: activeBackdrop.width,
+            liveSourceHeight: activeBackdrop.height,
             resolveTileImage: resolveBackdropTileImage,
           }
         : null;
@@ -586,6 +593,33 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                   </div>
                 </div>
               </div>
+
+              {/* AI Visual Map Extraction Quick Entry */}
+              {!isReadOnly && (
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--wms-accent)]/40 bg-[var(--wms-accent-soft)]/50 p-3.5 sm:flex-row sm:items-center sm:p-4">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wms-accent)]">
+                      <Sparkles className="h-4 w-4 shrink-0" />
+                      AI 智能识图提取（免配 Key）
+                    </h3>
+                    <p className="mt-1 mb-0 text-[12.5px] leading-relaxed text-[var(--wms-text-muted)]">
+                      将超清地图按原图 1:1 无损分块并加印全局坐标尺，粘贴 Gemini / GPT / Claude 返回结果即可一键生成势力、城镇与路线。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="打开 AI 智能识图提取向导"
+                    onClick={() => {
+                      closeImportExport();
+                      openAiExtract();
+                    }}
+                    className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] hover:opacity-90"
+                  >
+                    <Sparkles className="h-4 w-4 shrink-0" />
+                    打开 AI 识图向导
+                  </button>
+                </div>
+              )}
 
               {/* Unified Smart Import Zone */}
               <div

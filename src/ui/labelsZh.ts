@@ -174,6 +174,42 @@ export const BATHYMETRY_ZONE_LABELS: Record<BathymetryZone, string> = {
   trench: '极深海沟',
 };
 
+export const REALM_TOOL_MODE_LABELS: Record<
+  'brush' | 'polygon' | 'wand' | 'eraser',
+  { label: string; hint: string }
+> = {
+  brush: {
+    label: '涂抹画笔',
+    hint: '按住左键在画布任意位置自由涂抹疆域',
+  },
+  polygon: {
+    label: '多边形圈地',
+    hint: '逐点勾勒 · Backspace 撤点 · 双击 / Enter 闭合 · Esc 取消',
+  },
+  wand: {
+    label: '魔棒吸色',
+    hint: '点击底图封闭色块一键生成边界，可调容差适配渐变',
+  },
+  eraser: {
+    label: '橡皮擦',
+    hint: '按住左键擦除画布上任意势力疆域',
+  },
+};
+
+export const BACKDROP_IMPORT_MODE_LABELS: Record<
+  'clean-canvas' | 'replace-only',
+  { title: string; desc: string }
+> = {
+  'clean-canvas': {
+    title: '以该图新建干净画布',
+    desc: '清空旧随机大陆与假地名，自动启用透明描图风，让原图零干扰',
+  },
+  'replace-only': {
+    title: '仅替换底图图片',
+    desc: '保留当前已画好的全部势力、城镇、路线与时间线，仅更新底图',
+  },
+};
+
 export function formatBytesZh(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;

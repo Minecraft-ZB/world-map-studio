@@ -10,3 +10,5 @@ export * from './zipArchive';
 export * from './imageTilePyramid';
 export * from './localFileStorage';
 export * from './memoryAsset';
+export * from './magicWand';
+export * from './aiMapExtract';

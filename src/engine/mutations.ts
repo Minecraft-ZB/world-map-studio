@@ -39,13 +39,31 @@ import {
   type WorldMutation,
 } from '../schema/types';
 import {
+  CUSTOM_GEOMETRY_EXTENSION_KEY,
+  FREE_CANVAS_EXTENSION_KEY,
   buildRenderScene,
+  findMultiPolygonInteriorAnchor,
   getOrBuildHydrologyStage,
   getOrBuildMesh,
   getPathfindingTerrainForDocument,
+  hasCustomRealmGeometry,
+  hasFreeCanvasRealm,
+  polygonsToRealmGeometry,
+  realmGeometryToPolygons,
   syncMaterializedRealmsToDocument,
 } from './generator';
-import { clamp, clamp01, dist, pointInPolygon } from './geometry';
+import {
+  chaikinSmoothClosed,
+  clamp,
+  clamp01,
+  closeRing,
+  dist,
+  pointInPolygon,
+  pointInPolygonWithHoles,
+  polygonArea,
+  signedPolygonArea,
+  stripClosingDuplicate,
+} from './geometry';
 import { createSimplex2D, fbm2D, type SimplexNoise2D } from './noise';
 import { buildAirLaneArc, findTerrainPath } from './pathfinding';
 import { createPrng } from './prng';
@@ -120,6 +138,75 @@ function registerExtensionsUsed(
   doc.extensionsUsed = Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
+function normalizeCustomPolygonRing(
+  rawRing: readonly Vec2[],
+  smoothPasses: number,
+  width: number,
+  height: number,
+  isHole: boolean,
+): Vec2[] | null {
+  const deduped: Vec2[] = [];
+  for (let i = 0; i < rawRing.length; i += 1) {
+    const pt = rawRing[i];
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+    const prev = deduped[deduped.length - 1];
+    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-6) {
+      deduped.push([pt[0], pt[1]]);
+    }
+  }
+
+  const open = stripClosingDuplicate(deduped);
+  if (open.length < 3) return null;
+
+  const areaSigned = signedPolygonArea(open);
+  if (Math.abs(areaSigned) <= 1e-4) return null;
+  if ((!isHole && areaSigned < 0) || (isHole && areaSigned > 0)) {
+    open.reverse();
+  }
+
+  const passes =
+    Number.isFinite(smoothPasses) && smoothPasses > 0
+      ? Math.min(6, Math.round(smoothPasses))
+      : 0;
+
+  const closed =
+    passes > 0
+      ? chaikinSmoothClosed(open, passes, width, height)
+      : closeRing(open);
+
+  if (closed.length < 4 || polygonArea(closed) <= 1e-4) {
+    return null;
+  }
+  return closed;
+}
+
+function setRealmExtensionFlag(
+  doc: MapDocumentV1,
+  realm: RealmEntity,
+  key: typeof CUSTOM_GEOMETRY_EXTENSION_KEY | typeof FREE_CANVAS_EXTENSION_KEY,
+): void {
+  const nextExt: ExtensionMap = {
+    ...(realm.extensions ? deepClone(realm.extensions) : {}),
+    [key]: { enabled: true },
+  };
+  realm.extensions = nextExt;
+  registerExtensionsUsed(doc, nextExt);
+}
+
+function removeRealmExtensionFlag(
+  realm: RealmEntity,
+  key: typeof CUSTOM_GEOMETRY_EXTENSION_KEY | typeof FREE_CANVAS_EXTENSION_KEY,
+): void {
+  if (!realm.extensions || !(key in realm.extensions)) return;
+  const copy: ExtensionMap = { ...realm.extensions };
+  delete copy[key];
+  if (Object.keys(copy).length === 0) {
+    delete realm.extensions;
+  } else {
+    realm.extensions = copy;
+  }
+}
+
 function summarizeMutation(mutation: WorldMutation): string {
   switch (mutation.type) {
     case 'terrain:modify': {
@@ -153,6 +240,12 @@ function summarizeMutation(mutation: WorldMutation): string {
       return `合并势力 ${mutation.sourceRealmId} -> ${mutation.targetRealmId}`;
     case 'realm:remove':
       return `解散势力 ${mutation.id}`;
+    case 'realm:addPolygon':
+      return `绘制势力自定义疆域 ${mutation.realmId}`;
+    case 'realm:clearCustomGeometry':
+      return mutation.polygonIndex !== undefined
+        ? `移除势力 ${mutation.realmId} 自定义多边形 #${mutation.polygonIndex + 1}`
+        : `清空势力 ${mutation.realmId} 自定义疆域`;
     case 'territory:transfer':
       return mutation.targetRealmId
         ? `领土划转至势力 ${mutation.targetRealmId}`
@@ -368,6 +461,11 @@ function executeSingleMutation(
       changedLayers.add('water');
       changedLayers.add('realms');
       changedLayers.add('labels');
+      for (const realm of doc.layers.realms) {
+        if (!hasCustomRealmGeometry(realm) && realm.source === 'generated') {
+          delete realm.geometry;
+        }
+      }
       ctx.needsRealmMaterialize = true;
       invalidateScene(ctx);
       return;
@@ -389,6 +487,14 @@ function executeSingleMutation(
         const cid = scene.mesh.findCell(input.position[0], input.position[1]);
         if (cid >= 0) {
           resolvedRealmId = scene.cells[cid].realmId;
+        }
+        if (resolvedRealmId === null) {
+          for (const r of scene.realms) {
+            if (r.polygons.some((poly) => pointInPolygonWithHoles(input.position, poly))) {
+              resolvedRealmId = r.id;
+              break;
+            }
+          }
         }
       }
 
@@ -711,11 +817,20 @@ function executeSingleMutation(
       // Assign initial territory cells if requested
       const hydro = getOrBuildHydrologyStage(doc);
       const { mesh, isLand } = hydro;
+      const allowAnyCanvasGlobal =
+        Boolean(doc.view.backdrop) || hydro.landmasses.length === 0;
+      const allowAnyCanvas =
+        input.allowAnyCanvas === true || allowAnyCanvasGlobal;
       const assignedCells = new Set<number>();
 
       if (input.seedCellIds) {
         for (const cid of input.seedCellIds) {
-          if (Number.isInteger(cid) && cid >= 0 && cid < mesh.cellCount && isLand[cid] === 1) {
+          if (
+            Number.isInteger(cid) &&
+            cid >= 0 &&
+            cid < mesh.cellCount &&
+            (allowAnyCanvas || isLand[cid] === 1)
+          ) {
             assignedCells.add(cid);
           }
         }
@@ -725,19 +840,26 @@ function executeSingleMutation(
         const radius = Math.max(10, input.initialRadius ?? 80);
         const [sx, sy] = input.seedPosition;
         const centerCell = mesh.findCell(sx, sy);
-        if (centerCell >= 0 && isLand[centerCell] === 1) {
+        if (centerCell >= 0 && (allowAnyCanvas || isLand[centerCell] === 1)) {
           assignedCells.add(centerCell);
         }
         for (let i = 0; i < mesh.cellCount; i++) {
-          if (isLand[i] === 0) continue;
+          if (!allowAnyCanvas && isLand[i] === 0) continue;
           if (dist([mesh.points[i * 2], mesh.points[i * 2 + 1]], input.seedPosition) <= radius) {
             assignedCells.add(i);
           }
         }
       }
 
+      let paintedNonLandCell = false;
       for (const cid of assignedCells) {
         doc.overrides.realmCells[String(cid)] = id;
+        if (isLand[cid] === 0) {
+          paintedNonLandCell = true;
+        }
+      }
+      if (paintedNonLandCell && !allowAnyCanvasGlobal) {
+        setRealmExtensionFlag(doc, entity, FREE_CANVAS_EXTENSION_KEY);
       }
 
       // Update capital settlement's realmId if specified
@@ -812,15 +934,51 @@ function executeSingleMutation(
       if (sourceIdx < 0 || targetIdx < 0) return;
 
       const scene = ensureScene(ctx);
-      // Reassign every land cell currently owned by sourceRealmId to targetRealmId
+      const allowAnyCanvas =
+        Boolean(doc.view.backdrop) || scene.landmasses.length === 0;
+      const sourceRealm = doc.layers.realms[sourceIdx];
+      // Reassign every cell currently owned by sourceRealmId to targetRealmId
       for (let i = 0; i < scene.cells.length; i++) {
         const cell = scene.cells[i];
-        if (cell.isLand && cell.realmId === mutation.sourceRealmId) {
-          doc.overrides.realmCells[String(i)] = mutation.targetRealmId;
+        const key = String(i);
+        if (
+          (allowAnyCanvas ||
+            cell.isLand ||
+            doc.overrides.realmCells[key] === mutation.sourceRealmId) &&
+          cell.realmId === mutation.sourceRealmId
+        ) {
+          doc.overrides.realmCells[key] = mutation.targetRealmId;
+        }
+      }
+      for (const key of Object.keys(doc.overrides.realmCells)) {
+        if (doc.overrides.realmCells[key] === mutation.sourceRealmId) {
+          doc.overrides.realmCells[key] = mutation.targetRealmId;
         }
       }
 
       const targetRealm = doc.layers.realms[targetIdx];
+      if (hasFreeCanvasRealm(sourceRealm)) {
+        setRealmExtensionFlag(doc, targetRealm, FREE_CANVAS_EXTENSION_KEY);
+      }
+      if (hasCustomRealmGeometry(sourceRealm) && sourceRealm.geometry) {
+        const sourcePolys = realmGeometryToPolygons(sourceRealm.geometry);
+        const targetPolys =
+          hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
+            ? realmGeometryToPolygons(targetRealm.geometry)
+            : [];
+        const mergedPolys = [...targetPolys, ...sourcePolys];
+        const mergedGeometry = polygonsToRealmGeometry(mergedPolys);
+        if (mergedGeometry) {
+          targetRealm.geometry = mergedGeometry;
+          setRealmExtensionFlag(doc, targetRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+          if (!targetRealm.locked) {
+            targetRealm.labelAnchor = findMultiPolygonInteriorAnchor(
+              mergedPolys,
+              targetRealm.labelAnchor,
+            );
+          }
+        }
+      }
       const targetHasCapital = Boolean(targetRealm.capitalId);
 
       // Update settlements owned by sourceRealmId
@@ -871,10 +1029,53 @@ function executeSingleMutation(
           : null;
 
       const scene = ensureScene(ctx);
+      const allowAnyCanvas =
+        Boolean(doc.view.backdrop) || scene.landmasses.length === 0;
+      const removedRealm = doc.layers.realms[idx];
       for (let i = 0; i < scene.cells.length; i++) {
         const cell = scene.cells[i];
-        if (cell.isLand && cell.realmId === mutation.id) {
-          doc.overrides.realmCells[String(i)] = reassignTo;
+        const key = String(i);
+        if (
+          (allowAnyCanvas ||
+            cell.isLand ||
+            doc.overrides.realmCells[key] === mutation.id) &&
+          cell.realmId === mutation.id
+        ) {
+          doc.overrides.realmCells[key] = reassignTo;
+        }
+      }
+      for (const key of Object.keys(doc.overrides.realmCells)) {
+        if (doc.overrides.realmCells[key] === mutation.id) {
+          doc.overrides.realmCells[key] = reassignTo;
+        }
+      }
+
+      if (reassignTo !== null) {
+        const targetRealm = doc.layers.realms.find((r) => r.id === reassignTo);
+        if (targetRealm) {
+          if (hasFreeCanvasRealm(removedRealm)) {
+            setRealmExtensionFlag(doc, targetRealm, FREE_CANVAS_EXTENSION_KEY);
+          }
+          if (hasCustomRealmGeometry(removedRealm) && removedRealm.geometry) {
+            const removedPolys = realmGeometryToPolygons(removedRealm.geometry);
+            const targetPolys =
+              hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
+                ? realmGeometryToPolygons(targetRealm.geometry)
+                : [];
+            const mergedPolys = [...targetPolys, ...removedPolys];
+            const mergedGeometry = polygonsToRealmGeometry(mergedPolys);
+            if (mergedGeometry) {
+              targetRealm.geometry = mergedGeometry;
+              targetRealm.source = 'edited';
+              setRealmExtensionFlag(doc, targetRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+              if (!targetRealm.locked) {
+                targetRealm.labelAnchor = findMultiPolygonInteriorAnchor(
+                  mergedPolys,
+                  targetRealm.labelAnchor,
+                );
+              }
+            }
+          }
         }
       }
 
@@ -900,6 +1101,149 @@ function executeSingleMutation(
       return;
     }
 
+    case 'realm:addPolygon': {
+      const realm = doc.layers.realms.find((r) => r.id === mutation.realmId);
+      if (!realm) return;
+
+      const smoothPasses = mutation.smoothPasses ?? 0;
+      const width = doc.coordinateSystem.width;
+      const height = doc.coordinateSystem.height;
+
+      const outerRing = normalizeCustomPolygonRing(
+        mutation.ring,
+        smoothPasses,
+        width,
+        height,
+        false,
+      );
+      if (!outerRing) return;
+
+      const normalizedHoles: Vec2[][] = [];
+      if (mutation.holes && mutation.holes.length > 0) {
+        for (const rawHole of mutation.holes) {
+          const holeRing = normalizeCustomPolygonRing(
+            rawHole,
+            smoothPasses,
+            width,
+            height,
+            true,
+          );
+          if (holeRing) {
+            normalizedHoles.push(holeRing);
+          }
+        }
+      }
+
+      const newPolygon: Vec2[][] = [outerRing, ...normalizedHoles];
+      const mode = mutation.mode ?? 'append';
+
+      let existingCustomPolys: Vec2[][][] = [];
+      if (mode === 'append') {
+        if (hasCustomRealmGeometry(realm) && realm.geometry) {
+          existingCustomPolys = realmGeometryToPolygons(realm.geometry);
+        } else if (realm.source === 'manual' && realm.geometry) {
+          const currentRendered = ensureScene(ctx).realms.find(
+            (r) => r.id === realm.id,
+          );
+          if (!currentRendered || currentRendered.cellIds.length === 0) {
+            existingCustomPolys = realmGeometryToPolygons(realm.geometry);
+          }
+        }
+      }
+
+      const nextPolys: Vec2[][][] =
+        mode === 'replace' ? [newPolygon] : [...existingCustomPolys, newPolygon];
+      const nextGeometry = polygonsToRealmGeometry(nextPolys);
+      if (!nextGeometry) return;
+
+      realm.geometry = nextGeometry;
+      realm.source = 'edited';
+      setRealmExtensionFlag(doc, realm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+
+      if (!realm.locked) {
+        realm.labelAnchor = findMultiPolygonInteriorAnchor(
+          nextPolys,
+          realm.labelAnchor,
+        );
+      }
+
+      if (mutation.updateSettlements !== false) {
+        let settlementsTouched = false;
+        for (const settle of doc.layers.settlements) {
+          if (pointInPolygonWithHoles(settle.position, newPolygon)) {
+            const oldRealmId = settle.realmId;
+            if (oldRealmId !== realm.id) {
+              settle.realmId = realm.id;
+              affectedEntityIds.add(settle.id);
+              settlementsTouched = true;
+              if (oldRealmId) {
+                const oldRealm = doc.layers.realms.find((r) => r.id === oldRealmId);
+                if (oldRealm && oldRealm.capitalId === settle.id) {
+                  oldRealm.capitalId = null;
+                }
+              }
+            }
+          }
+        }
+        if (settlementsTouched) {
+          changedLayers.add('settlements');
+        }
+      }
+
+      affectedEntityIds.add(realm.id);
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'realm:clearCustomGeometry': {
+      const realm = doc.layers.realms.find((r) => r.id === mutation.realmId);
+      if (!realm) return;
+
+      if (mutation.polygonIndex !== undefined) {
+        const existingPolys =
+          hasCustomRealmGeometry(realm) || realm.source === 'manual'
+            ? realmGeometryToPolygons(realm.geometry)
+            : [];
+        if (
+          mutation.polygonIndex < 0 ||
+          mutation.polygonIndex >= existingPolys.length
+        ) {
+          return;
+        }
+        existingPolys.splice(mutation.polygonIndex, 1);
+        if (existingPolys.length > 0) {
+          const nextGeometry = polygonsToRealmGeometry(existingPolys);
+          if (nextGeometry) {
+            realm.geometry = nextGeometry;
+            realm.source = 'edited';
+            setRealmExtensionFlag(doc, realm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+            if (!realm.locked) {
+              realm.labelAnchor = findMultiPolygonInteriorAnchor(
+                existingPolys,
+                realm.labelAnchor,
+              );
+            }
+          }
+        } else {
+          delete realm.geometry;
+          removeRealmExtensionFlag(realm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+        }
+      } else {
+        delete realm.geometry;
+        removeRealmExtensionFlag(realm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+      }
+
+      affectedEntityIds.add(realm.id);
+      changedLayers.add('realms');
+      changedLayers.add('labels');
+      ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
     case 'territory:transfer': {
       const targetRealmId = mutation.targetRealmId;
       if (
@@ -912,6 +1256,10 @@ function executeSingleMutation(
       const scene = ensureScene(ctx);
       const { mesh, cells } = scene;
       const n = mesh.cellCount;
+      const allowAnyCanvasGlobal =
+        Boolean(doc.view.backdrop) || scene.landmasses.length === 0;
+      const allowAnyCanvas =
+        mutation.allowAnyCanvas === true || allowAnyCanvasGlobal;
 
       const candidates = new Set<number>();
       const hasExplicitArea = Boolean(
@@ -956,7 +1304,10 @@ function executeSingleMutation(
       // If no spatial selector was provided but fromRealmId was given, transfer all its territory
       if (!hasExplicitArea && mutation.fromRealmId) {
         for (let i = 0; i < n; i++) {
-          if (cells[i].isLand && cells[i].realmId === mutation.fromRealmId) {
+          if (
+            (allowAnyCanvas || cells[i].isLand) &&
+            cells[i].realmId === mutation.fromRealmId
+          ) {
             candidates.add(i);
           }
         }
@@ -965,19 +1316,40 @@ function executeSingleMutation(
       const transferred = new Set<number>();
       const affectedRealms = new Set<string>();
       if (targetRealmId) affectedRealms.add(targetRealmId);
+      let paintedNonLandCell = false;
 
       for (const cid of candidates) {
         const cell = cells[cid];
-        if (!cell || !cell.isLand) continue;
+        if (!cell || (!allowAnyCanvas && !cell.isLand)) continue;
         if (mutation.fromRealmId && cell.realmId !== mutation.fromRealmId) {
           continue;
         }
         if (cell.realmId) affectedRealms.add(cell.realmId);
         doc.overrides.realmCells[String(cid)] = targetRealmId;
+        if (targetRealmId !== null && !cell.isLand) {
+          paintedNonLandCell = true;
+        }
         transferred.add(cid);
       }
 
       if (transferred.size === 0) return;
+
+      // Clear stale materialized cell-cache geometry on affected realms without authoritative
+      // custom geometry so erasing or transferring away a realm's final cell never resurrects
+      // previously cached polygons.
+      for (const rid of affectedRealms) {
+        const affectedRealm = doc.layers.realms.find((r) => r.id === rid);
+        if (affectedRealm && !hasCustomRealmGeometry(affectedRealm)) {
+          delete affectedRealm.geometry;
+        }
+      }
+
+      if (paintedNonLandCell && targetRealmId !== null && !allowAnyCanvasGlobal) {
+        const targetRealm = doc.layers.realms.find((r) => r.id === targetRealmId);
+        if (targetRealm) {
+          setRealmExtensionFlag(doc, targetRealm, FREE_CANVAS_EXTENSION_KEY);
+        }
+      }
 
       // Update settlement ownership inside transferred cells (default true)
       if (mutation.updateSettlements !== false) {

@@ -13,6 +13,7 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { buildThemeCssVariables, useMapStudio } from './state';
 import {
+  AiExtractModal,
   AtlasBreadcrumb,
   ConfirmDialog,
   GenerateDrawer,
@@ -67,6 +68,7 @@ export function App() {
           <TimelineBar studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
           <ImportExportModal studio={studio} />
+          <AiExtractModal studio={studio} />
           <ConfirmDialog
             open={studio.pendingRegenerate !== null}
             title="确认重新生成世界？"

@@ -20,6 +20,10 @@ import { getVisibleWorldBounds } from './viewport';
 export interface CanvasBackdropSource {
   config: BackdropImageConfig;
   overviewImage?: CanvasImageSource | null;
+  /** Upfront full-resolution live source (e.g. ImageBitmap) for instant 1:1 zoomed drawing while background slicing runs. */
+  liveSourceImage?: CanvasImageSource | null;
+  liveSourceWidth?: number;
+  liveSourceHeight?: number;
   resolveTileImage?: (hash: string) => CanvasImageSource | null;
 }
 
@@ -34,6 +38,7 @@ export interface VisibleBackdropTile {
 
 export interface BackdropDrawResult {
   drewOverview: boolean;
+  drewLiveSource: boolean;
   tilesDrawn: number;
   tilesVisible: number;
   bounds: BBox;
@@ -152,6 +157,7 @@ export function hasRenderableBackdrop(
 ): source is CanvasBackdropSource {
   if (!source || !source.config) return false;
   if (isDrawableImageSource(source.overviewImage)) return true;
+  if (isDrawableImageSource(source.liveSourceImage)) return true;
   if (
     source.config.tilePyramid &&
     source.config.tilePyramid.levels.length > 0 &&
@@ -329,9 +335,101 @@ export function selectVisibleBackdropTiles(
   return [];
 }
 
+function resolveIdealLevelCoverage(
+  meta: ImageTilePyramidMeta,
+  backdropBounds: BBox,
+  intersection: BBox,
+  viewportScale: number,
+  devicePixelRatio: number,
+): { idealLevel: ImageTilePyramidLevel; expectedTileCount: number } | null {
+  if (!meta.levels || meta.levels.length === 0) return null;
+  const [bx0, by0, bx1, by1] = backdropBounds;
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  const [ix0, iy0, ix1, iy1] = intersection;
+  if (bw <= 0 || bh <= 0 || ix1 <= ix0 || iy1 <= iy0) return null;
+
+  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0 ? viewportScale : 1;
+  const safeDpr = clamp(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 3);
+  const desiredPixelW = bw * safeScale * safeDpr;
+  const desiredPixelH = bh * safeScale * safeDpr;
+
+  const sortedLevels = [...meta.levels].sort(
+    (a, b) => a.width - b.width || a.level - b.level,
+  );
+  let targetIdx = sortedLevels.length - 1;
+  for (let i = 0; i < sortedLevels.length; i += 1) {
+    const lvl = sortedLevels[i];
+    if (lvl.width >= desiredPixelW && lvl.height >= desiredPixelH) {
+      targetIdx = i;
+      break;
+    }
+  }
+
+  const idealLevel = sortedLevels[targetIdx];
+  const tileSize = Math.max(1, meta.tileSize || 512);
+  const levelW = Math.max(1, idealLevel.width);
+  const levelH = Math.max(1, idealLevel.height);
+  const cols = Math.max(1, idealLevel.cols || Math.ceil(levelW / tileSize));
+  const rows = Math.max(1, idealLevel.rows || Math.ceil(levelH / tileSize));
+
+  const u0 = (ix0 - bx0) / bw;
+  const u1 = (ix1 - bx0) / bw;
+  const v0 = (iy0 - by0) / bh;
+  const v1 = (iy1 - by0) / bh;
+
+  const colMin = clamp(Math.floor((u0 * levelW) / tileSize), 0, cols - 1);
+  const colMax = clamp(Math.floor(((u1 * levelW) - 1e-4) / tileSize), 0, cols - 1);
+  const rowMin = clamp(Math.floor((v0 * levelH) / tileSize), 0, rows - 1);
+  const rowMax = clamp(Math.floor(((v1 * levelH) - 1e-4) / tileSize), 0, rows - 1);
+
+  const expectedTileCount =
+    Math.max(0, colMax - colMin + 1) * Math.max(0, rowMax - rowMin + 1);
+  return { idealLevel, expectedTileCount };
+}
+
+function resolveLiveSourceDimensions(
+  source: CanvasBackdropSource,
+): { width: number; height: number } | null {
+  const img = source.liveSourceImage;
+  const rec = img && typeof img === 'object' ? (img as unknown as Record<string, unknown>) : null;
+
+  const width =
+    (typeof source.liveSourceWidth === 'number' &&
+    Number.isFinite(source.liveSourceWidth) &&
+    source.liveSourceWidth > 0
+      ? source.liveSourceWidth
+      : undefined) ??
+    (rec && typeof rec.naturalWidth === 'number' && rec.naturalWidth > 0
+      ? rec.naturalWidth
+      : undefined) ??
+    (rec && typeof rec.width === 'number' && rec.width > 0 ? rec.width : undefined) ??
+    (Number.isFinite(source.config.width) && source.config.width > 0
+      ? source.config.width
+      : undefined);
+
+  const height =
+    (typeof source.liveSourceHeight === 'number' &&
+    Number.isFinite(source.liveSourceHeight) &&
+    source.liveSourceHeight > 0
+      ? source.liveSourceHeight
+      : undefined) ??
+    (rec && typeof rec.naturalHeight === 'number' && rec.naturalHeight > 0
+      ? rec.naturalHeight
+      : undefined) ??
+    (rec && typeof rec.height === 'number' && rec.height > 0 ? rec.height : undefined) ??
+    (Number.isFinite(source.config.height) && source.config.height > 0
+      ? source.config.height
+      : undefined);
+
+  if (!width || !height) return null;
+  return { width, height };
+}
+
 /**
- * Renders the backdrop image (fast overview fallback + viewport-culled 512px HD tiles)
- * directly in world space with configured `opacity` and `brightness` modulation.
+ * Renders the backdrop image (instant 1:1 live source while slicing, fast overview fallback,
+ * and viewport-culled 512px HD tiles) directly in world space with configured `opacity`
+ * and `brightness` modulation.
  */
 export function drawBackdropToContext(
   ctx: CanvasRenderingContext2D,
@@ -358,10 +456,11 @@ export function drawBackdropToContext(
   );
 
   if (opacity <= 0.001) {
-    return { drewOverview: false, tilesDrawn: 0, tilesVisible: 0, bounds };
+    return { drewOverview: false, drewLiveSource: false, tilesDrawn: 0, tilesVisible: 0, bounds };
   }
 
   let drewOverview = false;
+  let drewLiveSource = false;
   let tilesDrawn = 0;
   let tilesVisible = 0;
 
@@ -382,18 +481,24 @@ export function drawBackdropToContext(
     ctx.filter = `brightness(${brightness.toFixed(2)})`;
   }
 
-  // 1. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode)
-  if (isDrawableImageSource(source.overviewImage)) {
-    ctx.drawImage(source.overviewImage, bx, by, bw, bh);
-    drewOverview = true;
-  }
+  const visibleWorld = getVisibleWorldBounds(viewport);
+  const ix0 = Math.max(bx, visibleWorld[0]);
+  const iy0 = Math.max(by, visibleWorld[1]);
+  const ix1 = Math.min(bx1, visibleWorld[2]);
+  const iy1 = Math.min(by1, visibleWorld[3]);
+  const hasVisibleIntersection = ix1 > ix0 && iy1 > iy0;
 
-  // 2. Overlay viewport-visible 512×512 HD tiles matching current zoom * dpr,
-  //    with graceful next-lower-level fallback so zooming stays crisp while top-tier tiles stream in
-  if (source.config.tilePyramid && typeof source.resolveTileImage === 'function') {
-    const pyramid = source.config.tilePyramid;
-    const visibleWorld = getVisibleWorldBounds(viewport);
-    const tiles = selectVisibleBackdropTiles(
+  const pyramid = source.config.tilePyramid;
+  const resolveTileImage = source.resolveTileImage;
+  const hasPyramidResolver = Boolean(pyramid && typeof resolveTileImage === 'function');
+
+  let tiles: VisibleBackdropTile[] = [];
+  const resolvedTarget: Array<{ tile: VisibleBackdropTile; img: CanvasImageSource | null }> = [];
+  let missingCount = 0;
+  let idealTilesComplete = false;
+
+  if (hasPyramidResolver && pyramid && resolveTileImage) {
+    tiles = selectVisibleBackdropTiles(
       pyramid,
       bounds,
       visibleWorld,
@@ -403,15 +508,9 @@ export function drawBackdropToContext(
     );
     tilesVisible = tiles.length;
 
-    // Tiny sub-screen-pixel pad prevents hairline gaps between adjacent tiles at fractional zoom
-    const seamPad = 0.4 / Math.max(0.25, viewport.scale);
-
-    // Pre-resolve target tiles and detect whether any visible target tile is still loading/missing
-    const resolvedTarget: Array<{ tile: VisibleBackdropTile; img: CanvasImageSource | null }> = [];
-    let missingCount = 0;
     for (let i = 0; i < tiles.length; i += 1) {
       const tile = tiles[i];
-      const img = source.resolveTileImage(tile.hash);
+      const img = resolveTileImage(tile.hash);
       if (isDrawableImageSource(img)) {
         resolvedTarget.push({ tile, img });
       } else {
@@ -420,67 +519,136 @@ export function drawBackdropToContext(
       }
     }
 
-    // If some target tiles aren't decoded yet (or level is partially sliced), paint ready lower-level tiles first
-    const targetLevelNum = tiles.length > 0 ? tiles[0].level : -1;
-    const ix0 = Math.max(bx, visibleWorld[0]);
-    const iy0 = Math.max(by, visibleWorld[1]);
-    const ix1 = Math.min(bx1, visibleWorld[2]);
-    const iy1 = Math.min(by1, visibleWorld[3]);
-    if (
-      (missingCount > 0 || tiles.length === 0) &&
-      ix1 > ix0 &&
-      iy1 > iy0 &&
-      pyramid.levels.length > 1
-    ) {
-      const intersection: BBox = [ix0, iy0, ix1, iy1];
-      const tileSize = Math.max(1, pyramid.tileSize || 512);
-      const lowerLevels = [...pyramid.levels]
-        .filter((lvl) => (targetLevelNum < 0 || lvl.level < targetLevelNum) && hasAnyTiles(lvl))
-        .sort((a, b) => a.level - b.level);
+    if (hasVisibleIntersection) {
+      const idealCoverage = resolveIdealLevelCoverage(
+        pyramid,
+        bounds,
+        [ix0, iy0, ix1, iy1],
+        viewport.scale,
+        devicePixelRatio,
+      );
+      idealTilesComplete =
+        idealCoverage !== null &&
+        idealCoverage.expectedTileCount > 0 &&
+        tiles.length >= idealCoverage.expectedTileCount &&
+        tiles[0].level === idealCoverage.idealLevel.level &&
+        missingCount === 0;
+    }
+  }
 
-      for (let li = 0; li < lowerLevels.length; li += 1) {
-        const fallbackTiles = collectVisibleTilesForLevel(
-          lowerLevels[li],
-          tileSize,
-          bounds,
-          intersection,
-          0,
-        );
-        for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
-          const ft = fallbackTiles[fi];
-          const fImg = source.resolveTileImage(ft.hash);
-          if (!isDrawableImageSource(fImg)) continue;
-          const [fx0, fy0, fx1, fy1] = ft.worldBounds;
+  // 1. Zero-wait 1:1 original source direct draw: whenever ideal-level tiles are not yet
+  //    all sliced/decoded and the in-memory `liveSourceImage` is still alive, crop the exact
+  //    source pixel rect matching the visible world intersection for razor-sharp 1:1 pixels
+  //    at 800%-1400% zoom from second 1 (without double-alpha compositing over overview).
+  if (
+    !idealTilesComplete &&
+    hasVisibleIntersection &&
+    isDrawableImageSource(source.liveSourceImage)
+  ) {
+    const liveDims = resolveLiveSourceDimensions(source);
+    if (liveDims && bw > 0 && bh > 0) {
+      const u0 = clamp((ix0 - bx) / bw, 0, 1);
+      const v0 = clamp((iy0 - by) / bh, 0, 1);
+      const u1 = clamp((ix1 - bx) / bw, 0, 1);
+      const v1 = clamp((iy1 - by) / bh, 0, 1);
+
+      const sx = u0 * liveDims.width;
+      const sy = v0 * liveDims.height;
+      const sw = Math.min(liveDims.width - sx, (u1 - u0) * liveDims.width);
+      const sh = Math.min(liveDims.height - sy, (v1 - v0) * liveDims.height);
+
+      if (sw > 0 && sh > 0) {
+        try {
           ctx.drawImage(
-            fImg,
-            fx0,
-            fy0,
-            fx1 - fx0 + seamPad,
-            fy1 - fy0 + seamPad,
+            source.liveSourceImage,
+            sx,
+            sy,
+            sw,
+            sh,
+            ix0,
+            iy0,
+            ix1 - ix0,
+            iy1 - iy0,
           );
-          tilesDrawn += 1;
+          drewLiveSource = true;
+        } catch {
+          // Guard against an externally closed/detached ImageBitmap; fall back to overview + tiles
+          drewLiveSource = false;
         }
       }
     }
+  }
 
-    // Finally draw crisp target-level tiles on top
-    for (let i = 0; i < resolvedTarget.length; i += 1) {
-      const { tile, img } = resolvedTarget[i];
-      if (!img) continue;
-      const [tx0, ty0, tx1, ty1] = tile.worldBounds;
-      ctx.drawImage(
-        img,
-        tx0,
-        ty0,
-        tx1 - tx0 + seamPad,
-        ty1 - ty0 + seamPad,
-      );
-      tilesDrawn += 1;
+  if (!drewLiveSource) {
+    // 2. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode)
+    if (isDrawableImageSource(source.overviewImage)) {
+      ctx.drawImage(source.overviewImage, bx, by, bw, bh);
+      drewOverview = true;
+    }
+
+    // 3. Overlay viewport-visible 512×512 HD tiles matching current zoom * dpr,
+    //    with graceful next-lower-level fallback so zooming stays crisp while top-tier tiles stream in
+    if (hasPyramidResolver && pyramid && resolveTileImage) {
+      // Tiny sub-screen-pixel pad prevents hairline gaps between adjacent tiles at fractional zoom
+      const seamPad = 0.4 / Math.max(0.25, viewport.scale);
+
+      // If some target tiles aren't decoded yet (or level is partially sliced), paint ready lower-level tiles first
+      const targetLevelNum = tiles.length > 0 ? tiles[0].level : -1;
+      if (
+        (missingCount > 0 || tiles.length === 0) &&
+        hasVisibleIntersection &&
+        pyramid.levels.length > 1
+      ) {
+        const intersection: BBox = [ix0, iy0, ix1, iy1];
+        const tileSize = Math.max(1, pyramid.tileSize || 512);
+        const lowerLevels = [...pyramid.levels]
+          .filter((lvl) => (targetLevelNum < 0 || lvl.level < targetLevelNum) && hasAnyTiles(lvl))
+          .sort((a, b) => a.level - b.level);
+
+        for (let li = 0; li < lowerLevels.length; li += 1) {
+          const fallbackTiles = collectVisibleTilesForLevel(
+            lowerLevels[li],
+            tileSize,
+            bounds,
+            intersection,
+            0,
+          );
+          for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
+            const ft = fallbackTiles[fi];
+            const fImg = resolveTileImage(ft.hash);
+            if (!isDrawableImageSource(fImg)) continue;
+            const [fx0, fy0, fx1, fy1] = ft.worldBounds;
+            ctx.drawImage(
+              fImg,
+              fx0,
+              fy0,
+              fx1 - fx0 + seamPad,
+              fy1 - fy0 + seamPad,
+            );
+            tilesDrawn += 1;
+          }
+        }
+      }
+
+      // Finally draw crisp target-level tiles on top
+      for (let i = 0; i < resolvedTarget.length; i += 1) {
+        const { tile, img } = resolvedTarget[i];
+        if (!img) continue;
+        const [tx0, ty0, tx1, ty1] = tile.worldBounds;
+        ctx.drawImage(
+          img,
+          tx0,
+          ty0,
+          tx1 - tx0 + seamPad,
+          ty1 - ty0 + seamPad,
+        );
+        tilesDrawn += 1;
+      }
     }
   }
 
   // Fallback brightness modulation if CanvasRenderingContext2D.filter is unavailable
-  if (needsBrightness && !supportsFilter && (drewOverview || tilesDrawn > 0)) {
+  if (needsBrightness && !supportsFilter && (drewOverview || drewLiveSource || tilesDrawn > 0)) {
     ctx.globalAlpha = clamp(Math.abs(1 - brightness) * 0.65 * opacity, 0, 0.72);
     ctx.fillStyle = brightness < 1 ? '#000000' : '#ffffff';
     ctx.fillRect(bx, by, bw, bh);
@@ -488,5 +656,5 @@ export function drawBackdropToContext(
 
   ctx.restore();
 
-  return { drewOverview, tilesDrawn, tilesVisible, bounds };
+  return { drewOverview, drewLiveSource, tilesDrawn, tilesVisible, bounds };
 }

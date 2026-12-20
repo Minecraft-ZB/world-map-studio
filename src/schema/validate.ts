@@ -698,6 +698,7 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
       seedCellIds: z.array(z.number().int().nonnegative()).optional(),
       seedPosition: vec2Schema.optional(),
       initialRadius: finiteNumber.positive().optional(),
+      allowAnyCanvas: z.boolean().optional(),
     }),
   }),
   z.object({
@@ -718,6 +719,20 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     reassignToRealmId: z.string().nullable().optional(),
   }),
   z.object({
+    type: z.literal('realm:addPolygon'),
+    realmId: z.string().min(1),
+    ring: z.array(vec2Schema).min(3),
+    holes: z.array(z.array(vec2Schema).min(3)).optional(),
+    mode: z.enum(['append', 'replace']).optional(),
+    smoothPasses: z.number().int().min(0).max(6).optional(),
+    updateSettlements: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('realm:clearCustomGeometry'),
+    realmId: z.string().min(1),
+    polygonIndex: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
     type: z.literal('territory:transfer'),
     targetRealmId: z.string().min(1).nullable(),
     fromRealmId: z.string().min(1).optional(),
@@ -726,6 +741,7 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     cellIds: z.array(z.number().int().nonnegative()).optional(),
     polygon: z.array(vec2Schema).min(3).optional(),
     updateSettlements: z.boolean().optional(),
+    allowAnyCanvas: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('region:upsert'),

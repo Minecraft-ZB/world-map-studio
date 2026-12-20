@@ -45,11 +45,13 @@ import {
 } from '../schema';
 import {
   generateRandomSeed,
+  type BackdropImportMode,
   type GenerateDrawerTab,
   type LayersDrawerTab,
   type UseMapStudioReturn,
 } from '../state';
 import {
+  BACKDROP_IMPORT_MODE_LABELS,
   CONTINENT_TEMPLATE_LABELS,
   ERA_PRESET_LABELS,
   GRID_DENSITY_PRESETS,
@@ -93,14 +95,20 @@ function BackdropImportTabContent({
     updateBackdropConfig,
     removeBackdropImage,
     switchToTracingOverlay,
+    openAiExtract,
+    setGenerateDrawerOpen,
   } = studio;
 
+  const [importMode, setImportMode] = useState<BackdropImportMode>('clean-canvas');
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleFileSelected = (file: File | null | undefined) => {
     if (!file || isReadOnly) return;
-    void importBackdropImage(file, { autoSwitchTracing: true });
+    void importBackdropImage(file, {
+      mode: importMode,
+      autoSwitchTracing: importMode === 'clean-canvas' ? true : undefined,
+    });
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -152,6 +160,65 @@ function BackdropImportTabContent({
         }}
       />
 
+      {/* Two-Option Backdrop Import Mode Selector */}
+      {!isReadOnly && (
+        <div
+          role="radiogroup"
+          aria-label="选择底图导入方式"
+          className="flex flex-col gap-1.5"
+        >
+          <span className="text-[12px] font-medium text-[var(--wms-text-muted)]">
+            导入方式
+          </span>
+          {(
+            ['clean-canvas', 'replace-only'] as const
+          ).map((modeKey) => {
+            const info = BACKDROP_IMPORT_MODE_LABELS[modeKey];
+            const selected = importMode === modeKey;
+            return (
+              <button
+                key={modeKey}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => setImportMode(modeKey)}
+                className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors ${
+                  selected
+                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
+                    : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 ${
+                    selected
+                      ? 'border-[var(--wms-accent)]'
+                      : 'border-[var(--wms-border-strong)]'
+                  }`}
+                >
+                  {selected && (
+                    <span className="h-2 w-2 rounded-full bg-[var(--wms-accent)]" />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span
+                    className={`block text-[12.5px] font-semibold leading-snug ${
+                      selected ? 'text-[var(--wms-accent)]' : 'text-[var(--wms-text)]'
+                    }`}
+                  >
+                    {info.title}
+                    {modeKey === 'clean-canvas' ? '（推荐）' : ''}
+                  </span>
+                  <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--wms-text-muted)]">
+                    {info.desc}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Drag & Drop / File Picker Zone */}
       <div
         onDragOver={(e) => {
@@ -174,7 +241,7 @@ function BackdropImportTabContent({
             拖放或选择现成地图图片
           </div>
           <p className="mt-1 mb-0 text-[12px] leading-relaxed text-[var(--wms-text-muted)]">
-            支持 70MB+ 超高清 PNG / JPG / WebP / AVIF，单次解码秒出高清概览，后台逐层优先切片 512px 瓦片，放大至原图 1:1 依然锐利。
+            支持 70MB+ 超高清 PNG / JPG / WebP / AVIF，首帧 1:1 原图直绘零等待，后台多线程静默切片 512px 瓦片。
           </p>
         </div>
         {!isReadOnly && (
@@ -185,7 +252,11 @@ function BackdropImportTabContent({
             className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-4 py-1.5 text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
           >
             <Upload className="h-4 w-4 shrink-0" />
-            {activeBackdrop ? '替换底图图片' : '选择图片文件'}
+            {activeBackdrop
+              ? importMode === 'clean-canvas'
+                ? '选择新图并建干净画布'
+                : '选择图片替换底图'
+              : '选择图片文件'}
           </button>
         )}
       </div>
@@ -344,6 +415,22 @@ function BackdropImportTabContent({
             <Wand2 className="h-4 w-4 shrink-0" />
             {isTracingTheme ? '已启用透明描图风（忠实透出原画）' : '一键切换透明描图风'}
           </button>
+
+          {/* AI Visual Map Extraction Wizard Entry */}
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setGenerateDrawerOpen(false);
+                openAiExtract();
+              }}
+              aria-label="打开 AI 智能识图提取向导"
+              className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+            >
+              <Sparkles className="h-4 w-4 shrink-0" />
+              AI 智能识图提取（免配 Key）
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -23,7 +23,7 @@ export const SUPPORTED_SCHEMA_MINOR = 0 as const;
 export const DEFAULT_COORDINATE_WIDTH = 1600 as const;
 export const DEFAULT_COORDINATE_HEIGHT = 1000 as const;
 
-export const EXTENSION_NAMESPACE_REGEX = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+export const EXTENSION_NAMESPACE_REGEX = /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/;
 
 export type Vec2 = [number, number];
 export type BBox = [number, number, number, number];
@@ -481,6 +481,8 @@ export interface RealmCreateInput {
   seedCellIds?: number[];
   seedPosition?: Vec2;
   initialRadius?: number;
+  /** Allow painting initial territory cells across the full canvas regardless of land mask. */
+  allowAnyCanvas?: boolean;
 }
 
 export interface RealmCreateMutation {
@@ -508,6 +510,22 @@ export interface RealmRemoveMutation {
   reassignToRealmId?: string | null;
 }
 
+export interface RealmAddPolygonMutation {
+  type: 'realm:addPolygon';
+  realmId: string;
+  ring: Vec2[];
+  holes?: Vec2[][];
+  mode?: 'append' | 'replace';
+  smoothPasses?: number;
+  updateSettlements?: boolean;
+}
+
+export interface RealmClearCustomGeometryMutation {
+  type: 'realm:clearCustomGeometry';
+  realmId: string;
+  polygonIndex?: number;
+}
+
 export interface TerritoryTransferMutation {
   type: 'territory:transfer';
   /** Destination realm ID, or null to revert territory to unclaimed land. */
@@ -521,6 +539,8 @@ export interface TerritoryTransferMutation {
   polygon?: Vec2[];
   /** Update settlement.realmId for settlements inside transferred cells (default true). */
   updateSettlements?: boolean;
+  /** Allow painting or erasing cells across the full canvas regardless of land mask. */
+  allowAnyCanvas?: boolean;
 }
 
 export interface RegionUpsertMutation {
@@ -563,6 +583,8 @@ export type SingleWorldMutation =
   | RealmUpdateMutation
   | RealmMergeMutation
   | RealmRemoveMutation
+  | RealmAddPolygonMutation
+  | RealmClearCustomGeometryMutation
   | TerritoryTransferMutation
   | RegionUpsertMutation
   | RegionRemoveMutation

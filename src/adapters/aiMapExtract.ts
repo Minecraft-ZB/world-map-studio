@@ -1,0 +1,2115 @@
+/**
+ * World Map Studio — AI Visual Map Extraction, 1:1 Lossless Chunking & Incremental Merge Engine
+ *
+ * Pure TypeScript, zero React / third-party dependencies.
+ * All pure math, ZIP packaging, prompt generation, tolerant JSON parsing, and batch-merge
+ * planning functions are 100% Node/headless-safe for deterministic unit testing.
+ *
+ * Implements Shared Contract #74 ③:
+ *  - `planAiLosslessGridChunks`       : Auto-plans 1:1 lossless native-pixel grid chunks (~3000–4000px, 8% overlap)
+ *  - `renderRuledReferenceImage`      : Draws 1:1 lossless crops (or macro overview when maxOutputEdge is set) with global coordinate rulers
+ *  - `exportAiChunksZip`              : Zero-dependency PKZIP STORE packager reusing `crc32Update` from `zipArchive.ts`
+ *  - `buildAiExtractionPrompt`        : Generates structured Chinese prompts for Gemini / GPT / Claude with optional worldbook hints
+ *  - `parseAiMapExtractResponse`      : Fault-tolerant, prototype-safe JSON extractor & validator against worldBounds
+ *  - `planAiExtractMergeMutations`    : Builds a single atomic `world:batch` mutation with name/proximity deduplication & `locked` preservation
+ */
+
+import {
+  ALL_REALM_TYPES,
+  ALL_ROUTE_KINDS,
+  ALL_SETTLEMENT_KINDS,
+  type BBox,
+  type MapDocumentV1,
+  type RealmType,
+  type RenderScene,
+  type RouteKind,
+  type SettlementKind,
+  type SingleWorldMutation,
+  type Vec2,
+  type WorldBatchMutation,
+} from '../schema';
+import { ZIP_METHOD_STORE, crc32Update } from './zipArchive';
+
+/* -------------------------------------------------------------------------- */
+/* 1. Public Contract Types & Constants                                       */
+/* -------------------------------------------------------------------------- */
+
+export const AI_REFERENCE_RULER_MARGIN_PX = 64;
+export const DEFAULT_AI_TARGET_CHUNK_PX = 3650;
+export const DEFAULT_AI_SINGLE_CHUNK_MAX_PX = 3600;
+export const DEFAULT_AI_OVERLAP_RATIO = 0.08;
+export const DEFAULT_AI_PROXIMITY_THRESHOLD = 24;
+
+const AI_REALM_COLOR_PALETTE: readonly string[] = [
+  '#C85A53',
+  '#4A7C9B',
+  '#6E9460',
+  '#C99746',
+  '#846699',
+  '#4F9389',
+  '#B8744B',
+  '#5A6BA3',
+  '#9C8B4E',
+  '#A65F7D',
+  '#5D8C6D',
+  '#C27D68',
+  '#6989A8',
+  '#9E6B55',
+  '#7D8F52',
+  '#7C6D8A',
+];
+
+export interface AiExtractedRealm {
+  name: string;
+  type?: RealmType;
+  color?: string;
+  /** Primary boundary polygon in global logical world coordinates. */
+  polygon?: Vec2[];
+  /** Optional multi-polygon rings (e.g. islands/exclaves) in global logical world coordinates. */
+  polygons?: Vec2[][];
+  summary?: string;
+}
+
+export interface AiExtractedSettlement {
+  name: string;
+  kind?: SettlementKind;
+  position: Vec2;
+  realmName?: string;
+  importance?: number;
+  population?: number;
+  summary?: string;
+}
+
+export interface AiExtractedRoute {
+  name?: string;
+  kind?: RouteKind;
+  fromName?: string;
+  toName?: string;
+  waypoints?: Vec2[];
+  summary?: string;
+}
+
+export interface AiMapExtractPayload {
+  realms: AiExtractedRealm[];
+  settlements: AiExtractedSettlement[];
+  routes: AiExtractedRoute[];
+}
+
+export interface AiGridChunkSpec {
+  chunkId: string;
+  row: number;
+  col: number;
+  rows: number;
+  cols: number;
+  label: string;
+  /** Exact 1:1 native pixel crop `[sx, sy, sw, sh]` on the source image. */
+  pixelRect: [number, number, number, number];
+  /** Exact global logical world bounds `[minX, minY, maxX, maxY]` covered by this chunk. */
+  worldBounds: BBox;
+}
+
+export interface AiExtractParseStats {
+  realmCount: number;
+  settlementCount: number;
+  routeCount: number;
+  polygonCount: number;
+  droppedCount: number;
+}
+
+export type AiExtractParseResult =
+  | {
+      ok: true;
+      payload: AiMapExtractPayload;
+      warnings: string[];
+      stats: AiExtractParseStats;
+    }
+  | {
+      ok: false;
+      error: string;
+      warnings: string[];
+    };
+
+export interface AiExtractMergeStats {
+  realmsCreated: number;
+  realmsUpdated: number;
+  realmPolygonsAdded: number;
+  settlementsCreated: number;
+  settlementsUpdated: number;
+  settlementsSkippedLocked: number;
+  settlementsSkippedDuplicate: number;
+  routesCreated: number;
+  routesSkippedDuplicate: number;
+  routesSkippedInvalid: number;
+}
+
+export interface AiExtractMergePlan {
+  mutation: WorldBatchMutation;
+  stats: AiExtractMergeStats;
+  warnings: string[];
+  summary: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Pure Math & Compass Grid Helpers                                        */
+/* -------------------------------------------------------------------------- */
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function normalizeBBox(bounds: BBox): BBox {
+  const x0 = Number.isFinite(bounds[0]) ? bounds[0] : 0;
+  const y0 = Number.isFinite(bounds[1]) ? bounds[1] : 0;
+  const x1 = Number.isFinite(bounds[2]) ? bounds[2] : 1600;
+  const y1 = Number.isFinite(bounds[3]) ? bounds[3] : 1000;
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+  return [
+    minX,
+    minY,
+    maxX > minX ? maxX : minX + 1,
+    maxY > minY ? maxY : minY + 1,
+  ];
+}
+
+function describeGridCompass(
+  row: number,
+  col: number,
+  rows: number,
+  cols: number,
+): string {
+  if (rows === 1 && cols === 1) return '全图';
+
+  const vDir =
+    rows === 1
+      ? ''
+      : row === 0
+        ? '北'
+        : row === rows - 1
+          ? '南'
+          : '中';
+
+  const hDir =
+    cols === 1
+      ? ''
+      : col === 0
+        ? '西'
+        : col === cols - 1
+          ? '东'
+          : '中';
+
+  if (!vDir) return hDir === '中' ? '中部' : `${hDir}部`;
+  if (!hDir) return vDir === '中' ? '中部' : `${vDir}部`;
+  if (vDir === '中' && hDir === '中') return '中央';
+  if (vDir === '中') return `中${hDir}`;
+  if (hDir === '中') return `中${vDir}`;
+  return `${hDir}${vDir}`;
+}
+
+/**
+ * Automatically plans 1:1 lossless native-pixel grid chunks for ultra-HD maps.
+ *
+ * - Images <= 3600px on both sides stay as a single `1×1` chunk.
+ * - Larger maps (e.g. 8K -> `3×2`, 14K -> `4×3`) are split into ~3000–4000px chunks
+ *   with an 8% default overlap margin so border place names are never sliced in half.
+ * - Each chunk records its exact native `pixelRect` and its global `worldBounds`.
+ */
+export function planAiLosslessGridChunks(
+  nativeWidth: number,
+  nativeHeight: number,
+  backdropBounds: BBox,
+  options?: { targetChunkPx?: number; overlapRatio?: number },
+): AiGridChunkSpec[] {
+  const safeW = Math.max(1, Math.round(Number.isFinite(nativeWidth) ? nativeWidth : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(nativeHeight) ? nativeHeight : 1));
+  const [bx0, by0, bx1, by1] = normalizeBBox(backdropBounds);
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+
+  const hasExplicitTarget =
+    options?.targetChunkPx !== undefined &&
+    Number.isFinite(options.targetChunkPx) &&
+    options.targetChunkPx > 0;
+  const targetPx = hasExplicitTarget
+    ? Math.max(256, Math.round(options.targetChunkPx!))
+    : DEFAULT_AI_TARGET_CHUNK_PX;
+  const singleChunkThreshold = hasExplicitTarget
+    ? targetPx
+    : DEFAULT_AI_SINGLE_CHUNK_MAX_PX;
+
+  const overlapRatio = clamp(
+    options?.overlapRatio !== undefined && Number.isFinite(options.overlapRatio)
+      ? options.overlapRatio
+      : DEFAULT_AI_OVERLAP_RATIO,
+    0,
+    0.35,
+  );
+
+  if (safeW <= singleChunkThreshold && safeH <= singleChunkThreshold) {
+    return [
+      {
+        chunkId: 'R1C1',
+        row: 0,
+        col: 0,
+        rows: 1,
+        cols: 1,
+        label: 'R1C1 (全图)',
+        pixelRect: [0, 0, safeW, safeH],
+        worldBounds: [round2(bx0), round2(by0), round2(bx1), round2(by1)],
+      },
+    ];
+  }
+
+  const cols = safeW <= singleChunkThreshold ? 1 : Math.max(1, Math.ceil(safeW / targetPx));
+  const rows = safeH <= singleChunkThreshold ? 1 : Math.max(1, Math.ceil(safeH / targetPx));
+
+  const baseW = safeW / cols;
+  const baseH = safeH / rows;
+  const padX = cols > 1 ? Math.round(baseW * overlapRatio) : 0;
+  const padY = rows > 1 ? Math.round(baseH * overlapRatio) : 0;
+
+  const chunks: AiGridChunkSpec[] = [];
+  for (let row = 0; row < rows; row += 1) {
+    const sy0 = row === 0 ? 0 : Math.max(0, Math.floor(row * baseH - padY * 0.5));
+    const sy1 =
+      row === rows - 1 ? safeH : Math.min(safeH, Math.ceil((row + 1) * baseH + padY * 0.5));
+    const sh = Math.max(1, sy1 - sy0);
+
+    for (let col = 0; col < cols; col += 1) {
+      const sx0 = col === 0 ? 0 : Math.max(0, Math.floor(col * baseW - padX * 0.5));
+      const sx1 =
+        col === cols - 1 ? safeW : Math.min(safeW, Math.ceil((col + 1) * baseW + padX * 0.5));
+      const sw = Math.max(1, sx1 - sx0);
+
+      const wx0 = round2(bx0 + (sx0 / safeW) * bw);
+      const wy0 = round2(by0 + (sy0 / safeH) * bh);
+      const wx1 = round2(bx0 + ((sx0 + sw) / safeW) * bw);
+      const wy1 = round2(by0 + ((sy0 + sh) / safeH) * bh);
+
+      const chunkId = `R${row + 1}C${col + 1}`;
+      const compass = describeGridCompass(row, col, rows, cols);
+
+      chunks.push({
+        chunkId,
+        row,
+        col,
+        rows,
+        cols,
+        label: `${chunkId} (${compass})`,
+        pixelRect: [sx0, sy0, sw, sh],
+        worldBounds: [wx0, wy0, wx1, wy1],
+      });
+    }
+  }
+
+  return chunks;
+}
+
+/**
+ * Converts a user-dragged world-space crop box into exact native pixel coordinates
+ * and clamped global world bounds on the backdrop image.
+ */
+export function computeCropPixelRectFromWorldBounds(
+  cropWorldBounds: BBox,
+  backdropBounds: BBox,
+  nativeWidth: number,
+  nativeHeight: number,
+): { pixelRect: [number, number, number, number]; worldBounds: BBox } | null {
+  const safeW = Math.max(1, Math.round(nativeWidth));
+  const safeH = Math.max(1, Math.round(nativeHeight));
+  const [bx0, by0, bx1, by1] = normalizeBBox(backdropBounds);
+  const [cx0, cy0, cx1, cy1] = normalizeBBox(cropWorldBounds);
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+
+  const ix0 = Math.max(bx0, cx0);
+  const iy0 = Math.max(by0, cy0);
+  const ix1 = Math.min(bx1, cx1);
+  const iy1 = Math.min(by1, cy1);
+  if (ix1 <= ix0 || iy1 <= iy0) return null;
+
+  const sx = clamp(Math.floor(((ix0 - bx0) / bw) * safeW), 0, safeW - 1);
+  const sy = clamp(Math.floor(((iy0 - by0) / bh) * safeH), 0, safeH - 1);
+  const ex = clamp(Math.ceil(((ix1 - bx0) / bw) * safeW), sx + 1, safeW);
+  const ey = clamp(Math.ceil(((iy1 - by0) / bh) * safeH), sy + 1, safeH);
+  const sw = Math.max(1, ex - sx);
+  const sh = Math.max(1, ey - sy);
+
+  return {
+    pixelRect: [sx, sy, sw, sh],
+    worldBounds: [
+      round2(bx0 + (sx / safeW) * bw),
+      round2(by0 + (sy / safeH) * bh),
+      round2(bx0 + ((sx + sw) / safeW) * bw),
+      round2(by0 + ((sy + sh) / safeH) * bh),
+    ],
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. 1:1 Lossless Ruled Reference Image Renderer                             */
+/* -------------------------------------------------------------------------- */
+
+function getCanvasSourceDimensions(
+  source: CanvasImageSource,
+  fallbackW: number,
+  fallbackH: number,
+): { width: number; height: number } {
+  const rec = source as unknown as Record<string, unknown>;
+  const natW = typeof rec.naturalWidth === 'number' && rec.naturalWidth > 0 ? rec.naturalWidth : 0;
+  const natH = typeof rec.naturalHeight === 'number' && rec.naturalHeight > 0 ? rec.naturalHeight : 0;
+  if (natW > 0 && natH > 0) return { width: natW, height: natH };
+
+  const w = typeof rec.width === 'number' && rec.width > 0 ? rec.width : 0;
+  const h = typeof rec.height === 'number' && rec.height > 0 ? rec.height : 0;
+  if (w > 0 && h > 0) return { width: w, height: h };
+
+  return { width: Math.max(1, fallbackW), height: Math.max(1, fallbackH) };
+}
+
+function createRenderCanvas(
+  width: number,
+  height: number,
+): {
+  canvas: OffscreenCanvas | HTMLCanvasElement;
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+} | null {
+  if (typeof OffscreenCanvas === 'function') {
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    if (ctx) return { canvas, ctx };
+  }
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) return { canvas, ctx };
+  }
+  return null;
+}
+
+async function encodeCanvasPngBlob(
+  canvas: OffscreenCanvas | HTMLCanvasElement,
+): Promise<Blob> {
+  if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
+    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    if (blob && blob.size > 0) return blob;
+  }
+  if ('toBlob' in canvas && typeof canvas.toBlob === 'function') {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((res) => resolve(res), 'image/png');
+    });
+    if (blob && blob.size > 0) return blob;
+  }
+  throw new Error('当前环境无法将坐标尺参考图编码为 PNG 文件');
+}
+
+function chooseNiceAxisStep(span: number, targetDivisions: number): number {
+  const safeSpan = Math.max(1e-3, Math.abs(span));
+  const divs = Math.max(2, Math.min(20, Math.round(targetDivisions)));
+  const rawStep = safeSpan / divs;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const norm = rawStep / magnitude;
+  let nice = 1;
+  if (norm <= 1.25) nice = 1;
+  else if (norm <= 2.4) nice = 2;
+  else if (norm <= 3.5) nice = 2.5;
+  else if (norm <= 7.0) nice = 5;
+  else nice = 10;
+  return Math.max(1, nice * magnitude);
+}
+
+function buildAxisTicks(minVal: number, maxVal: number, divisions: number): number[] {
+  const span = maxVal - minVal;
+  if (span <= 0) return [Math.round(minVal)];
+  const step = chooseNiceAxisStep(span, divisions);
+  const ticks: number[] = [];
+
+  const firstNice = Math.ceil(minVal / step) * step;
+  for (let v = firstNice; v <= maxVal + 1e-6; v += step) {
+    ticks.push(Math.round(v));
+  }
+
+  const startInt = Math.round(minVal);
+  const endInt = Math.round(maxVal);
+  const minEdgeGap = step * 0.38;
+
+  if (ticks.length === 0 || Math.abs(ticks[0] - startInt) >= minEdgeGap) {
+    ticks.unshift(startInt);
+  }
+  if (Math.abs(ticks[ticks.length - 1] - endInt) >= minEdgeGap) {
+    ticks.push(endInt);
+  }
+
+  // Deduplicate sorted integer tick values
+  const deduped: number[] = [];
+  for (const t of ticks) {
+    if (deduped.length === 0 || deduped[deduped.length - 1] !== t) {
+      deduped.push(t);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Renders a map crop with crisp global-world coordinate rulers on all 4 edges
+ * and semi-transparent dual-contrast auxiliary grid lines for vision AI extraction.
+ *
+ * CRITICAL LOSSLESS GUARANTEE:
+ *  - When `options?.maxOutputEdge` is `undefined` (default for 1:1 grid chunks & crop exports),
+ *    ZERO downscaling is performed: the map interior is drawn at exact `sw × sh` native pixels
+ *    inside a `(sw + 128) × (sh + 128)` lossless PNG canvas.
+ *  - Only macro global overview exports should pass `maxOutputEdge` (e.g. `2800`).
+ */
+export async function renderRuledReferenceImage(
+  source: CanvasImageSource,
+  nativeWidth: number,
+  nativeHeight: number,
+  cropPixelRect: [number, number, number, number],
+  globalWorldBounds: BBox,
+  options?: {
+    title?: string;
+    maxOutputEdge?: number;
+    gridDivisions?: number;
+  },
+): Promise<Blob> {
+  const safeNativeW = Math.max(1, Math.round(Number.isFinite(nativeWidth) ? nativeWidth : 1));
+  const safeNativeH = Math.max(1, Math.round(Number.isFinite(nativeHeight) ? nativeHeight : 1));
+
+  const sx = clamp(Math.floor(cropPixelRect[0]), 0, safeNativeW - 1);
+  const sy = clamp(Math.floor(cropPixelRect[1]), 0, safeNativeH - 1);
+  const sw = clamp(Math.round(cropPixelRect[2]), 1, safeNativeW - sx);
+  const sh = clamp(Math.round(cropPixelRect[3]), 1, safeNativeH - sy);
+
+  const [wx0, wy0, wx1, wy1] = normalizeBBox(globalWorldBounds);
+  const worldSpanX = wx1 - wx0;
+  const worldSpanY = wy1 - wy0;
+
+  const margin = AI_REFERENCE_RULER_MARGIN_PX;
+
+  // Strictly preserve 1:1 native pixels when maxOutputEdge is undefined!
+  let drawW = sw;
+  let drawH = sh;
+  if (
+    options?.maxOutputEdge !== undefined &&
+    Number.isFinite(options.maxOutputEdge) &&
+    options.maxOutputEdge > 0
+  ) {
+    const maxMapEdge = Math.max(128, Math.round(options.maxOutputEdge) - margin * 2);
+    const longest = Math.max(drawW, drawH);
+    if (longest > maxMapEdge) {
+      const ratio = maxMapEdge / longest;
+      drawW = Math.max(1, Math.round(drawW * ratio));
+      drawH = Math.max(1, Math.round(drawH * ratio));
+    }
+  }
+
+  const canvasW = drawW + margin * 2;
+  const canvasH = drawH + margin * 2;
+  const surface = createRenderCanvas(canvasW, canvasH);
+  if (!surface) {
+    throw new Error('当前环境不支持离屏画布渲染，无法导出坐标尺参考图');
+  }
+
+  const { canvas, ctx } = surface;
+
+  // 1. Clean high-contrast light ruler frame background
+  ctx.fillStyle = '#F8FAFC';
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  // 2. Draw map region 1:1 (or scaled ONLY when maxOutputEdge was explicitly provided)
+  const srcDims = getCanvasSourceDimensions(source, safeNativeW, safeNativeH);
+  const scaleFromNativeX = srcDims.width / safeNativeW;
+  const scaleFromNativeY = srcDims.height / safeNativeH;
+  const srcX = sx * scaleFromNativeX;
+  const srcY = sy * scaleFromNativeY;
+  const srcW = sw * scaleFromNativeX;
+  const srcH = sh * scaleFromNativeY;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(margin, margin, drawW, drawH);
+  ctx.clip();
+
+  const isExactOneToOne =
+    Math.abs(srcW - drawW) < 0.5 && Math.abs(srcH - drawH) < 0.5;
+  ctx.imageSmoothingEnabled = !isExactOneToOne;
+  if (!isExactOneToOne && 'imageSmoothingQuality' in ctx) {
+    ctx.imageSmoothingQuality = 'high';
+  }
+  ctx.drawImage(source, srcX, srcY, srcW, srcH, margin, margin, drawW, drawH);
+
+  // 3. Draw semi-transparent dual-contrast coordinate grid lines inside the map area
+  const divisions = clamp(Math.round(options?.gridDivisions ?? 8), 4, 16);
+  const xTicks = buildAxisTicks(wx0, wx1, divisions);
+  const yTicks = buildAxisTicks(wy0, wy1, Math.max(4, Math.round(divisions * (drawH / Math.max(1, drawW)))));
+
+  const gridLineWidth = drawW >= 2200 ? 1.5 : 1;
+
+  const drawGridLines = (strokeStyle: string, lineWidth: number, dash: number[]) => {
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    for (const tx of xTicks) {
+      const ratio = (tx - wx0) / worldSpanX;
+      if (ratio <= 0.002 || ratio >= 0.998) continue;
+      const px = margin + ratio * drawW;
+      ctx.moveTo(px, margin);
+      ctx.lineTo(px, margin + drawH);
+    }
+    for (const ty of yTicks) {
+      const ratio = (ty - wy0) / worldSpanY;
+      if (ratio <= 0.002 || ratio >= 0.998) continue;
+      const py = margin + ratio * drawH;
+      ctx.moveTo(margin, py);
+      ctx.lineTo(margin + drawW, py);
+    }
+    ctx.stroke();
+  };
+
+  drawGridLines('rgba(255, 255, 255, 0.45)', gridLineWidth + 1.2, []);
+  drawGridLines('rgba(15, 23, 42, 0.48)', gridLineWidth, [8, 6]);
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // 4. Crisp inner dark frame separating map from coordinate rulers
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(margin, margin, drawW, drawH);
+
+  // 5. High-contrast global coordinate tick labels on all 4 edges
+  const tickFontSize = clamp(Math.round(Math.min(drawW, drawH) * 0.014), 14, 20);
+  const fontStack = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.fillStyle = '#0F172A';
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 1.6;
+  ctx.font = `700 ${tickFontSize}px ${fontStack}`;
+
+  // Top & Bottom X-axis ticks
+  ctx.textAlign = 'center';
+  const minHorizontalLabelSpacing = tickFontSize * 3.4;
+  let lastTopLabelX = -Infinity;
+  for (let i = 0; i < xTicks.length; i += 1) {
+    const tx = xTicks[i];
+    const ratio = clamp((tx - wx0) / worldSpanX, 0, 1);
+    const px = margin + ratio * drawW;
+
+    // Tick marks
+    ctx.beginPath();
+    ctx.moveTo(px, margin - 8);
+    ctx.lineTo(px, margin);
+    ctx.moveTo(px, margin + drawH);
+    ctx.lineTo(px, margin + drawH + 8);
+    ctx.stroke();
+
+    const isLast = i === xTicks.length - 1;
+    if (px - lastTopLabelX < minHorizontalLabelSpacing && !isLast) {
+      continue;
+    }
+    if (isLast && px - lastTopLabelX < minHorizontalLabelSpacing * 0.72) {
+      continue;
+    }
+    lastTopLabelX = px;
+
+    const label = String(tx);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(label, px, margin - 12);
+    ctx.textBaseline = 'top';
+    ctx.fillText(label, px, margin + drawH + 12);
+  }
+
+  // Left & Right Y-axis ticks (horizontal text for highest Vision-AI OCR accuracy)
+  const yFontSize = Math.min(tickFontSize, 17);
+  ctx.font = `700 ${yFontSize}px ${fontStack}`;
+  ctx.textBaseline = 'middle';
+  const minVerticalLabelSpacing = yFontSize * 1.9;
+  let lastLeftLabelY = -Infinity;
+
+  for (let i = 0; i < yTicks.length; i += 1) {
+    const ty = yTicks[i];
+    const ratio = clamp((ty - wy0) / worldSpanY, 0, 1);
+    const py = margin + ratio * drawH;
+
+    ctx.beginPath();
+    ctx.moveTo(margin - 8, py);
+    ctx.lineTo(margin, py);
+    ctx.moveTo(margin + drawW, py);
+    ctx.lineTo(margin + drawW + 8, py);
+    ctx.stroke();
+
+    const isLast = i === yTicks.length - 1;
+    if (py - lastLeftLabelY < minVerticalLabelSpacing && !isLast) {
+      continue;
+    }
+    if (isLast && py - lastLeftLabelY < minVerticalLabelSpacing * 0.72) {
+      continue;
+    }
+    lastLeftLabelY = py;
+
+    const label = String(ty);
+    ctx.textAlign = 'right';
+    ctx.fillText(label, margin - 11, py);
+    ctx.textAlign = 'left';
+    ctx.fillText(label, margin + drawW + 11, py);
+  }
+
+  // 6. Corner axis legends & concise header title / global range badge
+  ctx.font = '700 12px sans-serif';
+  ctx.fillStyle = '#334155';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('X→ Y↓', margin * 0.5, margin * 0.5);
+
+  const rangeBadge = `全局坐标 X:[${Math.round(wx0)}..${Math.round(wx1)}]  Y:[${Math.round(wy0)}..${Math.round(wy1)}]`;
+  const headerText = options?.title?.trim()
+    ? `${options.title.trim()}  ·  ${rangeBadge}`
+    : rangeBadge;
+
+  ctx.font = '600 13px sans-serif';
+  ctx.fillStyle = '#1E293B';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(headerText, margin + 2, 6, Math.max(120, drawW - 4));
+
+  return encodeCanvasPngBlob(canvas);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Zero-Dependency PKZIP STORE Chunks Packager                             */
+/* -------------------------------------------------------------------------- */
+
+const LFH_SIGNATURE = 0x04034b50;
+const CDFH_SIGNATURE = 0x02014b50;
+const EOCD_SIGNATURE = 0x06054b50;
+const ZIP_VERSION_20 = 20;
+const ZIP_FLAG_UTF8 = 0x0800;
+const CRC_SLICE_BYTES = 4 * 1024 * 1024;
+
+interface StoreZipEntry {
+  nameBytes: Uint8Array<ArrayBuffer>;
+  dosTime: number;
+  dosDate: number;
+  crc: number;
+  size: number;
+  localHeaderOffset: number;
+}
+
+function toOwnedBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  out.set(bytes);
+  return out;
+}
+
+function encodeDosNow(): { dosTime: number; dosDate: number } {
+  const now = new Date();
+  const year = Math.max(1980, Math.min(2107, now.getFullYear()));
+  const month = now.getMonth() + 1;
+  const day = now.getDate();
+  const hours = now.getHours();
+  const minutes = now.getMinutes();
+  const seconds = Math.floor(now.getSeconds() / 2);
+  return {
+    dosTime: ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f),
+    dosDate: (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f),
+  };
+}
+
+async function computeBlobCrc32Streaming(blob: Blob): Promise<number> {
+  let crc = 0xffffffff;
+  for (let offset = 0; offset < blob.size; offset += CRC_SLICE_BYTES) {
+    const end = Math.min(blob.size, offset + CRC_SLICE_BYTES);
+    const chunkBuf = await blob.slice(offset, end).arrayBuffer();
+    crc = crc32Update(crc, new Uint8Array(chunkBuf));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function sanitizeZipFilename(raw: string, fallbackIndex: number): string {
+  const cleaned = raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .join('_')
+    .replace(/[<>:"|?*\0]/g, '_')
+    .trim();
+  return cleaned || `chunk_${fallbackIndex + 1}.png`;
+}
+
+function makeStoreLfh(entry: StoreZipEntry): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(30 + entry.nameBytes.byteLength);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  view.setUint32(0, LFH_SIGNATURE, true);
+  view.setUint16(4, ZIP_VERSION_20, true);
+  view.setUint16(6, ZIP_FLAG_UTF8, true);
+  view.setUint16(8, ZIP_METHOD_STORE, true);
+  view.setUint16(10, entry.dosTime, true);
+  view.setUint16(12, entry.dosDate, true);
+  view.setUint32(14, entry.crc >>> 0, true);
+  view.setUint32(18, entry.size >>> 0, true);
+  view.setUint32(22, entry.size >>> 0, true);
+  view.setUint16(26, entry.nameBytes.byteLength, true);
+  view.setUint16(28, 0, true);
+  bytes.set(entry.nameBytes, 30);
+  return bytes;
+}
+
+function makeStoreCdfh(entry: StoreZipEntry): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(46 + entry.nameBytes.byteLength);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  view.setUint32(0, CDFH_SIGNATURE, true);
+  view.setUint16(4, ZIP_VERSION_20, true);
+  view.setUint16(6, ZIP_VERSION_20, true);
+  view.setUint16(8, ZIP_FLAG_UTF8, true);
+  view.setUint16(10, ZIP_METHOD_STORE, true);
+  view.setUint16(12, entry.dosTime, true);
+  view.setUint16(14, entry.dosDate, true);
+  view.setUint32(16, entry.crc >>> 0, true);
+  view.setUint32(20, entry.size >>> 0, true);
+  view.setUint32(24, entry.size >>> 0, true);
+  view.setUint16(28, entry.nameBytes.byteLength, true);
+  view.setUint16(30, 0, true);
+  view.setUint16(32, 0, true);
+  view.setUint16(34, 0, true);
+  view.setUint16(36, 0, true);
+  view.setUint32(38, 0, true);
+  view.setUint32(42, entry.localHeaderOffset >>> 0, true);
+  bytes.set(entry.nameBytes, 46);
+  return bytes;
+}
+
+function makeEocd(
+  entryCount: number,
+  centralDirSize: number,
+  centralDirOffset: number,
+): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(22);
+  const view = new DataView(buf);
+  view.setUint32(0, EOCD_SIGNATURE, true);
+  view.setUint16(4, 0, true);
+  view.setUint16(6, 0, true);
+  view.setUint16(8, entryCount, true);
+  view.setUint16(10, entryCount, true);
+  view.setUint32(12, centralDirSize >>> 0, true);
+  view.setUint32(16, centralDirOffset >>> 0, true);
+  view.setUint16(20, 0, true);
+  return new Uint8Array(buf);
+}
+
+/**
+ * Packages exported 1:1 lossless reference chunk PNGs into a standard PKZIP (`STORE`, Method 0)
+ * archive Blob with zero third-party dependencies and streaming CRC-32 calculation.
+ */
+export async function exportAiChunksZip(
+  chunks: Array<{ filename: string; blob: Blob }>,
+): Promise<Blob> {
+  const encoder = new TextEncoder();
+  const { dosTime, dosDate } = encodeDosNow();
+  const parts: BlobPart[] = [];
+  const entries: StoreZipEntry[] = [];
+  const usedNames = new Set<string>();
+  let offset = 0;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const item = chunks[i];
+    if (!item || !item.blob) continue;
+
+    let safeName = sanitizeZipFilename(item.filename, i);
+    if (usedNames.has(safeName)) {
+      const dotIdx = safeName.lastIndexOf('.');
+      const stem = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+      const ext = dotIdx > 0 ? safeName.slice(dotIdx) : '';
+      let suffix = 2;
+      while (usedNames.has(`${stem}_${suffix}${ext}`)) {
+        suffix += 1;
+      }
+      safeName = `${stem}_${suffix}${ext}`;
+    }
+    usedNames.add(safeName);
+
+    const nameBytes = toOwnedBytes(encoder.encode(safeName));
+    const crc = await computeBlobCrc32Streaming(item.blob);
+    const size = item.blob.size;
+
+    const record: StoreZipEntry = {
+      nameBytes,
+      dosTime,
+      dosDate,
+      crc,
+      size,
+      localHeaderOffset: offset,
+    };
+
+    const lfh = makeStoreLfh(record);
+    parts.push(lfh, item.blob);
+    offset += lfh.byteLength + size;
+    entries.push(record);
+  }
+
+  const centralDirOffset = offset;
+  let centralDirSize = 0;
+  for (const entry of entries) {
+    const cdfh = makeStoreCdfh(entry);
+    parts.push(cdfh);
+    centralDirSize += cdfh.byteLength;
+  }
+
+  parts.push(makeEocd(entries.length, centralDirSize, centralDirOffset));
+  return new Blob(parts, { type: 'application/zip' });
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Structured Chinese AI Extraction Prompt Generator                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Builds a copy-paste-ready Chinese extraction prompt for Gemini / GPT / Claude.
+ * Instructs the model to read the exact global world coordinates printed on the 4-side ruler
+ * and emit strict JSON `{ realms, settlements, routes }`.
+ */
+export function buildAiExtractionPrompt(
+  worldBounds: BBox,
+  options?: {
+    chunkLabel?: string;
+    chunkBounds?: BBox;
+    worldbookHints?: string;
+  },
+): string {
+  const [gx0, gy0, gx1, gy1] = normalizeBBox(worldBounds);
+  const chunkBounds = options?.chunkBounds ? normalizeBBox(options.chunkBounds) : null;
+  const hints = options?.worldbookHints?.trim();
+
+  const scopeLines: string[] = [
+    `- 整张大世界全局逻辑坐标范围：X 为 [${Math.round(gx0)}, ${Math.round(gx1)}]（自西向东递增），Y 为 [${Math.round(gy0)}, ${Math.round(gy1)}]（自北向南递增，左上角为原点）。`,
+  ];
+
+  if (chunkBounds) {
+    const labelText = options?.chunkLabel?.trim() ? `「${options.chunkLabel.trim()}」` : '当前局部切片';
+    scopeLines.push(
+      `- 本次提供的图片是 ${labelText}，其对应全局坐标范围为 X:[${Math.round(chunkBounds[0])}, ${Math.round(chunkBounds[2])}]、Y:[${Math.round(chunkBounds[1])}, ${Math.round(chunkBounds[3])}]。`,
+    );
+    scopeLines.push(
+      `- **极其重要**：请严格直接读取图片四条外框上印刷的【全局坐标刻度数字】和网格线来定位，千万不要从 0 重新算或输出图片像素坐标！`,
+    );
+  } else {
+    scopeLines.push(
+      `- **极其重要**：请直接参照图片四边外框印刷的【全局坐标刻度数字】与辅助网格线读数，所有坐标都必须落在上述全局坐标区间内。`,
+    );
+  }
+
+  const lines: string[] = [
+    '你是一位精通架空世界制图与 OCR 识图的地图数字化专家。请仔细识别我发送的带坐标尺地图参考图，提取其中清晰的势力疆域、城镇地标与交通路线，并严格按照下方 JSON 格式返回结果。',
+    '',
+    '【坐标系与读数要求】',
+    ...scopeLines,
+    '',
+    '【严格输出格式（仅输出一个 ```json 代码块，禁止注释和尾逗号）】',
+    '```json',
+    '{',
+    '  "realms": [',
+    '    {',
+    '      "name": "国家或势力全称",',
+    '      "type": "empire | kingdom | republic | federation | city_state | guild | order | tribal",',
+    '      "color": "#C85A53",',
+    '      "polygon": [[120, 180], [260, 165], [310, 290], [150, 310]],',
+    '      "summary": "简短说明（可选）"',
+    '    }',
+    '  ],',
+    '  "settlements": [',
+    '    {',
+    '      "name": "城市/城镇/港口/要塞名称",',
+    '      "kind": "capital | city | town | village | fortress | port | airport | ruin | landmark",',
+    '      "position": [215, 240],',
+    '      "realmName": "所属势力名称（可选，需与 realms.name 对应）",',
+    '      "importance": 4,',
+    '      "summary": "简短说明（可选）"',
+    '    }',
+    '  ],',
+    '  "routes": [',
+    '    {',
+    '      "name": "主干道/铁路/航线名称（可选）",',
+    '      "kind": "road | railway | sea_lane | air_lane",',
+    '      "fromName": "起点城镇名（可选）",',
+    '      "toName": "终点城镇名（可选）",',
+    '      "waypoints": [[215, 240], [270, 255], [340, 280]]',
+    '    }',
+    '  ]',
+    '}',
+    '```',
+    '',
+    '【提取规范】',
+    '1. 仅提取图中确实可见的地名、疆域和路线，不要凭空编造图外地点。',
+    '2. `realms` 的多边形请沿实际国界顺时针或逆时针采样（单个区块 8~28 个关键拐点即可；若同一势力含多个独立岛屿/飞地，可使用 `"polygons": [[[x,y],...], [[x,y],...]]`）。',
+    '3. `settlements.position` 请对准地图上的城点圆点/星标中心（而非文字偏移处），保留整数或 1 位小数。',
+    '4. 若局部图中没有路线或完整疆域，可将对应数组留空 `[]`。',
+  ];
+
+  if (hints) {
+    lines.push(
+      '',
+      '【已知世界书 / 官方地名校对清单（遇到模糊字体或艺术字时请优先对照采用以下准确写法）】',
+      hints,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. Fault-Tolerant, Prototype-Safe AI Response Parser                       */
+/* -------------------------------------------------------------------------- */
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const VALID_REALM_TYPES = new Set<string>(ALL_REALM_TYPES);
+const VALID_SETTLEMENT_KINDS = new Set<string>(ALL_SETTLEMENT_KINDS);
+const VALID_ROUTE_KINDS = new Set<string>(ALL_ROUTE_KINDS);
+
+const REALM_TYPE_ALIASES: Record<string, RealmType> = {
+  帝国: 'empire',
+  王国: 'kingdom',
+  公国: 'kingdom',
+  王朝: 'empire',
+  共和国: 'republic',
+  联邦: 'federation',
+  联盟: 'federation',
+  城邦: 'city_state',
+  自由市: 'city_state',
+  商会: 'guild',
+  行会: 'guild',
+  教团: 'order',
+  骑士团: 'order',
+  圣殿: 'order',
+  部族: 'tribal',
+  部落: 'tribal',
+  无主之地: 'unclaimed',
+};
+
+const SETTLEMENT_KIND_ALIASES: Record<string, SettlementKind> = {
+  首都: 'capital',
+  王都: 'capital',
+  帝都: 'capital',
+  都城: 'capital',
+  城市: 'city',
+  都市: 'city',
+  大城: 'city',
+  城镇: 'town',
+  市镇: 'town',
+  集镇: 'town',
+  村庄: 'village',
+  村落: 'village',
+  要塞: 'fortress',
+  关隘: 'fortress',
+  堡垒: 'fortress',
+  军港: 'fortress',
+  港口: 'port',
+  海港: 'port',
+  码头: 'port',
+  机场: 'airport',
+  空港: 'airport',
+  遗迹: 'ruin',
+  废墟: 'ruin',
+  古迹: 'ruin',
+  地标: 'landmark',
+  奇观: 'landmark',
+};
+
+const ROUTE_KIND_ALIASES: Record<string, RouteKind> = {
+  公路: 'road',
+  道路: 'road',
+  大道: 'road',
+  商路: 'road',
+  官道: 'road',
+  铁路: 'railway',
+  铁道: 'railway',
+  轨交: 'railway',
+  航线: 'sea_lane',
+  海路: 'sea_lane',
+  海运: 'sea_lane',
+  水路: 'sea_lane',
+  飞行航线: 'air_lane',
+  空路: 'air_lane',
+  飞艇航线: 'air_lane',
+  航道: 'sea_lane',
+};
+
+function sanitizeJsonValue(value: unknown, depth = 0): unknown {
+  if (depth > 32) return null;
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  const clean: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    clean[key] = sanitizeJsonValue((value as Record<string, unknown>)[key], depth + 1);
+  }
+  return clean;
+}
+
+function stripJsonCommentsAndTrailingCommas(text: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Single-line // comment outside string
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // Multi-line /* ... */ comment outside string
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Strip trailing commas before ] or }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function tryJsonParseTolerant(candidate: string): unknown | null {
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    try {
+      return JSON.parse(stripJsonCommentsAndTrailingCommas(trimmed));
+    } catch {
+      return null;
+    }
+  }
+}
+
+function extractBalancedJsonObject(raw: string): string | null {
+  const firstOpen = raw.indexOf('{');
+  if (firstOpen < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = firstOpen; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return raw.slice(firstOpen, i + 1);
+      }
+    }
+  }
+
+  // Fallback to outermost first `{` .. last `}`
+  const lastClose = raw.lastIndexOf('}');
+  if (lastClose > firstOpen) {
+    return raw.slice(firstOpen, lastClose + 1);
+  }
+  return null;
+}
+
+function extractJsonCandidates(rawText: string): string[] {
+  const candidates: string[] = [];
+  const fenceRegex = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(rawText)) !== null) {
+    if (match[1]?.trim()) {
+      candidates.push(match[1].trim());
+    }
+  }
+
+  // Prefer fenced blocks containing expected top-level keys first
+  candidates.sort((a, b) => {
+    const score = (s: string) =>
+      (s.includes('"settlements"') ? 2 : 0) +
+      (s.includes('"realms"') ? 2 : 0) +
+      (s.includes('"routes"') ? 1 : 0);
+    return score(b) - score(a);
+  });
+
+  const balanced = extractBalancedJsonObject(rawText);
+  if (balanced) {
+    candidates.push(balanced);
+  }
+
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+
+  return candidates;
+}
+
+function normalizeHexColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  const hex6 = /^#([0-9a-fA-F]{6})$/.exec(s);
+  if (hex6) return `#${hex6[1].toUpperCase()}`;
+  const hex3 = /^#([0-9a-fA-F]{3})$/.exec(s);
+  if (hex3) {
+    const [r, g, b] = hex3[1];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return undefined;
+}
+
+function normalizeRealmType(raw: unknown): RealmType {
+  if (typeof raw !== 'string') return 'kingdom';
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (VALID_REALM_TYPES.has(lower)) return lower as RealmType;
+  return REALM_TYPE_ALIASES[trimmed] ?? 'kingdom';
+}
+
+function normalizeSettlementKind(raw: unknown): SettlementKind {
+  if (typeof raw !== 'string') return 'town';
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (VALID_SETTLEMENT_KINDS.has(lower)) return lower as SettlementKind;
+  return SETTLEMENT_KIND_ALIASES[trimmed] ?? 'town';
+}
+
+function normalizeRouteKind(raw: unknown): RouteKind {
+  if (typeof raw !== 'string') return 'road';
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (VALID_ROUTE_KINDS.has(lower)) return lower as RouteKind;
+  return ROUTE_KIND_ALIASES[trimmed] ?? 'road';
+}
+
+function parseRawVec2(raw: unknown): Vec2 | null {
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const x = typeof raw[0] === 'number' ? raw[0] : Number(raw[0]);
+    const y = typeof raw[1] === 'number' ? raw[1] : Number(raw[1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      return [x, y];
+    }
+    return null;
+  }
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    const x = typeof rec.x === 'number' ? rec.x : Number(rec.x);
+    const y = typeof rec.y === 'number' ? rec.y : Number(rec.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      return [x, y];
+    }
+  }
+  return null;
+}
+
+function validateAndClampPoint(
+  pt: Vec2,
+  bounds: BBox,
+): { point: Vec2; clamped: boolean; wildOutOfBounds: boolean } {
+  const [minX, minY, maxX, maxY] = bounds;
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  const padX = Math.max(40, spanX * 0.25);
+  const padY = Math.max(40, spanY * 0.25);
+
+  if (
+    pt[0] < minX - padX ||
+    pt[0] > maxX + padX ||
+    pt[1] < minY - padY ||
+    pt[1] > maxY + padY
+  ) {
+    return { point: pt, clamped: false, wildOutOfBounds: true };
+  }
+
+  const cx = round2(clamp(pt[0], minX, maxX));
+  const cy = round2(clamp(pt[1], minY, maxY));
+  const clamped = Math.abs(cx - pt[0]) > 0.01 || Math.abs(cy - pt[1]) > 0.01;
+  return { point: [cx, cy], clamped, wildOutOfBounds: false };
+}
+
+function parsePointRing(
+  rawRing: unknown,
+  bounds: BBox,
+): { ring: Vec2[] | null; clampedAny: boolean; wildAny: boolean } {
+  if (!Array.isArray(rawRing)) {
+    return { ring: null, clampedAny: false, wildAny: false };
+  }
+  const points: Vec2[] = [];
+  let clampedAny = false;
+  let wildAny = false;
+
+  for (const item of rawRing) {
+    const pt = parseRawVec2(item);
+    if (!pt) continue;
+    const checked = validateAndClampPoint(pt, bounds);
+    if (checked.wildOutOfBounds) {
+      wildAny = true;
+      continue;
+    }
+    if (checked.clamped) clampedAny = true;
+    // Skip consecutive duplicate vertices
+    const prev = points[points.length - 1];
+    if (
+      !prev ||
+      Math.hypot(checked.point[0] - prev[0], checked.point[1] - prev[1]) > 0.5
+    ) {
+      points.push(checked.point);
+    }
+  }
+
+  // Strip duplicate closing vertex so length reflects distinct corners
+  if (points.length >= 2) {
+    const first = points[0];
+    const last = points[points.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.5) {
+      points.pop();
+    }
+  }
+
+  if (points.length < 3) {
+    return { ring: null, clampedAny, wildAny };
+  }
+  return { ring: points, clampedAny, wildAny };
+}
+
+/**
+ * Fault-tolerant, prototype-pollution-safe parser for AI extraction responses.
+ * Automatically extracts JSON from Markdown fenced blocks or mixed Chinese prose,
+ * validates & clamps coordinates against `worldBounds`, and returns clear Chinese diagnostics.
+ */
+export function parseAiMapExtractResponse(
+  rawText: string,
+  worldBounds: BBox,
+): AiExtractParseResult {
+  const warnings: string[] = [];
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    return {
+      ok: false,
+      error: '请先粘贴 AI 返回的识图结果文本（支持直接粘贴包含中文说明的完整回复）。',
+      warnings,
+    };
+  }
+
+  const bounds = normalizeBBox(worldBounds);
+  const candidates = extractJsonCandidates(rawText);
+  let parsedRaw: unknown = null;
+
+  for (const cand of candidates) {
+    const parsed = tryJsonParseTolerant(cand);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      parsedRaw = parsed;
+      break;
+    }
+  }
+
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    return {
+      ok: false,
+      error:
+        '未能从粘贴文本中找到合法的 JSON 对象。请确认 AI 回复中包含完整的 `{ "realms": [...], "settlements": [...], "routes": [...] }` 内容。',
+      warnings,
+    };
+  }
+
+  const safeObj = sanitizeJsonValue(parsedRaw) as Record<string, unknown>;
+  const rawRealms = Array.isArray(safeObj.realms) ? safeObj.realms : [];
+  const rawSettlements = Array.isArray(safeObj.settlements) ? safeObj.settlements : [];
+  const rawRoutes = Array.isArray(safeObj.routes) ? safeObj.routes : [];
+
+  const realms: AiExtractedRealm[] = [];
+  const settlements: AiExtractedSettlement[] = [];
+  const routes: AiExtractedRoute[] = [];
+
+  let droppedCount = 0;
+  let clampedPointsCount = 0;
+  let wildCoordCount = 0;
+  let polygonCount = 0;
+
+  // 1. Parse realms
+  for (let i = 0; i < rawRealms.length; i += 1) {
+    const entry = rawRealms[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!name) {
+      droppedCount += 1;
+      warnings.push(`第 ${i + 1} 条势力缺少 name 名称，已忽略。`);
+      continue;
+    }
+
+    const collectedRings: Vec2[][] = [];
+    const singleCandidate = rec.polygon ?? rec.ring;
+    if (Array.isArray(singleCandidate)) {
+      const parsedRing = parsePointRing(singleCandidate, bounds);
+      if (parsedRing.clampedAny) clampedPointsCount += 1;
+      if (parsedRing.wildAny) wildCoordCount += 1;
+      if (parsedRing.ring) {
+        collectedRings.push(parsedRing.ring);
+      } else {
+        warnings.push(`势力「${name}」的 polygon 顶点数不足 3 个或坐标越界，已跳过该轮廓。`);
+      }
+    }
+
+    const multiCandidate = rec.polygons ?? rec.coordinates;
+    if (Array.isArray(multiCandidate)) {
+      for (const polyItem of multiCandidate) {
+        // Support both `Vec2[][]` and GeoJSON-like `Vec2[][][]`
+        const maybeRing =
+          Array.isArray(polyItem) &&
+          polyItem.length > 0 &&
+          Array.isArray(polyItem[0]) &&
+          Array.isArray((polyItem[0] as unknown[])[0])
+            ? polyItem[0]
+            : polyItem;
+        const parsedRing = parsePointRing(maybeRing, bounds);
+        if (parsedRing.clampedAny) clampedPointsCount += 1;
+        if (parsedRing.wildAny) wildCoordCount += 1;
+        if (parsedRing.ring) {
+          collectedRings.push(parsedRing.ring);
+        }
+      }
+    }
+
+    polygonCount += collectedRings.length;
+    const realmItem: AiExtractedRealm = {
+      name,
+      type: normalizeRealmType(rec.type),
+    };
+    const color = normalizeHexColor(rec.color);
+    if (color) realmItem.color = color;
+    if (collectedRings.length === 1) {
+      realmItem.polygon = collectedRings[0];
+    } else if (collectedRings.length > 1) {
+      realmItem.polygon = collectedRings[0];
+      realmItem.polygons = collectedRings;
+    }
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      realmItem.summary = rec.summary.trim();
+    }
+    realms.push(realmItem);
+  }
+
+  // 2. Parse settlements
+  for (let i = 0; i < rawSettlements.length; i += 1) {
+    const entry = rawSettlements[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!name) {
+      droppedCount += 1;
+      warnings.push(`第 ${i + 1} 条城镇缺少 name 名称，已忽略。`);
+      continue;
+    }
+
+    const rawPos =
+      parseRawVec2(rec.position) ??
+      parseRawVec2(rec.pos) ??
+      parseRawVec2(rec.coord) ??
+      parseRawVec2(rec);
+    if (!rawPos) {
+      droppedCount += 1;
+      warnings.push(`城镇「${name}」缺少合法坐标 [x, y]，已忽略。`);
+      continue;
+    }
+
+    const checked = validateAndClampPoint(rawPos, bounds);
+    if (checked.wildOutOfBounds) {
+      droppedCount += 1;
+      wildCoordCount += 1;
+      warnings.push(
+        `城镇「${name}」坐标 [${Math.round(rawPos[0])}, ${Math.round(rawPos[1])}] 严重超出全局范围，已忽略。`,
+      );
+      continue;
+    }
+    if (checked.clamped) clampedPointsCount += 1;
+
+    const stl: AiExtractedSettlement = {
+      name,
+      kind: normalizeSettlementKind(rec.kind),
+      position: checked.point,
+    };
+
+    const realmNameRaw =
+      typeof rec.realmName === 'string'
+        ? rec.realmName
+        : typeof rec.realm === 'string'
+          ? rec.realm
+          : '';
+    if (realmNameRaw.trim()) {
+      stl.realmName = realmNameRaw.trim();
+    }
+    if (typeof rec.importance === 'number' && Number.isFinite(rec.importance)) {
+      stl.importance = clamp(Math.round(rec.importance), 1, 5);
+    }
+    if (typeof rec.population === 'number' && Number.isFinite(rec.population) && rec.population >= 0) {
+      stl.population = Math.round(rec.population);
+    }
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      stl.summary = rec.summary.trim();
+    }
+    settlements.push(stl);
+  }
+
+  // 3. Parse routes
+  for (let i = 0; i < rawRoutes.length; i += 1) {
+    const entry = rawRoutes[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const fromName =
+      typeof rec.fromName === 'string'
+        ? rec.fromName.trim()
+        : typeof rec.from === 'string'
+          ? rec.from.trim()
+          : '';
+    const toName =
+      typeof rec.toName === 'string'
+        ? rec.toName.trim()
+        : typeof rec.to === 'string'
+          ? rec.to.trim()
+          : '';
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+
+    const waypoints: Vec2[] = [];
+    const rawWaypoints = Array.isArray(rec.waypoints)
+      ? rec.waypoints
+      : Array.isArray(rec.points)
+        ? rec.points
+        : [];
+    for (const wp of rawWaypoints) {
+      const pt = parseRawVec2(wp);
+      if (!pt) continue;
+      const checked = validateAndClampPoint(pt, bounds);
+      if (checked.wildOutOfBounds) {
+        wildCoordCount += 1;
+        continue;
+      }
+      if (checked.clamped) clampedPointsCount += 1;
+      waypoints.push(checked.point);
+    }
+
+    if (waypoints.length < 2 && !(fromName && toName)) {
+      droppedCount += 1;
+      warnings.push(
+        `第 ${i + 1} 条路线${name ? `「${name}」` : ''}缺少有效起止地名或 2 个以上路径点，已忽略。`,
+      );
+      continue;
+    }
+
+    const routeItem: AiExtractedRoute = {
+      kind: normalizeRouteKind(rec.kind),
+    };
+    if (name) routeItem.name = name;
+    if (fromName) routeItem.fromName = fromName;
+    if (toName) routeItem.toName = toName;
+    if (waypoints.length >= 2) routeItem.waypoints = waypoints;
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      routeItem.summary = rec.summary.trim();
+    }
+    routes.push(routeItem);
+  }
+
+  if (wildCoordCount > 0) {
+    warnings.unshift(
+      `检测到 ${wildCoordCount} 处坐标严重超出地图全局范围（疑似 AI 误用了原图像素坐标而非边框刻度数字），已自动过滤。`,
+    );
+  }
+  if (clampedPointsCount > 0) {
+    warnings.push(`有 ${clampedPointsCount} 处边缘坐标略微超出边界，已自动微调贴边。`);
+  }
+
+  if (realms.length === 0 && settlements.length === 0 && routes.length === 0) {
+    return {
+      ok: false,
+      error:
+        'JSON 结构可解析，但未提取到任何有效的势力、城镇或路线。请检查字段名是否为 realms / settlements / routes 及坐标是否处于全局范围内。',
+      warnings,
+    };
+  }
+
+  return {
+    ok: true,
+    payload: { realms, settlements, routes },
+    warnings,
+    stats: {
+      realmCount: realms.length,
+      settlementCount: settlements.length,
+      routeCount: routes.length,
+      polygonCount,
+      droppedCount,
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7. Incremental Deduplicated Batch-Merge Planner (`world:batch`)            */
+/* -------------------------------------------------------------------------- */
+
+function normalizeNameKey(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s·\-—_]+/g, '');
+}
+
+function allocateNextId(prefix: string, usedIds: Set<string>): string {
+  let idx = 1;
+  while (usedIds.has(`${prefix}_${idx}`)) {
+    idx += 1;
+  }
+  const id = `${prefix}_${idx}`;
+  usedIds.add(id);
+  return id;
+}
+
+function computeRingCentroid(ring: readonly Vec2[], fallback: Vec2): Vec2 {
+  if (ring.length === 0) return fallback;
+  let sx = 0;
+  let sy = 0;
+  for (const pt of ring) {
+    sx += pt[0];
+    sy += pt[1];
+  }
+  return [round2(sx / ring.length), round2(sy / ring.length)];
+}
+
+function pointInRing(pt: Vec2, ring: readonly Vec2[]): boolean {
+  if (ring.length < 3) return false;
+  const [px, py] = pt;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi || 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function routeKindLabelZh(kind: RouteKind): string {
+  switch (kind) {
+    case 'railway':
+      return '铁路';
+    case 'sea_lane':
+      return '航线';
+    case 'air_lane':
+      return '飞行航线';
+    default:
+      return '公路';
+  }
+}
+
+/**
+ * Plans an incremental, deduplicated merge of AI-extracted realms, settlements, and routes
+ * into a single atomic `world:batch` mutation (undoable with one `Ctrl+Z` step):
+ *
+ * - Realms: matches existing realms by normalized name (preserving `locked: true`),
+ *   creating new realms or appending custom boundary polygons via `realm:addPolygon`.
+ * - Settlements: deduplicates by normalized name OR Euclidean distance `<= proximityThreshold`
+ *   (default 24 logical units), strictly preserving existing `locked: true` settlements.
+ * - Routes: auto-links `fromName`/`toName` to existing or newly created settlements,
+ *   or falls back to raw `waypoints`, deduplicating by undirected endpoints or route name.
+ */
+export function planAiExtractMergeMutations(
+  doc: MapDocumentV1,
+  scene: RenderScene,
+  payload: AiMapExtractPayload,
+  options?: { proximityThreshold?: number },
+): AiExtractMergePlan {
+  const proximityThreshold = Math.max(
+    0,
+    options?.proximityThreshold !== undefined && Number.isFinite(options.proximityThreshold)
+      ? options.proximityThreshold
+      : DEFAULT_AI_PROXIMITY_THRESHOLD,
+  );
+
+  const mutations: SingleWorldMutation[] = [];
+  const warnings: string[] = [];
+  const stats: AiExtractMergeStats = {
+    realmsCreated: 0,
+    realmsUpdated: 0,
+    realmPolygonsAdded: 0,
+    settlementsCreated: 0,
+    settlementsUpdated: 0,
+    settlementsSkippedLocked: 0,
+    settlementsSkippedDuplicate: 0,
+    routesCreated: 0,
+    routesSkippedDuplicate: 0,
+    routesSkippedInvalid: 0,
+  };
+
+  const usedRealmIds = new Set<string>(doc.layers.realms.map((r) => r.id));
+  const usedSettlementIds = new Set<string>(doc.layers.settlements.map((s) => s.id));
+  const usedRouteIds = new Set<string>(doc.layers.routes.map((r) => r.id));
+
+  const fallbackCenter: Vec2 = [
+    round2(doc.coordinateSystem.width * 0.5),
+    round2(doc.coordinateSystem.height * 0.5),
+  ];
+
+  // Track realms (existing + newly planned in this batch)
+  interface WorkingRealm {
+    id: string;
+    name: string;
+    locked: boolean;
+    hasSummary: boolean;
+    fromExisting: boolean;
+  }
+  const realmByNameKey = new Map<string, WorkingRealm>();
+  for (const r of doc.layers.realms) {
+    realmByNameKey.set(normalizeNameKey(r.name), {
+      id: r.id,
+      name: r.name,
+      locked: Boolean(r.locked),
+      hasSummary: Boolean(r.summary?.trim()),
+      fromExisting: true,
+    });
+  }
+
+  let paletteIdx = doc.layers.realms.length;
+  const updatedRealmIds = new Set<string>();
+  const plannedRealmRings: Array<{ realmId: string; ring: Vec2[] }> = [];
+
+  /* ---- Phase 1: Realms & Custom Polygon Borders ---- */
+  for (const extracted of payload.realms) {
+    const cleanName = extracted.name.trim();
+    if (!cleanName) continue;
+    const key = normalizeNameKey(cleanName);
+
+    const rings: Vec2[][] = [];
+    if (Array.isArray(extracted.polygons) && extracted.polygons.length > 0) {
+      for (const poly of extracted.polygons) {
+        if (Array.isArray(poly) && poly.length >= 3) {
+          rings.push(poly.map((p): Vec2 => [p[0], p[1]]));
+        }
+      }
+    } else if (Array.isArray(extracted.polygon) && extracted.polygon.length >= 3) {
+      rings.push(extracted.polygon.map((p): Vec2 => [p[0], p[1]]));
+    }
+
+    const existing = realmByNameKey.get(key);
+    if (existing) {
+      if (existing.locked) {
+        warnings.push(`势力「${existing.name}」已锁定，保留原边界与信息未覆盖。`);
+        continue;
+      }
+      let touched = false;
+      if (extracted.summary?.trim() && !existing.hasSummary) {
+        mutations.push({
+          type: 'realm:update',
+          id: existing.id,
+          patch: { summary: extracted.summary.trim() },
+        });
+        existing.hasSummary = true;
+        touched = true;
+      }
+      for (const ring of rings) {
+        mutations.push({
+          type: 'realm:addPolygon',
+          realmId: existing.id,
+          ring,
+          mode: 'append',
+          smoothPasses: 0,
+          updateSettlements: true,
+        });
+        plannedRealmRings.push({ realmId: existing.id, ring });
+        stats.realmPolygonsAdded += 1;
+        touched = true;
+      }
+      if (touched && existing.fromExisting && !updatedRealmIds.has(existing.id)) {
+        updatedRealmIds.add(existing.id);
+        stats.realmsUpdated += 1;
+      }
+      continue;
+    }
+
+    const newRealmId = allocateNextId('realm', usedRealmIds);
+    const color =
+      extracted.color ??
+      AI_REALM_COLOR_PALETTE[paletteIdx++ % AI_REALM_COLOR_PALETTE.length];
+    const anchor =
+      rings.length > 0 ? computeRingCentroid(rings[0], fallbackCenter) : fallbackCenter;
+
+    mutations.push({
+      type: 'realm:create',
+      realm: {
+        id: newRealmId,
+        name: cleanName,
+        type: extracted.type ?? 'kingdom',
+        color,
+        labelAnchor: anchor,
+        summary: extracted.summary?.trim() || undefined,
+        source: 'manual',
+        allowAnyCanvas: true,
+      },
+    });
+    stats.realmsCreated += 1;
+
+    for (const ring of rings) {
+      mutations.push({
+        type: 'realm:addPolygon',
+        realmId: newRealmId,
+        ring,
+        mode: 'append',
+        smoothPasses: 0,
+        updateSettlements: true,
+      });
+      plannedRealmRings.push({ realmId: newRealmId, ring });
+      stats.realmPolygonsAdded += 1;
+    }
+
+    realmByNameKey.set(key, {
+      id: newRealmId,
+      name: cleanName,
+      locked: false,
+      hasSummary: Boolean(extracted.summary?.trim()),
+      fromExisting: false,
+    });
+  }
+
+  /* ---- Phase 2: Settlements (Name + Proximity Deduplication & Locked Protection) ---- */
+  interface WorkingSettlement {
+    id: string;
+    name: string;
+    kind: SettlementKind;
+    position: Vec2;
+    realmId: string | null;
+    summary?: string;
+    locked: boolean;
+    fromExisting: boolean;
+  }
+
+  const workingSettlements: WorkingSettlement[] = doc.layers.settlements.map((s) => ({
+    id: s.id,
+    name: s.name,
+    kind: s.kind,
+    position: [s.position[0], s.position[1]],
+    realmId: s.realmId ?? null,
+    summary: s.summary,
+    locked: Boolean(s.locked),
+    fromExisting: true,
+  }));
+
+  const settlementByNameKey = new Map<string, WorkingSettlement>();
+  for (const s of workingSettlements) {
+    settlementByNameKey.set(normalizeNameKey(s.name), s);
+  }
+
+  const updatedSettlementIds = new Set<string>();
+
+  for (const extracted of payload.settlements) {
+    const cleanName = extracted.name.trim();
+    if (!cleanName) continue;
+    const nameKey = normalizeNameKey(cleanName);
+    const namedRealm = extracted.realmName
+      ? realmByNameKey.get(normalizeNameKey(extracted.realmName))
+      : undefined;
+    const spatialRealmId =
+      namedRealm?.id ??
+      plannedRealmRings.find((item) => pointInRing(extracted.position, item.ring))
+        ?.realmId;
+
+    // Match priority 1: exact normalized name
+    let matched = settlementByNameKey.get(nameKey);
+
+    // Match priority 2: spatial proximity <= proximityThreshold (handles chunk overlap duplicates)
+    if (!matched && proximityThreshold > 0) {
+      let bestDist = proximityThreshold;
+      for (const candidate of workingSettlements) {
+        const d = Math.hypot(
+          candidate.position[0] - extracted.position[0],
+          candidate.position[1] - extracted.position[1],
+        );
+        if (d <= bestDist) {
+          bestDist = d;
+          matched = candidate;
+        }
+      }
+    }
+
+    if (matched) {
+      // Alias extracted name to matched settlement so routes in this payload link smoothly
+      if (!settlementByNameKey.has(nameKey)) {
+        settlementByNameKey.set(nameKey, matched);
+      }
+
+      if (matched.locked) {
+        stats.settlementsSkippedLocked += 1;
+        warnings.push(`聚落「${matched.name}」已锁定，保留原精修数据未覆盖。`);
+        continue;
+      }
+
+      if (!matched.fromExisting) {
+        stats.settlementsSkippedDuplicate += 1;
+        continue;
+      }
+
+      // Non-destructive enrichment on existing unlocked settlement
+      const patch: Partial<Omit<MapDocumentV1['layers']['settlements'][number], 'id'>> = {};
+      if (!matched.summary?.trim() && extracted.summary?.trim()) {
+        patch.summary = extracted.summary.trim();
+        matched.summary = patch.summary;
+      }
+      if (!matched.realmId && spatialRealmId) {
+        patch.realmId = spatialRealmId;
+        matched.realmId = spatialRealmId;
+      }
+      if (
+        normalizeNameKey(matched.name) === nameKey &&
+        matched.kind === 'town' &&
+        extracted.kind &&
+        extracted.kind !== 'town'
+      ) {
+        patch.kind = extracted.kind;
+        matched.kind = extracted.kind;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        mutations.push({
+          type: 'settlement:update',
+          id: matched.id,
+          patch,
+        });
+        if (!updatedSettlementIds.has(matched.id)) {
+          updatedSettlementIds.add(matched.id);
+          stats.settlementsUpdated += 1;
+        }
+      } else {
+        stats.settlementsSkippedDuplicate += 1;
+      }
+      continue;
+    }
+
+    const newSettleId = allocateNextId('settle', usedSettlementIds);
+    const kind: SettlementKind = extracted.kind ?? 'town';
+    mutations.push({
+      type: 'settlement:create',
+      settlement: {
+        id: newSettleId,
+        name: cleanName,
+        kind,
+        status: 'thriving',
+        position: [extracted.position[0], extracted.position[1]],
+        realmId: spatialRealmId,
+        importance: extracted.importance,
+        population: extracted.population,
+        summary: extracted.summary?.trim() || undefined,
+        source: 'manual',
+      },
+    });
+    stats.settlementsCreated += 1;
+
+    const createdRecord: WorkingSettlement = {
+      id: newSettleId,
+      name: cleanName,
+      kind,
+      position: [extracted.position[0], extracted.position[1]],
+      realmId: spatialRealmId ?? null,
+      summary: extracted.summary?.trim() || undefined,
+      locked: false,
+      fromExisting: false,
+    };
+    workingSettlements.push(createdRecord);
+    settlementByNameKey.set(nameKey, createdRecord);
+  }
+
+  /* ---- Phase 3: Routes (Endpoint Resolution & Deduplication) ---- */
+  const existingEndpointKeys = new Set<string>();
+  const existingRouteNameKeys = new Set<string>();
+
+  for (const r of doc.layers.routes) {
+    if (r.fromId && r.toId) {
+      const pair = [r.fromId, r.toId].sort().join('::');
+      existingEndpointKeys.add(`${pair}::${r.kind}`);
+    }
+    if (r.name.trim()) {
+      existingRouteNameKeys.add(`${normalizeNameKey(r.name)}::${r.kind}`);
+    }
+  }
+
+  const allowTerrainAutoPath =
+    !doc.view.backdrop && scene.landmasses.length > 0;
+
+  for (const extracted of payload.routes) {
+    const kind: RouteKind = extracted.kind ?? 'road';
+    const fromSettle = extracted.fromName
+      ? settlementByNameKey.get(normalizeNameKey(extracted.fromName))
+      : undefined;
+    const toSettle = extracted.toName
+      ? settlementByNameKey.get(normalizeNameKey(extracted.toName))
+      : undefined;
+
+    if (fromSettle && toSettle && fromSettle.id === toSettle.id) {
+      stats.routesSkippedInvalid += 1;
+      continue;
+    }
+
+    let waypoints: Vec2[] | undefined;
+    if (extracted.waypoints && extracted.waypoints.length >= 2) {
+      waypoints = extracted.waypoints.map((p): Vec2 => [p[0], p[1]]);
+      // Snap route ends to matched settlement coordinates when reasonably close
+      if (
+        fromSettle &&
+        Math.hypot(
+          waypoints[0][0] - fromSettle.position[0],
+          waypoints[0][1] - fromSettle.position[1],
+        ) <= Math.max(48, proximityThreshold * 2)
+      ) {
+        waypoints[0] = [fromSettle.position[0], fromSettle.position[1]];
+      }
+      const lastIdx = waypoints.length - 1;
+      if (
+        toSettle &&
+        Math.hypot(
+          waypoints[lastIdx][0] - toSettle.position[0],
+          waypoints[lastIdx][1] - toSettle.position[1],
+        ) <= Math.max(48, proximityThreshold * 2)
+      ) {
+        waypoints[lastIdx] = [toSettle.position[0], toSettle.position[1]];
+      }
+    } else if (fromSettle && toSettle) {
+      waypoints = [
+        [fromSettle.position[0], fromSettle.position[1]],
+        [toSettle.position[0], toSettle.position[1]],
+      ];
+    } else {
+      stats.routesSkippedInvalid += 1;
+      warnings.push(
+        `路线${extracted.name ? `「${extracted.name}」` : ''}未能匹配到起止城镇且未提供路径点，已跳过。`,
+      );
+      continue;
+    }
+
+    const endpointKey =
+      fromSettle && toSettle
+        ? `${[fromSettle.id, toSettle.id].sort().join('::')}::${kind}`
+        : null;
+    const explicitName = extracted.name?.trim() || '';
+    const resolvedName =
+      explicitName ||
+      (fromSettle && toSettle
+        ? `${fromSettle.name}—${toSettle.name}${routeKindLabelZh(kind)}`
+        : `${routeKindLabelZh(kind)} ${usedRouteIds.size + 1}`);
+    const nameKindKey = `${normalizeNameKey(resolvedName)}::${kind}`;
+
+    if (
+      (endpointKey && existingEndpointKeys.has(endpointKey)) ||
+      (explicitName && existingRouteNameKeys.has(nameKindKey))
+    ) {
+      stats.routesSkippedDuplicate += 1;
+      continue;
+    }
+
+    const newRouteId = allocateNextId('route', usedRouteIds);
+    const shouldAutoPath =
+      allowTerrainAutoPath &&
+      Boolean(fromSettle && toSettle) &&
+      (!extracted.waypoints || extracted.waypoints.length < 2);
+
+    mutations.push({
+      type: 'route:create',
+      route: {
+        id: newRouteId,
+        name: resolvedName,
+        kind,
+        status: 'active',
+        fromId: fromSettle?.id ?? null,
+        toId: toSettle?.id ?? null,
+        waypoints,
+        autoPath: shouldAutoPath,
+        summary: extracted.summary?.trim() || undefined,
+        source: 'manual',
+      },
+    });
+    stats.routesCreated += 1;
+
+    if (endpointKey) existingEndpointKeys.add(endpointKey);
+    existingRouteNameKeys.add(nameKindKey);
+  }
+
+  /* ---- Build Human-Readable Summary & Single Atomic `world:batch` ---- */
+  const summaryParts: string[] = [];
+  if (stats.realmsCreated > 0) summaryParts.push(`新增 ${stats.realmsCreated} 个势力`);
+  if (stats.realmsUpdated > 0) summaryParts.push(`合并 ${stats.realmsUpdated} 个势力`);
+  if (stats.settlementsCreated > 0) summaryParts.push(`新增 ${stats.settlementsCreated} 座聚落`);
+  if (stats.settlementsUpdated > 0) summaryParts.push(`补全 ${stats.settlementsUpdated} 座聚落`);
+  if (stats.routesCreated > 0) summaryParts.push(`新增 ${stats.routesCreated} 条路线`);
+
+  const summary =
+    summaryParts.length > 0
+      ? `AI 智能识图落位：${summaryParts.join('、')}`
+      : 'AI 智能识图合并（已全部去重，无新增条目）';
+
+  const mutation: WorldBatchMutation = {
+    type: 'world:batch',
+    mutations,
+    summary,
+  };
+
+  return {
+    mutation,
+    stats,
+    warnings,
+    summary,
+  };
+}

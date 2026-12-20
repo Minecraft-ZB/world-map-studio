@@ -24,6 +24,10 @@ export type StudioTool =
 
 export type TerrainBrushMode = 'raise' | 'lower' | 'set_biome';
 
+export type RealmToolMode = 'brush' | 'polygon' | 'wand' | 'eraser';
+
+export type BackdropImportMode = 'clean-canvas' | 'replace-only';
+
 export type AnnotationPresetKind = 'pin' | 'warning' | 'battle' | 'label';
 
 export type SelectableLayer =
@@ -110,6 +114,8 @@ export interface ToolSettings {
   terrainBrushJaggedStrength: number;
   realmBrushTargetId: string | null;
   realmBrushRadius: number;
+  realmToolMode: RealmToolMode;
+  wandTolerance: number;
   touchDrawLocked: boolean;
 }
 

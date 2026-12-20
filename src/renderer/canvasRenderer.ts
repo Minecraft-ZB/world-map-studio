@@ -1537,6 +1537,32 @@ export function renderWaterAndCoastlinesToContext(
   }
 }
 
+function hasUnclippedCustomRealms(scene: RenderScene): boolean {
+  for (let i = 0; i < scene.realms.length; i += 1) {
+    const realm = scene.realms[i];
+    if (realm.polygons.length > 0 && realm.cellIds.length === 0) {
+      return true;
+    }
+    for (let j = 0; j < realm.cellIds.length; j += 1) {
+      const cell = scene.cells[realm.cellIds[j]];
+      if (cell && !cell.isLand) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function shouldClipRealmsToLandmasses(
+  scene: RenderScene,
+  hasBackdrop: boolean,
+): boolean {
+  if (hasBackdrop || scene.landmasses.length === 0) {
+    return false;
+  }
+  return !hasUnclippedCustomRealms(scene);
+}
+
 /**
  * Renders Layer B: Political realms with theme-harmonized palette mapping,
  * theme-distinct inner borders (parchment watercolor wash / modern-atlas bold solid
@@ -1557,7 +1583,8 @@ export function renderRealmsToContext(
   const scaleComp = options.scaleComp ?? 1;
   const drawFills = options.drawFills !== false;
   const drawBorders = options.drawBorders !== false;
-  const clipToLandmasses = options.clipToLandmasses !== false;
+  const clipToLandmasses =
+    options.clipToLandmasses ?? shouldClipRealmsToLandmasses(scene, false);
 
   if (drawFills) {
     ctx.save();
@@ -1928,7 +1955,10 @@ export function renderBaseLayersToContext(
   );
 
   if (visibility.realms) {
-    renderRealmsToContext(ctx, scene, theme, { scaleComp: options.scaleComp ?? 1 });
+    renderRealmsToContext(ctx, scene, theme, {
+      scaleComp: options.scaleComp ?? 1,
+      clipToLandmasses: shouldClipRealmsToLandmasses(scene, false),
+    });
   }
 
   renderWaterAndCoastlinesToContext(
@@ -2073,7 +2103,8 @@ export class MapCanvasRenderer {
     const cacheBucket = this.computeCacheBucket(scene, dpr);
     const geoRev = getGeographyRevision(scene);
     const polRev = getPoliticalRevision(scene);
-    const key = `pol:${polRev}|geo:${geoRev}|${theme.id}|${cacheBucket}|${scene.width}x${scene.height}`;
+    const clipToLandmasses = shouldClipRealmsToLandmasses(scene, false);
+    const key = `pol:${polRev}|geo:${geoRev}|${theme.id}|${cacheBucket}|${scene.width}x${scene.height}|clip:${clipToLandmasses ? 1 : 0}`;
 
     if (this.politicalCacheCanvas && this.politicalCacheKey === key) {
       return this.politicalCacheCanvas;
@@ -2097,6 +2128,7 @@ export class MapCanvasRenderer {
       scaleComp: 1,
       drawFills: true,
       drawBorders: true,
+      clipToLandmasses,
     });
 
     this.politicalCacheCanvas = canvas;
@@ -2127,7 +2159,8 @@ export class MapCanvasRenderer {
     const polRev = getPoliticalRevision(scene);
     const geoMask = computeGeoLayerMask(visibility);
     const realmsFlag = zLayerMode === 'surface' && visibility.realms ? 1 : 0;
-    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}`;
+    const clipToLandmasses = shouldClipRealmsToLandmasses(scene, false);
+    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|clip:${clipToLandmasses ? 1 : 0}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailCache && this.detailCache.key === baseKey) {
@@ -2195,6 +2228,7 @@ export class MapCanvasRenderer {
         scaleComp: detailScaleComp,
         drawFills: true,
         drawBorders: false, // Borders drawn live on foreground vector pass for razor sharpness
+        clipToLandmasses,
       });
     }
 
@@ -2717,6 +2751,7 @@ export class MapCanvasRenderer {
               scaleComp: vectorScaleComp,
               drawFills: true,
               drawBorders: false,
+              clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
             });
           }
         }
@@ -2772,7 +2807,7 @@ export class MapCanvasRenderer {
           if (hasBackdrop) {
             renderRealmsToContext(ctx, scene, theme, {
               scaleComp: isHighZoom ? vectorScaleComp : 1,
-              clipToLandmasses: scene.landmasses.length > 0,
+              clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
             });
           } else {
             const cachedPolitical = this.ensurePoliticalCache(
@@ -2786,7 +2821,10 @@ export class MapCanvasRenderer {
               ctx.imageSmoothingQuality = 'high';
               ctx.drawImage(cachedPolitical, 0, 0, scene.width, scene.height);
             } else {
-              renderRealmsToContext(ctx, scene, theme, { scaleComp: 1 });
+              renderRealmsToContext(ctx, scene, theme, {
+                scaleComp: 1,
+                clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
+              });
             }
           }
         }
@@ -3145,7 +3183,7 @@ export function renderSceneToContext(
     if (visibility.realms) {
       renderRealmsToContext(ctx, scene, theme, {
         scaleComp,
-        clipToLandmasses: !hasBackdrop || scene.landmasses.length > 0,
+        clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
       });
     }
     renderWaterAndCoastlinesToContext(ctx, scene, theme, visibility, scaleComp);
