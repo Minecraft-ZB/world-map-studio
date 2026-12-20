@@ -1,0 +1,704 @@
+/**
+ * World Map Studio — Single Source of Truth Document & Living World Types (v1.0.0)
+ *
+ * Pure TypeScript, zero React / DOM / browser dependencies.
+ * All layers (engine, renderer, themes, integration, adapters, state, ui) align to these types.
+ */
+
+export const DOCUMENT_FORMAT = 'world-map-studio/document' as const;
+export const CURRENT_SCHEMA_VERSION = '1.0.0' as const;
+export const SUPPORTED_SCHEMA_MAJOR = 1 as const;
+export const SUPPORTED_SCHEMA_MINOR = 0 as const;
+
+export const DEFAULT_COORDINATE_WIDTH = 1600 as const;
+export const DEFAULT_COORDINATE_HEIGHT = 1000 as const;
+
+export const EXTENSION_NAMESPACE_REGEX = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+
+export type Vec2 = [number, number];
+export type BBox = [number, number, number, number];
+
+/** Reverse-DNS keyed third-party extension payloads, preserved losslessly across load/edit/save. */
+export type ExtensionMap = Record<string, Record<string, unknown>>;
+
+export type EntitySource = 'generated' | 'edited' | 'manual';
+
+export const ALL_THEME_IDS = [
+  'parchment-fantasy',
+  'modern-atlas',
+  'dark-tactical',
+] as const;
+export type ThemeId = (typeof ALL_THEME_IDS)[number];
+
+export const ALL_CONTINENT_TEMPLATES = [
+  'single-continent',
+  'archipelago',
+  'shattered',
+  'inland-sea',
+] as const;
+export type ContinentTemplate = (typeof ALL_CONTINENT_TEMPLATES)[number];
+
+export const ALL_LAYER_IDS = [
+  'terrain',
+  'biomes',
+  'water',
+  'realms',
+  'routes',
+  'settlements',
+  'labels',
+  'annotations',
+  'grid',
+  'decorations',
+] as const;
+export type LayerId = (typeof ALL_LAYER_IDS)[number];
+
+export type LayerVisibility = Record<LayerId, boolean>;
+
+export const ALL_BIOME_IDS = [
+  'ocean',
+  'shallow_sea',
+  'lake',
+  'tundra',
+  'snow',
+  'taiga',
+  'temperate_forest',
+  'grassland',
+  'desert',
+  'savanna',
+  'tropical_forest',
+  'wetland',
+  'mountain',
+] as const;
+export type BiomeId = (typeof ALL_BIOME_IDS)[number];
+
+export const ALL_SETTLEMENT_KINDS = [
+  'capital',
+  'city',
+  'town',
+  'village',
+  'fortress',
+  'port',
+  'ruin',
+  'landmark',
+] as const;
+export type SettlementKind = (typeof ALL_SETTLEMENT_KINDS)[number];
+
+export const ALL_SETTLEMENT_STATUSES = [
+  'thriving',
+  'building',
+  'damaged',
+  'ruined',
+] as const;
+export type SettlementStatus = (typeof ALL_SETTLEMENT_STATUSES)[number];
+
+export const ALL_ROUTE_KINDS = ['road', 'railway', 'sea_lane'] as const;
+export type RouteKind = (typeof ALL_ROUTE_KINDS)[number];
+
+export const ALL_ROUTE_STATUSES = ['active', 'building', 'disrupted'] as const;
+export type RouteStatus = (typeof ALL_ROUTE_STATUSES)[number];
+
+export const ALL_REALM_TYPES = [
+  'empire',
+  'kingdom',
+  'republic',
+  'federation',
+  'city_state',
+  'guild',
+  'order',
+  'tribal',
+  'unclaimed',
+] as const;
+export type RealmType = (typeof ALL_REALM_TYPES)[number];
+
+export const ALL_REGION_KINDS = [
+  'mountain_range',
+  'forest',
+  'desert',
+  'sea',
+  'plains',
+  'swamp',
+  'tundra',
+  'island_chain',
+  'region',
+] as const;
+export type RegionKind = (typeof ALL_REGION_KINDS)[number];
+
+export const ALL_ANNOTATION_KINDS = ['pin', 'label', 'area', 'note'] as const;
+export type AnnotationKind = (typeof ALL_ANNOTATION_KINDS)[number];
+
+export const ALL_OVERLAY_PIN_KINDS = [
+  'party',
+  'army',
+  'quest',
+  'marker',
+  'alert',
+  'custom',
+] as const;
+export type OverlayPinKind = (typeof ALL_OVERLAY_PIN_KINDS)[number];
+
+export type GeoProjectionPreset = 'mercator-friendly' | 'full-world' | 'custom';
+
+export const GEO_PROJECTION_BOUNDS: Record<
+  Exclude<GeoProjectionPreset, 'custom'>,
+  BBox
+> = {
+  'mercator-friendly': [-60, -36, 60, 36],
+  'full-world': [-180, -85, 180, 85],
+};
+
+export interface MapMeta {
+  id: string;
+  title: string;
+  description: string;
+  author: string;
+  tags: string[];
+  license: string;
+  createdAt: string;
+  updatedAt: string;
+  appVersion: string;
+}
+
+export interface MapScaleConfig {
+  units: 'km' | 'mi' | 'leagues';
+  unitsPerLogicalUnit: number;
+}
+
+export interface GeoProjectionConfig {
+  preset: GeoProjectionPreset;
+  /** [west, south, east, north] in WGS84 degrees */
+  bounds: BBox;
+}
+
+export interface CoordinateSystem {
+  width: number;
+  height: number;
+  origin: 'top-left';
+  scale: MapScaleConfig;
+  geoProjection: GeoProjectionConfig;
+}
+
+export interface GeneratorParams {
+  template: ContinentTemplate;
+  /** Target Voronoi cell count (default 4500; presets 2500 / 4500 / 8000). */
+  cellCount: number;
+  /** Normalized ocean threshold in [0, 1]. */
+  seaLevel: number;
+  /** Terrain elevation roughness / noise persistence in [0, 1]. */
+  roughness: number;
+  /** Global climate moisture level in [0, 1]. */
+  moisture: number;
+  /** Initial procedural realm/faction count (0..16). */
+  realmCount: number;
+  /** Procedural settlement density in [0, 1]. */
+  settlementDensity: number;
+}
+
+export interface GeneratorConfig {
+  engine: 'wms-core';
+  engineVersion: string;
+  seed: string;
+  params: GeneratorParams;
+}
+
+export interface CellOverride {
+  /** Absolute normalized elevation override in [0, 1]. */
+  elevation?: number;
+  /** Additive elevation adjustment (applied before clamping to [0, 1]). */
+  elevationDelta?: number;
+  /** Explicit biome override painted by user or mutation. */
+  biome?: BiomeId;
+}
+
+export interface MapOverrides {
+  format: 'engine-delta/v1';
+  /** Sparse map of stringified cellId -> elevation/biome override. */
+  cells: Record<string, CellOverride>;
+  /** Sparse map of stringified cellId -> owning realmId (or null for unclaimed). */
+  realmCells: Record<string, string | null>;
+}
+
+export interface SimplePolygonGeometry {
+  type: 'Polygon';
+  coordinates: Vec2[][];
+}
+
+export interface SimpleMultiPolygonGeometry {
+  type: 'MultiPolygon';
+  coordinates: Vec2[][][];
+}
+
+export interface SimpleLineStringGeometry {
+  type: 'LineString';
+  coordinates: Vec2[];
+}
+
+export type RegionGeometry =
+  | SimplePolygonGeometry
+  | SimpleMultiPolygonGeometry
+  | SimpleLineStringGeometry;
+
+export type RealmGeometry = SimplePolygonGeometry | SimpleMultiPolygonGeometry;
+
+export interface RegionEntity {
+  id: string;
+  name: string;
+  kind: RegionKind;
+  labelAnchor: Vec2;
+  geometry: RegionGeometry;
+  summary?: string;
+  source: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface RealmEntity {
+  id: string;
+  name: string;
+  type: RealmType;
+  color: string;
+  borderColor?: string;
+  capitalId?: string | null;
+  labelAnchor: Vec2;
+  /** Materialized boundary geometry so external consumers need not run the generator. */
+  geometry?: RealmGeometry;
+  summary?: string;
+  source: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface SettlementEntity {
+  id: string;
+  name: string;
+  kind: SettlementKind;
+  status: SettlementStatus;
+  position: Vec2;
+  realmId?: string | null;
+  /** Display & label priority on a 1..5 scale (5 = highest, e.g., capital). */
+  importance: number;
+  population?: number;
+  summary?: string;
+  source: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface RouteEntity {
+  id: string;
+  name: string;
+  kind: RouteKind;
+  status: RouteStatus;
+  fromId?: string | null;
+  toId?: string | null;
+  waypoints: Vec2[];
+  summary?: string;
+  source: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface AnnotationTargetRef {
+  layer: 'regions' | 'realms' | 'settlements' | 'routes';
+  entityId: string;
+}
+
+export interface AnnotationStyle {
+  color?: string;
+  fontSize?: number;
+  icon?: string;
+  badge?: string;
+}
+
+export interface AnnotationEntity {
+  id: string;
+  kind: AnnotationKind;
+  text: string;
+  position: Vec2;
+  /** Optional closed vertex list when kind === 'area'. */
+  polygon?: Vec2[];
+  targetRef?: AnnotationTargetRef | null;
+  style?: AnnotationStyle;
+  source?: EntitySource;
+  extensions?: ExtensionMap;
+}
+
+export interface MapLayers {
+  regions: RegionEntity[];
+  realms: RealmEntity[];
+  settlements: SettlementEntity[];
+  routes: RouteEntity[];
+  annotations: AnnotationEntity[];
+}
+
+export interface ViewportState {
+  center: Vec2;
+  zoom: number;
+}
+
+export interface ViewState {
+  themeId: ThemeId;
+  layerVisibility: LayerVisibility;
+  viewport: ViewportState;
+}
+
+export interface AssetRecord {
+  id: string;
+  mimeType: string;
+  filename?: string;
+  purpose: 'icon' | 'overlay' | 'thumbnail';
+  width?: number;
+  height?: number;
+  hash?: string;
+  /** Optional safe inline data URL (images only, never text/html or javascript:). */
+  dataUrl?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Living World: Unified WorldMutation Protocol                               */
+/* -------------------------------------------------------------------------- */
+
+export interface TerrainModifyMutation {
+  type: 'terrain:modify';
+  mode: 'raise' | 'lower' | 'set_elevation' | 'set_biome';
+  /** Coordinate brush target (resolved against Voronoi mesh by engine). */
+  center?: Vec2;
+  radius?: number;
+  /** Direct cell IDs target (takes precedence or unions with center/radius). */
+  cellIds?: number[];
+  /** Magnitude for 'raise' / 'lower' (default ~0.12). */
+  delta?: number;
+  /** Target elevation in [0, 1] for 'set_elevation'. */
+  elevation?: number;
+  /** Target biome for 'set_biome'. */
+  biome?: BiomeId;
+  falloff?: 'smooth' | 'flat';
+  reason?: string;
+}
+
+export interface SettlementCreateInput {
+  id?: string;
+  name: string;
+  kind: SettlementKind;
+  status?: SettlementStatus;
+  position: Vec2;
+  realmId?: string | null;
+  importance?: number;
+  population?: number;
+  summary?: string;
+  source?: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface SettlementCreateMutation {
+  type: 'settlement:create';
+  settlement: SettlementCreateInput;
+}
+
+export interface SettlementUpdateMutation {
+  type: 'settlement:update';
+  id: string;
+  patch: Partial<Omit<SettlementEntity, 'id'>>;
+}
+
+export interface SettlementRemoveMutation {
+  type: 'settlement:remove';
+  id: string;
+  removeConnectedRoutes?: boolean;
+}
+
+export interface RouteCreateInput {
+  id?: string;
+  name: string;
+  kind: RouteKind;
+  status?: RouteStatus;
+  fromId?: string | null;
+  toId?: string | null;
+  waypoints?: Vec2[];
+  /** When true and fromId/toId are provided, engine computes terrain-aware path automatically. */
+  autoPath?: boolean;
+  summary?: string;
+  source?: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface RouteCreateMutation {
+  type: 'route:create';
+  route: RouteCreateInput;
+}
+
+export interface RouteUpdateMutation {
+  type: 'route:update';
+  id: string;
+  patch: Partial<Omit<RouteEntity, 'id'>>;
+}
+
+export interface RouteRemoveMutation {
+  type: 'route:remove';
+  id: string;
+}
+
+export interface RealmCreateInput {
+  id?: string;
+  name: string;
+  type: RealmType;
+  color: string;
+  borderColor?: string;
+  capitalId?: string | null;
+  labelAnchor: Vec2;
+  geometry?: RealmGeometry;
+  summary?: string;
+  source?: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+  /** Optional initial territory assignment when founding a new faction. */
+  seedCellIds?: number[];
+  seedPosition?: Vec2;
+  initialRadius?: number;
+}
+
+export interface RealmCreateMutation {
+  type: 'realm:create';
+  realm: RealmCreateInput;
+}
+
+export interface RealmUpdateMutation {
+  type: 'realm:update';
+  id: string;
+  patch: Partial<Omit<RealmEntity, 'id'>>;
+}
+
+export interface RealmMergeMutation {
+  type: 'realm:merge';
+  sourceRealmId: string;
+  targetRealmId: string;
+  newName?: string;
+  newColor?: string;
+}
+
+export interface RealmRemoveMutation {
+  type: 'realm:remove';
+  id: string;
+  reassignToRealmId?: string | null;
+}
+
+export interface TerritoryTransferMutation {
+  type: 'territory:transfer';
+  /** Destination realm ID, or null to revert territory to unclaimed land. */
+  targetRealmId: string | null;
+  /** Optional filter: transfer only cells currently held by this realm. */
+  fromRealmId?: string;
+  center?: Vec2;
+  radius?: number;
+  cellIds?: number[];
+  /** Optional polygon region in logical map coordinates. */
+  polygon?: Vec2[];
+  /** Update settlement.realmId for settlements inside transferred cells (default true). */
+  updateSettlements?: boolean;
+}
+
+export interface RegionUpsertMutation {
+  type: 'region:upsert';
+  region: Omit<RegionEntity, 'id' | 'source'> & {
+    id?: string;
+    source?: EntitySource;
+  };
+}
+
+export interface RegionRemoveMutation {
+  type: 'region:remove';
+  id: string;
+}
+
+export interface AnnotationUpsertMutation {
+  type: 'annotation:upsert';
+  annotation: Omit<AnnotationEntity, 'id'> & { id?: string };
+}
+
+export interface AnnotationRemoveMutation {
+  type: 'annotation:remove';
+  id: string;
+}
+
+export interface MetaUpdateMutation {
+  type: 'meta:update';
+  patch: Partial<Pick<MapMeta, 'title' | 'description' | 'author' | 'tags' | 'license'>>;
+}
+
+export type SingleWorldMutation =
+  | TerrainModifyMutation
+  | SettlementCreateMutation
+  | SettlementUpdateMutation
+  | SettlementRemoveMutation
+  | RouteCreateMutation
+  | RouteUpdateMutation
+  | RouteRemoveMutation
+  | RealmCreateMutation
+  | RealmUpdateMutation
+  | RealmMergeMutation
+  | RealmRemoveMutation
+  | TerritoryTransferMutation
+  | RegionUpsertMutation
+  | RegionRemoveMutation
+  | AnnotationUpsertMutation
+  | AnnotationRemoveMutation
+  | MetaUpdateMutation;
+
+export interface WorldBatchMutation {
+  type: 'world:batch';
+  mutations: SingleWorldMutation[];
+  summary?: string;
+  era?: string;
+}
+
+export type WorldMutation = SingleWorldMutation | WorldBatchMutation;
+
+/* -------------------------------------------------------------------------- */
+/* Living World: Timeline Snapshots & Event Log                               */
+/* -------------------------------------------------------------------------- */
+
+export interface WorldStateSnapshotData {
+  overrides: MapOverrides;
+  layers: MapLayers;
+}
+
+export interface TimelineSnapshot {
+  id: string;
+  label: string;
+  era?: string;
+  description?: string;
+  createdAt: string;
+  parentSnapshotId?: string | null;
+  state: WorldStateSnapshotData;
+  extensions?: ExtensionMap;
+}
+
+export interface WorldEventLogEntry {
+  id: string;
+  timestamp: string;
+  era?: string;
+  snapshotId?: string | null;
+  actor?: string;
+  summary: string;
+  mutation: WorldMutation;
+  extensions?: ExtensionMap;
+}
+
+export interface WorldTimeline {
+  /** Base generated world state; enables one-click reset to chapter 0. */
+  base: TimelineSnapshot;
+  /** Ordered story/era snapshots built atop the base world. */
+  snapshots: TimelineSnapshot[];
+  /** Currently active snapshot ID ('base' or a snapshot ID in snapshots[]). */
+  activeSnapshotId: string;
+  /** Chronological audit trail of world evolution events. */
+  eventLog: WorldEventLogEntry[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* Living World: Transient Dynamic Overlay Pins (Not Persisted in Document)   */
+/* -------------------------------------------------------------------------- */
+
+export interface TransientOverlayPin {
+  id: string;
+  namespace: string;
+  kind: OverlayPinKind;
+  label: string;
+  position: Vec2;
+  targetRef?: AnnotationTargetRef | null;
+  color?: string;
+  icon?: string;
+  pulse?: boolean;
+  /** Optional heading angle in degrees (0 = East, 90 = South) for armies/ships. */
+  heading?: number;
+  /** Optional projected trajectory polyline rendered beneath the pin. */
+  path?: Vec2[];
+  tooltip?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Root Map Document v1.0.0                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface MapDocumentV1 {
+  $schema?: string;
+  format: typeof DOCUMENT_FORMAT;
+  schemaVersion: string;
+  meta: MapMeta;
+  coordinateSystem: CoordinateSystem;
+  generator: GeneratorConfig;
+  overrides: MapOverrides;
+  view: ViewState;
+  layers: MapLayers;
+  timeline: WorldTimeline;
+  assets: Record<string, AssetRecord>;
+  extensionsUsed: string[];
+  extensions: ExtensionMap;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Canonical Default Factories                                                */
+/* -------------------------------------------------------------------------- */
+
+export function createDefaultLayerVisibility(): LayerVisibility {
+  return {
+    terrain: true,
+    biomes: true,
+    water: true,
+    realms: true,
+    routes: true,
+    settlements: true,
+    labels: true,
+    annotations: true,
+    grid: false,
+    decorations: true,
+  };
+}
+
+export function createDefaultCoordinateSystem(): CoordinateSystem {
+  return {
+    width: DEFAULT_COORDINATE_WIDTH,
+    height: DEFAULT_COORDINATE_HEIGHT,
+    origin: 'top-left',
+    scale: {
+      units: 'km',
+      unitsPerLogicalUnit: 2.5,
+    },
+    geoProjection: {
+      preset: 'mercator-friendly',
+      bounds: [...GEO_PROJECTION_BOUNDS['mercator-friendly']],
+    },
+  };
+}
+
+export function createDefaultGeneratorParams(): GeneratorParams {
+  return {
+    template: 'single-continent',
+    cellCount: 4500,
+    seaLevel: 0.45,
+    roughness: 0.55,
+    moisture: 0.55,
+    realmCount: 6,
+    settlementDensity: 0.5,
+  };
+}
+
+export function createEmptyOverrides(): MapOverrides {
+  return {
+    format: 'engine-delta/v1',
+    cells: {},
+    realmCells: {},
+  };
+}
+
+export function createEmptyLayers(): MapLayers {
+  return {
+    regions: [],
+    realms: [],
+    settlements: [],
+    routes: [],
+    annotations: [],
+  };
+}

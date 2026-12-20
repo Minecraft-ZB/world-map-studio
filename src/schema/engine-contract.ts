@@ -1,0 +1,772 @@
+/**
+ * World Map Studio — Cross-Layer Engine, Renderer, Adapter & Protocol Contracts
+ *
+ * Pure TypeScript, zero React / DOM dependencies.
+ * Downstream workers (engine, renderer/themes, integration/adapters, state/ui)
+ * MUST implement and consume these exact interfaces.
+ */
+
+import type {
+  AnnotationEntity,
+  BBox,
+  BiomeId,
+  GeneratorParams,
+  GeoProjectionPreset,
+  LayerId,
+  LayerVisibility,
+  MapDocumentV1,
+  RealmEntity,
+  RealmType,
+  RegionEntity,
+  RouteEntity,
+  SettlementEntity,
+  ThemeId,
+  TimelineSnapshot,
+  TransientOverlayPin,
+  Vec2,
+  ViewportState,
+  WorldEventLogEntry,
+  WorldMutation,
+} from './types';
+
+/* -------------------------------------------------------------------------- */
+/* 1. Voronoi / Delaunay Mesh & Headless RenderScene                          */
+/* -------------------------------------------------------------------------- */
+
+export interface MeshData {
+  readonly width: number;
+  readonly height: number;
+  readonly cellCount: number;
+  readonly seed: string;
+  /** Flat coordinate buffer [x0, y0, x1, y1, ...] with length === cellCount * 2. */
+  readonly points: Float64Array;
+  /** Convenience [x, y] centers indexed by cellId. */
+  readonly cellCenters: readonly Vec2[];
+  /** Clipped Voronoi polygon ring per cellId. */
+  readonly cellPolygons: readonly Vec2[][];
+  /** Adjacent Voronoi cell IDs per cellId. */
+  readonly cellNeighbors: readonly number[][];
+  /** 1 if cell touches the map bounding box, 0 otherwise. */
+  readonly cellIsBoundary: Uint8Array;
+  /** Fast spatial lookup returning nearest cellId (or -1 if outside map bounds). */
+  findCell(x: number, y: number, hintCellId?: number): number;
+}
+
+export interface RenderedCoastline {
+  id: string;
+  /** Smoothed closed polygon ring (first and last vertex match or implicitly closed). */
+  points: Vec2[];
+  isLake: boolean;
+  isIsland: boolean;
+  area: number;
+  bbox: BBox;
+}
+
+export interface RenderedRiver {
+  id: string;
+  name?: string;
+  /** Smoothed polyline from upstream source to sea/lake mouth. */
+  points: Vec2[];
+  /** Stroke width per point proportional to accumulated flow. */
+  widths: number[];
+  /** Peak discharge value at mouth. */
+  flow: number;
+}
+
+export interface RenderedBiomeCell {
+  cellId: number;
+  polygon: Vec2[];
+  center: Vec2;
+  /** Normalized elevation in [0, 1]. */
+  elevation: number;
+  /** Normalized moisture in [0, 1]. */
+  moisture: number;
+  /** Normalized temperature in [0, 1]. */
+  temperature: number;
+  isLand: boolean;
+  isLake: boolean;
+  biome: BiomeId;
+  realmId: string | null;
+}
+
+export interface RenderedRealm {
+  id: string;
+  name: string;
+  type: RealmType;
+  color: string;
+  borderColor: string;
+  capitalId: string | null;
+  labelAnchor: Vec2;
+  /** MultiPolygon: [polygonIndex][ringIndex][vertexIndex] where ring 0 is outer ring. */
+  polygons: Vec2[][][];
+  /** Smoothed border segments for crisp stroke rendering. */
+  borderSegments: Vec2[][];
+  area: number;
+  cellIds: number[];
+}
+
+export type FeatureSymbolKind =
+  | 'mountain'
+  | 'hill'
+  | 'pine_tree'
+  | 'deciduous_tree'
+  | 'palm_tree'
+  | 'dune'
+  | 'marsh'
+  | 'volcano';
+
+export interface RenderedFeatureSymbol {
+  id: string;
+  kind: FeatureSymbolKind;
+  position: Vec2;
+  scale: number;
+  cellId: number;
+  /** Deterministic visual variant index (0..3). */
+  variant: number;
+}
+
+export type LabelStyleKind =
+  | 'realm'
+  | 'region'
+  | 'capital'
+  | 'city'
+  | 'town'
+  | 'water'
+  | 'annotation';
+
+export interface RenderedLabel {
+  id: string;
+  entityId: string;
+  layer: 'realms' | 'regions' | 'settlements' | 'annotations';
+  text: string;
+  position: Vec2;
+  /** Higher priority labels win collision avoidance. */
+  priority: number;
+  fontSize: number;
+  style: LabelStyleKind;
+  color?: string;
+  italic?: boolean;
+  uppercase?: boolean;
+}
+
+export interface RenderScene {
+  width: number;
+  height: number;
+  seed: string;
+  seaLevel: number;
+  /** Monotonically increasing revision counter for renderer cache invalidation. */
+  revision: number;
+  mesh: MeshData;
+  cells: RenderedBiomeCell[];
+  landmasses: RenderedCoastline[];
+  lakes: RenderedCoastline[];
+  /** Coastal shelf polygons used for ocean contour / ripple shading. */
+  shallowWaterPolygons: Vec2[][];
+  rivers: RenderedRiver[];
+  featureSymbols: RenderedFeatureSymbol[];
+  realms: RenderedRealm[];
+  regions: RegionEntity[];
+  settlements: SettlementEntity[];
+  routes: RouteEntity[];
+  annotations: AnnotationEntity[];
+  labels: RenderedLabel[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Engine Service Contract                                                 */
+/* -------------------------------------------------------------------------- */
+
+export interface ApplyMutationOptions {
+  actor?: string;
+  summary?: string;
+  era?: string;
+  recordLog?: boolean;
+}
+
+export interface MutationResult {
+  document: MapDocumentV1;
+  scene: RenderScene;
+  changedLayers: LayerId[];
+  affectedEntityIds: string[];
+  logEntry: WorldEventLogEntry;
+}
+
+export interface CreateSnapshotInput {
+  id?: string;
+  label: string;
+  era?: string;
+  description?: string;
+}
+
+export interface WorldEngineAPI {
+  generateDocument(
+    seed: string,
+    params?: Partial<GeneratorParams>,
+    options?: { title?: string; themeId?: ThemeId },
+  ): MapDocumentV1;
+  buildRenderScene(doc: MapDocumentV1): RenderScene;
+  applyMutation(
+    doc: MapDocumentV1,
+    mutation: WorldMutation,
+    options?: ApplyMutationOptions,
+  ): MutationResult;
+  createSnapshot(doc: MapDocumentV1, input: CreateSnapshotInput): MapDocumentV1;
+  switchSnapshot(
+    doc: MapDocumentV1,
+    snapshotId: string,
+  ): { document: MapDocumentV1; scene: RenderScene };
+  hitTest(
+    scene: RenderScene,
+    worldPoint: Vec2,
+    tolerance?: number,
+    overlays?: readonly TransientOverlayPin[],
+  ): HitTestResult;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Theme Tokens Contract                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface ThemeTokens {
+  id: ThemeId;
+  name: string;
+  description: string;
+  isDark: boolean;
+  ocean: {
+    deep: string;
+    mid: string;
+    shallow: string;
+    coastRipple: string;
+    coastRippleCount: number;
+    gridLine: string;
+  };
+  land: {
+    base: string;
+    paperTextureOpacity: number;
+    coastlineStroke: string;
+    coastlineWidth: number;
+    contourLine: string;
+    hillshadeOpacity: number;
+  };
+  biomes: Record<BiomeId, string>;
+  water: {
+    riverStroke: string;
+    lakeFill: string;
+    lakeStroke: string;
+  };
+  realms: {
+    fillOpacity: number;
+    borderWidth: number;
+    borderDash: number[];
+    palette: string[];
+  };
+  routes: {
+    roadColor: string;
+    roadWidth: number;
+    railwayColor: string;
+    railwayTieColor: string;
+    railwayWidth: number;
+    seaLaneColor: string;
+    seaLaneWidth: number;
+    buildingColor: string;
+    disruptedColor: string;
+  };
+  settlements: {
+    capitalFill: string;
+    capitalStroke: string;
+    cityFill: string;
+    cityStroke: string;
+    townFill: string;
+    townStroke: string;
+    damagedColor: string;
+    ruinedColor: string;
+    buildingColor: string;
+  };
+  features: {
+    mountainStroke: string;
+    mountainFill: string;
+    mountainSnow: string;
+    treeStroke: string;
+    treeFill: string;
+    duneStroke: string;
+  };
+  typography: {
+    serifFamily: string;
+    sansFamily: string;
+    monoFamily: string;
+    realmColor: string;
+    regionColor: string;
+    settlementColor: string;
+    waterColor: string;
+    haloColor: string;
+    haloWidth: number;
+  };
+  decorations: {
+    frameStroke: string;
+    compassPrimary: string;
+    compassSecondary: string;
+    scaleBarFill: string;
+    scaleBarStroke: string;
+    vignetteColor: string;
+    vignetteOpacity: number;
+  };
+  overlays: {
+    selectionRing: string;
+    hoverRing: string;
+    partyColor: string;
+    armyColor: string;
+    questColor: string;
+    alertColor: string;
+  };
+  ui: {
+    surface: string;
+    surfaceElevated: string;
+    border: string;
+    textPrimary: string;
+    textSecondary: string;
+    accent: string;
+    accentText: string;
+    danger: string;
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Viewport & Hit-Test Contracts                                           */
+/* -------------------------------------------------------------------------- */
+
+export interface ViewportTransform {
+  /** Translation X in CSS pixels. */
+  tx: number;
+  /** Translation Y in CSS pixels. */
+  ty: number;
+  /** Scale factor converting logical map units -> CSS pixels. */
+  scale: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
+export interface TerrainPointInfo {
+  isLand: boolean;
+  isLake: boolean;
+  elevation: number;
+  biome: BiomeId;
+  realmId: string | null;
+}
+
+export interface HitTestResult {
+  kind:
+    | 'overlay'
+    | 'settlement'
+    | 'annotation'
+    | 'route'
+    | 'realm'
+    | 'region'
+    | 'cell'
+    | 'none';
+  entityId?: string;
+  layer?: LayerId | 'overlays';
+  cellId?: number;
+  worldPoint: Vec2;
+  distance?: number;
+  terrainInfo?: TerrainPointInfo;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Multi-Format Export Options                                             */
+/* -------------------------------------------------------------------------- */
+
+export interface ExportDecorationsOptions {
+  title?: boolean;
+  legend?: boolean;
+  scaleBar?: boolean;
+  compass?: boolean;
+  frame?: boolean;
+}
+
+export interface ExportPngOptions {
+  scale?: 1 | 2 | 3 | 4;
+  area?: 'full' | 'viewport';
+  viewport?: ViewportTransform;
+  layers?: Partial<LayerVisibility>;
+  decorations?: ExportDecorationsOptions;
+  background?: 'theme' | 'transparent' | string;
+  themeId?: ThemeId;
+  includeOverlays?: boolean;
+}
+
+export interface ExportSvgOptions {
+  layers?: Partial<LayerVisibility>;
+  decorations?: ExportDecorationsOptions;
+  background?: 'theme' | 'transparent' | string;
+  themeId?: ThemeId;
+  /** Coordinate decimal precision (default 2). */
+  precision?: number;
+  includeOverlays?: boolean;
+}
+
+export interface ExportGeoJsonOptions {
+  preset?: GeoProjectionPreset;
+  /** Explicit [west, south, east, north] bounds overriding document defaults. */
+  bounds?: BBox;
+  layers?: Array<
+    'realms' | 'regions' | 'routes' | 'settlements' | 'annotations' | 'terrain'
+  >;
+  /** Optional landmass MultiPolygon rings from RenderScene when 'terrain' is included. */
+  landmassPolygons?: Vec2[][][];
+  includeExtensions?: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. Pluggable Storage & Asset Adapters                                      */
+/* -------------------------------------------------------------------------- */
+
+export interface MapSummary {
+  id: string;
+  title: string;
+  updatedAt: string;
+  createdAt?: string;
+  seed?: string;
+  themeId?: ThemeId;
+  thumbnailUrl?: string;
+  tags?: string[];
+  revision?: string;
+}
+
+export interface AssetRef {
+  id: string;
+  mimeType: string;
+  filename?: string;
+  purpose: 'icon' | 'overlay' | 'thumbnail';
+  size: number;
+  width?: number;
+  height?: number;
+  hash?: string;
+}
+
+export interface StorageCapabilities {
+  list: boolean;
+  delete: boolean;
+  revisions: boolean;
+  offline: boolean;
+}
+
+export interface StorageAdapter {
+  readonly name: string;
+  readonly capabilities: StorageCapabilities;
+  list(query?: {
+    search?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ items: MapSummary[]; nextCursor?: string }>;
+  load(id: string): Promise<{ document: MapDocumentV1; revision: string }>;
+  save(
+    document: MapDocumentV1,
+    options?: { expectedRevision?: string },
+  ): Promise<{ id: string; revision: string; updatedAt: string }>;
+  delete?(id: string): Promise<void>;
+}
+
+export interface AssetAdapter {
+  readonly name: string;
+  put(
+    file: Blob,
+    meta?: { filename?: string; purpose?: 'icon' | 'overlay' | 'thumbnail' },
+  ): Promise<AssetRef>;
+  resolveUrl(assetId: string): Promise<string>;
+  delete?(assetId: string): Promise<void>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7. URL Launch Mode & iframe postMessage Protocol (world-map-studio/v1)     */
+/* -------------------------------------------------------------------------- */
+
+export const WMS_PROTOCOL_VERSION = 'world-map-studio/v1' as const;
+
+export type AppMode = 'editor' | 'viewer' | 'embed';
+export type EmbedControlsMode = 'minimal' | 'none';
+
+export interface UrlLaunchOptions {
+  mode: AppMode;
+  seed?: string;
+  theme?: ThemeId;
+  layers?: LayerId[];
+  hideLayers?: LayerId[];
+  focus?: string;
+  snapshot?: string;
+  controls: EmbedControlsMode;
+  parentOrigin?: string;
+  locale: 'zh-CN' | 'en-US';
+}
+
+export interface EntityCounts {
+  regions: number;
+  realms: number;
+  settlements: number;
+  routes: number;
+  annotations: number;
+}
+
+export interface WmsCommandMap {
+  'host:init': {
+    locale?: 'zh-CN' | 'en-US';
+    theme?: ThemeId;
+    interactive?: boolean;
+    emitHover?: boolean;
+  };
+  'map:load': {
+    document: MapDocumentV1;
+  };
+  'map:generate': {
+    seed: string;
+    params?: Partial<GeneratorParams>;
+  };
+  'map:getDocument': {
+    format?: 'object' | 'json';
+  };
+  'view:focusEntity': {
+    layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations';
+    entityId: string;
+    zoom?: number;
+    highlight?: boolean;
+    animate?: boolean;
+  };
+  'view:highlightEntities': {
+    items: Array<{
+      layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations';
+      entityId: string;
+      style?: { color?: string };
+    }>;
+    clearOthers?: boolean;
+  };
+  'view:setViewport': {
+    center?: Vec2;
+    zoom?: number;
+    fitAll?: boolean;
+    animate?: boolean;
+  };
+  'view:setLayers': {
+    visibility: Partial<LayerVisibility>;
+  };
+  'view:setTheme': {
+    themeId: ThemeId;
+  };
+  'export:snapshot': {
+    format: 'png' | 'svg' | 'geojson';
+    options?: ExportPngOptions | ExportSvgOptions | ExportGeoJsonOptions;
+  };
+  'world:mutate': {
+    mutation: WorldMutation;
+    summary?: string;
+    era?: string;
+    actor?: string;
+    recordLog?: boolean;
+  };
+  'timeline:snapshot': CreateSnapshotInput;
+  'timeline:switch': {
+    snapshotId: string;
+  };
+  'timeline:list': Record<string, never>;
+  'overlay:setPins': {
+    namespace: string;
+    pins: TransientOverlayPin[];
+    replace?: boolean;
+  };
+  'overlay:clear': {
+    namespace?: string;
+  };
+}
+
+export interface WmsResponseDataMap {
+  'host:init': {
+    protocolVersion: typeof WMS_PROTOCOL_VERSION;
+    schemaVersion: string;
+    capabilities: string[];
+  };
+  'map:load': {
+    mapId: string;
+    entityCounts: EntityCounts;
+    warnings: string[];
+  };
+  'map:generate': {
+    mapId: string;
+    seed: string;
+    entityCounts: EntityCounts;
+  };
+  'map:getDocument': {
+    document: MapDocumentV1 | string;
+  };
+  'view:focusEntity': {
+    focused: boolean;
+    bounds?: BBox;
+  };
+  'view:highlightEntities': {
+    count: number;
+  };
+  'view:setViewport': {
+    viewport: ViewportState;
+  };
+  'view:setLayers': {
+    visibility: LayerVisibility;
+  };
+  'view:setTheme': {
+    themeId: ThemeId;
+  };
+  'export:snapshot': {
+    mimeType: string;
+    data: ArrayBuffer | string;
+    width?: number;
+    height?: number;
+  };
+  'world:mutate': {
+    mapId: string;
+    revision: number;
+    changedLayers: LayerId[];
+    affectedEntityIds: string[];
+    logEntry: WorldEventLogEntry;
+  };
+  'timeline:snapshot': {
+    snapshotId: string;
+    activeSnapshotId: string;
+    snapshotCount: number;
+  };
+  'timeline:switch': {
+    activeSnapshotId: string;
+    label: string;
+    era?: string;
+  };
+  'timeline:list': {
+    activeSnapshotId: string;
+    base: Pick<TimelineSnapshot, 'id' | 'label' | 'era' | 'description' | 'createdAt'>;
+    snapshots: Array<
+      Pick<TimelineSnapshot, 'id' | 'label' | 'era' | 'description' | 'createdAt'>
+    >;
+    eventLogCount: number;
+  };
+  'overlay:setPins': {
+    namespace: string;
+    count: number;
+  };
+  'overlay:clear': {
+    clearedCount: number;
+  };
+}
+
+export interface WmsEventMap {
+  'wms:ready': {
+    protocolVersion: typeof WMS_PROTOCOL_VERSION;
+    schemaVersion: string;
+    mode: AppMode;
+    capabilities: string[];
+  };
+  'entity:click': {
+    layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations';
+    entityId: string;
+    entity: RegionEntity | RealmEntity | SettlementEntity | RouteEntity | AnnotationEntity;
+    canvasPoint: Vec2;
+    screenPoint: Vec2;
+    modifiers: { shift: boolean; ctrl: boolean; alt: boolean; meta: boolean };
+  };
+  'overlay:click': {
+    pin: TransientOverlayPin;
+    canvasPoint: Vec2;
+    screenPoint: Vec2;
+  };
+  'canvas:click': {
+    canvasPoint: Vec2;
+    terrainInfo?: TerrainPointInfo;
+  };
+  'viewport:change': {
+    center: Vec2;
+    zoom: number;
+    visibleBounds: BBox;
+  };
+  'document:change': {
+    mapId: string;
+    revision: number;
+    reason: 'generate' | 'edit' | 'import' | 'mutate' | 'timeline';
+    dirty: boolean;
+    changedLayers: LayerId[];
+  };
+  'world:mutated': {
+    mapId: string;
+    revision: number;
+    mutationType: WorldMutation['type'];
+    summary: string;
+    era?: string;
+    changedLayers: LayerId[];
+    affectedEntityIds: string[];
+  };
+  'timeline:changed': {
+    mapId: string;
+    activeSnapshotId: string;
+    label: string;
+    era?: string;
+    snapshotCount: number;
+  };
+  'wms:error': {
+    code: string;
+    message: string;
+    recoverable: boolean;
+    details?: unknown;
+  };
+}
+
+export type WmsCommandType = keyof WmsCommandMap;
+export type WmsEventType = keyof WmsEventMap;
+
+export interface WmsCommandMessage<T extends WmsCommandType = WmsCommandType> {
+  protocol: typeof WMS_PROTOCOL_VERSION;
+  kind: 'command';
+  id: string;
+  type: T;
+  timestamp: number;
+  payload: WmsCommandMap[T];
+}
+
+export interface WmsSuccessResponseMessage<
+  T extends WmsCommandType = WmsCommandType,
+> {
+  protocol: typeof WMS_PROTOCOL_VERSION;
+  kind: 'response';
+  id: string;
+  replyTo: string;
+  type: T;
+  timestamp: number;
+  ok: true;
+  data: WmsResponseDataMap[T];
+}
+
+export interface WmsErrorResponseMessage<
+  T extends WmsCommandType = WmsCommandType,
+> {
+  protocol: typeof WMS_PROTOCOL_VERSION;
+  kind: 'response';
+  id: string;
+  replyTo: string;
+  type: T;
+  timestamp: number;
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+export type WmsResponseMessage<T extends WmsCommandType = WmsCommandType> =
+  | WmsSuccessResponseMessage<T>
+  | WmsErrorResponseMessage<T>;
+
+export interface WmsEventMessage<T extends WmsEventType = WmsEventType> {
+  protocol: typeof WMS_PROTOCOL_VERSION;
+  kind: 'event';
+  id: string;
+  type: T;
+  timestamp: number;
+  payload: WmsEventMap[T];
+}
+
+export type ProtocolMessage =
+  | WmsCommandMessage
+  | WmsResponseMessage
+  | WmsEventMessage;

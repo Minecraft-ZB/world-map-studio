@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+dist/
+build/
+.vite/
+.cache/
+coverage/
+
+# Secrets & local configs (NEVER commit to open-source repo)
+.env
+.env.*
+!.env.example
+*.local
+*.key
+*.pem
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini

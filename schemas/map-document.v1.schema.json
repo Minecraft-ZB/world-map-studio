@@ -1,0 +1,495 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://world-map-studio.org/schemas/map-document.v1.schema.json",
+  "title": "World Map Studio Living World Document (v1.0.0)",
+  "description": "Standardized open-source JSON document contract for procedural fictional maps, sparse terrain/realm overrides, materialized vector entities, and living-world timeline evolution.",
+  "type": "object",
+  "required": [
+    "format",
+    "schemaVersion",
+    "meta",
+    "coordinateSystem",
+    "generator",
+    "overrides",
+    "view",
+    "layers",
+    "timeline",
+    "assets",
+    "extensionsUsed",
+    "extensions"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "format": { "const": "world-map-studio/document" },
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^1\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$"
+    },
+    "meta": {
+      "type": "object",
+      "required": ["id", "title", "description", "author", "tags", "license", "createdAt", "updatedAt", "appVersion"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "author": { "type": "string", "maxLength": 200 },
+        "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 } },
+        "license": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "appVersion": { "type": "string" }
+      }
+    },
+    "coordinateSystem": {
+      "type": "object",
+      "required": ["width", "height", "origin", "scale", "geoProjection"],
+      "properties": {
+        "width": { "type": "number", "exclusiveMinimum": 0, "default": 1600 },
+        "height": { "type": "number", "exclusiveMinimum": 0, "default": 1000 },
+        "origin": { "const": "top-left" },
+        "scale": {
+          "type": "object",
+          "required": ["units", "unitsPerLogicalUnit"],
+          "properties": {
+            "units": { "enum": ["km", "mi", "leagues"] },
+            "unitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        "geoProjection": {
+          "type": "object",
+          "required": ["preset", "bounds"],
+          "properties": {
+            "preset": { "enum": ["mercator-friendly", "full-world", "custom"] },
+            "bounds": { "$ref": "#/$defs/BBox" }
+          }
+        }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "required": ["engine", "engineVersion", "seed", "params"],
+      "properties": {
+        "engine": { "const": "wms-core" },
+        "engineVersion": { "type": "string", "minLength": 1 },
+        "seed": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "params": {
+          "type": "object",
+          "required": ["template", "cellCount", "seaLevel", "roughness", "moisture", "realmCount", "settlementDensity"],
+          "properties": {
+            "template": { "enum": ["single-continent", "archipelago", "shattered", "inland-sea"] },
+            "cellCount": { "type": "integer", "minimum": 100, "maximum": 50000 },
+            "seaLevel": { "type": "number", "minimum": 0, "maximum": 1 },
+            "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
+            "moisture": { "type": "number", "minimum": 0, "maximum": 1 },
+            "realmCount": { "type": "integer", "minimum": 0, "maximum": 32 },
+            "settlementDensity": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        }
+      }
+    },
+    "overrides": { "$ref": "#/$defs/MapOverrides" },
+    "view": {
+      "type": "object",
+      "required": ["themeId", "layerVisibility", "viewport"],
+      "properties": {
+        "themeId": { "enum": ["parchment-fantasy", "modern-atlas", "dark-tactical"] },
+        "layerVisibility": {
+          "type": "object",
+          "required": [
+            "terrain",
+            "biomes",
+            "water",
+            "realms",
+            "routes",
+            "settlements",
+            "labels",
+            "annotations",
+            "grid",
+            "decorations"
+          ],
+          "properties": {
+            "terrain": { "type": "boolean" },
+            "biomes": { "type": "boolean" },
+            "water": { "type": "boolean" },
+            "realms": { "type": "boolean" },
+            "routes": { "type": "boolean" },
+            "settlements": { "type": "boolean" },
+            "labels": { "type": "boolean" },
+            "annotations": { "type": "boolean" },
+            "grid": { "type": "boolean" },
+            "decorations": { "type": "boolean" }
+          }
+        },
+        "viewport": {
+          "type": "object",
+          "required": ["center", "zoom"],
+          "properties": {
+            "center": { "$ref": "#/$defs/Vec2" },
+            "zoom": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        }
+      }
+    },
+    "layers": { "$ref": "#/$defs/MapLayers" },
+    "timeline": {
+      "type": "object",
+      "required": ["base", "snapshots", "activeSnapshotId", "eventLog"],
+      "properties": {
+        "base": { "$ref": "#/$defs/TimelineSnapshot" },
+        "snapshots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TimelineSnapshot" }
+        },
+        "activeSnapshotId": { "type": "string", "minLength": 1 },
+        "eventLog": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorldEventLogEntry" }
+        }
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/AssetRecord" }
+    },
+    "extensionsUsed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
+      }
+    },
+    "extensions": { "$ref": "#/$defs/ExtensionMap" }
+  },
+  "$defs": {
+    "Vec2": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "BBox": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    },
+    "ExtensionMap": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9-]+(\\.[a-z0-9-]+)+$": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "EntitySource": {
+      "enum": ["generated", "edited", "manual"]
+    },
+    "BiomeId": {
+      "enum": [
+        "ocean",
+        "shallow_sea",
+        "lake",
+        "tundra",
+        "snow",
+        "taiga",
+        "temperate_forest",
+        "grassland",
+        "desert",
+        "savanna",
+        "tropical_forest",
+        "wetland",
+        "mountain"
+      ]
+    },
+    "MapOverrides": {
+      "type": "object",
+      "required": ["format", "cells", "realmCells"],
+      "properties": {
+        "format": { "const": "engine-delta/v1" },
+        "cells": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "elevation": { "type": "number", "minimum": 0, "maximum": 1 },
+              "elevationDelta": { "type": "number", "minimum": -1, "maximum": 1 },
+              "biome": { "$ref": "#/$defs/BiomeId" }
+            }
+          }
+        },
+        "realmCells": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "PolygonGeometry": {
+      "type": "object",
+      "required": ["type", "coordinates"],
+      "properties": {
+        "type": { "const": "Polygon" },
+        "coordinates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 4,
+            "items": { "$ref": "#/$defs/Vec2" }
+          }
+        }
+      }
+    },
+    "MultiPolygonGeometry": {
+      "type": "object",
+      "required": ["type", "coordinates"],
+      "properties": {
+        "type": { "const": "MultiPolygon" },
+        "coordinates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "array",
+              "minItems": 4,
+              "items": { "$ref": "#/$defs/Vec2" }
+            }
+          }
+        }
+      }
+    },
+    "LineStringGeometry": {
+      "type": "object",
+      "required": ["type", "coordinates"],
+      "properties": {
+        "type": { "const": "LineString" },
+        "coordinates": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/Vec2" }
+        }
+      }
+    },
+    "RegionEntity": {
+      "type": "object",
+      "required": ["id", "name", "kind", "labelAnchor", "geometry", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": ["mountain_range", "forest", "desert", "sea", "plains", "swamp", "tundra", "island_chain", "region"]
+        },
+        "labelAnchor": { "$ref": "#/$defs/Vec2" },
+        "geometry": {
+          "oneOf": [
+            { "$ref": "#/$defs/PolygonGeometry" },
+            { "$ref": "#/$defs/MultiPolygonGeometry" },
+            { "$ref": "#/$defs/LineStringGeometry" }
+          ]
+        },
+        "summary": { "type": "string" },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "locked": { "type": "boolean" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "RealmEntity": {
+      "type": "object",
+      "required": ["id", "name", "type", "color", "labelAnchor", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": ["empire", "kingdom", "republic", "federation", "city_state", "guild", "order", "tribal", "unclaimed"]
+        },
+        "color": { "$ref": "#/$defs/HexColor" },
+        "borderColor": { "$ref": "#/$defs/HexColor" },
+        "capitalId": { "type": ["string", "null"] },
+        "labelAnchor": { "$ref": "#/$defs/Vec2" },
+        "geometry": {
+          "oneOf": [
+            { "$ref": "#/$defs/PolygonGeometry" },
+            { "$ref": "#/$defs/MultiPolygonGeometry" }
+          ]
+        },
+        "summary": { "type": "string" },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "locked": { "type": "boolean" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "SettlementEntity": {
+      "type": "object",
+      "required": ["id", "name", "kind", "status", "position", "importance", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": ["capital", "city", "town", "village", "fortress", "port", "ruin", "landmark"]
+        },
+        "status": {
+          "enum": ["thriving", "building", "damaged", "ruined"]
+        },
+        "position": { "$ref": "#/$defs/Vec2" },
+        "realmId": { "type": ["string", "null"] },
+        "importance": { "type": "number", "minimum": 1, "maximum": 5 },
+        "population": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string" },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "locked": { "type": "boolean" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "RouteEntity": {
+      "type": "object",
+      "required": ["id", "name", "kind", "status", "waypoints", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["road", "railway", "sea_lane"] },
+        "status": { "enum": ["active", "building", "disrupted"] },
+        "fromId": { "type": ["string", "null"] },
+        "toId": { "type": ["string", "null"] },
+        "waypoints": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/Vec2" }
+        },
+        "summary": { "type": "string" },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "locked": { "type": "boolean" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "AnnotationEntity": {
+      "type": "object",
+      "required": ["id", "kind", "text", "position"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["pin", "label", "area", "note"] },
+        "text": { "type": "string" },
+        "position": { "$ref": "#/$defs/Vec2" },
+        "polygon": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "$ref": "#/$defs/Vec2" }
+        },
+        "targetRef": {
+          "type": ["object", "null"],
+          "required": ["layer", "entityId"],
+          "properties": {
+            "layer": { "enum": ["regions", "realms", "settlements", "routes"] },
+            "entityId": { "type": "string", "minLength": 1 }
+          }
+        },
+        "style": {
+          "type": "object",
+          "properties": {
+            "color": { "type": "string" },
+            "fontSize": { "type": "number", "exclusiveMinimum": 0 },
+            "icon": { "type": "string" },
+            "badge": { "type": "string" }
+          }
+        },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "MapLayers": {
+      "type": "object",
+      "required": ["regions", "realms", "settlements", "routes", "annotations"],
+      "properties": {
+        "regions": { "type": "array", "items": { "$ref": "#/$defs/RegionEntity" } },
+        "realms": { "type": "array", "items": { "$ref": "#/$defs/RealmEntity" } },
+        "settlements": { "type": "array", "items": { "$ref": "#/$defs/SettlementEntity" } },
+        "routes": { "type": "array", "items": { "$ref": "#/$defs/RouteEntity" } },
+        "annotations": { "type": "array", "items": { "$ref": "#/$defs/AnnotationEntity" } }
+      }
+    },
+    "TimelineSnapshot": {
+      "type": "object",
+      "required": ["id", "label", "createdAt", "state"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "era": { "type": "string" },
+        "description": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "parentSnapshotId": { "type": ["string", "null"] },
+        "state": {
+          "type": "object",
+          "required": ["overrides", "layers"],
+          "properties": {
+            "overrides": { "$ref": "#/$defs/MapOverrides" },
+            "layers": { "$ref": "#/$defs/MapLayers" }
+          }
+        },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "WorldEventLogEntry": {
+      "type": "object",
+      "required": ["id", "timestamp", "summary", "mutation"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string" },
+        "era": { "type": "string" },
+        "snapshotId": { "type": ["string", "null"] },
+        "actor": { "type": "string" },
+        "summary": { "type": "string" },
+        "mutation": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "enum": [
+                "terrain:modify",
+                "settlement:create",
+                "settlement:update",
+                "settlement:remove",
+                "route:create",
+                "route:update",
+                "route:remove",
+                "realm:create",
+                "realm:update",
+                "realm:merge",
+                "realm:remove",
+                "territory:transfer",
+                "region:upsert",
+                "region:remove",
+                "annotation:upsert",
+                "annotation:remove",
+                "meta:update",
+                "world:batch"
+              ]
+            }
+          }
+        },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "AssetRecord": {
+      "type": "object",
+      "required": ["id", "mimeType", "purpose"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "mimeType": { "type": "string", "minLength": 1 },
+        "filename": { "type": "string" },
+        "purpose": { "enum": ["icon", "overlay", "thumbnail"] },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "hash": { "type": "string" },
+        "dataUrl": { "type": "string" }
+      }
+    }
+  }
+}
