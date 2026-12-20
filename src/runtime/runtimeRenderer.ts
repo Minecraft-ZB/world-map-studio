@@ -1967,10 +1967,13 @@ function drawRuntimeLabels(
   places: readonly RuntimePlacePoint[],
   theme: ThemeTokens,
   viewport: ViewportTransform,
+  layerVisibility: WorldMapLayerMask,
 ): void {
   const safeScale = Math.max(0.25, viewport.scale);
   const visible = getVisibleWorldBounds(viewport);
   const placedBoxes: Array<[number, number, number, number]> = [];
+  const activePinPlaceIds = new Set<string>();
+  const activePinCoords: Array<[number, number]> = [];
 
   const overlaps = (box: [number, number, number, number]): boolean => {
     for (let i = 0; i < placedBoxes.length; i += 1) {
@@ -2023,40 +2026,54 @@ function drawRuntimeLabels(
   };
 
   // 1. High-importance active pins get label priority
-  for (let i = 0; i < evaluated.pins.length; i += 1) {
-    const pin = evaluated.pins[i];
-    if (!pin.coord) continue;
-    const offset = (14 + pin.importance * 1.6) / safeScale;
-    paintLabel(
-      pin.title,
-      pin.coord[0],
-      pin.coord[1] + offset,
-      11.5,
-      theme.isDark ? '#f8fafc' : '#1f160c',
-      '600',
-      false,
-      0.95,
-    );
+  if (layerVisibility.pins) {
+    for (let i = 0; i < evaluated.pins.length; i += 1) {
+      const pin = evaluated.pins[i];
+      if (!pin.coord) continue;
+      if (pin.placeId !== undefined) {
+        activePinPlaceIds.add(pin.placeId);
+      }
+      activePinCoords.push(pin.coord);
+      const offset = (14 + pin.importance * 1.6) / safeScale;
+      paintLabel(
+        pin.title,
+        pin.coord[0],
+        pin.coord[1] + offset,
+        11.5,
+        theme.isDark ? '#f8fafc' : '#1f160c',
+        '600',
+        false,
+        0.95,
+      );
+    }
   }
 
-  // 2. Places (capitals & cities first)
-  const orderedPlaces = [...places].sort((a, b) => {
-    const score = (k?: string) => (k === 'capital' ? 3 : k === 'city' || k === 'fortress' ? 2 : 1);
-    return score(b.kind) - score(a.kind);
-  });
-  for (let i = 0; i < orderedPlaces.length; i += 1) {
-    const p = orderedPlaces[i];
-    const isCap = p.kind === 'capital';
-    paintLabel(
-      p.name,
-      p.coord[0],
-      p.coord[1] - 11 / safeScale,
-      isCap ? 12.5 : 11,
-      theme.typography.settlementColor,
-      isCap ? '700' : '600',
-      theme.id === 'parchment-fantasy',
-      0.96,
-    );
+  // 2. Places (capitals & cities first; deduplicate places covered by an active pin at same placeId or < 12px)
+  if (layerVisibility.places) {
+    const orderedPlaces = [...places].sort((a, b) => {
+      const score = (k?: string) => (k === 'capital' ? 3 : k === 'city' || k === 'fortress' ? 2 : 1);
+      return score(b.kind) - score(a.kind);
+    });
+    for (let i = 0; i < orderedPlaces.length; i += 1) {
+      const p = orderedPlaces[i];
+      const coveredByPin =
+        layerVisibility.pins &&
+        (activePinPlaceIds.has(p.placeId) ||
+          activePinCoords.some((pc) => dist(p.coord, pc) < 12));
+      if (coveredByPin) continue;
+
+      const isCap = p.kind === 'capital';
+      paintLabel(
+        p.name,
+        p.coord[0],
+        p.coord[1] - 11 / safeScale,
+        isCap ? 12.5 : 11,
+        theme.typography.settlementColor,
+        isCap ? '700' : '600',
+        theme.id === 'parchment-fantasy',
+        0.96,
+      );
+    }
   }
 
   // 3. Regions (with controlling faction subtitle when clear)
@@ -2587,7 +2604,7 @@ export class RuntimeMapRenderer {
 
     // Cartographic labels
     if (layerVisibility.labels) {
-      drawRuntimeLabels(ctx, evaluated, resolvedPlaces, theme, viewport);
+      drawRuntimeLabels(ctx, evaluated, resolvedPlaces, theme, viewport, layerVisibility);
     }
 
     ctx.restore();

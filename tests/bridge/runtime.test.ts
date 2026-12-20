@@ -20,6 +20,7 @@ import {
 
 function createMockCanvasContext() {
   const calls: string[] = [];
+  const drawnTexts: string[] = [];
   const noop = (name: string) => () => {
     calls.push(name);
   };
@@ -27,6 +28,7 @@ function createMockCanvasContext() {
 
   return {
     calls,
+    drawnTexts,
     fillStyle: '',
     strokeStyle: '',
     lineWidth: 1,
@@ -66,7 +68,10 @@ function createMockCanvasContext() {
     createLinearGradient: () => grad,
     createPattern: () => ({}),
     measureText: (txt: string) => ({ width: txt.length * 7 }),
-    fillText: noop('fillText'),
+    fillText: (txt: string) => {
+      calls.push('fillText');
+      drawnTexts.push(txt);
+    },
     strokeText: noop('strokeText'),
   };
 }
@@ -805,6 +810,64 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
 
     transport.destroy();
     expect(holder.listener).toBeNull();
+    ctrl.destroy();
+  });
+
+  it('keeps timeline clock synchronized with formatTickLabel and never displays stale clockLabel after scrubbing', () => {
+    const env = createMockEnvironment();
+    const fixture = createTwoWorldFixture();
+
+    // Case A: without formatTickLabel -> shows clockLabel at clockTick, switches to `Tick N` when scrubbed away
+    const ctrlDefault = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'dark',
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+    });
+    const clockElDefault = env.container.findByClass('wm-timeline-clock')!;
+    expect(clockElDefault.textContent).toBe('星历 1001-11-13');
+    ctrlDefault.setTimeCursor(11520, { silent: true });
+    expect(clockElDefault.textContent).toBe('Tick 11520');
+    ctrlDefault.destroy();
+
+    // Case B: with formatTickLabel -> always formats live currentTick identically to host
+    const ctrlFormatted = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'dark',
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+      formatTickLabel: (tick) => `星历-CUSTOM-${tick}`,
+    });
+    const clockElFormatted = env.container.findByClass('wm-timeline-clock')!;
+    expect(clockElFormatted.textContent).toBe('星历-CUSTOM-4800');
+    ctrlFormatted.setTimeCursor(11520, { silent: true });
+    expect(clockElFormatted.textContent).toBe('星历-CUSTOM-11520');
+    ctrlFormatted.destroy();
+  });
+
+  it('deduplicates place labels when a bound place shares placeId with an active activity pin', () => {
+    const env = createMockEnvironment();
+    const fixture = createTwoWorldFixture();
+
+    const ctrl = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'dark',
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+      bindings: {
+        placeBindings: {
+          'place::unbound:visible_crypt': {
+            coord: [720, 480],
+            worldKey: 'main',
+            label: '公开待落点地窖',
+          },
+        },
+        orgBindings: {},
+      },
+    });
+
+    const canvas = env.container.findByClass('wm-canvas')!;
+    const ctx = canvas.getContext('2d')!;
+    const occurrences = ctx.drawnTexts.filter((txt) => txt === '公开待落点地窖').length;
+    expect(occurrences).toBe(1);
+
     ctrl.destroy();
   });
 });

@@ -45,21 +45,85 @@
 }
 
 .wm-root[data-wm-theme='light'] {
+  color-scheme: light;
   --wm-bg: #9ab2b9;
-  --wm-surface: rgba(252, 247, 236, 0.92);
-  --wm-surface-solid: #fdf9f0;
-  --wm-surface-hover: rgba(238, 226, 202, 0.95);
-  --wm-border: rgba(106, 76, 50, 0.26);
-  --wm-border-strong: rgba(140, 74, 39, 0.62);
-  --wm-text: #2a1d12;
-  --wm-text-muted: #6b553e;
+  --wm-surface: rgba(250, 243, 228, 0.96);
+  --wm-surface-solid: #faf3e4;
+  --wm-surface-hover: rgba(140, 74, 39, 0.14);
+  --wm-border: rgba(92, 62, 36, 0.36);
+  --wm-border-strong: rgba(140, 74, 39, 0.72);
+  --wm-text: #2b1e12;
+  --wm-text-muted: #4a3520;
   --wm-accent: #8c4a27;
   --wm-accent-fg: #fdf9f0;
   --wm-accent-soft: rgba(140, 74, 39, 0.14);
   --wm-warn: #b45309;
   --wm-danger: #b91c1c;
   --wm-success: #047857;
-  --wm-shadow: 0 8px 22px rgba(58, 38, 21, 0.18);
+  --wm-shadow: 0 8px 22px rgba(58, 38, 21, 0.2);
+}
+
+/* Explicit high-contrast ink overrides on light parchment to stay immune to dark host page rules */
+.wm-root[data-wm-theme='light'] .wm-pill-group,
+.wm-root[data-wm-theme='light'] .wm-timeline,
+.wm-root[data-wm-theme='light'] .wm-panel,
+.wm-root[data-wm-theme='light'] .wm-mode-banner,
+.wm-root[data-wm-theme='light'] .wm-tooltip,
+.wm-root[data-wm-theme='light'] .wm-toast {
+  color: #2b1e12;
+}
+
+.wm-root[data-wm-theme='light'] .wm-btn,
+.wm-root[data-wm-theme='light'] .wm-pill,
+.wm-root[data-wm-theme='light'] .wm-chip,
+.wm-root[data-wm-theme='light'] .wm-btn-secondary,
+.wm-root[data-wm-theme='light'] .wm-tab,
+.wm-root[data-wm-theme='light'] .wm-unbound-item,
+.wm-root[data-wm-theme='light'] .wm-panel-close {
+  color: #2b1e12;
+  font-weight: 600;
+}
+
+.wm-root[data-wm-theme='light'] .wm-btn:not(.wm-active):not(.wm-btn-primary):hover,
+.wm-root[data-wm-theme='light'] .wm-tab:not(.wm-active):hover {
+  background: rgba(140, 74, 39, 0.14);
+  color: #1f140b;
+}
+
+.wm-root[data-wm-theme='light'] .wm-btn.wm-active,
+.wm-root[data-wm-theme='light'] .wm-btn-primary {
+  background: #8c4a27;
+  color: #fdf9f0;
+}
+
+.wm-root[data-wm-theme='light'] .wm-timeline-clock,
+.wm-root[data-wm-theme='light'] .wm-panel-title,
+.wm-root[data-wm-theme='light'] .wm-check-item,
+.wm-root[data-wm-theme='light'] .wm-input,
+.wm-root[data-wm-theme='light'] .wm-select {
+  color: #2b1e12;
+}
+
+.wm-root[data-wm-theme='light'] .wm-timeline-tick,
+.wm-root[data-wm-theme='light'] .wm-field-label,
+.wm-root[data-wm-theme='light'] .wm-hint,
+.wm-root[data-wm-theme='light'] .wm-unbound-id,
+.wm-root[data-wm-theme='light'] .wm-tooltip-sub {
+  color: #4a3520;
+}
+
+.wm-root[data-wm-theme='light'] .wm-badge {
+  background: #b45309;
+  color: #fffbeb;
+}
+
+.wm-root[data-wm-theme='dark'] .wm-btn {
+  color: var(--wm-text);
+}
+
+.wm-root[data-wm-theme='dark'] .wm-btn.wm-active,
+.wm-root[data-wm-theme='dark'] .wm-btn-primary {
+  color: var(--wm-accent-fg);
 }
 
 .wm-root *,

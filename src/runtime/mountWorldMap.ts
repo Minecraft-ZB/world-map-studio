@@ -547,17 +547,26 @@ export function mountWorldMap(
 
   const syncTimelineChrome = (): void => {
     const range = computeTimelineRange(baseMaps, snapshot, currentTick, spoilers);
+    const roundedTick = Math.round(currentTick);
     timelineSlider.min = String(range.min);
     timelineSlider.max = String(range.max);
     timelineSlider.step = '1';
-    timelineSlider.value = String(Math.round(currentTick));
+    timelineSlider.value = String(roundedTick);
 
-    const clockText =
-      evaluated.clockLabel && evaluated.clockLabel.trim().length > 0
-        ? evaluated.clockLabel.trim()
-        : evaluated.baseMap?.title ?? t('世界地图', 'World Map');
+    let clockText: string;
+    if (typeof options.formatTickLabel === 'function') {
+      clockText = options.formatTickLabel(roundedTick);
+    } else if (
+      evaluated.clockLabel &&
+      evaluated.clockLabel.trim().length > 0 &&
+      Math.round(evaluated.clockTick) === roundedTick
+    ) {
+      clockText = evaluated.clockLabel.trim();
+    } else {
+      clockText = `Tick ${roundedTick}`;
+    }
     timelineClockEl.textContent = clockText;
-    timelineTickEl.textContent = `tick ${Math.round(currentTick)}`;
+    timelineTickEl.textContent = `tick ${roundedTick}`;
   };
 
   const getSafeUnboundPlaces = (): UnboundPlaceItem[] => {

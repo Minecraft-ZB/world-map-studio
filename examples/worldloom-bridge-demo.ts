@@ -717,6 +717,7 @@ function mountDemoRuntime(): void {
     baseMaps,
     bindings: ledger.bindings,
     initialSnapshot: buildSnapshot(currentTick),
+    formatTickLabel: formatStarCalendar,
     callbacks: {
       onTimeCursorChange: (tick) => {
         // Fired ONLY when user drags the built-in map timeline (never on silent external sync!)

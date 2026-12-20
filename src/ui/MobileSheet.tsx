@@ -15,12 +15,13 @@ import { TimelinePopoverContent } from './TopBar';
 
 interface MobileSheetProps {
   studio: UseMapStudioReturn;
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 type SheetSnap = 'collapsed' | 'half' | 'full';
 type MobileTab = 'generate' | 'layers' | 'timeline' | 'inspector';
 
-export function MobileSheet({ studio }: MobileSheetProps) {
+export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
   const { selection, panelsHidden } = studio;
   const [snap, setSnap] = useState<SheetSnap>('collapsed');
   const [tab, setTab] = useState<MobileTab>('generate');
@@ -32,6 +33,17 @@ export function MobileSheet({ studio }: MobileSheetProps) {
       setSnap((prev) => (prev === 'collapsed' ? 'half' : prev));
     }
   }, [selection]);
+
+  // Notify shell so floating mobile ToolDock hides cleanly behind expanded sheets
+  useEffect(() => {
+    onExpandedChange?.(!panelsHidden && snap !== 'collapsed');
+  }, [onExpandedChange, panelsHidden, snap]);
+
+  useEffect(() => {
+    return () => {
+      onExpandedChange?.(false);
+    };
+  }, [onExpandedChange]);
 
   if (panelsHidden) {
     return null;

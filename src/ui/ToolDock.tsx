@@ -39,6 +39,7 @@ import {
 
 interface ToolDockProps {
   studio: UseMapStudioReturn;
+  hiddenOnMobile?: boolean;
 }
 
 const CORE_TOOLS: Array<{
@@ -63,7 +64,7 @@ const ANNOTATION_PRESETS: Array<{ id: AnnotationPresetKind; label: string }> = [
   { id: 'label', label: '文字' },
 ];
 
-export function ToolDock({ studio }: ToolDockProps) {
+export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   const {
     document: doc,
     scene,
@@ -127,7 +128,9 @@ export function ToolDock({ studio }: ToolDockProps) {
 
   return (
     <div
-      className={`pointer-events-none fixed bottom-[74px] z-20 flex max-w-full flex-col items-center gap-2 px-2 sm:px-3 md:bottom-4 ${dockHorizontalBounds}`}
+      className={`pointer-events-none fixed bottom-[74px] z-20 max-w-full flex-col items-center gap-2 px-2 sm:px-3 md:bottom-4 ${
+        hiddenOnMobile ? 'hidden md:flex' : 'flex'
+      } ${dockHorizontalBounds}`}
     >
       {/* Contextual Sub-Bar (visible only for non-select active tools) */}
       {activeTool !== 'select' && (

@@ -361,6 +361,8 @@ export interface MountWorldMapOptions {
   bindings?: MapBindingTable;
   callbacks?: WorldMapCallbacks;
   initialSnapshot?: WorldMapSnapshotAtTick;
+  /** Optional host clock formatter used to render live time labels while scrubbing ticks. */
+  formatTickLabel?: (tick: number) => string;
 }
 
 export interface SetTimeCursorOptions {

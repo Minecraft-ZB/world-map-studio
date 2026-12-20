@@ -5,7 +5,7 @@
  * and all 3 launch modes (`editor` | `viewer` | `embed`).
  */
 
-import { useEffect, useMemo, type CSSProperties } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { buildThemeCssVariables, useMapStudio } from './state';
 import {
   ConfirmDialog,
@@ -21,6 +21,7 @@ import {
 
 export function App() {
   const studio = useMapStudio();
+  const [mobileSheetExpanded, setMobileSheetExpanded] = useState(false);
 
   const themeVars = useMemo(
     () => buildThemeCssVariables(studio.theme) as CSSProperties,
@@ -47,8 +48,8 @@ export function App() {
           <TopBar studio={studio} />
           <LeftPanel studio={studio} />
           <InspectorDrawer studio={studio} />
-          <ToolDock studio={studio} />
-          <MobileSheet studio={studio} />
+          <ToolDock studio={studio} hiddenOnMobile={mobileSheetExpanded} />
+          <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
           <ImportExportModal studio={studio} />
           <ConfirmDialog
             open={studio.pendingRegenerate !== null}
