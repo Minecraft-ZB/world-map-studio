@@ -92,6 +92,14 @@ const CHECKS = [
     description: 'PEM private key header',
     regex: new RegExp('-----BEGIN ' + '[A-Z0-9 ]*' + 'PRIVATE KEY-----', 'g'),
   },
+  {
+    id: 'UNCONTROLLED_NATIVE_DIALOG',
+    description: 'Uncontrolled native browser dialog call (alert/confirm/prompt)',
+    regex: new RegExp(
+      '\\b(?:window|globalThis|self)\\.(?:' + 'alert' + '|' + 'confirm' + '|' + 'prompt' + ')\\s*\\(',
+      'g',
+    ),
+  },
 ];
 
 function collectFiles(dir, acc = []) {

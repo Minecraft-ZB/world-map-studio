@@ -27,6 +27,22 @@ export default tseslint.config(
         'warn',
         { prefer: 'type-imports', fixStyle: 'inline-type-imports' },
       ],
+      'no-alert': 'error',
+      'no-restricted-globals': [
+        'error',
+        {
+          name: 'alert',
+          message: '禁止调用原生 alert()，请使用内置通知或弹窗组件。',
+        },
+        {
+          name: 'confirm',
+          message: '禁止调用原生 confirm()，请使用内置确认弹窗组件。',
+        },
+        {
+          name: 'prompt',
+          message: '禁止调用原生 prompt()，请使用内置表单对话框。',
+        },
+      ],
     },
   },
   {
@@ -43,6 +59,7 @@ export default tseslint.config(
     files: [
       'src/schema/**/*.ts',
       'src/engine/**/*.ts',
+      'src/bridge/**/*.ts',
       'src/renderer/**/*.ts',
       'src/themes/**/*.ts',
       'src/integration/**/*.ts',
@@ -55,11 +72,11 @@ export default tseslint.config(
           paths: [
             {
               name: 'react',
-              message: 'Core layers (schema/engine/renderer/themes/integration/adapters) must remain 100% React-free.',
+              message: 'Core layers (schema/engine/bridge/renderer/themes/integration/adapters) must remain 100% React-free.',
             },
             {
               name: 'react-dom',
-              message: 'Core layers (schema/engine/renderer/themes/integration/adapters) must remain 100% React-free.',
+              message: 'Core layers (schema/engine/bridge/renderer/themes/integration/adapters) must remain 100% React-free.',
             },
             {
               name: 'lucide-react',
@@ -77,8 +94,8 @@ export default tseslint.config(
     },
   },
   {
-    // Extra headless guarantee: schema & engine must never touch browser globals directly.
-    files: ['src/schema/**/*.ts', 'src/engine/**/*.ts'],
+    // Extra headless guarantee: schema, engine & bridge must never touch browser globals directly.
+    files: ['src/schema/**/*.ts', 'src/engine/**/*.ts', 'src/bridge/**/*.ts'],
     languageOptions: {
       globals: {
         ...globals.es2022,
