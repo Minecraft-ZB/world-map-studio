@@ -38,7 +38,13 @@ import {
   sanitizeDownloadFilename,
   validateImportFileMeta,
 } from '../../src/adapters';
-import type { BaseMapDocument } from '../../src/bridge';
+import {
+  isWmsBaseMapGeometry,
+  mapDocumentToBaseMap,
+  type BaseMapDocument,
+} from '../../src/bridge';
+import { buildRenderScene, generateDocument } from '../../src/engine';
+import { getThemeTokens } from '../../src/themes';
 
 /* -------------------------------------------------------------------------- */
 /* Headless In-Memory Window / Iframe PostMessage Harness                     */
@@ -1237,5 +1243,66 @@ describe('Storage & Asset Adapters', () => {
     });
 
     assets.dispose();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 7. Dark-Tactical Bridge Demo Main World & Palette Contrast Regression      */
+/* -------------------------------------------------------------------------- */
+
+function hexLuma(hex: string): number {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!m) throw new Error(`Expected 6-digit hex color, received: ${hex}`);
+  const num = parseInt(m[1], 16);
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+describe('Dark-Tactical Bridge Demo Main World Non-Empty Continent & Contrast Regression', () => {
+  it('reproduces worldloom-bridge-demo main world with non-empty continent, multi-realms, settlements, rivers, and luminous dark-tactical contrast', () => {
+    const mainDoc = generateDocument(
+      'worldloom-chronicle-2026',
+      {
+        template: 'single-continent',
+        cellCount: 1600,
+        seaLevel: 0.42,
+        realmCount: 5,
+        settlementDensity: 0.55,
+      },
+      {
+        title: '绯岩主界 · 艾尔德兰',
+        themeId: 'dark-tactical',
+      },
+    );
+    const mainScene = buildRenderScene(mainDoc);
+
+    expect(mainScene.landmasses.length).toBeGreaterThan(0);
+    expect(mainScene.realms.length).toBeGreaterThanOrEqual(4);
+    expect(mainScene.settlements.length).toBeGreaterThanOrEqual(8);
+    expect(mainScene.rivers.length).toBeGreaterThan(0);
+
+    const baseMap = mapDocumentToBaseMap(mainDoc, mainScene, {
+      worldKey: 'main',
+      originTick: 0,
+    });
+    expect(isWmsBaseMapGeometry(baseMap.geometry)).toBe(true);
+    expect(baseMap.regions.length).toBeGreaterThanOrEqual(4);
+    expect(baseMap.places.length).toBeGreaterThanOrEqual(8);
+
+    const darkTheme = getThemeTokens('dark-tactical');
+    const landLuma = hexLuma(darkTheme.land.base);
+    const shallowLuma = hexLuma(darkTheme.ocean.shallow);
+    const deepLuma = hexLuma(darkTheme.ocean.deep);
+    const coastStrokeLuma = hexLuma(darkTheme.land.coastlineStroke);
+
+    // Landmass luminance must clearly stand out from shallow and deep ocean in dark mode
+    expect(landLuma).toBeGreaterThan(shallowLuma + 12);
+    expect(landLuma).toBeGreaterThan(deepLuma + 25);
+    // Coastal aura & glowing coastline stroke must be configured for dark tactical readability
+    expect(darkTheme.land.coastGlow).toBeTruthy();
+    expect(darkTheme.land.coastGlow).toMatch(/^(?:#[0-9a-fA-F]{3,8}|rgba?\()/);
+    expect(coastStrokeLuma).toBeGreaterThan(landLuma + 60);
   });
 });

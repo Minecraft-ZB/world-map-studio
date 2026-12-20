@@ -4,16 +4,32 @@
  * Pure TypeScript, zero React / DOM dependencies.
  * - `createSnapshot`: persists current world `overrides` & `layers` as a named story/era snapshot.
  * - `switchSnapshot`: restores `base` (initial world) or any named snapshot and rebuilds `RenderScene`.
- * - `UndoRedoManager`: immutable 50-step (configurable) undo/redo history stack for editor UIs.
+ * - `updateSnapshot`: renames/updates metadata or overwrites stored state for an existing snapshot.
+ * - `deleteSnapshot`: removes a non-base snapshot (auto-switches back to `'base'` if active).
+ * - `hasUnsavedChangesComparedToActiveSnapshot`: canonical structural diff of current `overrides`+`layers` vs active snapshot.
+ * - `UndoRedoManager`: memory-safe 50-step (configurable) immutable undo/redo stack that stores only
+ *   the active editable state per step (never duplicating `timeline.snapshots` or `assets` 50x).
  */
 
 import type {
   CreateSnapshotInput,
   RenderScene,
 } from '../schema/engine-contract';
-import type { MapDocumentV1, TimelineSnapshot } from '../schema/types';
+import type {
+  AssetRecord,
+  MapDocumentV1,
+  TimelineSnapshot,
+  WorldTimeline,
+} from '../schema/types';
 import { buildRenderScene } from './generator';
 import { deepClone } from './utils';
+
+export interface UpdateSnapshotPatch {
+  label?: string;
+  era?: string;
+  description?: string;
+  overwriteState?: boolean;
+}
 
 function nextSnapshotId(doc: MapDocumentV1, requested?: string): string {
   const used = new Set<string>([
@@ -29,6 +45,43 @@ function nextSnapshotId(doc: MapDocumentV1, requested?: string): string {
     idx++;
   }
   return `${prefix}_${idx}`;
+}
+
+function deepEqualCanonical(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return Number.isNaN(a) && Number.isNaN(b);
+  }
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualCanonical(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(objB, key) || objB[key] === undefined) {
+      return false;
+    }
+    if (!deepEqualCanonical(objA[key], objB[key])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -91,9 +144,213 @@ export function switchSnapshot(
   return { document: nextDoc, scene };
 }
 
+/**
+ * Updates metadata (`label`, `era`, `description`) and/or overwrites the stored
+ * world state (`overrides` + `layers`) of an existing snapshot without mutating `doc`.
+ */
+export function updateSnapshot(
+  doc: MapDocumentV1,
+  snapshotId: string,
+  patch?: UpdateSnapshotPatch,
+): MapDocumentV1 {
+  const nextDoc = deepClone(doc);
+  const target: TimelineSnapshot | undefined =
+    snapshotId === 'base' || snapshotId === nextDoc.timeline.base.id
+      ? nextDoc.timeline.base
+      : nextDoc.timeline.snapshots.find((s) => s.id === snapshotId);
+
+  if (!target) {
+    throw new Error(`Snapshot "${snapshotId}" not found in document timeline.`);
+  }
+
+  if (patch?.label !== undefined) {
+    const trimmed = patch.label.trim();
+    if (trimmed.length > 0) {
+      target.label = trimmed;
+    }
+  }
+  if (patch?.era !== undefined) {
+    const trimmed = patch.era.trim();
+    if (trimmed.length > 0) {
+      target.era = trimmed;
+    } else {
+      delete target.era;
+    }
+  }
+  if (patch?.description !== undefined) {
+    const trimmed = patch.description.trim();
+    if (trimmed.length > 0) {
+      target.description = trimmed;
+    } else {
+      delete target.description;
+    }
+  }
+  if (patch?.overwriteState === true) {
+    target.state = {
+      overrides: deepClone(nextDoc.overrides),
+      layers: deepClone(nextDoc.layers),
+    };
+  }
+
+  nextDoc.meta.updatedAt = new Date().toISOString();
+  return nextDoc;
+}
+
+/**
+ * Deletes a named chapter snapshot from `doc.timeline.snapshots`.
+ * - Rejects deleting the protected `'base'` snapshot.
+ * - If deleting the currently active snapshot, automatically switches back to `'base'`
+ *   and restores `base.state`.
+ * Does NOT mutate the input document.
+ */
+export function deleteSnapshot(
+  doc: MapDocumentV1,
+  snapshotId: string,
+): MapDocumentV1 {
+  if (snapshotId === 'base' || snapshotId === doc.timeline.base.id) {
+    throw new Error('Cannot delete the protected "base" snapshot.');
+  }
+
+  const idx = doc.timeline.snapshots.findIndex((s) => s.id === snapshotId);
+  if (idx < 0) {
+    throw new Error(`Snapshot "${snapshotId}" not found in document timeline.`);
+  }
+
+  const nextDoc = deepClone(doc);
+  const [removed] = nextDoc.timeline.snapshots.splice(idx, 1);
+
+  const fallbackParent = removed.parentSnapshotId ?? nextDoc.timeline.base.id;
+  for (const snap of nextDoc.timeline.snapshots) {
+    if (snap.parentSnapshotId === removed.id) {
+      snap.parentSnapshotId = fallbackParent;
+    }
+  }
+
+  if (nextDoc.timeline.activeSnapshotId === removed.id) {
+    nextDoc.timeline.activeSnapshotId = nextDoc.timeline.base.id;
+    nextDoc.overrides = deepClone(nextDoc.timeline.base.state.overrides);
+    nextDoc.layers = deepClone(nextDoc.timeline.base.state.layers);
+  }
+
+  nextDoc.meta.updatedAt = new Date().toISOString();
+  return nextDoc;
+}
+
+/**
+ * Structurally compares the document's active `overrides` and `layers` against
+ * the currently active timeline snapshot (`base` or a named snapshot in `snapshots[]`).
+ * Returns `true` when unsaved edits exist relative to the active snapshot.
+ */
+export function hasUnsavedChangesComparedToActiveSnapshot(
+  doc: MapDocumentV1,
+): boolean {
+  const activeId = doc.timeline.activeSnapshotId;
+  const activeSnapshot: TimelineSnapshot | undefined =
+    activeId === 'base' || activeId === doc.timeline.base.id
+      ? doc.timeline.base
+      : doc.timeline.snapshots.find((s) => s.id === activeId);
+
+  if (!activeSnapshot) {
+    return true;
+  }
+
+  return !(
+    deepEqualCanonical(doc.overrides, activeSnapshot.state.overrides) &&
+    deepEqualCanonical(doc.layers, activeSnapshot.state.layers)
+  );
+}
+
 /* -------------------------------------------------------------------------- */
-/* Lightweight 50-Step Immutable Undo / Redo Manager                          */
+/* Lightweight 50-Step Immutable Undo / Redo Manager (Memory-Safe)            */
 /* -------------------------------------------------------------------------- */
+
+interface ActiveEditableState {
+  $schema?: string;
+  format: MapDocumentV1['format'];
+  schemaVersion: string;
+  meta: MapDocumentV1['meta'];
+  coordinateSystem: MapDocumentV1['coordinateSystem'];
+  generator: MapDocumentV1['generator'];
+  overrides: MapDocumentV1['overrides'];
+  view: MapDocumentV1['view'];
+  layers: MapDocumentV1['layers'];
+  activeSnapshotId: string;
+  extensionsUsed: string[];
+  extensions: MapDocumentV1['extensions'];
+}
+
+function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
+  const state: ActiveEditableState = {
+    format: doc.format,
+    schemaVersion: doc.schemaVersion,
+    meta: deepClone(doc.meta),
+    coordinateSystem: deepClone(doc.coordinateSystem),
+    generator: deepClone(doc.generator),
+    overrides: deepClone(doc.overrides),
+    view: deepClone(doc.view),
+    layers: deepClone(doc.layers),
+    activeSnapshotId: doc.timeline.activeSnapshotId,
+    extensionsUsed: [...doc.extensionsUsed],
+    extensions: deepClone(doc.extensions),
+  };
+  if (doc.$schema !== undefined) {
+    state.$schema = doc.$schema;
+  }
+  return state;
+}
+
+function captureTimelineReference(timeline: WorldTimeline): WorldTimeline {
+  return {
+    base: timeline.base,
+    snapshots: [...timeline.snapshots],
+    activeSnapshotId: timeline.activeSnapshotId,
+    eventLog: [...timeline.eventLog],
+  };
+}
+
+function captureAssetsReference(
+  assets: Record<string, AssetRecord>,
+): Record<string, AssetRecord> {
+  return { ...assets };
+}
+
+function assembleDocument(
+  state: ActiveEditableState,
+  latestTimeline: WorldTimeline,
+  latestAssets: Record<string, AssetRecord>,
+): MapDocumentV1 {
+  const snapshotStillExists =
+    state.activeSnapshotId === 'base' ||
+    state.activeSnapshotId === latestTimeline.base.id ||
+    latestTimeline.snapshots.some((s) => s.id === state.activeSnapshotId);
+  const resolvedActiveId = snapshotStillExists
+    ? state.activeSnapshotId
+    : latestTimeline.activeSnapshotId;
+
+  const assembled: MapDocumentV1 = {
+    format: state.format,
+    schemaVersion: state.schemaVersion,
+    meta: deepClone(state.meta),
+    coordinateSystem: deepClone(state.coordinateSystem),
+    generator: deepClone(state.generator),
+    overrides: deepClone(state.overrides),
+    view: deepClone(state.view),
+    layers: deepClone(state.layers),
+    timeline: {
+      base: latestTimeline.base,
+      snapshots: [...latestTimeline.snapshots],
+      activeSnapshotId: resolvedActiveId,
+      eventLog: [...latestTimeline.eventLog],
+    },
+    assets: { ...latestAssets },
+    extensionsUsed: [...state.extensionsUsed],
+    extensions: deepClone(state.extensions),
+  };
+  if (state.$schema !== undefined) {
+    assembled.$schema = state.$schema;
+  }
+  return assembled;
+}
 
 export interface UndoRedoManager {
   getCurrent(): MapDocumentV1;
@@ -108,19 +365,32 @@ export interface UndoRedoManager {
 
 /**
  * Creates a headless immutable Undo/Redo history manager (default 50 steps).
+ * Internally stores only `ActiveEditableState` per history entry and reattaches the
+ * single latest `timeline` (preserving all saved chapter snapshots) and `assets` on
+ * `getCurrent()`, `undo()`, and `redo()`, preventing O(depth * snapshots) memory bloat.
  */
 export function createUndoManager(
   initialDoc: MapDocumentV1,
   maxDepth = 50,
 ): UndoRedoManager {
   const safeMax = Math.max(1, Math.round(maxDepth));
-  let past: MapDocumentV1[] = [];
-  let present: MapDocumentV1 = deepClone(initialDoc);
-  let future: MapDocumentV1[] = [];
+  let past: ActiveEditableState[] = [];
+  let present: ActiveEditableState = extractActiveEditableState(initialDoc);
+  let future: ActiveEditableState[] = [];
+  let latestTimeline: WorldTimeline = captureTimelineReference(initialDoc.timeline);
+  let latestAssets: Record<string, AssetRecord> = captureAssetsReference(initialDoc.assets);
+  let cachedCurrent: MapDocumentV1 | null = null;
+
+  const resolveCurrent = (): MapDocumentV1 => {
+    if (!cachedCurrent) {
+      cachedCurrent = assembleDocument(present, latestTimeline, latestAssets);
+    }
+    return cachedCurrent;
+  };
 
   return {
     getCurrent(): MapDocumentV1 {
-      return present;
+      return resolveCurrent();
     },
 
     push(nextDoc: MapDocumentV1): void {
@@ -128,8 +398,11 @@ export function createUndoManager(
       if (past.length > safeMax) {
         past.shift();
       }
-      present = deepClone(nextDoc);
+      present = extractActiveEditableState(nextDoc);
+      latestTimeline = captureTimelineReference(nextDoc.timeline);
+      latestAssets = captureAssetsReference(nextDoc.assets);
       future = [];
+      cachedCurrent = null;
     },
 
     canUndo(): boolean {
@@ -145,7 +418,8 @@ export function createUndoManager(
       const previous = past.pop()!;
       future.push(present);
       present = previous;
-      return present;
+      cachedCurrent = null;
+      return resolveCurrent();
     },
 
     redo(): MapDocumentV1 | null {
@@ -156,13 +430,17 @@ export function createUndoManager(
         past.shift();
       }
       present = next;
-      return present;
+      cachedCurrent = null;
+      return resolveCurrent();
     },
 
     reset(doc: MapDocumentV1): void {
       past = [];
-      present = deepClone(doc);
+      present = extractActiveEditableState(doc);
+      latestTimeline = captureTimelineReference(doc.timeline);
+      latestAssets = captureAssetsReference(doc.assets);
       future = [];
+      cachedCurrent = null;
     },
 
     getHistorySize(): { past: number; future: number; maxDepth: number } {

@@ -40,10 +40,11 @@ function buildDemoBaseMaps(): {
   const mainDoc = generateDocument(
     'worldloom-chronicle-2026',
     {
-      template: 'twin-continents',
-      cellCount: 1100,
+      template: 'single-continent',
+      cellCount: 1600,
+      seaLevel: 0.42,
       realmCount: 5,
-      settlementDensity: 0.45,
+      settlementDensity: 0.55,
     },
     {
       title: '绯岩主界 · 艾尔德兰',

@@ -2,42 +2,64 @@
  * World Map Studio — Layered Offscreen-Cached Canvas 2D Map Renderer
  *
  * Pure TypeScript, zero React dependencies.
- * Caches expensive cartographic base layers (ocean bathymetry, procedural paper grain,
- * coastal water ripples, clipped biome gradients, hillshade, lakes, rivers, coastlines,
- * hand-drawn terrain symbols, and watercolor realms) keyed by
- * (scene.revision, theme.id, baseLayerMask, cacheScale), delivering crisp 60fps
- * pan/zoom on high-DPR displays.
+ * Architecture:
+ *   - Layer A (Pure Geography Offscreen Cache):
+ *       Keyed strictly on `(geographyRevision, theme.id, geoVisibilityMask, bucket, size, background)`.
+ *       Editing city names, annotations, routes, or even painting realm borders NEVER busts Layer A.
+ *       Includes NW (315°) Voronoi hillshade relief, soft topographic contour lines (`theme.land.contourLine`),
+ *       ocean bathymetry, multi-ring coastal ripples, clipped biomes, and procedural paper texture.
+ *   - Layer B (Political Realms Offscreen Cache):
+ *       Keyed strictly on `(politicalRevision, geographyRevision, theme.id, bucket, size)`.
+ *       Uses `resolveRealmPaletteColor` & `resolveRealmBorderColor` with theme-tailored watercolor /
+ *       grand-strategy inner borders / tactical glow.
+ *   - High-Zoom Detail Viewport Cache (`scale > 2.0`):
+ *       Dynamically caches visible world bounds + 15% margin at true `scale * dpr` resolution
+ *       with cell frustum culling, paired with crisp native-vector water, coastlines, borders,
+ *       feature symbols, routes, and italic river labels so 3x–6x zoom stays razor-sharp at 60 FPS.
  */
 
 import {
   createDefaultLayerVisibility,
+  type BBox,
   type LayerVisibility,
   type MapScaleConfig,
   type RenderScene,
+  type RenderedBiomeCell,
   type RenderedCoastline,
   type RenderedRealm,
   type RenderedRiver,
+  type SettlementEntity,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
   type ViewportTransform,
 } from '../schema';
-import { drawRoutes } from './drawRoutes';
+import { computeRouteScaleComp, drawRoutes } from './drawRoutes';
 import {
   drawAnnotationMarker,
   drawCompassRose,
   drawFeatureSymbols,
   drawMapFrameAndVignette,
   drawOverlayPin,
+  drawRiverLabels,
   drawScaleBar,
   drawSettlementIcon,
+  resolveAnnotationBadgeKind,
+  resolveRealmBorderColor,
+  resolveRealmPaletteColor,
 } from './drawSymbols';
 import {
   getLabelLetterSpacing,
   layoutVisibleLabels,
   type PositionedLabel,
 } from './labels';
-import { computeScaleBarMetrics, getVisibleWorldBounds } from './viewport';
+import {
+  computeScaleBarMetrics,
+  getVisibleWorldBounds,
+  getZoomLodTier,
+  ZOOM_LOD_THRESHOLDS,
+  type ZoomLodTier,
+} from './viewport';
 
 export interface CanvasSafeInsets {
   top?: number;
@@ -72,6 +94,17 @@ export interface CanvasRenderOptions {
   safeInsets?: CanvasSafeInsets;
   /** Show cartographic frame border on live viewport. */
   showFrame?: boolean;
+  /** When true (e.g. PNG export), renders full detail without overview LOD hiding. */
+  disableLodFiltering?: boolean;
+}
+
+export interface MapCanvasRendererStats {
+  geoCacheBuildCount: number;
+  politicalCacheBuildCount: number;
+  detailCacheBuildCount: number;
+  frameCount: number;
+  lastGeoCacheKey: string;
+  lastPoliticalCacheKey: string;
 }
 
 const DEFAULT_SCALE_CONFIG: MapScaleConfig = {
@@ -80,6 +113,18 @@ const DEFAULT_SCALE_CONFIG: MapScaleConfig = {
 };
 
 const MAX_CACHE_DIMENSION = 3200;
+const MAX_DETAIL_CACHE_DIMENSION = 2400;
+const DETAIL_VIEWPORT_MARGIN_RATIO = 0.15;
+const CONTOUR_BANDS = [0.22, 0.45, 0.68, 0.84] as const;
+
+interface DerivedTerrainCache {
+  /** Signed NW (315°) hillshade value per cell index in [-1, 1]; >0 sunlit, <0 shaded. */
+  hillshade: Float32Array;
+  /** Topographic contour line segments along Voronoi edges separating elevation bands. */
+  contourSegments: Array<[Vec2, Vec2]>;
+}
+
+const derivedTerrainWeakCache = new WeakMap<RenderScene, DerivedTerrainCache>();
 
 function mergeVisibility(partial?: Partial<LayerVisibility>): LayerVisibility {
   return {
@@ -88,14 +133,26 @@ function mergeVisibility(partial?: Partial<LayerVisibility>): LayerVisibility {
   };
 }
 
-function computeBaseLayerMask(vis: LayerVisibility): number {
+function getGeographyRevision(scene: RenderScene): number {
+  return scene.geographyRevision ?? scene.revision;
+}
+
+function getPoliticalRevision(scene: RenderScene): number {
+  return scene.politicalRevision ?? scene.revision;
+}
+
+/** Layer A mask strictly captures geography-only toggles (never realms/routes/settlements/labels). */
+function computeGeoLayerMask(vis: LayerVisibility): number {
   let mask = 0;
   if (vis.terrain) mask |= 1 << 0;
   if (vis.biomes) mask |= 1 << 1;
   if (vis.water) mask |= 1 << 2;
-  if (vis.realms) mask |= 1 << 3;
-  if (vis.grid) mask |= 1 << 4;
+  if (vis.grid) mask |= 1 << 3;
   return mask;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
 }
 
 function tracePolygonRing(ctx: CanvasRenderingContext2D, ring: readonly Vec2[]): void {
@@ -115,6 +172,186 @@ function traceLandmassPaths(
   for (const lm of landmasses) {
     tracePolygonRing(ctx, lm.points);
   }
+}
+
+function isPointInPaddedBounds(point: Vec2, bounds: BBox, pad: number): boolean {
+  return (
+    point[0] >= bounds[0] - pad &&
+    point[0] <= bounds[2] + pad &&
+    point[1] >= bounds[1] - pad &&
+    point[1] <= bounds[3] + pad
+  );
+}
+
+function getCellById(
+  scene: RenderScene,
+  cellId: number,
+  fallbackMap: Map<number, RenderedBiomeCell> | null,
+): RenderedBiomeCell | undefined {
+  const direct = scene.cells[cellId];
+  if (direct && direct.cellId === cellId) {
+    return direct;
+  }
+  return fallbackMap?.get(cellId);
+}
+
+function findSharedVoronoiEdge(
+  polyA: readonly Vec2[],
+  polyB: readonly Vec2[],
+): [Vec2, Vec2] | null {
+  let p0: Vec2 | null = null;
+  let p1: Vec2 | null = null;
+  const eps = 0.75;
+
+  for (let i = 0; i < polyA.length; i += 1) {
+    const a = polyA[i];
+    let matched = false;
+    for (let j = 0; j < polyB.length; j += 1) {
+      const b = polyB[j];
+      if (Math.abs(a[0] - b[0]) <= eps && Math.abs(a[1] - b[1]) <= eps) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) continue;
+
+    if (!p0) {
+      p0 = a;
+    } else if (Math.abs(a[0] - p0[0]) > eps || Math.abs(a[1] - p0[1]) > eps) {
+      p1 = a;
+      break;
+    }
+  }
+
+  return p0 && p1 ? [p0, p1] : null;
+}
+
+function getElevationBand(elevation: number, seaLevel: number): number {
+  const range = Math.max(0.15, 1 - seaLevel);
+  const rel = clamp((elevation - seaLevel) / range, 0, 1);
+  let band = 0;
+  for (let i = 0; i < CONTOUR_BANDS.length; i += 1) {
+    if (rel >= CONTOUR_BANDS[i]) {
+      band = i + 1;
+    } else {
+      break;
+    }
+  }
+  return band;
+}
+
+/**
+ * Computes and caches per-cell Northwest (315°) Voronoi relief hillshade and
+ * Voronoi elevation contour segments once per immutable `RenderScene`.
+ */
+function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache {
+  const cached = derivedTerrainWeakCache.get(scene);
+  if (cached) return cached;
+
+  const cellCount = scene.cells.length;
+  const hillshade = new Float32Array(cellCount);
+  const contourSegments: Array<[Vec2, Vec2]> = [];
+
+  if (cellCount === 0) {
+    const empty: DerivedTerrainCache = { hillshade, contourSegments };
+    derivedTerrainWeakCache.set(scene, empty);
+    return empty;
+  }
+
+  // Build fallback map only if cells are not densely indexed by cellId
+  let fallbackMap: Map<number, RenderedBiomeCell> | null = null;
+  for (let i = 0; i < cellCount; i += 1) {
+    if (scene.cells[i].cellId !== i) {
+      fallbackMap = new Map();
+      for (let k = 0; k < cellCount; k += 1) {
+        fallbackMap.set(scene.cells[k].cellId, scene.cells[k]);
+      }
+      break;
+    }
+  }
+
+  const avgSpacing = Math.sqrt(
+    (Math.max(1, scene.width) * Math.max(1, scene.height)) / Math.max(1, cellCount),
+  );
+  const slopeGain = avgSpacing * 2.85;
+  const sea = scene.seaLevel;
+  const elevRange = Math.max(0.15, 1 - sea);
+  const bands = new Int8Array(cellCount).fill(-1);
+
+  for (let i = 0; i < cellCount; i += 1) {
+    const cell = scene.cells[i];
+    if (cell.isLand && !cell.isLake) {
+      bands[i] = getElevationBand(cell.elevation, sea);
+    }
+  }
+
+  const neighborsTable = scene.mesh?.cellNeighbors ?? [];
+
+  for (let i = 0; i < cellCount; i += 1) {
+    const cell = scene.cells[i];
+    if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+
+    const cid = cell.cellId;
+    const nbs = neighborsTable[cid];
+    if (!nbs || nbs.length === 0) continue;
+
+    let gx = 0;
+    let gy = 0;
+    let nbCount = 0;
+    const [cx, cy] = cell.center;
+
+    for (let j = 0; j < nbs.length; j += 1) {
+      const nbId = nbs[j];
+      const nbCell = getCellById(scene, nbId, fallbackMap);
+      if (!nbCell) continue;
+
+      const dx = nbCell.center[0] - cx;
+      const dy = nbCell.center[1] - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > 1e-4) {
+        const nbElev = nbCell.isLand && !nbCell.isLake ? nbCell.elevation : sea;
+        const dz = nbElev - cell.elevation;
+        gx += (dz * dx) / d2;
+        gy += (dz * dy) / d2;
+        nbCount += 1;
+      }
+
+      // Extract shared Voronoi edge once per adjacent land pair crossing a contour band
+      if (cid < nbId && nbCell.isLand && !nbCell.isLake && nbCell.polygon.length >= 3) {
+        const nbBand =
+          nbId < bands.length && scene.cells[nbId]?.cellId === nbId
+            ? bands[nbId]
+            : getElevationBand(nbCell.elevation, sea);
+        if (bands[i] !== nbBand) {
+          const edge = findSharedVoronoiEdge(cell.polygon, nbCell.polygon);
+          if (edge) {
+            contourSegments.push(edge);
+          }
+        }
+      }
+    }
+
+    if (nbCount > 0) {
+      const sx = (gx / nbCount) * slopeGain;
+      const sy = (gy / nbCount) * slopeGain;
+      // Northwest light (315° azimuth): slopes rising toward SE face NW sun -> sunlit (>0)
+      const dot = (sx + sy) * Math.SQRT1_2;
+      const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
+      hillshade[i] = clamp(dot * (0.58 + rel * 0.95), -1, 1);
+    }
+  }
+
+  const result: DerivedTerrainCache = { hillshade, contourSegments };
+  derivedTerrainWeakCache.set(scene, result);
+  return result;
+}
+
+/**
+ * Headless helper returning elevation contour segments derived from Voronoi neighbor elevation bands.
+ * Shared between Canvas 2D renderer and Headless SVG exporter.
+ */
+export function extractContourSegments(scene: RenderScene): readonly [Vec2, Vec2][] {
+  return getDerivedTerrainCache(scene).contourSegments;
 }
 
 function createProceduralPaperCanvas(theme: ThemeTokens): HTMLCanvasElement | null {
@@ -170,21 +407,26 @@ function drawOceanBackground(
   scene: RenderScene,
   theme: ThemeTokens,
   background: 'theme' | 'transparent' | string,
+  clipBounds?: BBox,
 ): void {
   if (background === 'transparent') {
     return;
   }
 
+  const rx0 = clipBounds ? Math.min(0, clipBounds[0]) : 0;
+  const ry0 = clipBounds ? Math.min(0, clipBounds[1]) : 0;
+  const rw = clipBounds ? Math.max(scene.width, clipBounds[2]) - rx0 : scene.width;
+  const rh = clipBounds ? Math.max(scene.height, clipBounds[3]) - ry0 : scene.height;
+
   if (background !== 'theme') {
     ctx.fillStyle = background;
-    ctx.fillRect(0, 0, scene.width, scene.height);
+    ctx.fillRect(rx0, ry0, rw, rh);
     return;
   }
 
   // Elliptical bathymetric ocean gradient converging smoothly to exact `ocean.deep`
-  // before the scene perimeter so zoomed-out viewports blend with zero rectangular seam.
   ctx.fillStyle = theme.ocean.deep;
-  ctx.fillRect(0, 0, scene.width, scene.height);
+  ctx.fillRect(rx0, ry0, rw, rh);
 
   ctx.save();
   const cx = scene.width * 0.5;
@@ -288,7 +530,7 @@ function drawCoastalShelfAndRipples(
   if (scene.shallowWaterPolygons.length > 0) {
     ctx.save();
     ctx.fillStyle = theme.ocean.shallow;
-    ctx.globalAlpha = theme.isDark ? 0.55 : 0.45;
+    ctx.globalAlpha = theme.isDark ? 0.56 : 0.46;
     ctx.beginPath();
     for (const poly of scene.shallowWaterPolygons) {
       tracePolygonRing(ctx, poly);
@@ -308,23 +550,36 @@ function drawCoastalShelfAndRipples(
 
     // Soft coastal aqua aura
     ctx.strokeStyle = theme.ocean.shallow;
-    ctx.globalAlpha = theme.isDark ? 0.25 : 0.48;
+    ctx.globalAlpha = theme.isDark ? 0.28 : 0.5;
     ctx.lineWidth = rippleCount * 11 + 8;
     ctx.stroke();
 
-    // Concentric fine ink water lines
+    // Dark-tactical soft luminous shoreline outer glow
+    if (theme.id === 'dark-tactical' || theme.land.coastGlow) {
+      const glow = theme.land.coastGlow ?? theme.land.coastlineStroke;
+      ctx.strokeStyle = glow;
+      ctx.globalAlpha = theme.isDark ? 0.22 : 0.14;
+      ctx.lineWidth = 14;
+      ctx.stroke();
+    }
+
+    // Concentric fine ink water lines (extra crisp rings on parchment-fantasy)
+    const ringStep = theme.id === 'parchment-fantasy' ? 8.8 : 9.5;
     for (let i = rippleCount; i >= 1; i -= 1) {
-      const bandWidth = i * 9.5;
+      const bandWidth = i * ringStep;
       ctx.strokeStyle = theme.ocean.coastRipple;
-      ctx.globalAlpha = Math.max(0.08, 0.32 - i * 0.065);
+      ctx.globalAlpha = Math.max(
+        0.09,
+        (theme.id === 'parchment-fantasy' ? 0.36 : 0.32) - i * 0.06,
+      );
       ctx.lineWidth = bandWidth;
       ctx.stroke();
 
-      // Carve clean gap between rings using ocean mid/shallow tint
+      // Carve clean gap between rings using ocean shallow tint
       if (i > 1) {
         ctx.strokeStyle = theme.ocean.shallow;
-        ctx.globalAlpha = theme.isDark ? 0.45 : 0.55;
-        ctx.lineWidth = bandWidth - 2.2;
+        ctx.globalAlpha = theme.isDark ? 0.45 : 0.58;
+        ctx.lineWidth = bandWidth - 2.1;
         ctx.stroke();
       }
     }
@@ -338,69 +593,134 @@ function drawLandAndBiomes(
   theme: ThemeTokens,
   visibility: LayerVisibility,
   paperTile: HTMLCanvasElement | null,
+  clipBounds?: BBox,
 ): void {
   if (!scene.landmasses.length) return;
   if (!visibility.terrain && !visibility.biomes) return;
+
+  const cellPad = clipBounds
+    ? Math.max(
+        48,
+        Math.sqrt((scene.width * scene.height) / Math.max(1, scene.cells.length)) * 2.5,
+      )
+    : 0;
 
   ctx.save();
   traceLandmassPaths(ctx, scene.landmasses);
   ctx.fillStyle = theme.land.base;
   ctx.fill();
 
-  // Clip all interior biome polygons, hillshade, and paper grain tightly inside smooth coastlines
+  // Clip all interior biome polygons, NW hillshade, contours, and paper grain tightly inside smooth coastlines
   ctx.clip();
 
   if (visibility.biomes && scene.cells.length > 0) {
-    for (const cell of scene.cells) {
+    for (let i = 0; i < scene.cells.length; i += 1) {
+      const cell = scene.cells[i];
       if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+      if (clipBounds && !isPointInPaddedBounds(cell.center, clipBounds, cellPad)) continue;
+
       const color = theme.biomes[cell.biome] ?? theme.land.base;
       ctx.beginPath();
       tracePolygonRing(ctx, cell.polygon);
       ctx.fillStyle = color;
       ctx.fill();
-      // 0.65px same-color stroke seals subpixel Voronoi seams completely
+      // 0.7px same-color stroke seals subpixel Voronoi seams completely
       ctx.strokeStyle = color;
       ctx.lineWidth = 0.7;
       ctx.stroke();
     }
   }
 
-  // Subtle directional elevation relief & hypsometric hillshade
+  // Northwest (315°) directional Voronoi hillshade + hypsometric relief
   if (visibility.terrain && theme.land.hillshadeOpacity > 0 && scene.cells.length > 0) {
+    const derived = getDerivedTerrainCache(scene);
     const sea = scene.seaLevel;
     const elevRange = Math.max(0.15, 1 - sea);
-    for (const cell of scene.cells) {
-      if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
-      const rel = Math.max(0, Math.min(1, (cell.elevation - sea) / elevRange));
-      if (rel < 0.25) continue;
+    const reliefMult =
+      theme.id === 'modern-atlas'
+        ? 1.42
+        : theme.id === 'dark-tactical'
+          ? 1.15
+          : 1.05;
 
-      ctx.beginPath();
-      tracePolygonRing(ctx, cell.polygon);
-      if (rel > 0.68) {
-        // High ridges: cool alpine contrast
-        ctx.fillStyle = theme.isDark
-          ? 'rgba(148, 163, 184, 0.22)'
-          : 'rgba(92, 68, 42, 0.16)';
-        ctx.globalAlpha = theme.land.hillshadeOpacity * (rel - 0.5) * 1.4;
+    const litColor =
+      theme.id === 'dark-tactical'
+        ? 'rgba(125, 211, 252, 0.28)'
+        : theme.id === 'modern-atlas'
+          ? 'rgba(255, 252, 236, 0.56)'
+          : 'rgba(255, 248, 224, 0.42)';
+    const shadowColor =
+      theme.id === 'dark-tactical'
+        ? 'rgba(2, 6, 18, 0.58)'
+        : theme.id === 'modern-atlas'
+          ? 'rgba(36, 48, 60, 0.42)'
+          : 'rgba(78, 54, 32, 0.34)';
+
+    for (let i = 0; i < scene.cells.length; i += 1) {
+      const cell = scene.cells[i];
+      if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+      if (clipBounds && !isPointInPaddedBounds(cell.center, clipBounds, cellPad)) continue;
+
+      const shade = derived.hillshade[i] ?? 0;
+      const absShade = Math.abs(shade);
+      if (absShade > 0.04) {
+        ctx.beginPath();
+        tracePolygonRing(ctx, cell.polygon);
+        ctx.fillStyle = shade > 0 ? litColor : shadowColor;
+        ctx.globalAlpha = clamp(
+          theme.land.hillshadeOpacity * absShade * reliefMult,
+          0,
+          0.62,
+        );
         ctx.fill();
       } else {
-        // Mid uplands: warm sunlit tint
-        ctx.fillStyle = theme.isDark
-          ? 'rgba(56, 189, 248, 0.08)'
-          : 'rgba(255, 248, 224, 0.24)';
-        ctx.globalAlpha = theme.land.hillshadeOpacity * rel * 0.8;
-        ctx.fill();
+        // Gentle hypsometric uplift for broad high plateaus with near-zero local slope
+        const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
+        if (rel > 0.65) {
+          ctx.beginPath();
+          tracePolygonRing(ctx, cell.polygon);
+          ctx.fillStyle = theme.isDark
+            ? 'rgba(148, 163, 184, 0.18)'
+            : 'rgba(92, 68, 42, 0.12)';
+          ctx.globalAlpha = theme.land.hillshadeOpacity * (rel - 0.55);
+          ctx.fill();
+        }
       }
     }
     ctx.globalAlpha = 1;
+
+    // Soft topographic elevation contour lines consuming `theme.land.contourLine`
+    if (derived.contourSegments.length > 0 && theme.land.contourLine) {
+      ctx.save();
+      ctx.strokeStyle = theme.land.contourLine;
+      ctx.lineWidth = theme.id === 'modern-atlas' ? 1.05 : 0.85;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.globalAlpha = theme.id === 'modern-atlas' ? 0.85 : 0.72;
+      ctx.beginPath();
+      for (let i = 0; i < derived.contourSegments.length; i += 1) {
+        const [a, b] = derived.contourSegments[i];
+        if (
+          clipBounds &&
+          !isPointInPaddedBounds(a, clipBounds, cellPad) &&
+          !isPointInPaddedBounds(b, clipBounds, cellPad)
+        ) {
+          continue;
+        }
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
-  // Subtle inner shoreline ink vignette for crisp coastal depth
+  // Subtle inner shoreline depth vignette
   ctx.save();
   traceLandmassPaths(ctx, scene.landmasses);
   ctx.strokeStyle = theme.land.coastlineStroke;
-  ctx.globalAlpha = theme.isDark ? 0.24 : 0.14;
-  ctx.lineWidth = 9;
+  ctx.globalAlpha = theme.isDark ? 0.28 : 0.14;
+  ctx.lineWidth = theme.id === 'dark-tactical' ? 10 : 8.5;
   ctx.stroke();
   ctx.restore();
 
@@ -419,51 +739,11 @@ function drawLandAndBiomes(
   ctx.restore();
 }
 
-function drawWaterFeatures(
-  ctx: CanvasRenderingContext2D,
-  scene: RenderScene,
-  theme: ThemeTokens,
-  visibility: LayerVisibility,
-): void {
-  if (visibility.water) {
-    // Inland lakes
-    if (scene.lakes.length > 0) {
-      ctx.save();
-      ctx.beginPath();
-      for (const lake of scene.lakes) {
-        tracePolygonRing(ctx, lake.points);
-      }
-      ctx.fillStyle = theme.water.lakeFill;
-      ctx.fill();
-      ctx.strokeStyle = theme.water.lakeStroke;
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Flow-tapered rivers
-    if (scene.rivers.length > 0) {
-      drawRivers(ctx, scene.rivers, theme);
-    }
-  }
-
-  // Smooth hand-drawn coastline outline
-  if ((visibility.terrain || visibility.biomes || visibility.water) && scene.landmasses.length > 0) {
-    ctx.save();
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    traceLandmassPaths(ctx, scene.landmasses);
-    ctx.strokeStyle = theme.land.coastlineStroke;
-    ctx.lineWidth = theme.land.coastlineWidth;
-    ctx.stroke();
-    ctx.restore();
-  }
-}
-
 function drawRivers(
   ctx: CanvasRenderingContext2D,
   rivers: readonly RenderedRiver[],
   theme: ThemeTokens,
+  scaleComp = 1,
 ): void {
   ctx.save();
   ctx.lineCap = 'round';
@@ -477,7 +757,7 @@ function drawRivers(
     for (let i = 0; i < pts.length - 1; i += 1) {
       const w0 = river.widths[i] ?? 1.2;
       const w1 = river.widths[i + 1] ?? w0;
-      ctx.lineWidth = Math.max(0.75, Math.min(7, (w0 + w1) * 0.5));
+      ctx.lineWidth = Math.max(0.65, Math.min(7, (w0 + w1) * 0.5 * scaleComp));
       ctx.beginPath();
       ctx.moveTo(pts[i][0], pts[i][1]);
       ctx.lineTo(pts[i + 1][0], pts[i + 1][1]);
@@ -488,84 +768,194 @@ function drawRivers(
   ctx.restore();
 }
 
-function drawRealmsLayer(
+/**
+ * Renders lakes, flow-tapered rivers, and crisp coastlines (with soft luminous coastal
+ * micro-glow in `dark-tactical`). Positioned ABOVE realms so semi-transparent territories
+ * never dull rivers, lakes, or shore outlines.
+ */
+export function renderWaterAndCoastlinesToContext(
   ctx: CanvasRenderingContext2D,
   scene: RenderScene,
   theme: ThemeTokens,
+  visibility: LayerVisibility,
+  scaleComp = 1,
 ): void {
-  if (!scene.realms.length) return;
-
-  ctx.save();
-  // Clip realm watercolor fills strictly to landmasses
-  if (scene.landmasses.length > 0) {
-    traceLandmassPaths(ctx, scene.landmasses);
-    ctx.clip();
-  }
-
-  for (const realm of scene.realms) {
-    if (!realm.polygons.length) continue;
-
-    ctx.save();
-    ctx.beginPath();
-    for (const poly of realm.polygons) {
-      for (const ring of poly) {
-        tracePolygonRing(ctx, ring);
+  if (visibility.water) {
+    // Inland lakes
+    if (scene.lakes.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      for (const lake of scene.lakes) {
+        tracePolygonRing(ctx, lake.points);
       }
+      ctx.fillStyle = theme.water.lakeFill;
+      ctx.fill();
+      ctx.strokeStyle = theme.water.lakeStroke;
+      ctx.lineWidth = Math.max(0.85, 1.25 * scaleComp);
+      ctx.stroke();
+      ctx.restore();
     }
 
-    // Soft heraldic fill
-    ctx.fillStyle = realm.color;
-    ctx.globalAlpha = theme.realms.fillOpacity;
-    ctx.fill('evenodd');
+    // Flow-tapered rivers
+    if (scene.rivers.length > 0) {
+      drawRivers(ctx, scene.rivers, theme, scaleComp);
+    }
+  }
 
-    // Antique inner-edge watercolor fringe (clipped inside each realm polygon)
-    ctx.clip('evenodd');
-    ctx.strokeStyle = realm.borderColor || realm.color;
-    ctx.globalAlpha = Math.min(0.42, theme.realms.fillOpacity * 1.45);
-    ctx.lineWidth = 9;
+  // Smooth coastline outline + dark-tactical luminous coastal micro-glow
+  if (
+    (visibility.terrain || visibility.biomes || visibility.water) &&
+    scene.landmasses.length > 0
+  ) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    traceLandmassPaths(ctx, scene.landmasses);
+
+    if (theme.id === 'dark-tactical' || theme.land.coastGlow) {
+      const glow = theme.land.coastGlow ?? theme.land.coastlineStroke;
+      ctx.strokeStyle = glow;
+      ctx.globalAlpha = theme.isDark ? 0.24 : 0.14;
+      ctx.lineWidth = Math.max(2.6, theme.land.coastlineWidth * 3.4 * scaleComp);
+      ctx.stroke();
+
+      ctx.globalAlpha = theme.isDark ? 0.46 : 0.24;
+      ctx.lineWidth = Math.max(1.8, theme.land.coastlineWidth * 1.8 * scaleComp);
+      ctx.stroke();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = theme.land.coastlineStroke;
+    ctx.lineWidth = Math.max(0.95, theme.land.coastlineWidth * scaleComp);
     ctx.stroke();
     ctx.restore();
   }
+}
 
-  ctx.restore();
+/**
+ * Renders Layer B: Political realms with theme-harmonized palette mapping,
+ * theme-distinct inner borders (parchment watercolor wash / modern-atlas bold solid
+ * grand-strategy inner band / dark-tactical luminous rim), and outer borders.
+ */
+export function renderRealmsToContext(
+  ctx: CanvasRenderingContext2D,
+  scene: RenderScene,
+  theme: ThemeTokens,
+  options: { scaleComp?: number; drawBorders?: boolean; drawFills?: boolean } = {},
+): void {
+  if (!scene.realms.length) return;
+  const scaleComp = options.scaleComp ?? 1;
+  const drawFills = options.drawFills !== false;
+  const drawBorders = options.drawBorders !== false;
 
-  // Crisp political borders (drawn unclipped or neatly aligned)
-  ctx.save();
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  if (theme.realms.borderDash.length > 0) {
-    ctx.setLineDash(theme.realms.borderDash);
-  }
+  if (drawFills) {
+    ctx.save();
+    // Clip realm fills strictly to landmasses
+    if (scene.landmasses.length > 0) {
+      traceLandmassPaths(ctx, scene.landmasses);
+      ctx.clip();
+    }
 
-  for (const realm of scene.realms) {
-    const stroke = realm.borderColor || realm.color;
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = theme.realms.borderWidth;
-    ctx.globalAlpha = theme.isDark ? 0.92 : 0.86;
+    for (let idx = 0; idx < scene.realms.length; idx += 1) {
+      const realm = scene.realms[idx];
+      if (!realm.polygons.length) continue;
 
-    if (realm.borderSegments.length > 0) {
-      ctx.beginPath();
-      for (const seg of realm.borderSegments) {
-        if (seg.length < 2) continue;
-        ctx.moveTo(seg[0][0], seg[0][1]);
-        for (let i = 1; i < seg.length; i += 1) {
-          ctx.lineTo(seg[i][0], seg[i][1]);
-        }
-      }
-      ctx.stroke();
-    } else if (realm.polygons.length > 0) {
+      const fillColor = resolveRealmPaletteColor(realm, idx, theme);
+      const borderColor = resolveRealmBorderColor(realm, idx, theme);
+
+      ctx.save();
       ctx.beginPath();
       for (const poly of realm.polygons) {
         for (const ring of poly) {
           tracePolygonRing(ctx, ring);
         }
       }
-      ctx.stroke();
+
+      // Translucent realm wash letting relief hillshade & biomes breathe underneath
+      ctx.fillStyle = fillColor;
+      ctx.globalAlpha = theme.realms.fillOpacity;
+      ctx.fill('evenodd');
+
+      // Theme-tailored inner border finish (clipped strictly inside each realm polygon)
+      ctx.clip('evenodd');
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      if (theme.id === 'modern-atlas') {
+        // Grand-strategy crisp solid inner-edge band (CK3 / EU atlas aesthetic)
+        const innerW = (theme.realms.innerBorderWidth ?? 8) * scaleComp;
+        ctx.strokeStyle = fillColor;
+        ctx.globalAlpha = theme.realms.innerGlowOpacity ?? 0.44;
+        ctx.lineWidth = innerW;
+        ctx.stroke();
+      } else if (theme.id === 'parchment-fantasy') {
+        // Layered soft watercolor inner-edge bleed
+        const outerFringeW = (theme.realms.innerBorderWidth ?? 11) * scaleComp;
+        ctx.strokeStyle = borderColor;
+        ctx.globalAlpha = Math.min(0.24, (theme.realms.innerGlowOpacity ?? 0.34) * 0.6);
+        ctx.lineWidth = outerFringeW;
+        ctx.stroke();
+
+        ctx.globalAlpha = Math.min(0.42, theme.realms.innerGlowOpacity ?? 0.36);
+        ctx.lineWidth = outerFringeW * 0.45;
+        ctx.stroke();
+      } else {
+        // Dark-tactical luminous neon inner border halo
+        const glowW = (theme.realms.innerBorderWidth ?? 9) * scaleComp;
+        ctx.strokeStyle = borderColor;
+        ctx.globalAlpha = theme.realms.innerGlowOpacity ?? 0.42;
+        ctx.lineWidth = glowW;
+        ctx.stroke();
+      }
+
+      ctx.restore();
     }
+
+    ctx.restore();
   }
 
-  ctx.setLineDash([]);
-  ctx.restore();
+  // Crisp political borders
+  if (drawBorders) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (theme.realms.borderDash.length > 0) {
+      ctx.setLineDash(theme.realms.borderDash.map((d) => d * scaleComp));
+    }
+
+    const borderBoost = theme.id === 'modern-atlas' ? 1.12 : 1.0;
+
+    for (let idx = 0; idx < scene.realms.length; idx += 1) {
+      const realm = scene.realms[idx];
+      const stroke = resolveRealmBorderColor(realm, idx, theme);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = Math.max(1.0, theme.realms.borderWidth * borderBoost * scaleComp);
+      ctx.globalAlpha = theme.isDark ? 0.94 : 0.88;
+
+      if (realm.borderSegments.length > 0) {
+        ctx.beginPath();
+        for (const seg of realm.borderSegments) {
+          if (seg.length < 2) continue;
+          ctx.moveTo(seg[0][0], seg[0][1]);
+          for (let i = 1; i < seg.length; i += 1) {
+            ctx.lineTo(seg[i][0], seg[i][1]);
+          }
+        }
+        ctx.stroke();
+      } else if (realm.polygons.length > 0) {
+        ctx.beginPath();
+        for (const poly of realm.polygons) {
+          for (const ring of poly) {
+            tracePolygonRing(ctx, ring);
+          }
+        }
+        ctx.stroke();
+      }
+    }
+
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
 }
 
 function drawRealmHighlights(
@@ -575,6 +965,7 @@ function drawRealmHighlights(
   selectedEntityId?: string | null,
   highlightedEntityIds?: ReadonlySet<string>,
   highlightColors?: ReadonlyMap<string, string>,
+  scaleComp = 1,
 ): void {
   for (const realm of realms) {
     const isSelected = selectedEntityId === realm.id;
@@ -607,11 +998,11 @@ function drawRealmHighlights(
 
     ctx.strokeStyle = glowColor;
     ctx.globalAlpha = 0.34;
-    ctx.lineWidth = theme.realms.borderWidth + 6;
+    ctx.lineWidth = (theme.realms.borderWidth + 6) * scaleComp;
     ctx.stroke();
 
     ctx.globalAlpha = 0.92;
-    ctx.lineWidth = theme.realms.borderWidth + 1.5;
+    ctx.lineWidth = (theme.realms.borderWidth + 1.5) * scaleComp;
     ctx.stroke();
     ctx.restore();
   }
@@ -682,7 +1073,7 @@ function drawLabelsOnCanvas(
     const italic = label.italic || label.style === 'water' ? 'italic ' : '';
     const family = resolveLabelFontFamily(label, theme);
     const text = label.uppercase ? label.text.toUpperCase() : label.text;
-    const spacing = getLabelLetterSpacing(label) / safeScale;
+    const spacing = getLabelLetterSpacing(label, theme.id) / safeScale;
 
     ctx.font = `${italic}${weight} ${worldFontSize}px ${family}`;
     const [x, y] = label.anchorPosition;
@@ -709,9 +1100,10 @@ function drawLabelsOnCanvas(
       ctx.textAlign = 'center';
     };
 
-    ctx.globalAlpha = label.style === 'realm' ? 0.88 : 0.96;
+    ctx.globalAlpha = label.style === 'realm' ? 0.9 : 0.96;
     ctx.strokeStyle = theme.typography.haloColor;
-    ctx.lineWidth = (theme.typography.haloWidth / safeScale) * (label.style === 'realm' ? 1.15 : 1);
+    ctx.lineWidth =
+      (theme.typography.haloWidth / safeScale) * (label.style === 'realm' ? 1.18 : 1);
     drawTextWithTracking('stroke');
 
     ctx.fillStyle = resolveLabelColor(label, theme);
@@ -721,18 +1113,37 @@ function drawLabelsOnCanvas(
   ctx.restore();
 }
 
+function isSettlementVisibleAtLod(
+  settlement: SettlementEntity,
+  lodTier: ZoomLodTier,
+  isBoosted: boolean,
+): boolean {
+  if (isBoosted || lodTier === 'detail') return true;
+  if (lodTier === 'region') {
+    return settlement.kind !== 'village' && settlement.kind !== 'ruin';
+  }
+  // world tier (`scale < 0.8`): capitals and major cities only
+  return (
+    settlement.kind === 'capital' ||
+    (settlement.kind === 'city' && settlement.importance >= 4)
+  );
+}
+
 /**
- * Renders the static base map layers directly into a target 2D context in logical map coordinates.
+ * Renders Layer A (pure geography base: ocean, grid, coastal shelf & ripples,
+ * landmass base, biomes, NW 315° hillshade, topographic contours, and paper texture).
+ * Supports optional `clipBounds` culling for high-speed viewport detail tiling.
  */
-export function renderBaseLayersToContext(
+export function renderGeographyBaseToContext(
   ctx: CanvasRenderingContext2D,
   scene: RenderScene,
   theme: ThemeTokens,
   visibility: LayerVisibility,
   background: 'theme' | 'transparent' | string = 'theme',
   paperTile: HTMLCanvasElement | null = null,
+  clipBounds?: BBox,
 ): void {
-  drawOceanBackground(ctx, scene, theme, background);
+  drawOceanBackground(ctx, scene, theme, background, clipBounds);
 
   if (visibility.grid) {
     drawCoordinateGrid(ctx, scene, theme, false);
@@ -745,25 +1156,89 @@ export function renderBaseLayersToContext(
     drawCoastalShelfAndRipples(ctx, scene, theme);
   }
 
-  drawLandAndBiomes(ctx, scene, theme, visibility, paperTile);
-  drawWaterFeatures(ctx, scene, theme, visibility);
-
-  if (visibility.realms) {
-    drawRealmsLayer(ctx, scene, theme);
-  }
-
-  if (visibility.terrain && scene.featureSymbols.length > 0) {
-    drawFeatureSymbols(ctx, scene.featureSymbols, theme);
-  }
+  drawLandAndBiomes(ctx, scene, theme, visibility, paperTile, clipBounds);
 }
 
 /**
- * Stateful Canvas 2D Map Renderer with offscreen base-layer caching and high-DPR support.
+ * Renders all static cartographic base layers in canonical painter's order:
+ *   Geography (ocean/biomes/hillshade/contours) -> Realms -> Water & Coastlines -> Feature Symbols.
+ * Keeps rivers, lakes, and coastlines crisp on top of translucent political territories.
+ */
+export function renderBaseLayersToContext(
+  ctx: CanvasRenderingContext2D,
+  scene: RenderScene,
+  theme: ThemeTokens,
+  visibility: LayerVisibility,
+  background: 'theme' | 'transparent' | string = 'theme',
+  paperTile: HTMLCanvasElement | null = null,
+  options: { lodTier?: ZoomLodTier; scaleComp?: number; clipBounds?: BBox } = {},
+): void {
+  renderGeographyBaseToContext(
+    ctx,
+    scene,
+    theme,
+    visibility,
+    background,
+    paperTile,
+    options.clipBounds,
+  );
+
+  if (visibility.realms) {
+    renderRealmsToContext(ctx, scene, theme, { scaleComp: options.scaleComp ?? 1 });
+  }
+
+  renderWaterAndCoastlinesToContext(
+    ctx,
+    scene,
+    theme,
+    visibility,
+    options.scaleComp ?? 1,
+  );
+
+  if (visibility.terrain && scene.featureSymbols.length > 0) {
+    drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
+      lodTier: options.lodTier,
+      visibleWorldBounds: options.clipBounds,
+    });
+  }
+}
+
+interface DetailTileCache {
+  canvas: HTMLCanvasElement;
+  key: string;
+  worldBounds: BBox;
+  pixelScale: number;
+}
+
+/**
+ * Stateful Canvas 2D Map Renderer with decoupled Geography (Layer A) + Political (Layer B)
+ * offscreen caches and dynamic high-zoom viewport crispness (`scale > 2.0`).
  */
 export class MapCanvasRenderer {
-  private baseCacheCanvas: HTMLCanvasElement | null = null;
-  private baseCacheKey = '';
+  private geoCacheCanvas: HTMLCanvasElement | null = null;
+  private geoCacheKey = '';
+  private geoCacheBuildCount = 0;
+
+  private politicalCacheCanvas: HTMLCanvasElement | null = null;
+  private politicalCacheKey = '';
+  private politicalCacheBuildCount = 0;
+
+  private detailCache: DetailTileCache | null = null;
+  private detailCacheBuildCount = 0;
+
+  private frameCount = 0;
   private paperTiles = new Map<string, HTMLCanvasElement | null>();
+
+  public getStats(): MapCanvasRendererStats {
+    return {
+      geoCacheBuildCount: this.geoCacheBuildCount,
+      politicalCacheBuildCount: this.politicalCacheBuildCount,
+      detailCacheBuildCount: this.detailCacheBuildCount,
+      frameCount: this.frameCount,
+      lastGeoCacheKey: this.geoCacheKey,
+      lastPoliticalCacheKey: this.politicalCacheKey,
+    };
+  }
 
   private getPaperTile(theme: ThemeTokens): HTMLCanvasElement | null {
     if (!this.paperTiles.has(theme.id)) {
@@ -772,7 +1247,22 @@ export class MapCanvasRenderer {
     return this.paperTiles.get(theme.id) ?? null;
   }
 
-  private ensureBaseCache(
+  private computeCacheBucket(scene: RenderScene, dpr: number): number {
+    const maxScaleX = MAX_CACHE_DIMENSION / Math.max(1, scene.width);
+    const maxScaleY = MAX_CACHE_DIMENSION / Math.max(1, scene.height);
+    const cacheScale = Math.max(
+      1,
+      Math.min(2.2, Math.max(dpr, 1.5), maxScaleX, maxScaleY),
+    );
+    return Math.round(cacheScale * 4) / 4;
+  }
+
+  /**
+   * Layer A: Pure geography offscreen cache.
+   * Key depends strictly on `(geographyRevision, theme.id, geoVisibilityMask, bucket, size, background)`.
+   * City renames, annotations, route edits, and political territory painting NEVER invalidate Layer A.
+   */
+  private ensureGeoCache(
     scene: RenderScene,
     theme: ThemeTokens,
     visibility: LayerVisibility,
@@ -781,22 +1271,16 @@ export class MapCanvasRenderer {
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
-    const maxScaleX = MAX_CACHE_DIMENSION / Math.max(1, scene.width);
-    const maxScaleY = MAX_CACHE_DIMENSION / Math.max(1, scene.height);
-    const cacheScale = Math.max(
-      1,
-      Math.min(2.2, Math.max(dpr, 1.5), maxScaleX, maxScaleY),
-    );
-    const cacheBucket = Math.round(cacheScale * 4) / 4;
+    const cacheBucket = this.computeCacheBucket(scene, dpr);
+    const geoMask = computeGeoLayerMask(visibility);
+    const geoRev = getGeographyRevision(scene);
+    const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}`;
 
-    const mask = computeBaseLayerMask(visibility);
-    const key = `${scene.revision}|${theme.id}|${mask}|${cacheBucket}|${scene.width}x${scene.height}|${background}`;
-
-    if (this.baseCacheCanvas && this.baseCacheKey === key) {
-      return this.baseCacheCanvas;
+    if (this.geoCacheCanvas && this.geoCacheKey === key) {
+      return this.geoCacheCanvas;
     }
 
-    const canvas = this.baseCacheCanvas ?? document.createElement('canvas');
+    const canvas = this.geoCacheCanvas ?? document.createElement('canvas');
     const targetW = Math.max(1, Math.round(scene.width * cacheBucket));
     const targetH = Math.max(1, Math.round(scene.height * cacheBucket));
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -810,7 +1294,7 @@ export class MapCanvasRenderer {
     ctx.setTransform(cacheBucket, 0, 0, cacheBucket, 0, 0);
     ctx.clearRect(0, 0, scene.width, scene.height);
 
-    renderBaseLayersToContext(
+    renderGeographyBaseToContext(
       ctx,
       scene,
       theme,
@@ -819,20 +1303,197 @@ export class MapCanvasRenderer {
       this.getPaperTile(theme),
     );
 
-    this.baseCacheCanvas = canvas;
-    this.baseCacheKey = key;
+    this.geoCacheCanvas = canvas;
+    this.geoCacheKey = key;
+    this.geoCacheBuildCount += 1;
     return canvas;
+  }
+
+  /**
+   * Layer B: Political realms offscreen cache.
+   * Key depends strictly on `(politicalRevision, geographyRevision, theme.id, bucket, size)`.
+   * Only rebuilt when political territories/colors change (or theme/landmass changes).
+   */
+  private ensurePoliticalCache(
+    scene: RenderScene,
+    theme: ThemeTokens,
+    visibility: LayerVisibility,
+    dpr: number,
+  ): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+    if (!visibility.realms || scene.realms.length === 0) return null;
+
+    const cacheBucket = this.computeCacheBucket(scene, dpr);
+    const geoRev = getGeographyRevision(scene);
+    const polRev = getPoliticalRevision(scene);
+    const key = `pol:${polRev}|geo:${geoRev}|${theme.id}|${cacheBucket}|${scene.width}x${scene.height}`;
+
+    if (this.politicalCacheCanvas && this.politicalCacheKey === key) {
+      return this.politicalCacheCanvas;
+    }
+
+    const canvas = this.politicalCacheCanvas ?? document.createElement('canvas');
+    const targetW = Math.max(1, Math.round(scene.width * cacheBucket));
+    const targetH = Math.max(1, Math.round(scene.height * cacheBucket));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.setTransform(cacheBucket, 0, 0, cacheBucket, 0, 0);
+    ctx.clearRect(0, 0, scene.width, scene.height);
+
+    renderRealmsToContext(ctx, scene, theme, {
+      scaleComp: 1,
+      drawFills: true,
+      drawBorders: true,
+    });
+
+    this.politicalCacheCanvas = canvas;
+    this.politicalCacheKey = key;
+    this.politicalCacheBuildCount += 1;
+    return canvas;
+  }
+
+  /**
+   * High-Zoom Detail Viewport Cache (active when `viewport.scale > 2.0`).
+   * Renders the visible world bounds + 15% margin at true `viewport.scale * dpr` resolution
+   * so biomes, hillshade, contours, and realm washes stay razor-sharp at 3x–6x zoom while
+   * panning smoothly at 60 FPS inside the 15% safety buffer.
+   */
+  private ensureHighZoomDetailCache(
+    scene: RenderScene,
+    theme: ThemeTokens,
+    visibility: LayerVisibility,
+    viewport: ViewportTransform,
+    dpr: number,
+    background: 'theme' | 'transparent' | string,
+  ): DetailTileCache | null {
+    if (typeof document === 'undefined') return null;
+
+    const visible = getVisibleWorldBounds(viewport);
+    const geoRev = getGeographyRevision(scene);
+    const polRev = getPoliticalRevision(scene);
+    const geoMask = computeGeoLayerMask(visibility);
+    const realmsFlag = visibility.realms ? 1 : 0;
+    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}`;
+    const desiredPixelScale = viewport.scale * dpr;
+
+    if (this.detailCache && this.detailCache.key === baseKey) {
+      const b = this.detailCache.worldBounds;
+      const ratio = desiredPixelScale / Math.max(0.1, this.detailCache.pixelScale);
+      const coversViewport =
+        visible[0] >= b[0] &&
+        visible[1] >= b[1] &&
+        visible[2] <= b[2] &&
+        visible[3] <= b[3];
+      if (coversViewport && ratio >= 0.85 && ratio <= 1.18) {
+        return this.detailCache;
+      }
+    }
+
+    const visW = Math.max(1, visible[2] - visible[0]);
+    const visH = Math.max(1, visible[3] - visible[1]);
+    const marginX = visW * DETAIL_VIEWPORT_MARGIN_RATIO;
+    const marginY = visH * DETAIL_VIEWPORT_MARGIN_RATIO;
+
+    const tileMinX = visible[0] - marginX;
+    const tileMinY = visible[1] - marginY;
+    const tileMaxX = visible[2] + marginX;
+    const tileMaxY = visible[3] + marginY;
+    const tileWorldW = Math.max(1, tileMaxX - tileMinX);
+    const tileWorldH = Math.max(1, tileMaxY - tileMinY);
+
+    const maxScaleForCap = Math.min(
+      MAX_DETAIL_CACHE_DIMENSION / tileWorldW,
+      MAX_DETAIL_CACHE_DIMENSION / tileWorldH,
+    );
+    const effectiveScale = Math.max(1, Math.min(desiredPixelScale, maxScaleForCap));
+    const backingW = Math.max(1, Math.round(tileWorldW * effectiveScale));
+    const backingH = Math.max(1, Math.round(tileWorldH * effectiveScale));
+
+    const canvas = this.detailCache?.canvas ?? document.createElement('canvas');
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const sx = backingW / tileWorldW;
+    const sy = backingH / tileWorldH;
+    ctx.setTransform(sx, 0, 0, sy, -tileMinX * sx, -tileMinY * sy);
+    ctx.clearRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
+
+    const tileBounds: BBox = [tileMinX, tileMinY, tileMaxX, tileMaxY];
+    renderGeographyBaseToContext(
+      ctx,
+      scene,
+      theme,
+      visibility,
+      background,
+      this.getPaperTile(theme),
+      tileBounds,
+    );
+
+    if (visibility.realms && scene.realms.length > 0) {
+      const detailScaleComp = computeRouteScaleComp(viewport.scale);
+      renderRealmsToContext(ctx, scene, theme, {
+        scaleComp: detailScaleComp,
+        drawFills: true,
+        drawBorders: false, // Borders drawn live on foreground vector pass for razor sharpness
+      });
+    }
+
+    const entry: DetailTileCache = {
+      canvas,
+      key: baseKey,
+      worldBounds: tileBounds,
+      pixelScale: effectiveScale,
+    };
+    this.detailCache = entry;
+    this.detailCacheBuildCount += 1;
+    return entry;
   }
 
   /** Clears cached offscreen canvases (call on unmount if desired). */
   public dispose(): void {
-    this.baseCacheCanvas = null;
-    this.baseCacheKey = '';
+    if (this.geoCacheCanvas) {
+      this.geoCacheCanvas.width = 0;
+      this.geoCacheCanvas.height = 0;
+      this.geoCacheCanvas = null;
+    }
+    this.geoCacheKey = '';
+
+    if (this.politicalCacheCanvas) {
+      this.politicalCacheCanvas.width = 0;
+      this.politicalCacheCanvas.height = 0;
+      this.politicalCacheCanvas = null;
+    }
+    this.politicalCacheKey = '';
+
+    if (this.detailCache) {
+      this.detailCache.canvas.width = 0;
+      this.detailCache.canvas.height = 0;
+      this.detailCache = null;
+    }
+
+    for (const tile of this.paperTiles.values()) {
+      if (tile) {
+        tile.width = 0;
+        tile.height = 0;
+      }
+    }
     this.paperTiles.clear();
   }
 
   /**
-   * Renders a full frame onto the visible HTMLCanvasElement with crisp high-DPR scaling.
+   * Renders a full frame onto the visible HTMLCanvasElement with crisp high-DPR scaling,
+   * 3-tier Zoom LOD, decoupled Layer A/B caching, and high-zoom anti-blur crispness.
    */
   public render(
     canvas: HTMLCanvasElement,
@@ -861,9 +1522,14 @@ export class MapCanvasRenderer {
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    this.frameCount += 1;
 
     const visibility = mergeVisibility(options.visibility);
     const background = options.background ?? 'theme';
+    const lodTier = getZoomLodTier(options.viewport.scale);
+    const isHighZoom = options.viewport.scale > ZOOM_LOD_THRESHOLDS.regionMax;
+    const vectorScaleComp = computeRouteScaleComp(options.viewport.scale);
+    const visibleBounds = getVisibleWorldBounds(options.viewport);
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, vw, vh);
@@ -876,14 +1542,6 @@ export class MapCanvasRenderer {
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, vw, vh);
     }
-
-    const cachedBase = this.ensureBaseCache(
-      scene,
-      theme,
-      visibility,
-      dpr,
-      background,
-    );
 
     ctx.save();
     ctx.translate(options.viewport.tx, options.viewport.ty);
@@ -903,19 +1561,105 @@ export class MapCanvasRenderer {
       );
     }
 
-    if (cachedBase) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(cachedBase, 0, 0, scene.width, scene.height);
-    } else {
-      renderBaseLayersToContext(
-        ctx,
+    if (isHighZoom) {
+      // High-zoom crisp path (`scale > 2.0`): blit dynamic high-res viewport tile (15% buffer)
+      // + native crisp vector political borders, water, coastlines, and symbols!
+      const detail = this.ensureHighZoomDetailCache(
         scene,
         theme,
         visibility,
+        options.viewport,
+        dpr,
         background,
-        this.getPaperTile(theme),
       );
+      if (detail) {
+        const [minX, minY, maxX, maxY] = detail.worldBounds;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(detail.canvas, minX, minY, maxX - minX, maxY - minY);
+      } else {
+        renderGeographyBaseToContext(
+          ctx,
+          scene,
+          theme,
+          visibility,
+          background,
+          this.getPaperTile(theme),
+          visibleBounds,
+        );
+        if (visibility.realms) {
+          renderRealmsToContext(ctx, scene, theme, {
+            scaleComp: vectorScaleComp,
+            drawFills: true,
+            drawBorders: false,
+          });
+        }
+      }
+
+      // Razor-sharp native vector realm borders at 2x–6x zoom
+      if (visibility.realms && scene.realms.length > 0) {
+        renderRealmsToContext(ctx, scene, theme, {
+          scaleComp: vectorScaleComp,
+          drawFills: false,
+          drawBorders: true,
+        });
+      }
+    } else {
+      // Standard & overview path (`scale <= 2.0`): decoupled Layer A (geo) + Layer B (realms)
+      const cachedGeo = this.ensureGeoCache(
+        scene,
+        theme,
+        visibility,
+        dpr,
+        background,
+      );
+      if (cachedGeo) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(cachedGeo, 0, 0, scene.width, scene.height);
+      } else {
+        renderGeographyBaseToContext(
+          ctx,
+          scene,
+          theme,
+          visibility,
+          background,
+          this.getPaperTile(theme),
+        );
+      }
+
+      if (visibility.realms && scene.realms.length > 0) {
+        const cachedPolitical = this.ensurePoliticalCache(
+          scene,
+          theme,
+          visibility,
+          dpr,
+        );
+        if (cachedPolitical) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(cachedPolitical, 0, 0, scene.width, scene.height);
+        } else {
+          renderRealmsToContext(ctx, scene, theme, { scaleComp: 1 });
+        }
+      }
+    }
+
+    // Crisp vector water (lakes + rivers) & coastlines (with dark coastal micro-glow) ABOVE realms
+    renderWaterAndCoastlinesToContext(
+      ctx,
+      scene,
+      theme,
+      visibility,
+      isHighZoom ? vectorScaleComp : 1,
+    );
+
+    // LOD-filtered & frustum-culled terrain feature symbols
+    if (visibility.terrain && scene.featureSymbols.length > 0) {
+      drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
+        lodTier: options.disableLodFiltering ? undefined : lodTier,
+        visibleWorldBounds: visibleBounds,
+      });
     }
 
     // Dynamic highlight glow for selected/highlighted realms
@@ -927,6 +1671,7 @@ export class MapCanvasRenderer {
         options.selectedEntityId,
         options.highlightedEntityIds,
         options.highlightColors,
+        vectorScaleComp,
       );
     }
 
@@ -937,41 +1682,69 @@ export class MapCanvasRenderer {
         highlightedEntityIds: options.highlightedEntityIds,
         highlightColors: options.highlightColors,
         viewportScale: options.viewport.scale,
+        lodTier,
+        disableLodFiltering: options.disableLodFiltering,
+      });
+    }
+
+    // Italic major river labels along mid-channel tangents (`region` / `detail` tiers)
+    if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+      drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+        ignoreZoomLod: options.disableLodFiltering,
+        visibleWorldBounds: visibleBounds,
       });
     }
 
     // Optional canvas-side rendering of interactive layers (used for PNG export / pure canvas mode)
     if (options.renderInteractiveOnCanvas) {
-      const scaleComp = Math.max(
-        0.55,
-        Math.min(1.25, 1 / Math.pow(Math.max(0.25, options.viewport.scale), 0.35)),
-      );
+      const boostedSet = new Set<string>(options.highlightedEntityIds ?? []);
+      if (options.selectedEntityId) boostedSet.add(options.selectedEntityId);
 
       if (visibility.settlements) {
         for (const s of scene.settlements) {
-          drawSettlementIcon(ctx, s, theme, scaleComp);
+          if (
+            !options.disableLodFiltering &&
+            !isSettlementVisibleAtLod(s, lodTier, boostedSet.has(s.id))
+          ) {
+            continue;
+          }
+          drawSettlementIcon(ctx, s, theme, vectorScaleComp);
         }
       }
 
       if (visibility.annotations) {
         for (const ann of scene.annotations) {
-          drawAnnotationMarker(ctx, ann, theme, scaleComp);
+          const badge = resolveAnnotationBadgeKind(ann);
+          const isBoosted = boostedSet.has(ann.id);
+          if (!options.disableLodFiltering && !isBoosted) {
+            if (lodTier === 'world' && badge !== 'warning' && badge !== 'battle') {
+              continue;
+            }
+            if (lodTier === 'region' && badge === 'note') {
+              continue;
+            }
+          }
+          drawAnnotationMarker(ctx, ann, theme, vectorScaleComp);
         }
       }
 
       if (options.overlays && options.overlays.length > 0) {
         for (const pin of options.overlays) {
-          drawOverlayPin(ctx, pin, theme, scaleComp);
+          drawOverlayPin(ctx, pin, theme, vectorScaleComp);
         }
       }
 
       if (visibility.labels && scene.labels.length > 0) {
-        const visibleBounds = getVisibleWorldBounds(options.viewport);
         const positioned = layoutVisibleLabels(
           scene.labels,
           options.viewport.scale,
           160,
-          { visibleWorldBounds: visibleBounds },
+          {
+            visibleWorldBounds: visibleBounds,
+            boostedEntityIds: boostedSet,
+            disableZoomFiltering: options.disableLodFiltering,
+            themeId: theme.id,
+          },
         );
         drawLabelsOnCanvas(ctx, positioned, theme, options.viewport.scale);
       }
@@ -1010,8 +1783,6 @@ export class MapCanvasRenderer {
           theme,
         );
       } else {
-        // Keep bottom-right clear for UI zoom capsule; pair compass + scale bar neatly at bottom-left
-        // Offset by safeInsets so desktop sidebars and mobile bottom controls never occlude them.
         const compact = vw < 640;
         const compassR = compact ? 18 : 24;
         const leftMargin = safeLeft + (compact ? 14 : 20);
@@ -1045,12 +1816,15 @@ export function renderSceneToContext(
   const visibility = mergeVisibility(options.visibility);
   const background = options.background ?? 'theme';
   const paperTile = createProceduralPaperCanvas(theme);
+  const scaleComp = computeRouteScaleComp(options.viewport.scale);
 
   ctx.save();
   ctx.translate(options.viewport.tx, options.viewport.ty);
   ctx.scale(options.viewport.scale, options.viewport.scale);
 
-  renderBaseLayersToContext(ctx, scene, theme, visibility, background, paperTile);
+  renderBaseLayersToContext(ctx, scene, theme, visibility, background, paperTile, {
+    scaleComp,
+  });
 
   if (visibility.realms) {
     drawRealmHighlights(
@@ -1060,6 +1834,7 @@ export function renderSceneToContext(
       options.selectedEntityId,
       options.highlightedEntityIds,
       options.highlightColors,
+      scaleComp,
     );
   }
 
@@ -1069,15 +1844,17 @@ export function renderSceneToContext(
       highlightedEntityIds: options.highlightedEntityIds,
       highlightColors: options.highlightColors,
       viewportScale: options.viewport.scale,
+      disableLodFiltering: true,
+    });
+  }
+
+  if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+    drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+      ignoreZoomLod: true,
     });
   }
 
   if (options.renderInteractiveOnCanvas) {
-    const scaleComp = Math.max(
-      0.55,
-      Math.min(1.25, 1 / Math.pow(Math.max(0.25, options.viewport.scale), 0.35)),
-    );
-
     if (visibility.settlements) {
       for (const s of scene.settlements) {
         drawSettlementIcon(ctx, s, theme, scaleComp);
@@ -1105,6 +1882,7 @@ export function renderSceneToContext(
         {
           visibleWorldBounds: visibleBounds,
           disableZoomFiltering: true,
+          themeId: theme.id,
         },
       );
       drawLabelsOnCanvas(ctx, positioned, theme, options.viewport.scale);

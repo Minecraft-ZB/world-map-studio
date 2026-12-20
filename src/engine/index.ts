@@ -21,6 +21,7 @@ import {
   createElevationField,
   createSimplex2D,
   fbm2D,
+  normalizeContinentTemplate,
   ridgedFbm2D,
   type ElevationFieldEvaluator,
   type FbmOptions,
@@ -31,8 +32,12 @@ import { createPrng, cyrb128, type Prng } from './prng';
 import {
   createSnapshot,
   createUndoManager,
+  deleteSnapshot,
+  hasUnsavedChangesComparedToActiveSnapshot,
   switchSnapshot,
+  updateSnapshot,
   type UndoRedoManager,
+  type UpdateSnapshotPatch,
 } from './timeline';
 import {
   REALM_COLOR_PALETTE,
@@ -58,6 +63,9 @@ export {
   applyMutation,
   createSnapshot,
   switchSnapshot,
+  updateSnapshot,
+  deleteSnapshot,
+  hasUnsavedChangesComparedToActiveSnapshot,
   hitTest,
   // Undo / Redo & Caches
   createUndoManager,
@@ -74,6 +82,7 @@ export {
   createSimplex2D,
   fbm2D,
   ridgedFbm2D,
+  normalizeContinentTemplate,
   createElevationField,
   buildMesh,
   getOrBuildMesh,
@@ -87,4 +96,5 @@ export type {
   ElevationFieldEvaluator,
   PathfindingTerrain,
   UndoRedoManager,
+  UpdateSnapshotPatch,
 };

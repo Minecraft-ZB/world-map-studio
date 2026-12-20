@@ -62,22 +62,33 @@ import {
   screenToWorld,
   zoomAtPoint,
 } from '../renderer';
-import type { ViewportTransform } from '../schema';
+import type { ThemeId, ViewportTransform } from '../schema';
 import {
   RuntimeMapRenderer,
   collectResolvedPlaces,
+  resolveRuntimeThemeTokens,
   type RuntimeHitResult,
   type RuntimeRendererStats,
   type RuntimeThemeMode,
 } from './runtimeRenderer';
 
 /* -------------------------------------------------------------------------- */
-/* 1. Public Extended Controller Interface                                    */
+/* 1. Public Extended Options & Controller Interface                          */
 /* -------------------------------------------------------------------------- */
+
+export interface RuntimeMountOptions extends MountWorldMapOptions {
+  /**
+   * Optional cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas').
+   * Resolution priority: `options.stylePreset` > compatible `baseMap.geometry` themeId > theme default.
+   */
+  stylePreset?: ThemeId;
+}
 
 export interface MountedWorldMapController extends WorldMapController {
   setActiveWorld(worldKey: string): void;
   setBindings(bindings: MapBindingTable): void;
+  /** Optional incremental preset switcher (pass `null` to clear override and revert to theme default). */
+  setStylePreset?(preset: ThemeId | null): void;
   getState(): WorldMapControllerState;
   /** Optional helper to inspect renderer cache hit / frame metrics (useful in diagnostics & tests). */
   getRendererStats(): RuntimeRendererStats;
@@ -263,13 +274,37 @@ function cancelRaf(id: number): void {
   }
 }
 
+function getHitIdentityKey(hit: RuntimeHitResult | null): string {
+  if (!hit) return 'none';
+  switch (hit.kind) {
+    case 'pin':
+      return `pin:${hit.pin.pinId}`;
+    case 'place':
+      return `place:${hit.place.placeId}`;
+    case 'route':
+      return `route:${hit.route.routeId}`;
+    case 'region':
+      return `region:${hit.regionId}`;
+  }
+}
+
+function setCssVar(el: HTMLElement, name: string, value: string): void {
+  const styleObj = el.style as CSSStyleDeclaration | Record<string, string> | undefined;
+  if (!styleObj) return;
+  if (typeof (styleObj as CSSStyleDeclaration).setProperty === 'function') {
+    (styleObj as CSSStyleDeclaration).setProperty(name, value);
+  } else {
+    (styleObj as Record<string, string>)[name] = value;
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* 4. Main Mount Factory                                                      */
 /* -------------------------------------------------------------------------- */
 
 export function mountWorldMap(
   container: HTMLElement,
-  options: MountWorldMapOptions,
+  options: RuntimeMountOptions,
 ): MountedWorldMapController {
   const doc = getOwnerDocument(container);
   const locale: Locale = options.locale ?? 'zh';
@@ -280,6 +315,7 @@ export function mountWorldMap(
   const t = (zh: string, en: string): string => (locale === 'en' ? en : zh);
 
   let themeMode: RuntimeThemeMode = options.theme;
+  let stylePreset: ThemeId | undefined = options.stylePreset;
   let bindings: MapBindingTable | undefined = options.bindings;
   let hasSnapshot = options.initialSnapshot !== undefined;
   let spoilers: boolean =
@@ -315,6 +351,9 @@ export function mountWorldMap(
   let hoveredHit: RuntimeHitResult | null = null;
   let selectedHit: RuntimeHitResult | null = null;
   let hoverClientPos: [number, number] | null = null;
+  let pinnedCardHit: RuntimeHitResult | null = null;
+  let pinnedCardClientPos: [number, number] | null = null;
+  let renderedTooltipSignature = '';
   let focusPulse: { coord: [number, number]; startedAtMs: number; expiresAtMs: number } | null =
     null;
 
@@ -373,10 +412,15 @@ export function mountWorldMap(
   chrome.className = 'wm-chrome';
   root.appendChild(chrome);
 
+  // Responsive top bar wrapping left & right groups to eliminate narrow-screen (<=480px) collisions
+  const topBar = doc.createElement('div');
+  topBar.className = 'wm-top-bar';
+  chrome.appendChild(topBar);
+
   // Top-left bar: world switcher + layers toggle
   const topLeft = doc.createElement('div');
   topLeft.className = 'wm-top-left';
-  chrome.appendChild(topLeft);
+  topBar.appendChild(topLeft);
 
   const worldBar = doc.createElement('div');
   worldBar.className = 'wm-pill-group wm-worlds';
@@ -397,7 +441,7 @@ export function mountWorldMap(
   // Top-right bar: zoom + optional edit & unbound places
   const topRight = doc.createElement('div');
   topRight.className = 'wm-top-right';
-  chrome.appendChild(topRight);
+  topBar.appendChild(topRight);
 
   const zoomGroup = doc.createElement('div');
   zoomGroup.className = 'wm-pill-group wm-zoom-bar';
@@ -690,6 +734,25 @@ export function mountWorldMap(
   let editRouteProgress = 0.6;
   let editRouteName = t('新建干线', 'New Line');
 
+  const syncStyleAttribute = (): void => {
+    const resolvedTheme = resolveRuntimeThemeTokens(themeMode, stylePreset, evaluated.baseMap);
+    root.setAttribute('data-wm-style', resolvedTheme.id);
+  };
+
+  const syncChromeLayoutOffsets = (): void => {
+    const topBarHeight =
+      (topBar as unknown as { offsetHeight?: number }).offsetHeight ||
+      (viewport.viewportWidth <= 480 ? 74 : 40);
+    const bannerTop = topBarHeight + 14;
+    setCssVar(root, '--wm-banner-top', `${Math.round(bannerTop)}px`);
+
+    const bannerHeight = !modeBanner.hidden
+      ? ((modeBanner as unknown as { offsetHeight?: number }).offsetHeight || 36) + 8
+      : 0;
+    const panelTop = bannerTop + bannerHeight;
+    setCssVar(root, '--wm-panel-top', `${Math.round(panelTop)}px`);
+  };
+
   const syncModeBanner = (): void => {
     if (pendingBindPlace) {
       const label = pendingBindPlace.title || pendingBindPlace.placeId;
@@ -699,6 +762,7 @@ export function mountWorldMap(
       );
       modeBanner.hidden = false;
       canvas.classList.add('wm-crosshair');
+      syncChromeLayoutOffsets();
       return;
     }
 
@@ -721,11 +785,13 @@ export function mountWorldMap(
       }
       modeBanner.hidden = false;
       canvas.classList.add('wm-crosshair');
+      syncChromeLayoutOffsets();
       return;
     }
 
     modeBanner.hidden = true;
     canvas.classList.remove('wm-crosshair');
+    syncChromeLayoutOffsets();
   };
 
   const renderUnboundPanel = (): void => {
@@ -1138,75 +1204,119 @@ export function mountWorldMap(
   };
 
   /* ------------------------------------------------------------------------ */
-  /* Tooltip Formatter (Strictly Operates on Spoiler-Filtered Hit)            */
+  /* Tooltip & Touch Info Card (Strictly Operates on Spoiler-Filtered Hit)    */
   /* ------------------------------------------------------------------------ */
 
   const updateTooltip = (): void => {
-    if (!hoveredHit || !hoverClientPos) {
+    const isCard = pinnedCardHit !== null;
+    const activeHit = pinnedCardHit ?? hoveredHit;
+    const activePos = pinnedCardClientPos ?? hoverClientPos;
+
+    if (!activeHit || !activePos) {
       tooltipEl.hidden = true;
+      tooltipEl.classList.remove('wm-tooltip-card');
+      renderedTooltipSignature = '';
       return;
     }
 
-    tooltipEl.textContent = '';
-    const titleEl = doc.createElement('div');
-    titleEl.className = 'wm-tooltip-title';
-    const subEl = doc.createElement('div');
-    subEl.className = 'wm-tooltip-sub';
+    const signature = `${isCard ? 'card' : 'hover'}|${getHitIdentityKey(activeHit)}|${Math.round(currentTick)}|${spoilers ? 1 : 0}`;
+    if (signature !== renderedTooltipSignature) {
+      renderedTooltipSignature = signature;
+      tooltipEl.textContent = '';
 
-    if (hoveredHit.kind === 'pin') {
-      const pin = hoveredHit.pin;
-      titleEl.textContent = `${PIN_KIND_NAMES[pin.kind][locale]} · ${pin.title}`;
-      const details: string[] = [];
-      if (pin.summary) details.push(pin.summary);
-      if (pin.erosionStatus) details.push(`${t('侵蚀态', 'Erosion')}: ${pin.erosionStatus}`);
-      details.push(`tick ${pin.tickLo}–${pin.tickHi}`);
-      subEl.textContent = details.join(' · ');
-    } else if (hoveredHit.kind === 'place') {
-      const p = hoveredHit.place;
-      titleEl.textContent = p.name;
-      const regName = p.regionId
-        ? evaluated.baseMap?.regions.find((r) => r.regionId === p.regionId)?.name
-        : undefined;
-      const terr = p.regionId ? evaluated.territoryByRegionId[p.regionId] : undefined;
-      const parts: string[] = [];
-      if (regName) parts.push(regName);
-      if (terr?.factionName) {
-        parts.push(`${terr.factionName} (${CONTROL_KIND_NAMES[terr.controlKind][locale]})`);
-      }
-      if (p.fromBinding) parts.push(t('已绑定坐标', 'Bound'));
-      subEl.textContent = parts.join(' · ') || p.placeId;
-    } else if (hoveredHit.kind === 'route') {
-      const r = hoveredHit.route;
-      titleEl.textContent = `${ROUTE_KIND_NAMES[r.kind][locale]} · ${r.name}`;
-      const statusText =
-        r.status === 'building'
-          ? `${ROUTE_STATUS_NAMES[r.status][locale]} ${Math.round(r.progress * 100)}%`
-          : ROUTE_STATUS_NAMES[r.status][locale];
-      const parts = [statusText];
-      if (r.controllerName) parts.push(r.controllerName);
-      if (r.isCrossWorld) parts.push(t('跨世界通道', 'Cross-World'));
-      subEl.textContent = parts.join(' · ');
-    } else {
-      titleEl.textContent = hoveredHit.regionName;
-      const terr = hoveredHit.territory;
-      if (terr && terr.orgId !== null) {
-        const fac = terr.factionName ?? terr.orgId;
-        const dissolvedTag = terr.dissolved ? t('（已覆灭）', ' (dissolved)') : '';
-        subEl.textContent = `${fac}${dissolvedTag} · ${CONTROL_KIND_NAMES[terr.controlKind][locale]}`;
+      const headerRow = doc.createElement('div');
+      headerRow.className = 'wm-tooltip-header';
+
+      const titleEl = doc.createElement('div');
+      titleEl.className = 'wm-tooltip-title';
+      const subEl = doc.createElement('div');
+      subEl.className = 'wm-tooltip-sub';
+
+      if (activeHit.kind === 'pin') {
+        const pin = activeHit.pin;
+        titleEl.textContent = `${PIN_KIND_NAMES[pin.kind][locale]} · ${pin.title}`;
+        const details: string[] = [];
+        if (pin.summary) details.push(pin.summary);
+        if (pin.erosionStatus) details.push(`${t('侵蚀态', 'Erosion')}: ${pin.erosionStatus}`);
+        details.push(`tick ${pin.tickLo}–${pin.tickHi}`);
+        subEl.textContent = details.join(' · ');
+      } else if (activeHit.kind === 'place') {
+        const p = activeHit.place;
+        titleEl.textContent = p.name;
+        const regName = p.regionId
+          ? evaluated.baseMap?.regions.find((r) => r.regionId === p.regionId)?.name
+          : undefined;
+        const terr = p.regionId ? evaluated.territoryByRegionId[p.regionId] : undefined;
+        const parts: string[] = [];
+        if (regName) parts.push(regName);
+        if (terr?.factionName) {
+          parts.push(`${terr.factionName} (${CONTROL_KIND_NAMES[terr.controlKind][locale]})`);
+        }
+        if (p.fromBinding) parts.push(t('已绑定坐标', 'Bound'));
+        subEl.textContent = parts.join(' · ') || p.placeId;
+      } else if (activeHit.kind === 'route') {
+        const r = activeHit.route;
+        titleEl.textContent = `${ROUTE_KIND_NAMES[r.kind][locale]} · ${r.name}`;
+        const statusText =
+          r.status === 'building'
+            ? `${ROUTE_STATUS_NAMES[r.status][locale]} ${Math.round(r.progress * 100)}%`
+            : ROUTE_STATUS_NAMES[r.status][locale];
+        const parts = [statusText];
+        if (r.controllerName) parts.push(r.controllerName);
+        if (r.isCrossWorld) parts.push(t('跨世界通道', 'Cross-World'));
+        subEl.textContent = parts.join(' · ');
       } else {
-        subEl.textContent = t('无主荒地', 'Unclaimed territory');
+        titleEl.textContent = activeHit.regionName;
+        const terr = activeHit.territory;
+        if (terr && terr.orgId !== null) {
+          const fac = terr.factionName ?? terr.orgId;
+          const dissolvedTag = terr.dissolved ? t('（已覆灭）', ' (dissolved)') : '';
+          subEl.textContent = `${fac}${dissolvedTag} · ${CONTROL_KIND_NAMES[terr.controlKind][locale]}`;
+        } else {
+          subEl.textContent = t('无主荒地', 'Unclaimed territory');
+        }
       }
+
+      headerRow.appendChild(titleEl);
+      if (isCard) {
+        const closeBtn = doc.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'wm-tooltip-close';
+        closeBtn.textContent = '×';
+        closeBtn.setAttribute('aria-label', t('关闭信息卡', 'Close info card'));
+        closeBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation?.();
+          pinnedCardHit = null;
+          pinnedCardClientPos = null;
+          hoveredHit = null;
+          hoverClientPos = null;
+          updateTooltip();
+          renderFrameNow();
+        });
+        headerRow.appendChild(closeBtn);
+      }
+
+      tooltipEl.appendChild(headerRow);
+      tooltipEl.appendChild(subEl);
     }
 
-    tooltipEl.appendChild(titleEl);
-    tooltipEl.appendChild(subEl);
+    tooltipEl.classList.toggle('wm-tooltip-card', isCard);
     tooltipEl.hidden = false;
 
-    const maxLeft = Math.max(8, viewport.viewportWidth - 268);
-    const maxTop = Math.max(8, viewport.viewportHeight - 92);
-    const x = Math.min(maxLeft, Math.max(8, hoverClientPos[0] + 14));
-    const y = Math.min(maxTop, Math.max(8, hoverClientPos[1] + 14));
-    tooltipEl.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    const cardWidth = Math.min(268, Math.max(180, viewport.viewportWidth - 20));
+    const maxLeft = Math.max(8, viewport.viewportWidth - cardWidth - 8);
+    const maxTop = Math.max(8, viewport.viewportHeight - (isCard ? 124 : 92));
+    if (isCard && viewport.viewportWidth <= 480) {
+      // On narrow mobile screens, anchor card cleanly centered above the bottom timeline bar
+      const x = Math.max(8, Math.round((viewport.viewportWidth - cardWidth) * 0.5));
+      const y = Math.max(8, Math.round(viewport.viewportHeight - 134));
+      tooltipEl.style.transform = `translate(${x}px, ${y}px)`;
+    } else {
+      const offset = isCard ? 10 : 14;
+      const x = Math.min(maxLeft, Math.max(8, activePos[0] + offset));
+      const y = Math.min(maxTop, Math.max(8, activePos[1] + offset));
+      tooltipEl.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    }
   };
 
   /* ------------------------------------------------------------------------ */
@@ -1220,6 +1330,7 @@ export function mountWorldMap(
       evaluated,
       viewport,
       themeMode,
+      stylePreset,
       layerVisibility,
       bindings,
       highlightedEntityIds: highlights,
@@ -1313,6 +1424,7 @@ export function mountWorldMap(
         20,
       );
     }
+    syncChromeLayoutOffsets();
     renderFrameNow();
   };
 
@@ -1338,9 +1450,13 @@ export function mountWorldMap(
     activeWorldKey = normalized;
     hoveredHit = null;
     selectedHit = null;
+    pinnedCardHit = null;
+    pinnedCardClientPos = null;
     draftRoutePoints = [];
     recomputeEvaluated();
+    syncStyleAttribute();
     renderWorldSwitcher();
+    syncChromeLayoutOffsets();
     renderUnboundPanel();
     syncTimelineChrome();
     fitCurrentWorld();
@@ -1372,6 +1488,7 @@ export function mountWorldMap(
 
   const activePointers = new Map<number, { x: number; y: number }>();
   let dragPointerId: number | null = null;
+  let dragPointerType = 'mouse';
   let dragStartX = 0;
   let dragStartY = 0;
   let dragLastX = 0;
@@ -1388,7 +1505,11 @@ export function mountWorldMap(
     return [clientX - rect.left, clientY - rect.top];
   };
 
-  const handleCanvasClick = (worldPt: [number, number]): void => {
+  const handleCanvasClick = (
+    worldPt: [number, number],
+    localPt: [number, number],
+    pointerType = 'mouse',
+  ): void => {
     // 1. Unbound place binding mode (highest priority when active)
     if (canEdit && pendingBindPlace) {
       const regionHit = renderer.hitTest(
@@ -1526,9 +1647,36 @@ export function mountWorldMap(
     // 3. Standard interactive selection callbacks (strictly spoiler-gated!)
     const hit = renderer.hitTest(worldPt, evaluated, viewport.scale, layerVisibility, bindings);
     selectedHit = hit;
-    renderFrameNow();
 
-    if (!hit) return;
+    // Touch / compact mobile tap pops a lightweight dismissible info card via `.wm-tooltip`;
+    // tapping blank canvas dismisses any active card.
+    const isTouchOrCompactTap =
+      pointerType === 'touch' ||
+      pointerType === 'pen' ||
+      viewport.viewportWidth <= 640;
+    if (!hit) {
+      if (pinnedCardHit !== null || hoveredHit !== null) {
+        pinnedCardHit = null;
+        pinnedCardClientPos = null;
+        hoveredHit = null;
+        hoverClientPos = null;
+        updateTooltip();
+      }
+      renderFrameNow();
+      return;
+    }
+
+    if (isTouchOrCompactTap) {
+      pinnedCardHit = hit;
+      pinnedCardClientPos = localPt;
+      updateTooltip();
+    } else if (pinnedCardHit !== null) {
+      pinnedCardHit = null;
+      pinnedCardClientPos = null;
+      updateTooltip();
+    }
+
+    renderFrameNow();
     if (hit.kind === 'pin') {
       const rawPin = snapshot.pins.find((p) => p.pinId === hit.pin.pinId);
       callbacks.onSelectPin?.(
@@ -1612,6 +1760,7 @@ export function mountWorldMap(
 
     if (activePointers.size === 1) {
       dragPointerId = pid;
+      dragPointerType = pev.pointerType || 'mouse';
       dragStartX = pt[0];
       dragStartY = pt[1];
       dragLastX = pt[0];
@@ -1660,7 +1809,11 @@ export function mountWorldMap(
       if (!dragMoved && Math.hypot(pt[0] - dragStartX, pt[1] - dragStartY) > 4) {
         dragMoved = true;
         canvas.classList.add('wm-dragging');
+        pinnedCardHit = null;
+        pinnedCardClientPos = null;
         tooltipEl.hidden = true;
+        tooltipEl.classList.remove('wm-tooltip-card');
+        renderedTooltipSignature = '';
       }
       if (dragMoved) {
         viewport = clampViewportToScene(panViewport(viewport, dx, dy), bounds.width, bounds.height);
@@ -1671,14 +1824,21 @@ export function mountWorldMap(
       return;
     }
 
-    // Hover hit test
+    // Touch pointers do not hover; tap handles lightweight touch info cards
+    if (pev.pointerType === 'touch') {
+      return;
+    }
+
+    // Hover hit test — strictly compare entity identity key (NOT pixel coords!) to eliminate 1px empty redraws
     hoverClientPos = pt;
     const worldPt = screenToWorld(pt, viewport);
     const nextHit = renderer.hitTest(worldPt, evaluated, viewport.scale, layerVisibility, bindings);
-    const prevKey = hoveredHit ? `${hoveredHit.kind}:${JSON.stringify(hoveredHit.coord)}` : '';
-    const nextKey = nextHit ? `${nextHit.kind}:${JSON.stringify(nextHit.coord)}` : '';
+    const prevKey = getHitIdentityKey(hoveredHit);
+    const nextKey = getHitIdentityKey(nextHit);
     hoveredHit = nextHit;
-    updateTooltip();
+    if (!pinnedCardHit) {
+      updateTooltip();
+    }
     if (prevKey !== nextKey) {
       renderFrameNow();
     }
@@ -1690,6 +1850,7 @@ export function mountWorldMap(
     const pt = getLocalCanvasPoint(pev.clientX, pev.clientY);
     const wasPrimaryDrag = dragPointerId === pid;
     const wasMoved = dragMoved;
+    const pointerType = pev.pointerType || dragPointerType;
 
     activePointers.delete(pid);
     if (activePointers.size < 2) {
@@ -1701,7 +1862,7 @@ export function mountWorldMap(
       dragMoved = false;
       canvas.classList.remove('wm-dragging');
       if (treatAsClick && !wasMoved) {
-        handleCanvasClick(screenToWorld(pt, viewport));
+        handleCanvasClick(screenToWorld(pt, viewport), pt, pointerType);
       }
     }
   };
@@ -1710,10 +1871,15 @@ export function mountWorldMap(
   addListener(canvas, 'pointercancel', (ev) => endPointer(ev, false));
   addListener(canvas, 'pointerleave', () => {
     if (dragPointerId === null) {
+      const hadHover = hoveredHit !== null;
       hoveredHit = null;
       hoverClientPos = null;
-      tooltipEl.hidden = true;
-      renderFrameNow();
+      if (!pinnedCardHit) {
+        updateTooltip();
+      }
+      if (hadHover) {
+        renderFrameNow();
+      }
     }
   });
 
@@ -1756,6 +1922,7 @@ export function mountWorldMap(
     layersPanel.hidden = !layersPanelOpen;
     layersBtn.classList.toggle('wm-active', layersPanelOpen);
     if (layersPanelOpen) renderLayersPanel();
+    syncChromeLayoutOffsets();
   });
 
   if (editBtn) {
@@ -1818,15 +1985,22 @@ export function mountWorldMap(
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     addListener(window, 'keydown', (ev) => {
       const kev = ev as KeyboardEvent;
-      if (kev.key === 'Escape' && (pendingBindPlace || editPanelOpen)) {
-        pendingBindPlace = null;
-        editPanelOpen = false;
-        draftRoutePoints = [];
-        editPanel.hidden = true;
-        editBtn?.classList.remove('wm-active');
-        renderUnboundPanel();
-        syncModeBanner();
-        renderFrameNow();
+      if (kev.key === 'Escape') {
+        if (pinnedCardHit) {
+          pinnedCardHit = null;
+          pinnedCardClientPos = null;
+          updateTooltip();
+        }
+        if (pendingBindPlace || editPanelOpen) {
+          pendingBindPlace = null;
+          editPanelOpen = false;
+          draftRoutePoints = [];
+          editPanel.hidden = true;
+          editBtn?.classList.remove('wm-active');
+          renderUnboundPanel();
+          syncModeBanner();
+          renderFrameNow();
+        }
       }
     });
   }
@@ -1860,7 +2034,9 @@ export function mountWorldMap(
       tickAnim = null;
       currentTick = tick;
       hoveredHit = null;
-      tooltipEl.hidden = true;
+      pinnedCardHit = null;
+      pinnedCardClientPos = null;
+      updateTooltip();
       recomputeEvaluated();
       syncTimelineChrome();
       renderUnboundPanel();
@@ -1971,7 +2147,9 @@ export function mountWorldMap(
       currentTick = nextSnapshot.tick;
       tickAnim = null;
       hoveredHit = null;
-      tooltipEl.hidden = true;
+      pinnedCardHit = null;
+      pinnedCardClientPos = null;
+      updateTooltip();
       recomputeEvaluated();
       syncTimelineChrome();
       refreshExternalUnboundPlaces();
@@ -2101,6 +2279,16 @@ export function mountWorldMap(
       if (destroyed || theme === themeMode) return;
       themeMode = theme;
       root.setAttribute('data-wm-theme', themeMode);
+      syncStyleAttribute();
+      renderFrameNow();
+    },
+
+    setStylePreset(preset: ThemeId | null): void {
+      if (destroyed) return;
+      const next = preset ?? undefined;
+      if (next === stylePreset) return;
+      stylePreset = next;
+      syncStyleAttribute();
       renderFrameNow();
     },
 
@@ -2186,6 +2374,9 @@ export function mountWorldMap(
       activePointers.clear();
       hoveredHit = null;
       selectedHit = null;
+      pinnedCardHit = null;
+      pinnedCardClientPos = null;
+      renderedTooltipSignature = '';
       cameraAnim = null;
       tickAnim = null;
       focusPulse = null;
@@ -2206,7 +2397,9 @@ export function mountWorldMap(
   };
 
   // Initial chrome sync & first paint
+  syncStyleAttribute();
   renderWorldSwitcher();
+  syncChromeLayoutOffsets();
   syncTimelineChrome();
   refreshExternalUnboundPlaces();
   renderUnboundPanel();

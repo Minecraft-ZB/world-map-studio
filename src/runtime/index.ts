@@ -12,6 +12,7 @@ import './runtime.css';
 
 export {
   mountWorldMap,
+  type RuntimeMountOptions,
   type MountedWorldMapController,
 } from './mountWorldMap';
 

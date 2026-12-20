@@ -2,6 +2,7 @@ export * from './MapViewport';
 export * from './TopBar';
 export * from './LeftPanel';
 export * from './ToolDock';
+export * from './TimelineBar';
 export * from './InspectorDrawer';
 export * from './ImportExportModal';
 export * from './MobileSheet';

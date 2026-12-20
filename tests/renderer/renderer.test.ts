@@ -21,6 +21,8 @@ import {
 import {
   MAX_INTERACTIVE_OVERLAY_NODES,
   SVG_LAYER_IDS,
+  ZOOM_LOD_LABELS_ZH,
+  ZOOM_LOD_THRESHOLDS,
   buildInteractiveOverlayModel,
   clampExportDimensions,
   computeScaleBarMetrics,
@@ -32,17 +34,20 @@ import {
   fitSceneToViewport,
   focusBoundsInViewport,
   getVisibleWorldBounds,
+  getZoomLodTier,
   layoutVisibleLabels,
   offsetPolyline,
   resolveLabelColor,
   sampleRouteAlongArc,
   screenToWorld,
+  selectMajorRiverLabels,
   smoothRoutePolyline,
   viewportStateToTransform,
   viewportTransformToState,
   worldToScreen,
   zoomAtPoint,
 } from '../../src/renderer';
+import { buildRenderScene, generateDocument } from '../../src/engine';
 
 const VALID_COLOR_REGEX =
   /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*[\d.,\s%]+\)|hsla?\(\s*[\d.,\s%deg]+\))$/;
@@ -991,5 +996,255 @@ describe('100% Headless True-Vector 10-Layer SVG Exporter', () => {
     await expect(
       exportToPng(scene, doc, getThemeTokens('parchment-fantasy'), { scale: 2 }),
     ).rejects.toThrow(/Canvas 2D/i);
+  });
+});
+
+describe('Phase 1 Regressions: Four-Quadrant Label Avoidance, River Labels, SVG Layer Order & 3-Tier Zoom LOD', () => {
+  it('uses four-quadrant fallback on crowded/coincident labels instead of dropping them immediately', () => {
+    // 1. Crowded nearby settlement labels: bottom boxes collide with capital,
+    // triggering top / right / left four-quadrant fallback instead of dropping labels.
+    const crowdedSettlements: RenderedLabel[] = [
+      {
+        id: 'lbl_crowd_a',
+        entityId: 'stl_a',
+        layer: 'settlements',
+        text: '王都中枢',
+        position: [600, 400],
+        priority: 10,
+        fontSize: 14,
+        style: 'capital',
+      },
+      {
+        id: 'lbl_crowd_b',
+        entityId: 'stl_b',
+        layer: 'settlements',
+        text: '东门镇',
+        position: [618, 400],
+        priority: 8,
+        fontSize: 12,
+        style: 'city',
+      },
+      {
+        id: 'lbl_crowd_c',
+        entityId: 'stl_c',
+        layer: 'settlements',
+        text: '西原驿',
+        position: [574, 396],
+        priority: 7,
+        fontSize: 12,
+        style: 'city',
+      },
+      {
+        id: 'lbl_crowd_d',
+        entityId: 'stl_d',
+        layer: 'settlements',
+        text: '南桥堡',
+        position: [634, 406],
+        priority: 6,
+        fontSize: 12,
+        style: 'city',
+      },
+    ];
+
+    const withFourQuad = layoutVisibleLabels(crowdedSettlements, 1.0, 50, {
+      enableFourQuadrant: true,
+    });
+    const withoutFourQuad = layoutVisibleLabels(crowdedSettlements, 1.0, 50, {
+      enableFourQuadrant: false,
+    });
+
+    expect(withFourQuad.length).toBeGreaterThan(withoutFourQuad.length);
+    expect(withFourQuad.length).toBeGreaterThanOrEqual(3);
+    expect(withFourQuad.some((l) => l.quadrant && l.quadrant !== 'bottom')).toBe(true);
+
+    // Verify all placed labels are strictly collision-free
+    for (let i = 0; i < withFourQuad.length; i += 1) {
+      for (let j = i + 1; j < withFourQuad.length; j += 1) {
+        const a = withFourQuad[i].screenBox;
+        const b = withFourQuad[j].screenBox;
+        const overlaps = !(a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3]);
+        expect(overlaps).toBe(false);
+      }
+    }
+
+    // 2. Coincident region labels at exact same point also fall back to non-default quadrant ('bottom'/'top')
+    const coincidentRegions: RenderedLabel[] = [
+      {
+        id: 'lbl_reg_1',
+        entityId: 'reg_1',
+        layer: 'regions',
+        text: '苍翠高原',
+        position: [700, 500],
+        priority: 10,
+        fontSize: 15,
+        style: 'region',
+      },
+      {
+        id: 'lbl_reg_2',
+        entityId: 'reg_2',
+        layer: 'regions',
+        text: '霜雪脊脉',
+        position: [700, 500],
+        priority: 9,
+        fontSize: 15,
+        style: 'region',
+      },
+    ];
+    const placedRegions = layoutVisibleLabels(coincidentRegions, 1.0, 20, {
+      enableFourQuadrant: true,
+    });
+    expect(placedRegions).toHaveLength(2);
+    expect(placedRegions[0].quadrant).toBe('center');
+    expect(placedRegions[1].quadrant).not.toBe('center');
+  });
+
+  it('generates Chinese names for major rivers, selects upright river labels, and exports italic waterway names inside layer-labels', () => {
+    const doc = generateDocument('worldloom-chronicle-2026', {
+      template: 'single-continent',
+      cellCount: 1600,
+      seaLevel: 0.42,
+      realmCount: 5,
+      settlementDensity: 0.55,
+    });
+    const scene = buildRenderScene(doc);
+
+    expect(scene.rivers.length).toBeGreaterThan(0);
+    for (const river of scene.rivers) {
+      expect(river.name).toBeDefined();
+      expect(river.name!).toMatch(/^[\u4e00-\u9fa5]{2,}$/);
+    }
+
+    const riverLabels = selectMajorRiverLabels(scene.rivers, 6);
+    expect(riverLabels.length).toBeGreaterThan(0);
+    expect(riverLabels.length).toBeLessThanOrEqual(6);
+    for (const rl of riverLabels) {
+      expect(rl.name).toMatch(/^[\u4e00-\u9fa5]{2,}$/);
+      expect(rl.angleRad).toBeGreaterThanOrEqual(-Math.PI * 0.5 - 1e-6);
+      expect(rl.angleRad).toBeLessThanOrEqual(Math.PI * 0.5 + 1e-6);
+    }
+
+    const svg = exportToSvg(scene, doc, getThemeTokens('parchment-fantasy'));
+    assertWellFormedXml(svg);
+
+    const labelsIdx = svg.indexOf('<g id="layer-labels"');
+    expect(labelsIdx).toBeGreaterThan(0);
+    const labelsSection = svg.slice(labelsIdx);
+    expect(labelsSection).toContain('data-label-style="water"');
+    expect(labelsSection).toContain('font-style="italic"');
+    expect(labelsSection).toContain(riverLabels[0].name);
+  });
+
+  it('orders layer-realms strictly after layer-terrain and before layer-water in SVG export with zero <image>/<script>', () => {
+    const terrainOrderIdx = SVG_LAYER_IDS.indexOf('layer-terrain');
+    const realmsOrderIdx = SVG_LAYER_IDS.indexOf('layer-realms');
+    const waterOrderIdx = SVG_LAYER_IDS.indexOf('layer-water');
+    expect(terrainOrderIdx).toBeGreaterThanOrEqual(0);
+    expect(realmsOrderIdx).toBeGreaterThan(terrainOrderIdx);
+    expect(waterOrderIdx).toBeGreaterThan(realmsOrderIdx);
+
+    const { doc, scene } = createFixtureDocAndScene();
+    for (const themeId of ALL_THEME_IDS) {
+      const svg = exportToSvg(scene, doc, getThemeTokens(themeId));
+      assertWellFormedXml(svg);
+
+      const terrainIdx = svg.indexOf('<g id="layer-terrain"');
+      const realmsIdx = svg.indexOf('<g id="layer-realms"');
+      const waterIdx = svg.indexOf('<g id="layer-water"');
+      expect(terrainIdx).toBeGreaterThan(0);
+      expect(realmsIdx).toBeGreaterThan(terrainIdx);
+      expect(waterIdx).toBeGreaterThan(realmsIdx);
+
+      expect(svg).not.toMatch(/<image\b/i);
+      expect(svg).not.toMatch(/<script\b/i);
+      expect(svg).not.toMatch(/\son[a-z]+\s*=/i);
+    }
+  });
+
+  it('enforces exact 3-tier Zoom LOD thresholds and filters villages/notes in buildInteractiveOverlayModel', () => {
+    expect(ZOOM_LOD_THRESHOLDS).toEqual({ worldMax: 0.8, regionMax: 2.0 });
+    expect(ZOOM_LOD_LABELS_ZH).toEqual({ world: '世界', region: '区域', detail: '细部' });
+
+    expect(getZoomLodTier(0.79)).toBe('world');
+    expect(getZoomLodTier(0.8)).toBe('region');
+    expect(getZoomLodTier(2.0)).toBe('region');
+    expect(getZoomLodTier(2.01)).toBe('detail');
+
+    const { scene } = createFixtureDocAndScene();
+    const lodScene: RenderScene = {
+      ...scene,
+      settlements: [
+        ...scene.settlements,
+        {
+          id: 'stl_village_1',
+          name: '溪畔小村',
+          kind: 'village',
+          status: 'thriving',
+          position: [560, 460],
+          realmId: 'rlm_empire',
+          importance: 1,
+          source: 'generated',
+        },
+        {
+          id: 'stl_ruin_1',
+          name: '古塔残垣',
+          kind: 'ruin',
+          status: 'ruined',
+          position: [610, 490],
+          realmId: null,
+          importance: 1,
+          source: 'generated',
+        },
+      ],
+      annotations: [
+        ...scene.annotations,
+        {
+          id: 'ann_plain_note',
+          kind: 'note',
+          text: '普通便签备忘',
+          position: [680, 520],
+        },
+      ],
+    };
+
+    const theme = getThemeTokens('parchment-fantasy');
+    const vis = createDefaultLayerVisibility();
+
+    // World tier (scale = 0.79): hides village, ruin, and plain notes; keeps capital and warning/battle annotations
+    const worldModel = buildInteractiveOverlayModel(
+      lodScene,
+      theme,
+      vis,
+      { tx: 0, ty: 0, scale: 0.79, viewportWidth: 1600, viewportHeight: 1000 },
+    );
+    expect(worldModel.lodTier).toBe('world');
+    expect(worldModel.settlements.some((s) => s.entityId === 'stl_capital')).toBe(true);
+    expect(worldModel.settlements.some((s) => s.entityId === 'stl_village_1')).toBe(false);
+    expect(worldModel.settlements.some((s) => s.entityId === 'stl_ruin_1')).toBe(false);
+    expect(worldModel.annotations.some((a) => a.entityId === 'ann_warn')).toBe(true);
+    expect(worldModel.annotations.some((a) => a.entityId === 'ann_battle')).toBe(true);
+    expect(worldModel.annotations.some((a) => a.entityId === 'ann_plain_note')).toBe(false);
+
+    // Region tier (scale = 1.2): still hides village/ruin and plain notes
+    const regionModel = buildInteractiveOverlayModel(
+      lodScene,
+      theme,
+      vis,
+      { tx: 0, ty: 0, scale: 1.2, viewportWidth: 1600, viewportHeight: 1000 },
+    );
+    expect(regionModel.lodTier).toBe('region');
+    expect(regionModel.settlements.some((s) => s.entityId === 'stl_village_1')).toBe(false);
+    expect(regionModel.annotations.some((a) => a.entityId === 'ann_plain_note')).toBe(false);
+
+    // Detail tier (scale = 2.01): reveals villages, ruins, and plain notes
+    const detailModel = buildInteractiveOverlayModel(
+      lodScene,
+      theme,
+      vis,
+      { tx: -400, ty: -300, scale: 2.01, viewportWidth: 1600, viewportHeight: 1000 },
+    );
+    expect(detailModel.lodTier).toBe('detail');
+    expect(detailModel.settlements.some((s) => s.entityId === 'stl_village_1')).toBe(true);
+    expect(detailModel.settlements.some((s) => s.entityId === 'stl_ruin_1')).toBe(true);
+    expect(detailModel.annotations.some((a) => a.entityId === 'ann_plain_note')).toBe(true);
   });
 });

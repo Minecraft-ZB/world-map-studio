@@ -95,6 +95,18 @@ const REGION_KIND_SUFFIXES: Record<RegionKind, readonly string[]> = {
   region: ['之境', '高地'],
 };
 
+const RIVER_PREFIXES: readonly string[] = [
+  '苍', '银', '翠', '青', '白', '霜', '星', '月', '晨', '碧',
+  '岚', '雾', '寒', '清', '流', '赤', '金', '曜', '云', '风',
+  '松', '鹿', '镜', '澜', '玉', '幽', '墨', '玄', '琥', '绯',
+];
+
+const RIVER_CORES: readonly string[] = [
+  '澜', '渡', '岚', '镜', '溪', '湾', '谷', '泉', '影', '露',
+  '浪', '歌', '石', '松', '烟', '沙', '羽', '崖', '洲', '泽',
+  '辉', '雪', '林', '风', '波', '津', '原', '岭',
+];
+
 const RIVER_SUFFIXES: readonly string[] = ['河', '江', '川', '溪', '水'];
 
 const WORLD_TITLE_PREFIXES: readonly string[] = [
@@ -235,13 +247,16 @@ export function generateRegionName(
 }
 
 export function generateRiverName(rng: Prng, used: Set<string>): string {
-  const lex = rng.pick(CULTURES);
   return pickUnique(
     used,
     () => {
-      const a = rng.pick(lex.prefixes);
-      const b = rng.pick(lex.cores);
-      const suf = rng.pick(RIVER_SUFFIXES);
+      const a = rng.pick(RIVER_PREFIXES);
+      let b = rng.pick(RIVER_CORES);
+      if (b === a) b = rng.pick(RIVER_CORES);
+      let suf = rng.pick(RIVER_SUFFIXES);
+      if (suf === b || suf === a) {
+        suf = b === '溪' ? '河' : '江';
+      }
       return `${a}${b}${suf}`;
     },
     '清川',

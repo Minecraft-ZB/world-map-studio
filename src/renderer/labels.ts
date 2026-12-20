@@ -6,11 +6,22 @@
  * progressively revealing secondary settlements as the user zooms in.
  */
 
-import type { BBox, LabelStyleKind, RenderedLabel, Vec2 } from '../schema';
+import type {
+  BBox,
+  LabelStyleKind,
+  RenderedLabel,
+  ThemeId,
+  Vec2,
+} from '../schema';
+import { getZoomLodTier } from './viewport';
+
+export type LabelQuadrant = 'bottom' | 'top' | 'right' | 'left' | 'center';
 
 export interface PositionedLabel extends RenderedLabel {
-  /** Adjusted world anchor position (e.g. offset below settlement icon). */
+  /** Adjusted world anchor position (e.g. offset below/above/beside settlement icon). */
   anchorPosition: Vec2;
+  /** Chosen placement quadrant from four-quadrant collision avoidance. */
+  quadrant?: LabelQuadrant;
   /** Effective font size in screen pixels for the current viewportScale. */
   computedFontSize: number;
   /** Estimated rendered width in screen pixels. */
@@ -32,6 +43,10 @@ export interface LabelLayoutOptions {
   paddingY?: number;
   /** When true, ignores zoom-out filtering (useful for full-map exports). */
   disableZoomFiltering?: boolean;
+  /** Optional active theme ID (used for wide-tracked realm display typography in modern-atlas). */
+  themeId?: ThemeId;
+  /** Enable bottom -> top -> right -> left 4-quadrant fallback on collision (default true). */
+  enableFourQuadrant?: boolean;
 }
 
 const STYLE_RANK: Record<LabelStyleKind, number> = {
@@ -132,13 +147,41 @@ export function computeScreenFontSize(
 
 /**
  * Computes extra tracking (letter-spacing) in pixels for cartographic display styles.
+ * Gives `modern-atlas` realm banners generous grand-strategy letter spacing.
  */
-export function getLabelLetterSpacing(label: RenderedLabel): number {
-  if (label.style === 'realm') return 2.2;
-  if (label.style === 'region') return 1.4;
+export function getLabelLetterSpacing(
+  label: RenderedLabel,
+  themeId?: ThemeId,
+): number {
+  if (label.style === 'realm') {
+    return themeId === 'modern-atlas' ? 3.8 : 2.2;
+  }
+  if (label.style === 'region') {
+    return themeId === 'modern-atlas' ? 1.8 : 1.4;
+  }
   if (label.style === 'water') return 1.2;
   if (label.style === 'capital') return 0.5;
   return 0.15;
+}
+
+function getIconClearancePx(label: RenderedLabel): {
+  y: number;
+  x: number;
+  iconRadius: number;
+} {
+  if (label.layer === 'settlements') {
+    if (label.style === 'capital') {
+      return { y: 14, x: 12.5, iconRadius: 7.5 };
+    }
+    if (label.style === 'city') {
+      return { y: 11.5, x: 10.5, iconRadius: 5.5 };
+    }
+    return { y: 9.5, x: 9, iconRadius: 4.5 };
+  }
+  if (label.layer === 'annotations') {
+    return { y: 12, x: 10.5, iconRadius: 5.5 };
+  }
+  return { y: 0, x: 0, iconRadius: 0 };
 }
 
 function isEligibleAtScale(
@@ -147,21 +190,28 @@ function isEligibleAtScale(
   isBoosted: boolean,
 ): boolean {
   if (isBoosted) return true;
-  if (
-    label.style === 'realm' ||
-    label.style === 'capital' ||
-    label.style === 'region' ||
-    label.style === 'annotation'
-  ) {
+  const tier = getZoomLodTier(viewportScale);
+
+  // Detail & Region tiers display regular towns, regions, rivers, and annotations
+  if (tier === 'detail' || tier === 'region') {
     return true;
   }
-  if (viewportScale >= 0.72) {
+
+  // World tier (`scale < 0.8`): spotlight realm titles, capitals, and high-priority regions
+  if (label.style === 'realm' || label.style === 'capital') {
     return true;
   }
-  if (viewportScale >= 0.45) {
-    return label.style === 'city' || label.priority >= 3;
+  if (label.style === 'region') {
+    return viewportScale >= 0.45 || label.priority >= 45;
   }
-  return label.priority >= 4;
+  if (label.style === 'city') {
+    return viewportScale >= 0.58 || label.priority >= 74;
+  }
+  if (label.style === 'annotation') {
+    return viewportScale >= 0.68 || label.priority >= 80;
+  }
+  // Hide rivers (`water`) and minor towns at world overview zoom
+  return false;
 }
 
 function boxesOverlap(a: BBox, b: BBox): boolean {
@@ -178,8 +228,9 @@ function isPointNearBounds(point: Vec2, bounds: BBox, marginWorld: number): bool
 }
 
 /**
- * Selects and places visible labels using descending priority ordering
- * and screen-space AABB collision avoidance.
+ * Selects and places visible labels using descending priority ordering,
+ * 3-tier Zoom LOD filtering, and 4-quadrant (`bottom -> top -> right -> left`)
+ * screen-space AABB collision avoidance.
  */
 export function layoutVisibleLabels(
   labels: readonly RenderedLabel[],
@@ -198,10 +249,12 @@ export function layoutVisibleLabels(
   const padY = options.paddingY ?? 3;
   const boosted = options.boostedEntityIds;
   const visibleBounds = options.visibleWorldBounds;
+  const enableFourQuadrant = options.enableFourQuadrant !== false;
   const marginWorld = 120 / safeScale;
 
   interface Candidate {
     label: RenderedLabel;
+    isBoosted: boolean;
     effectivePriority: number;
     styleRank: number;
   }
@@ -226,6 +279,7 @@ export function layoutVisibleLabels(
     const basePriority = Number.isFinite(label.priority) ? label.priority : 0;
     candidates.push({
       label,
+      isBoosted,
       effectivePriority: isBoosted ? basePriority + 1000 : basePriority,
       styleRank: STYLE_RANK[label.style] ?? 0,
     });
@@ -246,19 +300,33 @@ export function layoutVisibleLabels(
 
   const placed: PositionedLabel[] = [];
   const placedBoxes: BBox[] = [];
+  const placedPointIcons: Array<{ sx: number; sy: number; box: BBox }> = [];
 
   for (const item of candidates) {
     if (placed.length >= maxLabels) break;
 
-    const { label } = item;
-    const offset = getLabelAnchorOffset(label, safeScale);
-    const anchorPosition: Vec2 = [
-      label.position[0] + offset[0],
-      label.position[1] + offset[1],
-    ];
+    const { label, isBoosted } = item;
+    const isPointAnchored =
+      label.layer === 'settlements' || label.layer === 'annotations';
+    const baseSx = label.position[0] * safeScale;
+    const baseSy = label.position[1] * safeScale;
+
+    // Prevent secondary labels whose anchor icon sits almost directly atop an already-placed
+    // higher-priority point from spawning confusing detached text.
+    if (isPointAnchored && !isBoosted) {
+      let coincident = false;
+      for (let i = 0; i < placedPointIcons.length; i += 1) {
+        const prev = placedPointIcons[i];
+        if (Math.hypot(baseSx - prev.sx, baseSy - prev.sy) < 12) {
+          coincident = true;
+          break;
+        }
+      }
+      if (coincident) continue;
+    }
 
     const computedFontSize = computeScreenFontSize(label, safeScale);
-    const letterSpacing = getLabelLetterSpacing(label);
+    const letterSpacing = getLabelLetterSpacing(label, options.themeId);
     const estimatedWidth = estimateTextWidth(
       label.text,
       computedFontSize,
@@ -266,31 +334,125 @@ export function layoutVisibleLabels(
       letterSpacing,
     );
     const estimatedHeight = computedFontSize * 1.2;
+    const halfW = estimatedWidth * 0.5 + padX * 0.5;
+    const halfH = estimatedHeight * 0.5 + padY * 0.5;
+    const glyphHalfW = estimatedWidth * 0.5;
+    const glyphHalfH = estimatedHeight * 0.5;
 
-    const sx = anchorPosition[0] * safeScale;
-    const sy = anchorPosition[1] * safeScale;
-    const halfW = estimatedWidth * 0.5 + padX;
-    const halfH = estimatedHeight * 0.5 + padY;
+    const clearance = getIconClearancePx(label);
+    const candidateAnchors: Array<{ quadrant: LabelQuadrant; pos: Vec2 }> = [];
 
-    const box: BBox = [sx - halfW, sy - halfH, sx + halfW, sy + halfH];
+    if (isPointAnchored) {
+      const bottomYWorld = clearance.y / safeScale;
+      const topYWorld =
+        Math.max(clearance.y, clearance.iconRadius + estimatedHeight * 0.5 + 2.5) /
+        safeScale;
+      const sideXWorld = (clearance.x + estimatedWidth * 0.5 + 2) / safeScale;
+      // Canonical 4-quadrant fallback order: bottom -> top -> right -> left
+      candidateAnchors.push({
+        quadrant: 'bottom',
+        pos: [label.position[0], label.position[1] + bottomYWorld],
+      });
+      if (enableFourQuadrant) {
+        candidateAnchors.push(
+          {
+            quadrant: 'top',
+            pos: [label.position[0], label.position[1] - topYWorld],
+          },
+          {
+            quadrant: 'right',
+            pos: [label.position[0] + sideXWorld, label.position[1]],
+          },
+          {
+            quadrant: 'left',
+            pos: [label.position[0] - sideXWorld, label.position[1]],
+          },
+        );
+      }
+    } else {
+      candidateAnchors.push({
+        quadrant: 'center',
+        pos: [label.position[0], label.position[1]],
+      });
+      if (enableFourQuadrant) {
+        // Ensure vertical/horizontal fallback clears same-point larger realm/region boxes (`2 * halfH`+)
+        const nudgeY =
+          Math.max(estimatedHeight * 1.35 + padY + 3, 28) / safeScale;
+        const nudgeX = (estimatedWidth + padX + 6) / safeScale;
+        candidateAnchors.push(
+          {
+            quadrant: 'bottom',
+            pos: [label.position[0], label.position[1] + nudgeY],
+          },
+          {
+            quadrant: 'top',
+            pos: [label.position[0], label.position[1] - nudgeY],
+          },
+          {
+            quadrant: 'right',
+            pos: [label.position[0] + nudgeX, label.position[1]],
+          },
+          {
+            quadrant: 'left',
+            pos: [label.position[0] - nudgeX, label.position[1]],
+          },
+        );
+      }
+    }
 
-    let collided = false;
-    for (let i = 0; i < placedBoxes.length; i += 1) {
-      if (boxesOverlap(box, placedBoxes[i])) {
-        collided = true;
+    let chosen: { quadrant: LabelQuadrant; pos: Vec2; box: BBox } | null = null;
+    for (let c = 0; c < candidateAnchors.length; c += 1) {
+      const cand = candidateAnchors[c];
+      const sx = cand.pos[0] * safeScale;
+      const sy = cand.pos[1] * safeScale;
+      const box: BBox = [sx - halfW, sy - halfH, sx + halfW, sy + halfH];
+
+      let collided = false;
+      for (let i = 0; i < placedBoxes.length; i += 1) {
+        if (boxesOverlap(box, placedBoxes[i])) {
+          collided = true;
+          break;
+        }
+      }
+      if (!collided && isPointAnchored) {
+        const glyphBox: BBox = [
+          sx - glyphHalfW,
+          sy - glyphHalfH,
+          sx + glyphHalfW,
+          sy + glyphHalfH,
+        ];
+        for (let i = 0; i < placedPointIcons.length; i += 1) {
+          if (boxesOverlap(glyphBox, placedPointIcons[i].box)) {
+            collided = true;
+            break;
+          }
+        }
+      }
+
+      if (!collided) {
+        chosen = { quadrant: cand.quadrant, pos: cand.pos, box };
         break;
       }
     }
 
-    if (!collided) {
-      placedBoxes.push(box);
+    if (chosen) {
+      placedBoxes.push(chosen.box);
+      if (isPointAnchored && clearance.iconRadius > 0) {
+        const ir = clearance.iconRadius;
+        placedPointIcons.push({
+          sx: baseSx,
+          sy: baseSy,
+          box: [baseSx - ir, baseSy - ir, baseSx + ir, baseSy + ir],
+        });
+      }
       placed.push({
         ...label,
-        anchorPosition,
+        anchorPosition: chosen.pos,
+        quadrant: chosen.quadrant,
         computedFontSize,
         estimatedWidth,
         estimatedHeight,
-        screenBox: box,
+        screenBox: chosen.box,
       });
     }
   }

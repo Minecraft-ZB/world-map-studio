@@ -7,6 +7,7 @@
  */
 
 import type { RouteEntity, ThemeTokens, Vec2 } from '../schema';
+import { getZoomLodTier, type ZoomLodTier } from './viewport';
 
 export interface RouteArcSample {
   point: Vec2;
@@ -21,6 +22,22 @@ export interface DrawRoutesOptions {
   highlightColors?: ReadonlyMap<string, string>;
   /** Current viewport scale, used to keep fine strokes legible without blowing up. */
   viewportScale?: number;
+  /** Optional explicit LOD tier (defaults to `getZoomLodTier(viewportScale ?? 1)`). */
+  lodTier?: ZoomLodTier;
+  /** When true, renders all routes regardless of LOD tier (used for full-map exports). */
+  disableLodFiltering?: boolean;
+}
+
+/**
+ * Computes stroke scale compensation across overview, regional, and deep-detail zooms.
+ * Gently thins strokes above 2x so high-zoom vector lines never bloat or obscure terrain.
+ */
+export function computeRouteScaleComp(viewportScale: number): number {
+  const zoom = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
+  if (zoom > 2.0) {
+    return Math.max(0.38, Math.min(0.84, 1 / Math.pow(zoom, 0.44)));
+  }
+  return Math.max(0.55, Math.min(1.35, 1 / Math.pow(zoom, 0.32)));
 }
 
 /**
@@ -469,8 +486,142 @@ function drawSeaLane(
 }
 
 /**
+ * Shared cartographic railway stroke primitive (reused by Studio and WorldLoom Runtime).
+ * Supports parchment double-track sleepers, dark-tactical luminous corridors,
+ * modern-atlas alternating black/white tracks, and building/disrupted visual states.
+ */
+export function drawRailwayStroke(
+  ctx: CanvasRenderingContext2D,
+  smoothed: readonly Vec2[],
+  status: RouteEntity['status'],
+  theme: ThemeTokens,
+  scaleComp: number,
+  options: { drawDisruptedMarks?: boolean; alpha?: number } = {},
+): void {
+  const pseudoRoute: RouteEntity = {
+    id: '',
+    name: '',
+    kind: 'railway',
+    status,
+    waypoints: [],
+    source: 'generated',
+  };
+  ctx.save();
+  if (options.alpha !== undefined && options.alpha < 1) {
+    ctx.globalAlpha *= options.alpha;
+  }
+  if (options.drawDisruptedMarks === false && status === 'disrupted') {
+    // Draw track geometry without cross marks when caller paints custom status markers
+    const baseW = theme.routes.railwayWidth * scaleComp;
+    const gauge = Math.max(2.6, baseW * 1.18);
+    const railW = Math.max(0.85, baseW * 0.34);
+    const tieSpacing = Math.max(5.5, gauge * 2.15);
+    const tieHalf = gauge * 0.92;
+    const primaryColor = theme.routes.disruptedColor;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.globalAlpha *= 0.55;
+    ctx.lineWidth = gauge + 2.2 * scaleComp;
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+
+    ctx.globalAlpha = options.alpha ?? 1;
+    const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
+    ctx.strokeStyle = primaryColor;
+    ctx.lineWidth = Math.max(0.9, railW * 0.95);
+    ctx.beginPath();
+    for (let i = 0; i < ties.length; i += 1) {
+      if (i % 3 === 1) continue;
+      const t = ties[i];
+      ctx.moveTo(t.point[0] - t.normal[0] * tieHalf, t.point[1] - t.normal[1] * tieHalf);
+      ctx.lineTo(t.point[0] + t.normal[0] * tieHalf, t.point[1] + t.normal[1] * tieHalf);
+    }
+    ctx.stroke();
+
+    const leftRail = offsetPolyline(smoothed, gauge * 0.48);
+    const rightRail = offsetPolyline(smoothed, -gauge * 0.48);
+    ctx.lineWidth = railW;
+    ctx.setLineDash([9 * scaleComp, 8 * scaleComp]);
+    tracePolyline(ctx, leftRail);
+    ctx.stroke();
+    tracePolyline(ctx, rightRail);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+    return;
+  }
+  drawRailway(ctx, smoothed, pseudoRoute, theme, scaleComp);
+  ctx.restore();
+}
+
+/**
+ * Shared cartographic road stroke primitive (reused by Studio and WorldLoom Runtime).
+ */
+export function drawRoadStroke(
+  ctx: CanvasRenderingContext2D,
+  smoothed: readonly Vec2[],
+  status: RouteEntity['status'],
+  theme: ThemeTokens,
+  scaleComp: number,
+  options: { drawDisruptedMarks?: boolean } = {},
+): void {
+  const pseudoRoute: RouteEntity = {
+    id: '',
+    name: '',
+    kind: 'road',
+    status: options.drawDisruptedMarks === false && status === 'disrupted' ? 'active' : status,
+    waypoints: [],
+    source: 'generated',
+  };
+  if (options.drawDisruptedMarks === false && status === 'disrupted') {
+    const width = theme.routes.roadWidth * scaleComp;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.globalAlpha = 0.48;
+    ctx.lineWidth = width + 1.8 * scaleComp;
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+    ctx.globalAlpha = 0.92;
+    ctx.strokeStyle = theme.routes.disruptedColor;
+    ctx.lineWidth = width;
+    ctx.setLineDash([6 * scaleComp, 7.5 * scaleComp]);
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+    return;
+  }
+  drawRoad(ctx, smoothed, pseudoRoute, theme, scaleComp);
+}
+
+/**
+ * Shared cartographic sea-lane stroke primitive (reused by Studio and WorldLoom Runtime).
+ */
+export function drawSeaLaneStroke(
+  ctx: CanvasRenderingContext2D,
+  smoothed: readonly Vec2[],
+  status: RouteEntity['status'],
+  theme: ThemeTokens,
+  scaleComp: number,
+): void {
+  const pseudoRoute: RouteEntity = {
+    id: '',
+    name: '',
+    kind: 'sea_lane',
+    status,
+    waypoints: [],
+    source: 'generated',
+  };
+  drawSeaLane(ctx, smoothed, pseudoRoute, theme, scaleComp);
+}
+
+/**
  * Renders all routes onto a Canvas 2D context in world coordinates.
  * Painter's order: sea lanes -> roads -> railways (so major rail lines stay prominent).
+ * Respects 3-tier Zoom LOD (`world` shows major railways & sea lanes; hides secondary roads).
  */
 export function drawRoutes(
   ctx: CanvasRenderingContext2D,
@@ -481,8 +632,8 @@ export function drawRoutes(
   if (!routes.length) return;
 
   const zoom = Math.max(0.25, options.viewportScale ?? 1);
-  // Gentle inverse compensation so strokes stay crisp at both overview and deep zoom
-  const scaleComp = Math.max(0.55, Math.min(1.35, 1 / Math.pow(zoom, 0.32)));
+  const lodTier = options.lodTier ?? getZoomLodTier(zoom);
+  const scaleComp = computeRouteScaleComp(zoom);
 
   const orderWeight = (kind: RouteEntity['kind']): number => {
     if (kind === 'sea_lane') return 0;
@@ -496,10 +647,22 @@ export function drawRoutes(
 
   for (const route of sorted) {
     if (!route.waypoints || route.waypoints.length < 2) continue;
-    const smoothed = smoothRoutePolyline(route.waypoints, 4);
 
     const isSelected = options.selectedEntityId === route.id;
     const isHighlighted = Boolean(options.highlightedEntityIds?.has(route.id));
+
+    // World tier (`scale < 0.8`): spotlight trunk railways & sea lanes; hide secondary roads
+    if (
+      !options.disableLodFiltering &&
+      lodTier === 'world' &&
+      route.kind === 'road' &&
+      !isSelected &&
+      !isHighlighted
+    ) {
+      continue;
+    }
+
+    const smoothed = smoothRoutePolyline(route.waypoints, 4);
 
     if (isSelected || isHighlighted) {
       const glowColor =

@@ -7,6 +7,7 @@ import {
   type WorldMapSnapshotAtTick,
 } from '../../src/runtime';
 import { buildRenderScene, generateDocument } from '../../src/engine';
+import { fitSceneToViewport, worldToScreen } from '../../src/renderer';
 import {
   BRIDGE_TRANSPORT_PROTOCOL,
   createBridgePostMessageTransport,
@@ -867,6 +868,132 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
     const ctx = canvas.getContext('2d')!;
     const occurrences = ctx.drawnTexts.filter((txt) => txt === '公开待落点地窖').length;
     expect(occurrences).toBe(1);
+
+    ctrl.destroy();
+  });
+
+  it('preserves required dark/light theme compatibility, supports optional stylePreset (modern-atlas) & setStylePreset, and upholds blind-play safety', () => {
+    const env = createMockEnvironment();
+    const fixture = createTwoWorldFixture();
+
+    // 1. Classic WorldLoom call with required `theme` only (no stylePreset)
+    const ctrlClassic = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'dark',
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+    });
+    const rootClassic = env.container.children[0];
+    expect(rootClassic.getAttribute('data-wm-theme')).toBe('dark');
+    expect(rootClassic.getAttribute('data-wm-style')).toBe('dark-tactical');
+
+    ctrlClassic.setTheme('light');
+    expect(rootClassic.getAttribute('data-wm-theme')).toBe('light');
+    expect(rootClassic.getAttribute('data-wm-style')).toBe('parchment-fantasy');
+    ctrlClassic.destroy();
+
+    // 2. Incremental optional `stylePreset: 'modern-atlas'` passthrough + `setStylePreset`
+    const ctrlPreset = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'light',
+      stylePreset: 'modern-atlas',
+      spoilers: false,
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+    });
+    const rootPreset = env.container.children[0];
+    expect(ctrlPreset.getState().theme).toBe('light');
+    expect(rootPreset.getAttribute('data-wm-theme')).toBe('light');
+    expect(rootPreset.getAttribute('data-wm-style')).toBe('modern-atlas');
+    const buildsAtStart = ctrlPreset.getRendererStats().baseCacheBuildCount;
+
+    expect(typeof ctrlPreset.setStylePreset).toBe('function');
+    ctrlPreset.setStylePreset?.('dark-tactical');
+    expect(rootPreset.getAttribute('data-wm-style')).toBe('dark-tactical');
+    expect(ctrlPreset.getRendererStats().baseCacheBuildCount).toBe(buildsAtStart + 1);
+
+    ctrlPreset.setStylePreset?.('modern-atlas');
+    expect(rootPreset.getAttribute('data-wm-style')).toBe('modern-atlas');
+    expect(ctrlPreset.getRendererStats().baseCacheBuildCount).toBe(buildsAtStart + 2);
+
+    // Passing null clears stylePreset override and reverts to theme default ('parchment-fantasy' for light)
+    ctrlPreset.setStylePreset?.(null);
+    expect(rootPreset.getAttribute('data-wm-style')).toBe('parchment-fantasy');
+    expect(ctrlPreset.getRendererStats().baseCacheBuildCount).toBe(buildsAtStart + 3);
+
+    // Blind-play anti-spoiler gate & describeLocationAtTick remain 100% zero-regression
+    const briefing = ctrlPreset.describeLocationAtTick(4800, {
+      coord: fixture.c0,
+      radius: 260,
+      worldKey: 'main',
+    });
+    expect(briefing).toContain('旧陨击坑');
+    expect(briefing).not.toContain('机密基地ALPHA');
+    expect(briefing).not.toContain('未来终末洪灾');
+    expect(briefing).not.toContain('机密深渊裂隙');
+
+    ctrlPreset.destroy();
+  });
+
+  it('produces zero redundant full-frame redraws when pointermove jitters 1px within the same territory or entity', () => {
+    const env = createMockEnvironment();
+    const fixture = createTwoWorldFixture();
+
+    const ctrl = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'dark',
+      baseMaps: fixture.baseMaps,
+      initialSnapshot: fixture.snapshot,
+    });
+
+    const canvas = env.container.findByClass('wm-canvas')!;
+    const initViewport = fitSceneToViewport(1600, 1000, 960, 600, 20);
+    const [placeSx, placeSy] = worldToScreen(fixture.c0, initViewport);
+
+    // 1. Move pointer onto a known entity (place / pin at c0) -> establishes hover hit
+    canvas.dispatch('pointermove', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      clientX: placeSx,
+      clientY: placeSy,
+    });
+    const framesAfterEnter = ctrl.getRendererStats().frameCount;
+
+    // 2. Micro-jitter 1px inside the same entity -> MUST trigger 0 extra full-frame redraws
+    const jitterOffsets: Array<[number, number]> = [
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [-1, 0],
+      [0, 0],
+    ];
+    for (const [dx, dy] of jitterOffsets) {
+      canvas.dispatch('pointermove', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        clientX: placeSx + dx,
+        clientY: placeSy + dy,
+      });
+    }
+    expect(ctrl.getRendererStats().frameCount).toBe(framesAfterEnter);
+
+    // 3. Also verify 1px jitter inside a territory region triggers 0 redundant redraws
+    const regionCenter = fixture.mainBase.regions[0]?.center ?? [420, 320];
+    const [regSx, regSy] = worldToScreen(regionCenter, initViewport);
+    canvas.dispatch('pointermove', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      clientX: regSx,
+      clientY: regSy,
+    });
+    const framesAfterRegionEnter = ctrl.getRendererStats().frameCount;
+
+    for (const [dx, dy] of jitterOffsets) {
+      canvas.dispatch('pointermove', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        clientX: regSx + dx,
+        clientY: regSy + dy,
+      });
+    }
+    expect(ctrl.getRendererStats().frameCount).toBe(framesAfterRegionEnter);
 
     ctrl.destroy();
   });

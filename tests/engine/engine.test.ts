@@ -7,6 +7,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   ALL_CONTINENT_TEMPLATES,
+  type AssetRecord,
+  type ContinentTemplate,
   type TransientOverlayPin,
   type Vec2,
   exportToGeoJSON,
@@ -19,15 +21,20 @@ import {
   buildMesh,
   buildRenderScene,
   clearEngineCaches,
+  createElevationField,
   createPrng,
   createSnapshot,
   createUndoManager,
   cyrb128,
+  deleteSnapshot,
   findEntityBounds,
   generateDocument,
   getEntityCounts,
+  hasUnsavedChangesComparedToActiveSnapshot,
   hitTest,
+  normalizeContinentTemplate,
   switchSnapshot,
+  updateSnapshot,
   worldEngine,
 } from '../../src/engine';
 import { polygonArea } from '../../src/engine/geometry';
@@ -948,5 +955,423 @@ describe('Extreme Parameters & 4,500-Cell Performance Budget', () => {
     expect(fullMs).toBeLessThan(600);
     expect(brushMs).toBeLessThan(150);
     expect(entityEditMs).toBeLessThan(50);
+  });
+});
+
+describe('Phase 1 Regressions: Template Fallback, Layered Revisions, Memory-Safe Undo, Chapter CRUD & Filtered HitTest', () => {
+  it('silently falls back invalid continent templates (e.g. twin-continents) to single-continent without submerging landmasses', () => {
+    expect(normalizeContinentTemplate('twin-continents')).toBe('single-continent');
+    expect(normalizeContinentTemplate('')).toBe('single-continent');
+    expect(normalizeContinentTemplate(null)).toBe('single-continent');
+    expect(normalizeContinentTemplate('archipelago')).toBe('archipelago');
+
+    const invalidTpl = 'twin-continents' as unknown as ContinentTemplate;
+    const fallbackField = createElevationField(
+      createPrng('invalid-template-elev'),
+      invalidTpl,
+      0.5,
+    );
+    const canonicalField = createElevationField(
+      createPrng('invalid-template-elev'),
+      'single-continent',
+      0.5,
+    );
+
+    let maxElev = 0;
+    for (let gx = 1; gx <= 5; gx += 1) {
+      for (let gy = 1; gy <= 5; gy += 1) {
+        const nx = gx / 6;
+        const ny = gy / 6;
+        const sampleVal = fallbackField.sample(nx, ny);
+        expect(sampleVal).toBeCloseTo(canonicalField.sample(nx, ny), 10);
+        if (sampleVal > maxElev) maxElev = sampleVal;
+      }
+    }
+    expect(maxElev).toBeGreaterThan(0.45);
+
+    const invalidDoc = generateDocument('invalid-template-doc', {
+      template: invalidTpl,
+      cellCount: 1200,
+      seaLevel: 0.42,
+      realmCount: 4,
+      settlementDensity: 0.5,
+    });
+    const canonicalDoc = generateDocument('invalid-template-doc', {
+      template: 'single-continent',
+      cellCount: 1200,
+      seaLevel: 0.42,
+      realmCount: 4,
+      settlementDensity: 0.5,
+    });
+
+    expect(invalidDoc.generator.params.template).toBe('single-continent');
+    expect(validateDocument(invalidDoc).ok).toBe(true);
+    expect(serializeDocument(invalidDoc)).toBe(serializeDocument(canonicalDoc));
+
+    const scene = buildRenderScene(invalidDoc);
+    expect(scene.landmasses.length).toBeGreaterThan(0);
+    expect(scene.realms.length).toBeGreaterThan(0);
+    expect(scene.settlements.length).toBeGreaterThan(0);
+
+    // Also guard legacy/corrupted documents whose params.template was mutated to an invalid string
+    const corruptedDoc = {
+      ...invalidDoc,
+      generator: {
+        ...invalidDoc.generator,
+        params: {
+          ...invalidDoc.generator.params,
+          template: invalidTpl,
+        },
+      },
+    };
+    const corruptedScene = buildRenderScene(corruptedDoc);
+    expect(corruptedScene.landmasses.length).toBeGreaterThan(0);
+    expect(corruptedScene.landmasses).toEqual(scene.landmasses);
+  });
+
+  it('maintains decoupled geographyRevision, politicalRevision, and entityRevision across entity, political, and terrain edits', () => {
+    const doc0 = generateDocument('layered-rev-world', {
+      template: 'single-continent',
+      cellCount: 1400,
+      seaLevel: 0.42,
+      realmCount: 5,
+      settlementDensity: 0.55,
+    });
+    const scene0 = buildRenderScene(doc0);
+    expect(scene0.geographyRevision).toBeGreaterThan(0);
+    expect(scene0.politicalRevision).toBeGreaterThan(0);
+    expect(scene0.entityRevision).toBeGreaterThan(0);
+    expect(scene0.realms[0]?.source).toBe('generated');
+
+    // 1. Renaming a settlement keeps geographyRevision & politicalRevision completely unchanged
+    const targetSettle = doc0.layers.settlements[0];
+    const rRename = applyMutation(doc0, {
+      type: 'settlement:update',
+      id: targetSettle.id,
+      patch: { name: `${targetSettle.name}·新都` },
+    });
+    expect(rRename.scene.geographyRevision).toBe(scene0.geographyRevision);
+    expect(rRename.scene.politicalRevision).toBe(scene0.politicalRevision);
+    expect(rRename.scene.entityRevision).toBeGreaterThan(scene0.entityRevision!);
+
+    // 2. Adding an annotation keeps geographyRevision & politicalRevision unchanged
+    const rAnn = applyMutation(rRename.document, {
+      type: 'annotation:upsert',
+      annotation: {
+        id: 'ann_rev_check',
+        kind: 'note',
+        text: '驿道补给点',
+        position: targetSettle.position,
+      },
+    });
+    expect(rAnn.scene.geographyRevision).toBe(scene0.geographyRevision);
+    expect(rAnn.scene.politicalRevision).toBe(scene0.politicalRevision);
+    expect(rAnn.scene.entityRevision).toBeGreaterThan(rRename.scene.entityRevision!);
+
+    // 3. Creating a route keeps geographyRevision & politicalRevision unchanged
+    const rRoute = applyMutation(rAnn.document, {
+      type: 'route:create',
+      route: {
+        id: 'rte_rev_check',
+        name: '商队捷径',
+        kind: 'road',
+        waypoints: [
+          targetSettle.position,
+          [targetSettle.position[0] + 45, targetSettle.position[1] + 20],
+        ],
+      },
+    });
+    expect(rRoute.scene.geographyRevision).toBe(scene0.geographyRevision);
+    expect(rRoute.scene.politicalRevision).toBe(scene0.politicalRevision);
+    expect(rRoute.scene.entityRevision).toBeGreaterThan(rAnn.scene.entityRevision!);
+
+    // 4. Transferring territory keeps geographyRevision unchanged while incrementing politicalRevision
+    const realmA = rRoute.scene.realms[0];
+    const realmB = rRoute.scene.realms[1];
+    const transferCell = rRoute.scene.cells[realmB.cellIds[0]];
+    const rTerritory = applyMutation(rRoute.document, {
+      type: 'territory:transfer',
+      targetRealmId: realmA.id,
+      fromRealmId: realmB.id,
+      center: transferCell.center,
+      radius: 90,
+      updateSettlements: false,
+    });
+    expect(rTerritory.scene.geographyRevision).toBe(scene0.geographyRevision);
+    expect(rTerritory.scene.politicalRevision).toBeGreaterThan(scene0.politicalRevision!);
+
+    // 5. Editing realm color marks source as 'edited' and advances politicalRevision only
+    const rRealmColor = applyMutation(rTerritory.document, {
+      type: 'realm:update',
+      id: realmA.id,
+      patch: { color: '#22aa88' },
+    });
+    expect(rRealmColor.scene.geographyRevision).toBe(scene0.geographyRevision);
+    expect(rRealmColor.scene.politicalRevision).toBeGreaterThan(
+      rTerritory.scene.politicalRevision!,
+    );
+    expect(rRealmColor.scene.realms.find((r) => r.id === realmA.id)?.source).toBe('edited');
+
+    // 6. Modifying terrain elevation finally advances geographyRevision
+    const rTerrain = applyMutation(rRealmColor.document, {
+      type: 'terrain:modify',
+      mode: 'raise',
+      center: transferCell.center,
+      radius: 75,
+      delta: 0.22,
+    });
+    expect(rTerrain.scene.geographyRevision).toBeGreaterThan(scene0.geographyRevision!);
+  });
+
+  it('isolates timeline.snapshots and assets references across 50-step Undo/Redo without deep-cloning or reverting chapters', () => {
+    const baseDoc = generateDocument('undo-snapshot-isolation', {
+      cellCount: 900,
+      realmCount: 3,
+    });
+    const initAsset: AssetRecord = {
+      id: 'asset_init',
+      mimeType: 'image/png',
+      purpose: 'icon',
+      dataUrl: 'data:image/png;base64,AAAA',
+    };
+    baseDoc.assets[initAsset.id] = initAsset;
+
+    const docWithChap1 = createSnapshot(baseDoc, {
+      id: 'chap_1',
+      label: '第一章·初创',
+      era: '纪元 100',
+    });
+    const undoMgr = createUndoManager(docWithChap1, 50);
+
+    let curr = docWithChap1;
+    for (let step = 1; step <= 25; step += 1) {
+      curr = applyMutation(
+        curr,
+        { type: 'meta:update', patch: { title: `编辑步 ${step}` } },
+        { recordLog: false },
+      ).document;
+      undoMgr.push(curr);
+    }
+
+    // Add a brand new chapter snapshot & asset halfway through the 50-step session
+    curr = createSnapshot(curr, {
+      id: 'chap_2',
+      label: '第二章·扩建',
+      era: '纪元 115',
+    });
+    const newAsset: AssetRecord = {
+      id: 'asset_mid',
+      mimeType: 'image/png',
+      purpose: 'overlay',
+      dataUrl: 'data:image/png;base64,BBBB',
+    };
+    curr.assets[newAsset.id] = newAsset;
+    const chap2Ref = curr.timeline.snapshots.find((s) => s.id === 'chap_2')!;
+    expect(chap2Ref).toBeDefined();
+    undoMgr.push(curr);
+
+    // Push remaining 25 steps reusing the same timeline & assets references to prove
+    // createUndoManager never deep-clones timeline.snapshots or assets across 50 steps.
+    for (let step = 26; step <= 50; step += 1) {
+      curr = {
+        ...curr,
+        meta: {
+          ...curr.meta,
+          title: `编辑步 ${step}`,
+        },
+      };
+      undoMgr.push(curr);
+    }
+
+    expect(undoMgr.getHistorySize().past).toBe(50);
+
+    // Undo all 50 steps -> latest chap_2 snapshot & asset references MUST stay intact (not reverted or deep-cloned)
+    let latestUndone = undoMgr.getCurrent();
+    for (let i = 0; i < 50; i += 1) {
+      const prev = undoMgr.undo();
+      expect(prev).not.toBeNull();
+      latestUndone = prev!;
+      expect(latestUndone.timeline.snapshots.map((s) => s.id)).toEqual(['chap_1', 'chap_2']);
+      expect(latestUndone.timeline.snapshots[1]).toBe(chap2Ref);
+      expect(latestUndone.assets['asset_mid']).toBe(newAsset);
+    }
+    expect(latestUndone.meta.title).toBe('编辑步 1');
+
+    // Redo back 30 steps -> chap_2 & asset references remain identical object references
+    let latestRedone = latestUndone;
+    for (let i = 0; i < 30; i += 1) {
+      const next = undoMgr.redo();
+      expect(next).not.toBeNull();
+      latestRedone = next!;
+    }
+    expect(latestRedone.timeline.snapshots[1]).toBe(chap2Ref);
+    expect(latestRedone.assets['asset_mid']).toBe(newAsset);
+    expect(latestRedone.meta.title).toBe('编辑步 30');
+  });
+
+  it('supports updateSnapshot, deleteSnapshot (base protection & active fallback), and hasUnsavedChangesComparedToActiveSnapshot', () => {
+    const doc0 = generateDocument('chapter-crud-world', {
+      cellCount: 900,
+      realmCount: 3,
+    });
+    expect(hasUnsavedChangesComparedToActiveSnapshot(doc0)).toBe(false);
+
+    // Editing away from 'base' marks unsaved changes
+    const targetSettle = doc0.layers.settlements[0];
+    const docEdited1 = applyMutation(doc0, {
+      type: 'settlement:update',
+      id: targetSettle.id,
+      patch: { name: '铁脊新港' },
+    }).document;
+    expect(hasUnsavedChangesComparedToActiveSnapshot(docEdited1)).toBe(true);
+
+    // Creating a snapshot resets unsaved changes relative to active chapter
+    const docChap1 = createSnapshot(docEdited1, {
+      id: 'chap_1',
+      label: '第一章·初建',
+      era: '101年',
+    });
+    expect(hasUnsavedChangesComparedToActiveSnapshot(docChap1)).toBe(false);
+
+    // Further edits mark unsaved changes again
+    const docEdited2 = applyMutation(docChap1, {
+      type: 'annotation:upsert',
+      annotation: {
+        id: 'ann_chap_edit',
+        kind: 'pin',
+        text: '战前补给线',
+        position: targetSettle.position,
+      },
+    }).document;
+    expect(hasUnsavedChangesComparedToActiveSnapshot(docEdited2)).toBe(true);
+
+    // Metadata-only updateSnapshot renames chapter without mutating input or clearing unsaved flag
+    const serializedBeforeUpdate = serializeDocument(docEdited2);
+    const docRenamed = updateSnapshot(docEdited2, 'chap_1', {
+      label: '第一章·重修版',
+      era: '102年',
+      description: '已补充补给线说明',
+    });
+    expect(serializeDocument(docEdited2)).toBe(serializedBeforeUpdate);
+    const renamedSnap = docRenamed.timeline.snapshots.find((s) => s.id === 'chap_1')!;
+    expect(renamedSnap.label).toBe('第一章·重修版');
+    expect(renamedSnap.era).toBe('102年');
+    expect(renamedSnap.description).toBe('已补充补给线说明');
+    expect(hasUnsavedChangesComparedToActiveSnapshot(docRenamed)).toBe(true);
+
+    // overwriteState: true persists current world edits into chap_1 and clears unsaved flag
+    const docOverwritten = updateSnapshot(docRenamed, 'chap_1', { overwriteState: true });
+    expect(hasUnsavedChangesComparedToActiveSnapshot(docOverwritten)).toBe(false);
+
+    // Create second chapter so we can test non-active deletion and active deletion
+    const docWith2 = createSnapshot(docOverwritten, {
+      id: 'chap_2',
+      label: '第二章·远征',
+    });
+    expect(docWith2.timeline.activeSnapshotId).toBe('chap_2');
+
+    // Deleting protected 'base' MUST throw
+    expect(() => deleteSnapshot(docWith2, 'base')).toThrow(/base/i);
+
+    // Deleting non-active chapter removes it while keeping activeSnapshotId on chap_2
+    const afterDelInactive = deleteSnapshot(docWith2, 'chap_1');
+    expect(afterDelInactive.timeline.snapshots.map((s) => s.id)).toEqual(['chap_2']);
+    expect(afterDelInactive.timeline.activeSnapshotId).toBe('chap_2');
+
+    // Deleting the active chapter switches back to 'base' and restores initial state
+    const afterDelActive = deleteSnapshot(afterDelInactive, 'chap_2');
+    expect(afterDelActive.timeline.snapshots).toHaveLength(0);
+    expect(afterDelActive.timeline.activeSnapshotId).toBe('base');
+    expect(
+      afterDelActive.layers.annotations.find((a) => a.id === 'ann_chap_edit'),
+    ).toBeUndefined();
+    expect(
+      afterDelActive.layers.settlements.find((s) => s.id === targetSettle.id)?.name,
+    ).toBe(targetSettle.name);
+    expect(hasUnsavedChangesComparedToActiveSnapshot(afterDelActive)).toBe(false);
+  });
+
+  it('skips hidden layers in hitTest via layerVisibility options and picks geographic regions', () => {
+    const base = generateDocument('hittest-filter-region', {
+      cellCount: 1200,
+      realmCount: 4,
+    });
+    const scene0 = buildRenderScene(base);
+    const landRealmCell = scene0.cells.find((c) => c.isLand && c.realmId !== null)!;
+    const [cx, cy] = landRealmCell.center;
+
+    // Place a geographic region polygon covering (cx, cy) with an anchor offset 60px away,
+    // plus a settlement right on (cx, cy) to verify exact visibility filtering & region picking.
+    const withRegionAndSettle = applyMutation(base, {
+      type: 'world:batch',
+      mutations: [
+        {
+          type: 'region:upsert',
+          region: {
+            id: 'reg_pick_basin',
+            name: '琥珀盆地',
+            kind: 'plains',
+            labelAnchor: [cx + 55, cy],
+            geometry: {
+              type: 'Polygon',
+              coordinates: [
+                [
+                  [cx - 80, cy - 80],
+                  [cx + 80, cy - 80],
+                  [cx + 80, cy + 80],
+                  [cx - 80, cy + 80],
+                  [cx - 80, cy - 80],
+                ],
+              ],
+            },
+          },
+        },
+        {
+          type: 'settlement:create',
+          settlement: {
+            id: 'stl_overlay_region',
+            name: '盆地驿城',
+            kind: 'city',
+            position: [cx, cy],
+          },
+        },
+      ],
+    });
+    const scene = withRegionAndSettle.scene;
+
+    // 1. Default hitTest at [cx, cy] picks the settlement
+    const hitDefault = hitTest(scene, [cx, cy], 14);
+    expect(hitDefault.kind).toBe('settlement');
+    expect(hitDefault.entityId).toBe('stl_overlay_region');
+
+    // 2. Hiding settlements falls through to realm at [cx, cy] (away from region anchor)
+    const hitNoSettle = hitTest(scene, [cx, cy], 14, [], {
+      layerVisibility: { settlements: false, routes: false, annotations: false },
+    });
+    expect(hitNoSettle.kind).toBe('realm');
+    expect(hitNoSettle.entityId).toBe(landRealmCell.realmId);
+
+    // 3. Hiding both settlements & realms picks the underlying geographic region polygon
+    const hitRegionGeom = hitTest(scene, [cx, cy], 14, [], {
+      layerVisibility: { settlements: false, realms: false, routes: false, annotations: false },
+    });
+    expect(hitRegionGeom.kind).toBe('region');
+    expect(hitRegionGeom.entityId).toBe('reg_pick_basin');
+    expect(hitRegionGeom.layer).toBe('regions');
+
+    // 4. Region labelAnchor hit also returns kind: 'region'
+    const hitRegionAnchor = hitTest(scene, [cx + 55, cy], 14, [], {
+      layerVisibility: { settlements: false, realms: false, routes: false, annotations: false },
+    });
+    expect(hitRegionAnchor.kind).toBe('region');
+    expect(hitRegionAnchor.entityId).toBe('reg_pick_basin');
+    expect(hitRegionAnchor.layer).toBe('regions');
+
+    // 5. Explicitly disabling includeRegions skips region and falls through to Voronoi cell
+    const hitCellFallback = hitTest(scene, [cx, cy], 14, [], {
+      layerVisibility: { settlements: false, realms: false, routes: false, annotations: false },
+      includeRegions: false,
+    });
+    expect(hitCellFallback.kind).toBe('cell');
   });
 });

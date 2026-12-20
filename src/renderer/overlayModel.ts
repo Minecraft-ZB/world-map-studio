@@ -33,8 +33,10 @@ import { getLabelLetterSpacing, layoutVisibleLabels } from './labels';
 import {
   computeScaleBarMetrics,
   getVisibleWorldBounds,
+  getZoomLodTier,
   worldToScreen,
   type ScaleBarMetrics,
+  type ZoomLodTier,
 } from './viewport';
 
 export const MAX_INTERACTIVE_OVERLAY_NODES = 280;
@@ -150,6 +152,8 @@ export interface OverlayHighlightRing {
 export interface InteractiveOverlayModel {
   viewport: ViewportTransform;
   visibleWorldBounds: BBox;
+  /** Active cartographic Zoom LOD tier ('world' | 'region' | 'detail'). */
+  lodTier: ZoomLodTier;
   settlements: OverlaySettlementNode[];
   labels: OverlayLabelNode[];
   annotations: OverlayAnnotationNode[];
@@ -289,6 +293,7 @@ export function buildInteractiveOverlayModel(
   if (selectedId) boostedIds.add(selectedId);
   if (hoveredId) boostedIds.add(hoveredId);
 
+  const lodTier = getZoomLodTier(viewport.scale);
   const visibleWorldBounds = getVisibleWorldBounds(viewport);
   const scaleCfg = state.scaleConfig ?? {
     units: 'km' as const,
@@ -359,10 +364,19 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 2. Settlements (sorted by selection/highlight/importance so major cities always appear)
+  // 2. Settlements (3-tier LOD filtered & sorted by selection/highlight/importance)
+  const projectedSettlementIds = new Set<string>();
   if (visibility.settlements && scene.settlements.length > 0 && remainingBudget > 0) {
     const settlementCap = Math.min(remainingBudget, Math.max(40, Math.floor(budgetCap * 0.42)));
     const visibleSettlements = scene.settlements
+      .filter((s) => {
+        if (boostedIds.has(s.id) || lodTier === 'detail') return true;
+        if (lodTier === 'region') {
+          return s.kind !== 'village' && s.kind !== 'ruin';
+        }
+        // world tier: capitals and major cities only
+        return s.kind === 'capital' || (s.kind === 'city' && s.importance >= 4);
+      })
       .map((s) => ({
         entity: s,
         screenPosition: worldToScreen(s.position, viewport),
@@ -386,7 +400,12 @@ export function buildInteractiveOverlayModel(
 
       const colors = resolveSettlementColors(s, theme);
       const baseR = getSettlementRadius(s.kind);
-      const radius = Math.max(3.5, Math.min(11, baseR * Math.pow(Math.max(0.4, viewport.scale), 0.16)));
+      // Refine icons on deep zoom (>2.0) so they never bloat or obscure local terrain
+      const zoomFactor =
+        viewport.scale > 2.0
+          ? Math.max(0.86, 1.12 - (viewport.scale - 2.0) * 0.055)
+          : Math.pow(Math.max(0.4, viewport.scale), 0.16);
+      const radius = Math.max(3.5, Math.min(10.5, baseR * zoomFactor));
 
       settlements.push({
         id: `ov_stl_${s.id}`,
@@ -409,6 +428,7 @@ export function buildInteractiveOverlayModel(
         highlighted,
         highlightColor,
       });
+      projectedSettlementIds.add(s.id);
       remainingBudget -= 1;
 
       if ((selected || hovered || highlighted) && remainingBudget > 0) {
@@ -431,21 +451,33 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 3. Custom annotations (pin / label / warning / battle / area / note)
+  // 3. Custom annotations (3-tier LOD filtered: warning/battle in world, plain notes in detail)
+  const projectedAnnotationIds = new Set<string>();
   if (visibility.annotations && scene.annotations.length > 0 && remainingBudget > 0) {
     const annCap = Math.min(remainingBudget, Math.max(20, Math.floor(budgetCap * 0.18)));
     for (const ann of scene.annotations) {
       if (annotations.length >= annCap || remainingBudget <= 0) break;
-      const screenPosition = worldToScreen(ann.position, viewport);
-      const hasPoly = Boolean(ann.polygon && ann.polygon.length >= 3);
-      if (!hasPoly && !isInViewportBounds(screenPosition, viewport, 48)) {
-        continue;
-      }
 
       const selected = selectedId === ann.id;
       const hovered = hoveredId === ann.id;
       const highlighted = highlightedSet.has(ann.id);
       const badgeKind = resolveAnnotationBadgeKind(ann);
+      const isBoosted = selected || hovered || highlighted;
+
+      if (!isBoosted) {
+        if (lodTier === 'world' && badgeKind !== 'warning' && badgeKind !== 'battle') {
+          continue;
+        }
+        if (lodTier === 'region' && badgeKind === 'note') {
+          continue;
+        }
+      }
+
+      const screenPosition = worldToScreen(ann.position, viewport);
+      const hasPoly = Boolean(ann.polygon && ann.polygon.length >= 3);
+      if (!hasPoly && !isInViewportBounds(screenPosition, viewport, 48)) {
+        continue;
+      }
 
       const color =
         ann.style?.color ??
@@ -472,9 +504,10 @@ export function buildInteractiveOverlayModel(
         hovered,
         highlighted,
       });
+      projectedAnnotationIds.add(ann.id);
       remainingBudget -= 1;
 
-      if ((selected || hovered || highlighted) && remainingBudget > 0) {
+      if (isBoosted && remainingBudget > 0) {
         highlights.push({
           id: `hl_ann_${ann.id}`,
           entityId: ann.id,
@@ -544,8 +577,18 @@ export function buildInteractiveOverlayModel(
   if (visibility.labels && scene.labels.length > 0 && remainingBudget > 0) {
     const filteredSourceLabels = scene.labels.filter((lbl) => {
       if (lbl.layer === 'realms' && !visibility.realms) return false;
-      if (lbl.layer === 'settlements' && !visibility.settlements) return false;
-      if (lbl.layer === 'annotations' && !visibility.annotations) return false;
+      if (lbl.layer === 'settlements') {
+        if (!visibility.settlements) return false;
+        if (scene.settlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
+          return false;
+        }
+      }
+      if (lbl.layer === 'annotations') {
+        if (!visibility.annotations) return false;
+        if (scene.annotations.length > 0 && !projectedAnnotationIds.has(lbl.entityId)) {
+          return false;
+        }
+      }
       return true;
     });
 
@@ -556,6 +599,7 @@ export function buildInteractiveOverlayModel(
       {
         visibleWorldBounds,
         boostedEntityIds: boostedIds,
+        themeId: theme.id,
       },
     );
 
@@ -583,7 +627,7 @@ export function buildInteractiveOverlayModel(
             : lbl.style === 'city'
               ? 600
               : 500,
-        letterSpacing: getLabelLetterSpacing(lbl),
+        letterSpacing: getLabelLetterSpacing(lbl, theme.id),
         fill: resolveLabelColor(lbl, theme),
         haloColor: theme.typography.haloColor,
         haloWidth: theme.typography.haloWidth,
@@ -607,6 +651,7 @@ export function buildInteractiveOverlayModel(
   return {
     viewport,
     visibleWorldBounds,
+    lodTier,
     settlements,
     labels,
     annotations,

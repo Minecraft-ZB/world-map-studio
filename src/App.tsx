@@ -1,19 +1,27 @@
 /**
  * World Map Studio — Root Application Shell (`src/App.tsx`)
  *
- * Canvas-first interactive layout synchronized seamlessly across all 3 themes
- * and all 3 launch modes (`editor` | `viewer` | `embed`).
+ * Living Map Director's Desk shell synchronized seamlessly across all 3 themes
+ * and all 3 launch modes (`editor` | `viewer` | `embed`):
+ * - Full-bleed canvas (>= 85% visible area on desktop first screen)
+ * - Floating TopBar + on-demand Generate & Layers/Search (Ctrl+K) drawers
+ * - 48px vertical left ToolDock + bottom-center Director's TimelineBar
+ * - Mobile conflict-free mini timeline + collapsible tools + three-state sheet
+ * - Non-native overwrite & unsaved-snapshot-switch confirmation guards
  */
 
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { buildThemeCssVariables, useMapStudio } from './state';
 import {
   ConfirmDialog,
+  GenerateDrawer,
   ImportExportModal,
   InspectorDrawer,
-  LeftPanel,
+  LayersSearchDrawer,
   MapViewport,
   MobileSheet,
+  SnapshotSwitchGuardDialog,
+  TimelineBar,
   ToastBanner,
   ToolDock,
   TopBar,
@@ -32,6 +40,8 @@ export function App() {
     document.documentElement.style.colorScheme = studio.theme.isDark ? 'dark' : 'light';
   }, [studio.theme.isDark]);
 
+  const defaultGuardSnapshotLabel = `第${studio.document.timeline.snapshots.length + 1}章`;
+
   return (
     <main
       style={themeVars}
@@ -46,9 +56,11 @@ export function App() {
       {!studio.isEmbed && (
         <>
           <TopBar studio={studio} />
-          <LeftPanel studio={studio} />
+          <GenerateDrawer studio={studio} />
+          <LayersSearchDrawer studio={studio} />
           <InspectorDrawer studio={studio} />
           <ToolDock studio={studio} hiddenOnMobile={mobileSheetExpanded} />
+          <TimelineBar studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
           <ImportExportModal studio={studio} />
           <ConfirmDialog
@@ -62,6 +74,14 @@ export function App() {
             cancelLabel="取消"
             onConfirm={studio.confirmRegenerate}
             onCancel={studio.cancelRegenerate}
+          />
+          <SnapshotSwitchGuardDialog
+            pending={studio.pendingSnapshotSwitch}
+            defaultNewLabel={defaultGuardSnapshotLabel}
+            onOverwriteAndSwitch={studio.resolveSnapshotSwitchOverwrite}
+            onSaveAsNewAndSwitch={studio.resolveSnapshotSwitchSaveAsNew}
+            onDiscardAndSwitch={studio.resolveSnapshotSwitchDiscard}
+            onCancel={studio.cancelSnapshotSwitch}
           />
           <ToastBanner toast={studio.toast} onDismiss={studio.dismissToast} />
         </>

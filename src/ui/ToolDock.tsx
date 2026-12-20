@@ -1,11 +1,17 @@
 /**
- * World Map Studio — Bottom Floating Tool Dock (`ToolDock.tsx`)
+ * World Map Studio — Narrow Left Vertical Tool Dock & Mobile Collapsible Tool Entry (`ToolDock.tsx`)
  *
- * Strictly <= 6 core tools + Undo/Redo, plus a contextual floating strip
- * that appears ONLY when a creation or brush tool is active.
+ * - Desktop (`md+`): 48px narrow vertical dock anchored vertically centered on the left edge,
+ *   freeing the entire bottom center for the Director's Timeline Bar. Contextual tool options
+ *   unfold cleanly right next to the dock and auto-collapse when returning to Select.
+ * - Mobile (`<768px`): Compact light entry trigger above the mini timeline bar (zero overlap),
+ *   expanding on tap into the 6 tools + contextual sub-strip; completely hidden whenever
+ *   `MobileSheet` expands to `half` / `full`.
  */
 
+import { useState } from 'react';
 import {
+  ChevronDown,
   Hand,
   MapPinPlus,
   Mountain,
@@ -16,6 +22,7 @@ import {
   Route,
   StickyNote,
   Undo2,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -69,13 +76,13 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     document: doc,
     scene,
     isReadOnly,
-    leftPanelOpen,
     panelsHidden,
-    selection,
     activeTool,
     setActiveTool,
     toolSettings,
     updateToolSettings,
+    touchBrushHintDismissed,
+    dismissTouchBrushHint,
     routeDraft,
     setRouteDraft,
     canUndo,
@@ -83,13 +90,19 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     undo,
     redo,
     runMutation,
-    setSelection,
     showToast,
   } = studio;
+
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
 
   if (isReadOnly || panelsHidden) {
     return null;
   }
+
+  const activeToolMeta =
+    CORE_TOOLS.find((t) => t.id === activeTool) ?? CORE_TOOLS[0];
+  const ActiveToolIcon = activeToolMeta.icon;
+  const isBrushTool = activeTool === 'terrain' || activeTool === 'realm';
 
   const handleCreateNewRealm = () => {
     const idx = doc.layers.realms.length;
@@ -111,336 +124,513 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     );
     const createdId = res.affectedEntityIds[0];
     if (createdId) {
+      // Select directly as brush target WITHOUT opening InspectorDrawer / MobileSheet
       updateToolSettings({ realmBrushTargetId: createdId });
-      setSelection({ layer: 'realms', entityId: createdId });
-      showToast(`已创建「${name}」，可直接在地图上涂抹疆域`, 'success');
+      showToast(`已创建「${name}」，可直接继续涂抹疆域（随时可在右侧编辑名称）`, 'success');
     }
   };
 
-  const dockHorizontalBounds =
-    leftPanelOpen && selection
-      ? 'inset-x-0 md:left-[304px] md:right-[304px]'
-      : leftPanelOpen
-        ? 'inset-x-0 md:left-[304px] md:right-0'
-        : selection
-          ? 'inset-x-0 md:left-0 md:right-[304px]'
-          : 'inset-x-0';
+  const renderContextualOptions = (compactLayout: 'desktop' | 'mobile') => {
+    const isDesktop = compactLayout === 'desktop';
 
-  return (
-    <div
-      className={`pointer-events-none fixed bottom-[74px] z-20 max-w-full flex-col items-center gap-2 px-2 sm:px-3 md:bottom-4 ${
-        hiddenOnMobile ? 'hidden md:flex' : 'flex'
-      } ${dockHorizontalBounds}`}
-    >
-      {/* Contextual Sub-Bar (visible only for non-select active tools) */}
-      {activeTool !== 'select' && (
-        <div className="wms-glass-elevated pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl px-2.5 py-1.5 text-[13px] text-[var(--wms-text)] sm:gap-2.5 sm:px-4 sm:py-2">
-          {activeTool === 'settlement' && (
-            <>
-              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
-                聚落类型
-              </span>
-              <div className="flex flex-wrap items-center justify-center gap-1">
-                {ALL_SETTLEMENT_KINDS.map((kind: SettlementKind) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => updateToolSettings({ settlementKind: kind })}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                      toolSettings.settlementKind === kind
-                        ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
-                        : 'hover:bg-[var(--wms-surface-hover)]'
-                    }`}
-                  >
-                    {SETTLEMENT_KIND_LABELS[kind]}
-                  </button>
-                ))}
-              </div>
-            </>
+    if (activeTool === 'settlement') {
+      return (
+        <div className="flex flex-col gap-1.5">
+          <div className="grid grid-cols-2 gap-1">
+            {ALL_SETTLEMENT_KINDS.map((kind: SettlementKind) => (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => updateToolSettings({ settlementKind: kind })}
+                className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] transition-colors ${
+                  toolSettings.settlementKind === kind
+                    ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                    : 'hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                {SETTLEMENT_KIND_LABELS[kind]}
+              </button>
+            ))}
+          </div>
+          <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+            点击地图空白处即可放置聚落
+          </p>
+        </div>
+      );
+    }
+
+    if (activeTool === 'route') {
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="grid grid-cols-3 gap-1">
+            {ALL_ROUTE_KINDS.map((kind: RouteKind) => (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => updateToolSettings({ routeKind: kind })}
+                className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] transition-colors ${
+                  toolSettings.routeKind === kind
+                    ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                    : 'hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                {ROUTE_KIND_LABELS[kind]}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--wms-text-muted)]">
+            <span className="leading-snug">
+              {routeDraft
+                ? `已选起点「${routeDraft.fromLabel}」，再点终点`
+                : '依次点击起止城镇或画布'}
+            </span>
+            {routeDraft && (
+              <button
+                type="button"
+                onClick={() => setRouteDraft(null)}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
+              >
+                <X className="h-3 w-3" />
+                取消
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (activeTool === 'annotation') {
+      return (
+        <div className="flex flex-col gap-1.5">
+          <div className="grid grid-cols-2 gap-1">
+            {ANNOTATION_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => updateToolSettings({ annotationPreset: preset.id })}
+                className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] transition-colors ${
+                  toolSettings.annotationPreset === preset.id
+                    ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                    : 'hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+          <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+            点击地图即可添加自定义标注
+          </p>
+        </div>
+      );
+    }
+
+    if (activeTool === 'terrain') {
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                { id: 'raise', label: '抬升陆地' },
+                { id: 'lower', label: '下沉成海' },
+                { id: 'set_biome', label: '地貌生态' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => updateToolSettings({ terrainBrushMode: m.id })}
+                className={`whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[12px] transition-colors ${
+                  toolSettings.terrainBrushMode === m.id
+                    ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                    : 'hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {toolSettings.terrainBrushMode === 'set_biome' && (
+            <select
+              aria-label="选择绘制生态地貌"
+              value={toolSettings.terrainBrushBiome}
+              onChange={(e) =>
+                updateToolSettings({ terrainBrushBiome: e.target.value as BiomeId })
+              }
+              className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[12px] text-[var(--wms-text)] outline-none"
+            >
+              {PAINTABLE_BIOMES.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.label}
+                </option>
+              ))}
+            </select>
           )}
 
-          {activeTool === 'route' && (
-            <>
-              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
-                线路类型
-              </span>
-              <div className="flex flex-wrap items-center justify-center gap-1">
-                {ALL_ROUTE_KINDS.map((kind: RouteKind) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => updateToolSettings({ routeKind: kind })}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                      toolSettings.routeKind === kind
-                        ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
-                        : 'hover:bg-[var(--wms-surface-hover)]'
-                    }`}
-                  >
-                    {ROUTE_KIND_LABELS[kind]}
-                  </button>
-                ))}
-              </div>
-              <span className="hidden whitespace-nowrap text-[var(--wms-text-muted)] sm:inline">
-                {routeDraft
-                  ? `已选起点「${routeDraft.fromLabel}」，点击终点完成修筑`
-                  : '依次点击起止城镇或画布'}
-              </span>
-              {routeDraft && (
-                <button
-                  type="button"
-                  onClick={() => setRouteDraft(null)}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  取消
-                </button>
-              )}
-            </>
-          )}
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">笔刷</span>
+            <input
+              type="range"
+              aria-label="地形画笔半径"
+              min={22}
+              max={130}
+              step={4}
+              value={toolSettings.terrainBrushRadius}
+              onChange={(e) =>
+                updateToolSettings({ terrainBrushRadius: Number(e.target.value) })
+              }
+              className="wms-range flex-1"
+            />
+            <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
+              {toolSettings.terrainBrushRadius}
+            </span>
+          </div>
 
-          {activeTool === 'annotation' && (
-            <>
-              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
-                标注样式
-              </span>
-              <div className="flex flex-wrap items-center justify-center gap-1">
-                {ANNOTATION_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => updateToolSettings({ annotationPreset: preset.id })}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                      toolSettings.annotationPreset === preset.id
-                        ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
-                        : 'hover:bg-[var(--wms-surface-hover)]'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-
-          {activeTool === 'terrain' && (
-            <>
-              <div className="flex flex-wrap items-center justify-center gap-1">
-                {(
-                  [
-                    { id: 'raise', label: '抬升陆地' },
-                    { id: 'lower', label: '下沉成海' },
-                    { id: 'set_biome', label: '地貌生态' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => updateToolSettings({ terrainBrushMode: m.id })}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                      toolSettings.terrainBrushMode === m.id
-                        ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
-                        : 'hover:bg-[var(--wms-surface-hover)]'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              {toolSettings.terrainBrushMode === 'set_biome' && (
-                <select
-                  aria-label="选择绘制生态地貌"
-                  value={toolSettings.terrainBrushBiome}
-                  onChange={(e) =>
-                    updateToolSettings({ terrainBrushBiome: e.target.value as BiomeId })
-                  }
-                  className="max-w-full shrink-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[13px] text-[var(--wms-text)] outline-none"
-                >
-                  {PAINTABLE_BIOMES.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              <div className="flex shrink-0 items-center gap-1.5 pl-0.5 pr-0.5 sm:gap-2 sm:pl-1">
-                <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
-                  笔刷
-                </span>
-                <input
-                  type="range"
-                  aria-label="地形画笔半径"
-                  min={22}
-                  max={130}
-                  step={4}
-                  value={toolSettings.terrainBrushRadius}
-                  onChange={(e) =>
-                    updateToolSettings({ terrainBrushRadius: Number(e.target.value) })
-                  }
-                  className="wms-range w-20 shrink-0 sm:w-24"
-                />
-                <span className="min-w-[26px] shrink-0 whitespace-nowrap text-right font-mono text-[13px] text-[var(--wms-text-muted)] sm:min-w-[28px]">
-                  {toolSettings.terrainBrushRadius}
-                </span>
-              </div>
-
-              {/* Mobile touch Pan vs Draw lock */}
+          {!isDesktop && (
+            <div className="flex items-center justify-between gap-2 pt-0.5">
               <button
                 type="button"
                 onClick={() =>
                   updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
                 }
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[13px] sm:px-2.5 md:hidden ${
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
                   toolSettings.touchDrawLocked
                     ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
                     : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
                 }`}
               >
                 <Hand className="h-3.5 w-3.5" />
-                {toolSettings.touchDrawLocked ? '单指绘制中' : '单指平移中'}
+                {toolSettings.touchDrawLocked ? '单指绘制（双指缩放）' : '单指平移模式'}
               </button>
-            </>
+            </div>
           )}
+        </div>
+      );
+    }
 
-          {activeTool === 'realm' && (
-            <>
-              <div className="wms-scroll flex max-w-full items-center gap-1 overflow-x-auto sm:max-w-[340px]">
-                {doc.layers.realms.map((realm) => {
-                  const selected = toolSettings.realmBrushTargetId === realm.id;
-                  return (
-                    <button
-                      key={realm.id}
-                      type="button"
-                      onClick={() => updateToolSettings({ realmBrushTargetId: realm.id })}
-                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                        selected
-                          ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
-                          : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
-                      }`}
-                    >
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: realm.color }}
-                      />
-                      <span className="max-w-[92px] truncate">{realm.name}</span>
-                    </button>
-                  );
-                })}
+    if (activeTool === 'realm') {
+      return (
+        <div className="flex flex-col gap-2">
+          <div
+            className={`wms-scroll flex gap-1 ${
+              isDesktop
+                ? 'max-h-36 flex-col overflow-y-auto pr-0.5'
+                : 'max-w-full flex-row items-center overflow-x-auto pb-0.5'
+            }`}
+          >
+            {doc.layers.realms.map((realm) => {
+              const selected = toolSettings.realmBrushTargetId === realm.id;
+              return (
                 <button
+                  key={realm.id}
                   type="button"
-                  onClick={() => updateToolSettings({ realmBrushTargetId: null })}
-                  className={`shrink-0 whitespace-nowrap rounded-lg border px-2 py-1 text-[13px] transition-colors sm:px-2.5 ${
-                    toolSettings.realmBrushTargetId === null
+                  onClick={() => updateToolSettings({ realmBrushTargetId: realm.id })}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
+                    selected
                       ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
-                      : 'border-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
+                      : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
                   }`}
                 >
-                  无主之地
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: realm.color }}
+                  />
+                  <span className={isDesktop ? 'truncate' : 'max-w-[88px] truncate'}>
+                    {realm.name}
+                  </span>
                 </button>
-              </div>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => updateToolSettings({ realmBrushTargetId: null })}
+              className={`shrink-0 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
+                toolSettings.realmBrushTargetId === null
+                  ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
+                  : 'border-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
+              }`}
+            >
+              无主之地
+            </button>
+          </div>
 
-              <button
-                type="button"
-                onClick={handleCreateNewRealm}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)] sm:px-2.5"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                新建势力
-              </button>
+          <button
+            type="button"
+            onClick={handleCreateNewRealm}
+            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新建势力并直接涂色
+          </button>
 
-              <div className="flex shrink-0 items-center gap-1.5 pl-0.5 pr-0.5 sm:gap-2 sm:pl-1">
-                <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
-                  笔刷
-                </span>
-                <input
-                  type="range"
-                  aria-label="势力画笔半径"
-                  min={22}
-                  max={130}
-                  step={4}
-                  value={toolSettings.realmBrushRadius}
-                  onChange={(e) =>
-                    updateToolSettings({ realmBrushRadius: Number(e.target.value) })
-                  }
-                  className="wms-range w-20 shrink-0 sm:w-24"
-                />
-                <span className="min-w-[26px] shrink-0 whitespace-nowrap text-right font-mono text-[13px] text-[var(--wms-text-muted)] sm:min-w-[28px]">
-                  {toolSettings.realmBrushRadius}
-                </span>
-              </div>
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">笔刷</span>
+            <input
+              type="range"
+              aria-label="势力画笔半径"
+              min={22}
+              max={130}
+              step={4}
+              value={toolSettings.realmBrushRadius}
+              onChange={(e) =>
+                updateToolSettings({ realmBrushRadius: Number(e.target.value) })
+              }
+              className="wms-range flex-1"
+            />
+            <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
+              {toolSettings.realmBrushRadius}
+            </span>
+          </div>
 
+          {!isDesktop && (
+            <div className="flex items-center justify-between gap-2 pt-0.5">
               <button
                 type="button"
                 onClick={() =>
                   updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
                 }
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[13px] sm:px-2.5 md:hidden ${
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
                   toolSettings.touchDrawLocked
                     ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
                     : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
                 }`}
               >
                 <Hand className="h-3.5 w-3.5" />
-                {toolSettings.touchDrawLocked ? '单指绘制中' : '单指平移中'}
+                {toolSettings.touchDrawLocked ? '单指绘制（双指缩放）' : '单指平移模式'}
               </button>
-            </>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <>
+      {/* ==================== DESKTOP NARROW LEFT VERTICAL TOOL DOCK (48px) ==================== */}
+      <div className="pointer-events-none fixed left-3 top-1/2 z-20 hidden -translate-y-1/2 items-center gap-2 md:flex">
+        <nav
+          aria-label="地图编辑工具条"
+          className="wms-glass pointer-events-auto flex w-12 flex-col items-center gap-1 rounded-2xl p-1.5"
+        >
+          {CORE_TOOLS.map((tool) => {
+            const Icon = tool.icon;
+            const active = activeTool === tool.id;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                onClick={() => setActiveTool(tool.id)}
+                aria-label={`${tool.label} (${tool.shortcut})`}
+                aria-pressed={active}
+                title={`${tool.label} (${tool.shortcut})`}
+                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-all ${
+                  active
+                    ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                    : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+              </button>
+            );
+          })}
+
+          <div className="my-0.5 h-px w-6 bg-[var(--wms-border)]" />
+
+          <button
+            type="button"
+            onClick={undo}
+            disabled={!canUndo}
+            aria-label="撤销 (Ctrl+Z)"
+            title="撤销上一步 (Ctrl+Z)"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-35"
+          >
+            <Undo2 className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={redo}
+            disabled={!canRedo}
+            aria-label="重做 (Ctrl+Y)"
+            title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-35"
+          >
+            <Redo2 className="h-4 w-4" />
+          </button>
+        </nav>
+
+        {/* Slim Contextual Parameter Strip docked to the right of the vertical toolbar */}
+        {activeTool !== 'select' && (
+          <div className="wms-glass-elevated pointer-events-auto flex w-[224px] flex-col gap-2 rounded-2xl p-3 text-[12px] text-[var(--wms-text)]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--wms-border)] pb-1.5">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-text)]">
+                <ActiveToolIcon className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                {activeToolMeta.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTool('select')}
+                aria-label="切回选择工具并收起参数条"
+                title="切回选择工具 (V)"
+                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {renderContextualOptions('desktop')}
+          </div>
+        )}
+      </div>
+
+      {/* ==================== MOBILE COLLAPSIBLE TOOL ENTRY (ABOVE MINI TIMELINE) ==================== */}
+      {!hiddenOnMobile && (
+        <div className="pointer-events-none fixed inset-x-2 bottom-[108px] z-20 flex flex-col items-start gap-1.5 md:hidden">
+          {/* One-time dismissible mobile brush gesture hint */}
+          {isBrushTool && !touchBrushHintDismissed && (
+            <div className="wms-glass-elevated pointer-events-auto flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-accent)]/45 px-2.5 py-1.5 text-[12px] text-[var(--wms-text)]">
+              <span className="leading-snug">
+                已就绪：<strong>单指直接绘制</strong>，双指平移与缩放画布
+              </span>
+              <button
+                type="button"
+                onClick={dismissTouchBrushHint}
+                aria-label="关闭画笔手势提示"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Expanded Mobile Tools Panel */}
+          {mobileToolsOpen ? (
+            <div className="wms-glass-elevated pointer-events-auto flex w-full max-w-full flex-col gap-2 rounded-2xl p-2 text-[12px] text-[var(--wms-text)]">
+              {activeTool !== 'select' && (
+                <div className="border-b border-[var(--wms-border)] pb-2">
+                  {renderContextualOptions('mobile')}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-1">
+                <div className="wms-scroll flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+                  {CORE_TOOLS.map((tool) => {
+                    const Icon = tool.icon;
+                    const active = activeTool === tool.id;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={() => setActiveTool(tool.id)}
+                        aria-label={tool.label}
+                        aria-pressed={active}
+                        className={`flex h-9 shrink-0 items-center gap-1 rounded-xl px-2 text-[12px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
+                            : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span className="hidden min-[380px]:inline">{tool.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-0.5 border-l border-[var(--wms-border)] pl-1">
+                  <button
+                    type="button"
+                    onClick={undo}
+                    disabled={!canUndo}
+                    aria-label="撤销"
+                    className="flex h-9 w-8 items-center justify-center rounded-xl text-[var(--wms-text)] disabled:opacity-35"
+                  >
+                    <Undo2 className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={redo}
+                    disabled={!canRedo}
+                    aria-label="重做"
+                    className="flex h-9 w-8 items-center justify-center rounded-xl text-[var(--wms-text)] disabled:opacity-35"
+                  >
+                    <Redo2 className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileToolsOpen(false)}
+                    aria-label="收起编辑工具条"
+                    className="flex h-9 w-8 items-center justify-center rounded-xl text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]"
+                  >
+                    <ChevronDown className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* Compact Mobile Floating Entry Pill */
+            <div className="wms-glass pointer-events-auto flex max-w-full items-center gap-1 rounded-full p-1">
+              <button
+                type="button"
+                onClick={() => setMobileToolsOpen(true)}
+                aria-label="展开地图编辑工具"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors ${
+                  activeTool !== 'select'
+                    ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
+                    : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                {activeTool === 'select' ? (
+                  <Wrench className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ActiveToolIcon className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>
+                  {activeTool === 'select' ? '编辑工具' : activeToolMeta.shortLabel}
+                </span>
+              </button>
+
+              {activeTool !== 'select' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTool('select')}
+                  aria-label="退出当前工具回到选择"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              {(canUndo || canRedo) && (
+                <>
+                  <div className="h-4 w-px bg-[var(--wms-border)]" />
+                  <button
+                    type="button"
+                    onClick={undo}
+                    disabled={!canUndo}
+                    aria-label="撤销"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] disabled:opacity-35"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={redo}
+                    disabled={!canRedo}
+                    aria-label="重做"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] disabled:opacity-35"
+                  >
+                    <Redo2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
           )}
         </div>
       )}
-
-      {/* Main Floating Tool Island (zero overflow from 320px narrow phones to 1440px+ desktop) */}
-      <nav
-        aria-label="地图编辑工具栏"
-        className="wms-glass wms-scroll pointer-events-auto flex max-w-full items-center gap-0.5 overflow-x-auto rounded-2xl p-1 sm:gap-1 sm:p-1.5"
-      >
-        {CORE_TOOLS.map((tool) => {
-          const Icon = tool.icon;
-          const active = activeTool === tool.id;
-          return (
-            <button
-              key={tool.id}
-              type="button"
-              onClick={() => setActiveTool(tool.id)}
-              aria-label={`${tool.label} (${tool.shortcut})`}
-              aria-pressed={active}
-              title={`${tool.label} (快捷键 ${tool.shortcut})`}
-              className={`flex h-9 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-0 text-[13px] font-medium transition-all min-[380px]:h-10 min-[380px]:w-9 sm:w-auto sm:min-w-[40px] sm:px-2.5 ${
-                active
-                  ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
-                  : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span className="hidden lg:inline">{tool.shortLabel}</span>
-            </button>
-          );
-        })}
-
-        <div className="mx-0.5 h-5 w-px shrink-0 bg-[var(--wms-border)] sm:mx-1" />
-
-        <button
-          type="button"
-          onClick={undo}
-          disabled={!canUndo}
-          aria-label="撤销 (Ctrl+Z)"
-          title="撤销上一步 (Ctrl+Z)"
-          className="flex h-9 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-35 min-[380px]:h-10 min-[380px]:w-9 sm:w-10"
-        >
-          <Undo2 className="h-4 w-4" />
-        </button>
-
-        <button
-          type="button"
-          onClick={redo}
-          disabled={!canRedo}
-          aria-label="重做 (Ctrl+Y)"
-          title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
-          className="flex h-9 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-35 min-[380px]:h-10 min-[380px]:w-9 sm:w-10"
-        >
-          <Redo2 className="h-4 w-4" />
-        </button>
-      </nav>
-    </div>
+    </>
   );
 }

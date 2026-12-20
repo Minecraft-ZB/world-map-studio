@@ -9,6 +9,9 @@
 export {
   DEFAULT_MIN_SCALE,
   DEFAULT_MAX_SCALE,
+  ZOOM_LOD_THRESHOLDS,
+  ZOOM_LOD_LABELS_ZH,
+  getZoomLodTier,
   worldToScreen,
   screenToWorld,
   fitSceneToViewport,
@@ -22,6 +25,7 @@ export {
   clampViewportToScene,
   computeScaleBarMetrics,
   type ScaleBarMetrics,
+  type ZoomLodTier,
 } from './viewport';
 
 export {
@@ -30,6 +34,7 @@ export {
   computeScreenFontSize,
   getLabelLetterSpacing,
   layoutVisibleLabels,
+  type LabelQuadrant,
   type PositionedLabel,
   type LabelLayoutOptions,
 } from './labels';
@@ -38,6 +43,10 @@ export {
   smoothRoutePolyline,
   sampleRouteAlongArc,
   offsetPolyline,
+  computeRouteScaleComp,
+  drawRailwayStroke,
+  drawRoadStroke,
+  drawSeaLaneStroke,
   drawRoutes,
   type RouteArcSample,
   type DrawRoutesOptions,
@@ -48,6 +57,10 @@ export {
   buildStarPolygon,
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
+  resolveRealmPaletteColor,
+  resolveRealmBorderColor,
+  selectMajorRiverLabels,
+  drawRiverLabels,
   getSettlementRadius,
   drawFeatureSymbols,
   drawSettlementIcon,
@@ -58,16 +71,24 @@ export {
   drawMapFrameAndVignette,
   drawExportTitleCartouche,
   drawExportLegend,
+  type DrawFeatureSymbolsOptions,
+  type RiverLabelPlacement,
+  type DrawRiverLabelsOptions,
 } from './drawSymbols';
 
 export {
   MapCanvasRenderer,
+  extractContourSegments,
+  renderGeographyBaseToContext,
+  renderRealmsToContext,
+  renderWaterAndCoastlinesToContext,
   renderBaseLayersToContext,
   renderSceneToContext,
   resolveLabelColor,
   resolveLabelFontFamily,
   type CanvasSafeInsets,
   type CanvasRenderOptions,
+  type MapCanvasRendererStats,
 } from './canvasRenderer';
 
 export {

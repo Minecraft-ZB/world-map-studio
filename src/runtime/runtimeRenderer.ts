@@ -44,25 +44,50 @@ import {
   pointInPolygonWithHoles,
 } from '../engine/geometry';
 import {
+  computeRouteScaleComp,
   computeScaleBarMetrics,
   drawCompassRose,
+  drawFeatureSymbols,
   drawMapFrameAndVignette,
+  drawRailwayStroke,
+  drawRiverLabels,
+  drawRoadStroke,
   drawScaleBar,
+  drawSeaLaneStroke,
+  drawSettlementIcon,
+  getLabelLetterSpacing,
   getVisibleWorldBounds,
+  getZoomLodTier,
+  layoutVisibleLabels,
   offsetPolyline,
-  renderBaseLayersToContext,
+  renderGeographyBaseToContext,
+  renderWaterAndCoastlinesToContext,
+  resolveLabelFontFamily,
   sampleRouteAlongArc,
   smoothRoutePolyline,
+  ZOOM_LOD_THRESHOLDS,
   type CanvasSafeInsets,
+  type PositionedLabel,
+  type ZoomLodTier,
 } from '../renderer';
-import type {
-  LayerVisibility,
-  RenderScene,
-  ThemeTokens,
-  Vec2,
-  ViewportTransform,
+import {
+  ALL_SETTLEMENT_KINDS,
+  type BBox,
+  type LayerVisibility,
+  type RenderScene,
+  type RenderedLabel,
+  type SettlementEntity,
+  type SettlementKind,
+  type ThemeId,
+  type ThemeTokens,
+  type Vec2,
+  type ViewportTransform,
 } from '../schema';
-import { DARK_TACTICAL_THEME, PARCHMENT_FANTASY_THEME } from '../themes';
+import {
+  DARK_TACTICAL_THEME,
+  PARCHMENT_FANTASY_THEME,
+  THEMES,
+} from '../themes';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Types                                                            */
@@ -95,6 +120,8 @@ export interface RuntimeRenderOptions {
   evaluated: EvaluatedWorldState;
   viewport: ViewportTransform;
   themeMode: RuntimeThemeMode;
+  /** Optional explicit cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas'). */
+  stylePreset?: ThemeId;
   layerVisibility: WorldMapLayerMask;
   bindings?: MapBindingTable;
   highlightedEntityIds?: ReadonlySet<string>;
@@ -123,6 +150,9 @@ export interface RuntimeRendererStats {
 /* -------------------------------------------------------------------------- */
 
 const MAX_CACHE_DIMENSION = 2880;
+const MAX_DETAIL_CACHE_DIMENSION = 2240;
+const DETAIL_VIEWPORT_MARGIN_RATIO = 0.15;
+const VALID_SETTLEMENT_KIND_SET: ReadonlySet<string> = new Set(ALL_SETTLEMENT_KINDS);
 
 interface CachedWorldGeometry {
   baseMap: BaseMapDocument;
@@ -131,7 +161,30 @@ interface CachedWorldGeometry {
   regionBBoxes: Map<string, [number, number, number, number]>;
 }
 
-export function resolveRuntimeThemeTokens(themeMode: RuntimeThemeMode): ThemeTokens {
+/**
+ * Resolves the effective cartographic theme tokens for the runtime renderer.
+ * Priority:
+ *   1. Explicit `stylePreset` (if valid `ThemeId`)
+ *   2. Embedded `baseMap.geometry.document.view.themeId` when present AND compatible with `themeMode`
+ *   3. Default fallback: `'dark' -> 'dark-tactical'`, `'light' -> 'parchment-fantasy'`
+ */
+export function resolveRuntimeThemeTokens(
+  themeMode: RuntimeThemeMode,
+  stylePreset?: ThemeId,
+  baseMap?: BaseMapDocument | null,
+): ThemeTokens {
+  if (stylePreset && stylePreset in THEMES) {
+    return THEMES[stylePreset];
+  }
+  if (baseMap && isWmsBaseMapGeometry(baseMap.geometry)) {
+    const embeddedThemeId = baseMap.geometry.document?.view?.themeId;
+    if (embeddedThemeId && embeddedThemeId in THEMES) {
+      const candidate = THEMES[embeddedThemeId];
+      if (candidate.isDark === (themeMode === 'dark')) {
+        return candidate;
+      }
+    }
+  }
   return themeMode === 'dark' ? DARK_TACTICAL_THEME : PARCHMENT_FANTASY_THEME;
 }
 
@@ -351,10 +404,12 @@ function renderSyntheticBaseMapToContext(
     ctx.fill();
     ctx.clip();
 
-    // Paint subtle biome-varied tint per region polygon
+    // Paint subtle biome-varied tint per region polygon (lifted slate contrast in dark sandbox)
     const biomeSwatches = theme.isDark
-      ? ['#1d2938', '#20303a', '#242f36', '#1e2c2f', '#27313f']
-      : ['#efe3c8', '#e7dec1', '#e0d8bc', '#ebd8b4', '#d8d5ba'];
+      ? ['#223142', '#263748', '#293947', '#21343c', '#2c3b4d']
+      : theme.id === 'modern-atlas'
+        ? ['#d4e3c5', '#c8dcb6', '#dce5c8', '#e3ddb8', '#c2d8bd']
+        : ['#efe3c8', '#e7dec1', '#e0d8bc', '#ebd8b4', '#d8d5ba'];
 
     for (let i = 0; i < baseMap.regions.length; i += 1) {
       const reg = baseMap.regions[i];
@@ -417,9 +472,20 @@ function renderSyntheticBaseMapToContext(
 
     ctx.restore();
 
-    // Crisp coastline ink stroke
+    // Crisp coastline ink stroke + dark-tactical luminous coastal micro-glow
     ctx.save();
     drawContinentSilhouette();
+    if (theme.isDark || theme.land.coastGlow) {
+      const glow = theme.land.coastGlow ?? theme.land.coastlineStroke;
+      ctx.strokeStyle = glow;
+      ctx.globalAlpha = theme.isDark ? 0.28 : 0.16;
+      ctx.lineWidth = theme.land.coastlineWidth * 3.4;
+      ctx.stroke();
+      ctx.globalAlpha = theme.isDark ? 0.5 : 0.25;
+      ctx.lineWidth = theme.land.coastlineWidth * 1.8;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
     ctx.strokeStyle = theme.land.coastlineStroke;
     ctx.lineWidth = theme.land.coastlineWidth;
     ctx.stroke();
@@ -461,8 +527,11 @@ function drawTerritoriesLayer(
   hoveredRegionId: string | null,
   scaleComp: number,
   pass: 'fills' | 'borders',
+  lodTier: ZoomLodTier,
 ): void {
   if (evaluated.territories.length === 0) return;
+
+  const hatchLodBoost = lodTier === 'world' ? 1.35 : 1;
 
   const factionColorMap = new Map<string, string>();
   for (let i = 0; i < evaluated.factions.length; i += 1) {
@@ -515,11 +584,19 @@ function drawTerritoriesLayer(
 
       if (isDissolved) {
         ctx.fillStyle = baseColor;
-        ctx.globalAlpha = 0.11;
+        ctx.globalAlpha = 0.12;
         ctx.fill('evenodd');
         if (bbox) {
           ctx.clip('evenodd');
-          drawHatchLinesInBBox(ctx, bbox, 14 * scaleComp, -Math.PI / 4, baseColor, 1 * scaleComp, 0.24);
+          drawHatchLinesInBBox(
+            ctx,
+            bbox,
+            14 * scaleComp * hatchLodBoost,
+            -Math.PI / 4,
+            baseColor,
+            1 * scaleComp,
+            0.24,
+          );
         }
         ctx.restore();
         continue;
@@ -528,30 +605,39 @@ function drawTerritoriesLayer(
       switch (terr.controlKind) {
         case 'sovereign': {
           ctx.fillStyle = baseColor;
-          ctx.globalAlpha = theme.isDark ? 0.26 : 0.24;
+          // Lift sovereign territory contrast on dark sandbox so factions read instantly
+          ctx.globalAlpha = theme.isDark
+            ? 0.34
+            : theme.id === 'modern-atlas'
+              ? theme.realms.fillOpacity
+              : 0.25;
           ctx.fill('evenodd');
-          // Soft inner cartographic border fringe
+          // Luminous inner edge / grand-strategy inner border band
           ctx.clip('evenodd');
-          ctx.strokeStyle = borderColor;
-          ctx.globalAlpha = theme.isDark ? 0.42 : 0.34;
-          ctx.lineWidth = 8 * scaleComp;
+          ctx.strokeStyle = theme.id === 'modern-atlas' ? baseColor : borderColor;
+          ctx.globalAlpha = theme.isDark
+            ? 0.58
+            : theme.id === 'modern-atlas'
+              ? 0.44
+              : 0.36;
+          ctx.lineWidth = (theme.isDark ? 9 : theme.id === 'modern-atlas' ? 8.5 : 8) * scaleComp;
           ctx.stroke();
           break;
         }
         case 'occupied': {
           ctx.fillStyle = baseColor;
-          ctx.globalAlpha = theme.isDark ? 0.18 : 0.16;
+          ctx.globalAlpha = theme.isDark ? 0.22 : 0.16;
           ctx.fill('evenodd');
           if (bbox) {
             ctx.clip('evenodd');
             drawHatchLinesInBBox(
               ctx,
               bbox,
-              9.5 * scaleComp,
+              9.5 * scaleComp * hatchLodBoost,
               Math.PI / 4,
               borderColor,
               1.6 * scaleComp,
-              theme.isDark ? 0.56 : 0.48,
+              theme.isDark ? 0.62 : 0.48,
             );
           }
           break;
@@ -562,11 +648,11 @@ function drawTerritoriesLayer(
             (secondOrgId ? factionColorMap.get(secondOrgId) : undefined) ??
             (theme.isDark ? '#f59e0b' : '#b91c1c');
           ctx.fillStyle = baseColor;
-          ctx.globalAlpha = 0.14;
+          ctx.globalAlpha = theme.isDark ? 0.18 : 0.14;
           ctx.fill('evenodd');
           if (bbox) {
             ctx.clip('evenodd');
-            const stripeSpacing = 12 * scaleComp;
+            const stripeSpacing = 12 * scaleComp * hatchLodBoost;
             drawHatchLinesInBBox(
               ctx,
               bbox,
@@ -574,7 +660,7 @@ function drawTerritoriesLayer(
               Math.PI / 4,
               baseColor,
               3.4 * scaleComp,
-              theme.isDark ? 0.52 : 0.45,
+              theme.isDark ? 0.56 : 0.45,
               0,
             );
             drawHatchLinesInBBox(
@@ -584,7 +670,7 @@ function drawTerritoriesLayer(
               Math.PI / 4,
               secondColor,
               3.4 * scaleComp,
-              theme.isDark ? 0.56 : 0.48,
+              theme.isDark ? 0.6 : 0.48,
               stripeSpacing * 0.5,
             );
           }
@@ -592,12 +678,12 @@ function drawTerritoriesLayer(
         }
         case 'vassal': {
           ctx.fillStyle = baseColor;
-          ctx.globalAlpha = theme.isDark ? 0.16 : 0.15;
+          ctx.globalAlpha = theme.isDark ? 0.2 : 0.15;
           ctx.fill('evenodd');
           ctx.clip('evenodd');
           // Inner dashed suzerain frame
           ctx.strokeStyle = borderColor;
-          ctx.globalAlpha = theme.isDark ? 0.72 : 0.68;
+          ctx.globalAlpha = theme.isDark ? 0.78 : 0.68;
           ctx.lineWidth = 2.6 * scaleComp;
           ctx.setLineDash([7 * scaleComp, 5 * scaleComp]);
           ctx.stroke();
@@ -606,7 +692,7 @@ function drawTerritoriesLayer(
         }
         case 'influence': {
           ctx.fillStyle = baseColor;
-          ctx.globalAlpha = theme.isDark ? 0.1 : 0.09;
+          ctx.globalAlpha = theme.isDark ? 0.13 : 0.09;
           ctx.fill('evenodd');
           break;
         }
@@ -630,15 +716,22 @@ function drawTerritoriesLayer(
       } else {
         switch (terr.controlKind) {
           case 'sovereign':
+            if (theme.isDark) {
+              // Subtle luminous outer rim on dark tactical borders
+              ctx.strokeStyle = borderColor;
+              ctx.lineWidth = 4.6 * scaleComp;
+              ctx.globalAlpha = 0.24;
+              ctx.stroke();
+            }
             ctx.strokeStyle = borderColor;
-            ctx.lineWidth = 2.3 * scaleComp;
-            ctx.globalAlpha = theme.isDark ? 0.92 : 0.86;
+            ctx.lineWidth = (theme.isDark ? 2.55 : theme.id === 'modern-atlas' ? 2.4 : 2.3) * scaleComp;
+            ctx.globalAlpha = theme.isDark ? 0.96 : 0.88;
             ctx.stroke();
             break;
           case 'occupied':
             ctx.strokeStyle = borderColor;
             ctx.lineWidth = 2.1 * scaleComp;
-            ctx.globalAlpha = 0.9;
+            ctx.globalAlpha = 0.92;
             ctx.setLineDash([9 * scaleComp, 4 * scaleComp, 2 * scaleComp, 4 * scaleComp]);
             ctx.stroke();
             ctx.setLineDash([]);
@@ -646,7 +739,7 @@ function drawTerritoriesLayer(
           case 'contested':
             ctx.strokeStyle = theme.isDark ? '#fbbf24' : '#b91c1c';
             ctx.lineWidth = 2.3 * scaleComp;
-            ctx.globalAlpha = 0.92;
+            ctx.globalAlpha = 0.94;
             ctx.setLineDash([6 * scaleComp, 5 * scaleComp]);
             ctx.stroke();
             ctx.setLineDash([]);
@@ -654,13 +747,13 @@ function drawTerritoriesLayer(
           case 'vassal':
             ctx.strokeStyle = borderColor;
             ctx.lineWidth = 1.8 * scaleComp;
-            ctx.globalAlpha = 0.8;
+            ctx.globalAlpha = 0.82;
             ctx.stroke();
             break;
           case 'influence':
             ctx.strokeStyle = borderColor;
             ctx.lineWidth = 1.8 * scaleComp;
-            ctx.globalAlpha = 0.68;
+            ctx.globalAlpha = 0.72;
             ctx.setLineDash([2.5 * scaleComp, 6 * scaleComp]);
             ctx.stroke();
             ctx.setLineDash([]);
@@ -1231,90 +1324,28 @@ function drawRouteSegmentByKind(
 
   switch (kind) {
     case 'railway': {
-      const gauge = Math.max(2.8, theme.routes.railwayWidth * scaleComp * 1.2);
-      const railW = Math.max(0.95, gauge * 0.3);
-      const tieSpacing = Math.max(5.5, gauge * 2.1);
-      const tieHalf = gauge * 0.95;
-      const primary = isDestroyed || isDamaged ? warnColor : theme.routes.railwayColor;
-      const tieColor = isDestroyed || isDamaged ? warnColor : theme.routes.railwayTieColor;
-
-      // Ballast halo
-      ctx.strokeStyle = theme.typography.haloColor;
-      ctx.lineWidth = gauge + 2.4 * scaleComp;
-      ctx.globalAlpha = baseAlpha * 0.55;
-      tracePolyline(ctx, pts);
-      ctx.stroke();
-
-      // Perpendicular sleepers
-      ctx.globalAlpha = baseAlpha;
-      const ties = sampleRouteAlongArc(pts, tieSpacing, tieSpacing * 0.5);
-      ctx.strokeStyle = tieColor;
-      ctx.lineWidth = Math.max(0.95, railW * 0.95);
-      ctx.beginPath();
-      for (let i = 0; i < ties.length; i += 1) {
-        if ((isDamaged || isDestroyed) && i % 3 === 1) continue;
-        if (isAbandoned && i % 2 === 1) continue;
-        const t = ties[i];
-        ctx.moveTo(t.point[0] - t.normal[0] * tieHalf, t.point[1] - t.normal[1] * tieHalf);
-        ctx.lineTo(t.point[0] + t.normal[0] * tieHalf, t.point[1] + t.normal[1] * tieHalf);
-      }
-      ctx.stroke();
-
-      // Double parallel rails
-      const left = offsetPolyline(pts, gauge * 0.48);
-      const right = offsetPolyline(pts, -gauge * 0.48);
-      ctx.strokeStyle = primary;
-      ctx.lineWidth = railW;
-      if (isDestroyed) ctx.setLineDash([7 * scaleComp, 11 * scaleComp]);
-      else if (isDamaged) ctx.setLineDash([11 * scaleComp, 6 * scaleComp]);
-      tracePolyline(ctx, left);
-      ctx.stroke();
-      tracePolyline(ctx, right);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      // Reuse shared cartographic railway primitive (parchment sleepers, dark glow, modern-atlas alternating rail)
+      const studioStatus = isDestroyed || isDamaged ? 'disrupted' : 'active';
+      drawRailwayStroke(ctx, pts, studioStatus, theme, scaleComp, {
+        drawDisruptedMarks: false,
+        alpha: baseAlpha,
+      });
       break;
     }
 
     case 'road': {
-      const w = theme.routes.roadWidth * scaleComp;
-      const color = isDestroyed || isDamaged ? warnColor : theme.routes.roadColor;
-      ctx.strokeStyle = theme.typography.haloColor;
-      ctx.lineWidth = w + 2 * scaleComp;
-      ctx.globalAlpha = baseAlpha * 0.5;
-      tracePolyline(ctx, pts);
-      ctx.stroke();
-
-      ctx.globalAlpha = baseAlpha;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = w;
-      ctx.setLineDash(
-        isDestroyed ? [4 * scaleComp, 9 * scaleComp] : [8 * scaleComp, 4.5 * scaleComp],
-      );
-      tracePolyline(ctx, pts);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      // Reuse shared cartographic road stroke primitive
+      const studioStatus = isDestroyed || isDamaged ? 'disrupted' : 'active';
+      drawRoadStroke(ctx, pts, studioStatus, theme, scaleComp, {
+        drawDisruptedMarks: false,
+      });
       break;
     }
 
     case 'sea_lane': {
-      const w = theme.routes.seaLaneWidth * scaleComp;
-      const color = isDestroyed || isDamaged ? warnColor : theme.routes.seaLaneColor;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = w;
-      ctx.setLineDash([2.2 * scaleComp, 6 * scaleComp]);
-      tracePolyline(ctx, pts);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      if (status === 'active' || status === 'building') {
-        const beads = sampleRouteAlongArc(pts, 42 * scaleComp, 21 * scaleComp);
-        ctx.fillStyle = color;
-        for (const b of beads) {
-          ctx.beginPath();
-          ctx.arc(b.point[0], b.point[1], Math.max(1.4, w * 0.95), 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
+      // Reuse shared nautical sea-lane primitive
+      const studioStatus = isDestroyed || isDamaged ? 'disrupted' : 'active';
+      drawSeaLaneStroke(ctx, pts, studioStatus, theme, scaleComp);
       break;
     }
 
@@ -1507,6 +1538,7 @@ function drawRoutesLayer(
   selectedRouteId: string | null,
   hoveredRouteId: string | null,
   scaleComp: number,
+  lodTier: ZoomLodTier,
 ): void {
   if (routes.length === 0) return;
 
@@ -1531,6 +1563,18 @@ function drawRoutesLayer(
       (route.controllerOrgId !== undefined && highlightedSet.has(route.controllerOrgId));
     const isSelected = selectedRouteId === route.routeId;
     const isHovered = hoveredRouteId === route.routeId;
+
+    // World tier (`scale < 0.8`): emphasize trunk railways, cross-world bridges, portals, sea/air corridors & barriers;
+    // hide secondary roads and minor custom lines unless selected/highlighted.
+    if (
+      lodTier === 'world' &&
+      (route.kind === 'road' || route.kind === 'custom') &&
+      !isHighlighted &&
+      !isSelected &&
+      !isHovered
+    ) {
+      continue;
+    }
 
     if (isHighlighted || isSelected || isHovered) {
       const glowPts =
@@ -1674,6 +1718,44 @@ export function collectResolvedPlaces(
   return result;
 }
 
+function normalizeRuntimeSettlementKind(kind?: string): SettlementKind {
+  const lower = (kind ?? 'town').toLowerCase();
+  if (VALID_SETTLEMENT_KIND_SET.has(lower)) {
+    return lower as SettlementKind;
+  }
+  return 'town';
+}
+
+function isRuntimePlaceVisibleAtLod(
+  place: RuntimePlacePoint,
+  lodTier: ZoomLodTier,
+  hasCapitals: boolean,
+  isBoosted: boolean,
+): boolean {
+  if (isBoosted || place.fromBinding || lodTier === 'detail') return true;
+  const kind = normalizeRuntimeSettlementKind(place.kind);
+  if (lodTier === 'region') {
+    return kind !== 'village' && kind !== 'ruin';
+  }
+  // world tier: capitals (or major cities if the map defines no capitals)
+  return kind === 'capital' || (!hasCapitals && kind === 'city');
+}
+
+function isRuntimePinVisibleAtLod(
+  pin: ResolvedActivityPin,
+  lodTier: ZoomLodTier,
+  isBoosted: boolean,
+): boolean {
+  if (isBoosted || lodTier === 'region' || lodTier === 'detail') return true;
+  const importance = clamp(Math.round(pin.importance || 1), 1, 5);
+  return (
+    importance >= 3 ||
+    pin.kind === 'catastrophe' ||
+    pin.kind === 'portal_event' ||
+    pin.kind === 'battle'
+  );
+}
+
 function drawPlacesLayer(
   ctx: CanvasRenderingContext2D,
   places: readonly RuntimePlacePoint[],
@@ -1682,21 +1764,27 @@ function drawPlacesLayer(
   selectedPlaceId: string | null,
   hoveredPlaceId: string | null,
   scaleComp: number,
+  lodTier: ZoomLodTier,
 ): void {
+  const hasCapitals = places.some((p) => (p.kind ?? '').toLowerCase() === 'capital');
+
   for (let i = 0; i < places.length; i += 1) {
     const place = places[i];
-    const [x, y] = place.coord;
-    const kind = (place.kind ?? 'town').toLowerCase();
-    const isCapital = kind === 'capital';
-    const isCity = kind === 'city' || kind === 'fortress' || kind === 'port';
-    const r = (isCapital ? 6.5 : isCity ? 5 : 3.8) * scaleComp;
-
     const isHighlighted = highlightedSet.has(place.placeId);
     const isSelected = selectedPlaceId === place.placeId;
     const isHovered = hoveredPlaceId === place.placeId;
+    const isBoosted = isHighlighted || isSelected || isHovered;
+
+    if (!isRuntimePlaceVisibleAtLod(place, lodTier, hasCapitals, isBoosted)) {
+      continue;
+    }
+
+    const [x, y] = place.coord;
+    const kind = normalizeRuntimeSettlementKind(place.kind);
+    const r = (kind === 'capital' ? 7.5 : kind === 'city' || kind === 'fortress' || kind === 'port' ? 5.6 : 4.2) * scaleComp;
 
     ctx.save();
-    if (isHighlighted || isSelected || isHovered) {
+    if (isBoosted) {
       ctx.strokeStyle = isSelected ? theme.overlays.selectionRing : theme.overlays.hoverRing;
       ctx.lineWidth = 2.4 * scaleComp;
       ctx.globalAlpha = 0.88;
@@ -1705,67 +1793,26 @@ function drawPlacesLayer(
       ctx.stroke();
     }
 
-    if (isCapital) {
-      // Crisp 5-point capital star medallion
-      ctx.fillStyle = theme.settlements.capitalFill;
-      ctx.strokeStyle = theme.settlements.capitalStroke;
-      ctx.lineWidth = 1.5 * scaleComp;
-      ctx.beginPath();
-      for (let k = 0; k < 10; k += 1) {
-        const a = -Math.PI * 0.5 + (k * Math.PI) / 5;
-        const rad = k % 2 === 0 ? r * 1.15 : r * 0.52;
-        const px = x + Math.cos(a) * rad;
-        const py = y + Math.sin(a) * rad;
-        if (k === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else if (kind === 'fortress') {
-      // Square keep symbol
-      ctx.fillStyle = theme.settlements.cityFill;
-      ctx.strokeStyle = theme.settlements.cityStroke;
-      ctx.lineWidth = 1.6 * scaleComp;
-      ctx.fillRect(x - r, y - r, r * 2, r * 2);
-      ctx.strokeRect(x - r, y - r, r * 2, r * 2);
-    } else if (kind === 'port') {
-      // Diamond maritime port symbol
-      ctx.fillStyle = theme.settlements.cityFill;
-      ctx.strokeStyle = theme.routes.seaLaneColor;
-      ctx.lineWidth = 1.7 * scaleComp;
-      ctx.beginPath();
-      ctx.moveTo(x, y - r * 1.15);
-      ctx.lineTo(x + r * 1.15, y);
-      ctx.lineTo(x, y + r * 1.15);
-      ctx.lineTo(x - r * 1.15, y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = isCity ? theme.settlements.cityFill : theme.settlements.townFill;
-      ctx.strokeStyle = isCity ? theme.settlements.cityStroke : theme.settlements.townStroke;
-      ctx.lineWidth = 1.5 * scaleComp;
-      ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+    // Reuse Studio's shared cartographic settlement icon primitive (capital crown star, fortress shield, port anchor, etc.)
+    const settlementProxy: SettlementEntity = {
+      id: place.placeId,
+      name: place.name,
+      kind,
+      status: kind === 'ruin' ? 'ruined' : 'thriving',
+      position: [x, y],
+      realmId: null,
+      importance: kind === 'capital' ? 5 : kind === 'city' ? 4 : 3,
+      source: place.fromBinding ? 'manual' : 'generated',
+    };
+    drawSettlementIcon(ctx, settlementProxy, theme, scaleComp);
 
-      if (isCity) {
-        ctx.fillStyle = theme.settlements.cityStroke;
-        ctx.beginPath();
-        ctx.arc(x, y, r * 0.36, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Subtle emerald ring on dynamically bound places
+    // Subtle emerald dashed ring on dynamically bound places
     if (place.fromBinding) {
       ctx.strokeStyle = '#34d399';
-      ctx.lineWidth = 1.1 * scaleComp;
+      ctx.lineWidth = 1.2 * scaleComp;
       ctx.setLineDash([2.5 * scaleComp, 2.5 * scaleComp]);
       ctx.beginPath();
-      ctx.arc(x, y, r + 2.4 * scaleComp, 0, Math.PI * 2);
+      ctx.arc(x, y, r + 3.2 * scaleComp, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -1795,16 +1842,13 @@ function drawActivityPinsLayer(
   hoveredPinId: string | null,
   scaleComp: number,
   nowMs: number,
+  lodTier: ZoomLodTier,
 ): void {
   const pulseWave = 0.5 + 0.5 * Math.sin(nowMs * 0.006);
 
   for (let i = 0; i < pins.length; i += 1) {
     const pin = pins[i];
     if (!pin.coord) continue;
-    const [x, y] = pin.coord;
-    const importance = clamp(Math.round(pin.importance || 1), 1, 5);
-    const r = (7.2 + importance * 1.45) * scaleComp;
-    const style = PIN_STYLE_MAP[pin.kind];
 
     const isHighlighted =
       highlightedSet.has(pin.pinId) ||
@@ -1813,6 +1857,15 @@ function drawActivityPinsLayer(
       (pin.occurrenceId !== undefined && highlightedSet.has(pin.occurrenceId));
     const isSelected = selectedPinId === pin.pinId;
     const isHovered = hoveredPinId === pin.pinId;
+
+    if (!isRuntimePinVisibleAtLod(pin, lodTier, isHighlighted || isSelected || isHovered)) {
+      continue;
+    }
+
+    const [x, y] = pin.coord;
+    const importance = clamp(Math.round(pin.importance || 1), 1, 5);
+    const r = (7.2 + importance * 1.45) * scaleComp;
+    const style = PIN_STYLE_MAP[pin.kind];
 
     const erosion = (pin.erosionStatus ?? '').toLowerCase();
     const isWeakened = erosion === 'weakened';
@@ -1958,7 +2011,7 @@ function drawActivityPinsLayer(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. Lightweight Collision-Aware Cartographic Labels                         */
+/* 8. Shared Four-Quadrant Collision-Aware Cartographic Labels                */
 /* -------------------------------------------------------------------------- */
 
 function drawRuntimeLabels(
@@ -1968,148 +2021,204 @@ function drawRuntimeLabels(
   theme: ThemeTokens,
   viewport: ViewportTransform,
   layerVisibility: WorldMapLayerMask,
+  lodTier: ZoomLodTier,
+  highlightedSet: ReadonlySet<string>,
+  selectedHit: RuntimeHitResult | null | undefined,
 ): void {
   const safeScale = Math.max(0.25, viewport.scale);
   const visible = getVisibleWorldBounds(viewport);
-  const placedBoxes: Array<[number, number, number, number]> = [];
+  const candidates: RenderedLabel[] = [];
+  const boostedIds = new Set<string>(highlightedSet);
+
+  if (selectedHit) {
+    if (selectedHit.kind === 'pin') boostedIds.add(selectedHit.pin.pinId);
+    else if (selectedHit.kind === 'place') boostedIds.add(selectedHit.place.placeId);
+    else if (selectedHit.kind === 'region') boostedIds.add(selectedHit.regionId);
+  }
+
+  // 1. Prioritize Faction / Region macro titles so sovereignty & geography read cleanly first
+  if (evaluated.baseMap) {
+    for (let i = 0; i < evaluated.baseMap.regions.length; i += 1) {
+      const reg = evaluated.baseMap.regions[i];
+      const terr = evaluated.territoryByRegionId[reg.regionId];
+      const hasActiveFaction = Boolean(terr && terr.factionName && !terr.dissolved);
+      const title =
+        hasActiveFaction && terr?.factionName && terr.factionName !== reg.name
+          ? `${reg.name} · ${terr.factionName}`
+          : hasActiveFaction && terr?.factionName
+            ? terr.factionName
+            : reg.name;
+      if (!title.trim()) continue;
+
+      candidates.push({
+        id: `rt_reg_${reg.regionId}`,
+        entityId: reg.regionId,
+        layer: hasActiveFaction ? 'realms' : 'regions',
+        text: title,
+        position: [reg.center[0], reg.center[1]],
+        priority: hasActiveFaction ? 96 : 62,
+        fontSize: hasActiveFaction ? 14.5 : 13,
+        style: hasActiveFaction ? 'realm' : 'region',
+        color: theme.isDark
+          ? theme.typography.realmColor
+          : hasActiveFaction
+            ? theme.typography.realmColor
+            : theme.typography.regionColor,
+        uppercase: false,
+      });
+    }
+  }
+
+  // 2. Visible active pins (respecting 3-tier LOD + deduplicating nearby place labels)
   const activePinPlaceIds = new Set<string>();
   const activePinCoords: Array<[number, number]> = [];
-
-  const overlaps = (box: [number, number, number, number]): boolean => {
-    for (let i = 0; i < placedBoxes.length; i += 1) {
-      const b = placedBoxes[i];
-      if (box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const paintLabel = (
-    text: string,
-    x: number,
-    y: number,
-    screenFontPx: number,
-    color: string,
-    weight: string,
-    serif: boolean,
-    alpha = 0.96,
-  ): void => {
-    if (!text.trim()) return;
-    if (x < visible[0] - 120 || x > visible[2] + 120 || y < visible[1] - 60 || y > visible[3] + 60) {
-      return;
-    }
-    const worldPx = screenFontPx / safeScale;
-    const estW = text.length * worldPx * 0.78;
-    const estH = worldPx * 1.15;
-    const box: [number, number, number, number] = [
-      x - estW * 0.52,
-      y - estH * 0.55,
-      x + estW * 0.52,
-      y + estH * 0.55,
-    ];
-    if (overlaps(box)) return;
-    placedBoxes.push(box);
-
-    ctx.save();
-    ctx.font = `${weight} ${worldPx}px ${serif ? theme.typography.serifFamily : theme.typography.sansFamily}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round';
-    ctx.globalAlpha = alpha;
-    ctx.strokeStyle = theme.typography.haloColor;
-    ctx.lineWidth = (theme.typography.haloWidth * 0.95) / safeScale;
-    ctx.strokeText(text, x, y);
-    ctx.fillStyle = color;
-    ctx.fillText(text, x, y);
-    ctx.restore();
-  };
-
-  // 1. High-importance active pins get label priority
   if (layerVisibility.pins) {
     for (let i = 0; i < evaluated.pins.length; i += 1) {
       const pin = evaluated.pins[i];
-      if (!pin.coord) continue;
+      if (!pin.coord || !pin.title.trim()) continue;
+      const isBoosted =
+        boostedIds.has(pin.pinId) ||
+        (pin.entityId !== undefined && boostedIds.has(pin.entityId));
+      if (!isRuntimePinVisibleAtLod(pin, lodTier, isBoosted)) continue;
+
       if (pin.placeId !== undefined) {
         activePinPlaceIds.add(pin.placeId);
       }
       activePinCoords.push(pin.coord);
-      const offset = (14 + pin.importance * 1.6) / safeScale;
-      paintLabel(
-        pin.title,
-        pin.coord[0],
-        pin.coord[1] + offset,
-        11.5,
-        theme.isDark ? '#f8fafc' : '#1f160c',
-        '600',
-        false,
-        0.95,
-      );
+
+      const importance = clamp(Math.round(pin.importance || 1), 1, 5);
+      candidates.push({
+        id: `rt_pin_${pin.pinId}`,
+        entityId: pin.pinId,
+        layer: 'annotations',
+        text: pin.title,
+        position: [pin.coord[0], pin.coord[1]],
+        priority: 76 + importance * 3,
+        fontSize: 11.5,
+        style: 'annotation',
+        color: theme.isDark ? '#f8fafc' : '#1f160c',
+      });
     }
   }
 
-  // 2. Places (capitals & cities first; deduplicate places covered by an active pin at same placeId or < 12px)
+  // 3. Visible places (capitals/cities prioritized, deduplicated against active pins)
   if (layerVisibility.places) {
-    const orderedPlaces = [...places].sort((a, b) => {
-      const score = (k?: string) => (k === 'capital' ? 3 : k === 'city' || k === 'fortress' ? 2 : 1);
-      return score(b.kind) - score(a.kind);
-    });
-    for (let i = 0; i < orderedPlaces.length; i += 1) {
-      const p = orderedPlaces[i];
+    const hasCapitals = places.some((p) => (p.kind ?? '').toLowerCase() === 'capital');
+    for (let i = 0; i < places.length; i += 1) {
+      const p = places[i];
+      if (!p.name.trim()) continue;
+      const isBoosted = boostedIds.has(p.placeId);
+      if (!isRuntimePlaceVisibleAtLod(p, lodTier, hasCapitals, isBoosted)) continue;
+
       const coveredByPin =
         layerVisibility.pins &&
         (activePinPlaceIds.has(p.placeId) ||
           activePinCoords.some((pc) => dist(p.coord, pc) < 12));
       if (coveredByPin) continue;
 
-      const isCap = p.kind === 'capital';
-      paintLabel(
-        p.name,
-        p.coord[0],
-        p.coord[1] - 11 / safeScale,
-        isCap ? 12.5 : 11,
-        theme.typography.settlementColor,
-        isCap ? '700' : '600',
-        theme.id === 'parchment-fantasy',
-        0.96,
-      );
+      const kind = normalizeRuntimeSettlementKind(p.kind);
+      const isCap = kind === 'capital';
+      const isCity = kind === 'city' || kind === 'fortress' || kind === 'port';
+      candidates.push({
+        id: `rt_plc_${p.placeId}`,
+        entityId: p.placeId,
+        layer: 'settlements',
+        text: p.name,
+        position: [p.coord[0], p.coord[1]],
+        priority: isCap ? 88 : isCity ? 72 : 48,
+        fontSize: isCap ? 13 : isCity ? 11.5 : 10.5,
+        style: isCap ? 'capital' : isCity ? 'city' : 'town',
+        color: theme.typography.settlementColor,
+      });
     }
   }
 
-  // 3. Regions (with controlling faction subtitle when clear)
-  if (evaluated.baseMap) {
-    for (let i = 0; i < evaluated.baseMap.regions.length; i += 1) {
-      const reg = evaluated.baseMap.regions[i];
-      const terr = evaluated.territoryByRegionId[reg.regionId];
-      const title =
-        terr && terr.factionName && !terr.dissolved
-          ? `${reg.name} · ${terr.factionName}`
-          : reg.name;
-      paintLabel(
-        title,
-        reg.center[0],
-        reg.center[1],
-        13.5,
-        theme.isDark ? theme.typography.realmColor : theme.typography.regionColor,
-        '700',
-        true,
-        0.86,
-      );
-    }
+  if (candidates.length === 0) return;
+
+  // Reuse Studio's exact CJK/Latin text width model + 4-quadrant (`bottom -> top -> right -> left`) avoidance
+  const positioned: PositionedLabel[] = layoutVisibleLabels(
+    candidates,
+    viewport.scale,
+    140,
+    {
+      visibleWorldBounds: visible,
+      boostedEntityIds: boostedIds,
+      disableZoomFiltering: true, // Runtime already applied exact 3-tier LOD above
+      themeId: theme.id,
+      enableFourQuadrant: true,
+    },
+  );
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+
+  for (let i = 0; i < positioned.length; i += 1) {
+    const lbl = positioned[i];
+    const worldFontPx = lbl.computedFontSize / safeScale;
+    const weight =
+      lbl.style === 'realm' || lbl.style === 'capital'
+        ? '700'
+        : lbl.style === 'city' || lbl.style === 'annotation'
+          ? '600'
+          : '500';
+    const family = resolveLabelFontFamily(lbl, theme);
+    const spacing = getLabelLetterSpacing(lbl, theme.id) / safeScale;
+    const [x, y] = lbl.anchorPosition;
+
+    ctx.font = `${weight} ${worldFontPx}px ${family}`;
+    ctx.globalAlpha = lbl.style === 'realm' ? 0.9 : 0.96;
+    ctx.strokeStyle = theme.typography.haloColor;
+    ctx.lineWidth = (theme.typography.haloWidth * 0.95) / safeScale;
+    ctx.fillStyle = lbl.color ?? theme.typography.settlementColor;
+
+    const paintTracking = (mode: 'stroke' | 'fill'): void => {
+      if (spacing <= 0.2 || lbl.text.length <= 1 || lbl.style !== 'realm') {
+        if (mode === 'stroke') ctx.strokeText(lbl.text, x, y);
+        else ctx.fillText(lbl.text, x, y);
+        return;
+      }
+      const chars = Array.from(lbl.text);
+      const widths = chars.map((ch) => ctx.measureText(ch).width);
+      const totalW =
+        widths.reduce((acc, w) => acc + w, 0) + spacing * (chars.length - 1);
+      let cursor = x - totalW * 0.5;
+      ctx.textAlign = 'left';
+      for (let k = 0; k < chars.length; k += 1) {
+        if (mode === 'stroke') ctx.strokeText(chars[k], cursor, y);
+        else ctx.fillText(chars[k], cursor, y);
+        cursor += widths[k] + spacing;
+      }
+      ctx.textAlign = 'center';
+    };
+
+    paintTracking('stroke');
+    paintTracking('fill');
   }
+
+  ctx.restore();
 }
 
 /* -------------------------------------------------------------------------- */
 /* 9. Stateful 60 FPS Runtime Map Renderer                                    */
 /* -------------------------------------------------------------------------- */
 
+interface RuntimeDetailCache {
+  canvas: HTMLCanvasElement;
+  key: string;
+  worldBounds: BBox;
+  pixelScale: number;
+}
+
 export class RuntimeMapRenderer {
   private baseCacheCanvas: HTMLCanvasElement | null = null;
   private baseCacheKey = '';
   private baseCacheBuildCount = 0;
+  private detailBaseCache: RuntimeDetailCache | null = null;
   private frameCount = 0;
   private worldGeomCache = new WeakMap<BaseMapDocument, CachedWorldGeometry>();
-  private grainTiles = new Map<RuntimeThemeMode, HTMLCanvasElement | null>();
+  private grainTiles = new Map<string, HTMLCanvasElement | null>();
 
   public getStats(): RuntimeRendererStats {
     return {
@@ -2143,16 +2252,32 @@ export class RuntimeMapRenderer {
     return entry;
   }
 
-  private getGrainTile(themeMode: RuntimeThemeMode): HTMLCanvasElement | null {
-    if (!this.grainTiles.has(themeMode)) {
-      this.grainTiles.set(themeMode, createProceduralGrainTile(themeMode === 'dark'));
+  private getGrainTile(theme: ThemeTokens): HTMLCanvasElement | null {
+    const key = theme.isDark ? 'dark' : 'light';
+    if (!this.grainTiles.has(key)) {
+      this.grainTiles.set(key, createProceduralGrainTile(theme.isDark));
     }
-    return this.grainTiles.get(themeMode) ?? null;
+    return this.grainTiles.get(key) ?? null;
+  }
+
+  private buildStaticLayerVis(mask: WorldMapLayerMask): LayerVisibility {
+    return {
+      terrain: mask.terrain,
+      biomes: mask.terrain,
+      water: mask.terrain,
+      realms: false, // Dynamic Layer 2 handles all temporal faction borders!
+      routes: false, // Dynamic Layer 3 handles all temporal routes!
+      settlements: false,
+      labels: false,
+      annotations: false,
+      grid: mask.grid,
+      decorations: false,
+    };
   }
 
   /**
    * Builds or reuses the Layer 0 static base-map offscreen canvas.
-   * Keyed STRICTLY on static base-map identity + theme + static base layer flags + cache scale.
+   * Keyed STRICTLY on static base-map identity + theme preset + static base layer flags + cache scale.
    * NEVER invalidated by `tick`, `territories`, `terrainMutations`, `routes`, or `pins`!
    */
   private ensureLayer0Cache(
@@ -2173,8 +2298,10 @@ export class RuntimeMapRenderer {
     const bucket = Math.round(cacheScale * 4) / 4;
 
     const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
-    const geomRev = worldGeom.renderScene ? `wms:${worldGeom.renderScene.revision}` : 'synth';
-    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}|${staticMaskBits}|${bucket}`;
+    const geomRev = worldGeom.renderScene
+      ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
+      : 'synth';
+    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}`;
 
     if (this.baseCacheCanvas && this.baseCacheKey === key) {
       return this.baseCacheCanvas;
@@ -2194,25 +2321,13 @@ export class RuntimeMapRenderer {
     ctx.clearRect(0, 0, w, h);
 
     if (worldGeom.renderScene) {
-      const baseVis: LayerVisibility = {
-        terrain: mask.terrain,
-        biomes: mask.terrain,
-        water: mask.terrain,
-        realms: false, // Dynamic Layer 2 handles all temporal faction borders!
-        routes: false, // Dynamic Layer 3 handles all temporal routes!
-        settlements: false,
-        labels: false,
-        annotations: false,
-        grid: mask.grid,
-        decorations: false,
-      };
-      renderBaseLayersToContext(
+      renderGeographyBaseToContext(
         ctx,
         worldGeom.renderScene,
         theme,
-        baseVis,
+        this.buildStaticLayerVis(mask),
         'theme',
-        this.getGrainTile(themeMode),
+        this.getGrainTile(theme),
       );
     } else {
       renderSyntheticBaseMapToContext(
@@ -2221,7 +2336,7 @@ export class RuntimeMapRenderer {
         worldGeom.regionPolygons,
         theme,
         mask,
-        this.getGrainTile(themeMode),
+        this.getGrainTile(theme),
       );
     }
 
@@ -2229,6 +2344,107 @@ export class RuntimeMapRenderer {
     this.baseCacheKey = key;
     this.baseCacheBuildCount += 1;
     return canvas;
+  }
+
+  /**
+   * High-zoom detail viewport cache (`scale > 2.0`): renders visible bounds + 15% margin
+   * at true `scale * dpr` resolution so continents, biomes, hillshade, and contours stay
+   * sharp as native vectors at 3x–6x magnification without busting on `setTimeCursor`.
+   */
+  private ensureHighZoomLayer0Cache(
+    baseMap: BaseMapDocument,
+    worldGeom: CachedWorldGeometry,
+    themeMode: RuntimeThemeMode,
+    theme: ThemeTokens,
+    mask: WorldMapLayerMask,
+    viewport: ViewportTransform,
+    dpr: number,
+  ): RuntimeDetailCache | null {
+    if (typeof document === 'undefined') return null;
+
+    const visible = getVisibleWorldBounds(viewport);
+    const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
+    const geomRev = worldGeom.renderScene
+      ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
+      : 'synth';
+    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}`;
+    const desiredPixelScale = viewport.scale * dpr;
+
+    if (this.detailBaseCache && this.detailBaseCache.key === baseKey) {
+      const b = this.detailBaseCache.worldBounds;
+      const ratio = desiredPixelScale / Math.max(0.1, this.detailBaseCache.pixelScale);
+      const covers =
+        visible[0] >= b[0] &&
+        visible[1] >= b[1] &&
+        visible[2] <= b[2] &&
+        visible[3] <= b[3];
+      if (covers && ratio >= 0.85 && ratio <= 1.18) {
+        return this.detailBaseCache;
+      }
+    }
+
+    const visW = Math.max(1, visible[2] - visible[0]);
+    const visH = Math.max(1, visible[3] - visible[1]);
+    const marginX = visW * DETAIL_VIEWPORT_MARGIN_RATIO;
+    const marginY = visH * DETAIL_VIEWPORT_MARGIN_RATIO;
+    const tileMinX = visible[0] - marginX;
+    const tileMinY = visible[1] - marginY;
+    const tileMaxX = visible[2] + marginX;
+    const tileMaxY = visible[3] + marginY;
+    const tileWorldW = Math.max(1, tileMaxX - tileMinX);
+    const tileWorldH = Math.max(1, tileMaxY - tileMinY);
+
+    const maxScaleForCap = Math.min(
+      MAX_DETAIL_CACHE_DIMENSION / tileWorldW,
+      MAX_DETAIL_CACHE_DIMENSION / tileWorldH,
+    );
+    const effectiveScale = Math.max(1, Math.min(desiredPixelScale, maxScaleForCap));
+    const backingW = Math.max(1, Math.round(tileWorldW * effectiveScale));
+    const backingH = Math.max(1, Math.round(tileWorldH * effectiveScale));
+
+    const canvas = this.detailBaseCache?.canvas ?? document.createElement('canvas');
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const sx = backingW / tileWorldW;
+    const sy = backingH / tileWorldH;
+    ctx.setTransform(sx, 0, 0, sy, -tileMinX * sx, -tileMinY * sy);
+    ctx.clearRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
+
+    const tileBounds: BBox = [tileMinX, tileMinY, tileMaxX, tileMaxY];
+    if (worldGeom.renderScene) {
+      renderGeographyBaseToContext(
+        ctx,
+        worldGeom.renderScene,
+        theme,
+        this.buildStaticLayerVis(mask),
+        'theme',
+        this.getGrainTile(theme),
+        tileBounds,
+      );
+    } else {
+      renderSyntheticBaseMapToContext(
+        ctx,
+        baseMap,
+        worldGeom.regionPolygons,
+        theme,
+        mask,
+        this.getGrainTile(theme),
+      );
+    }
+
+    const entry: RuntimeDetailCache = {
+      canvas,
+      key: baseKey,
+      worldBounds: tileBounds,
+      pixelScale: effectiveScale,
+    };
+    this.detailBaseCache = entry;
+    return entry;
   }
 
   /**
@@ -2373,11 +2589,13 @@ export class RuntimeMapRenderer {
   }
 
   /**
-   * Renders a full 60 FPS frame onto the foreground Canvas 2D surface.
+   * Renders a full 60 FPS frame onto the foreground Canvas 2D surface with 3-tier Zoom LOD,
+   * optional `stylePreset` resolution, shared Studio primitives, and high-zoom anti-blur crispness.
    */
   public render(canvas: HTMLCanvasElement, options: RuntimeRenderOptions): void {
-    const { evaluated, viewport, themeMode, layerVisibility, bindings } = options;
-    const theme = resolveRuntimeThemeTokens(themeMode);
+    const { evaluated, viewport, themeMode, stylePreset, layerVisibility, bindings } = options;
+    const baseMap = evaluated.baseMap;
+    const theme = resolveRuntimeThemeTokens(themeMode, stylePreset, baseMap);
     const dpr = clamp(
       options.devicePixelRatio ?? (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1),
       1,
@@ -2404,21 +2622,13 @@ export class RuntimeMapRenderer {
     ctx.fillStyle = theme.ocean.deep;
     ctx.fillRect(0, 0, vw, vh);
 
-    const baseMap = evaluated.baseMap;
     if (!baseMap) return;
 
     const worldGeom = this.getWorldGeometry(baseMap);
-    const cachedBase = this.ensureLayer0Cache(
-      baseMap,
-      worldGeom,
-      themeMode,
-      theme,
-      layerVisibility,
-      dpr,
-    );
-
-    const safeScale = Math.max(0.25, viewport.scale);
-    const scaleComp = clamp(1 / Math.pow(safeScale, 0.34), 0.55, 1.32);
+    const lodTier = getZoomLodTier(viewport.scale);
+    const isHighZoom = viewport.scale > ZOOM_LOD_THRESHOLDS.regionMax;
+    const scaleComp = computeRouteScaleComp(viewport.scale);
+    const visibleBounds = getVisibleWorldBounds(viewport);
     const highlightedSet = options.highlightedEntityIds ?? new Set<string>();
     const nowMs = options.nowMs ?? 0;
 
@@ -2443,43 +2653,77 @@ export class RuntimeMapRenderer {
     ctx.translate(viewport.tx, viewport.ty);
     ctx.scale(viewport.scale, viewport.scale);
 
-    // Layer 0: Single fast `drawImage` blit from offscreen base-map cache
-    if (cachedBase) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(cachedBase, 0, 0, baseMap.bounds.width, baseMap.bounds.height);
-    } else if (worldGeom.renderScene) {
-      renderBaseLayersToContext(
-        ctx,
-        worldGeom.renderScene,
-        theme,
-        {
-          terrain: layerVisibility.terrain,
-          biomes: layerVisibility.terrain,
-          water: layerVisibility.terrain,
-          realms: false,
-          routes: false,
-          settlements: false,
-          labels: false,
-          annotations: false,
-          grid: layerVisibility.grid,
-          decorations: false,
-        },
-        'theme',
-        null,
-      );
-    } else {
-      renderSyntheticBaseMapToContext(
-        ctx,
+    // Layer 0: Fast `drawImage` blit from offscreen base-map cache (or high-zoom detail tile when `scale > 2.0`)
+    if (isHighZoom) {
+      const detail = this.ensureHighZoomLayer0Cache(
         baseMap,
-        worldGeom.regionPolygons,
+        worldGeom,
+        themeMode,
         theme,
         layerVisibility,
-        null,
+        viewport,
+        dpr,
       );
+      if (detail) {
+        const [minX, minY, maxX, maxY] = detail.worldBounds;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(detail.canvas, minX, minY, maxX - minX, maxY - minY);
+      } else if (worldGeom.renderScene) {
+        renderGeographyBaseToContext(
+          ctx,
+          worldGeom.renderScene,
+          theme,
+          this.buildStaticLayerVis(layerVisibility),
+          'theme',
+          null,
+          visibleBounds,
+        );
+      } else {
+        renderSyntheticBaseMapToContext(
+          ctx,
+          baseMap,
+          worldGeom.regionPolygons,
+          theme,
+          layerVisibility,
+          null,
+        );
+      }
+    } else {
+      const cachedBase = this.ensureLayer0Cache(
+        baseMap,
+        worldGeom,
+        themeMode,
+        theme,
+        layerVisibility,
+        dpr,
+      );
+      if (cachedBase) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(cachedBase, 0, 0, baseMap.bounds.width, baseMap.bounds.height);
+      } else if (worldGeom.renderScene) {
+        renderGeographyBaseToContext(
+          ctx,
+          worldGeom.renderScene,
+          theme,
+          this.buildStaticLayerVis(layerVisibility),
+          'theme',
+          null,
+        );
+      } else {
+        renderSyntheticBaseMapToContext(
+          ctx,
+          baseMap,
+          worldGeom.regionPolygons,
+          theme,
+          layerVisibility,
+          null,
+        );
+      }
     }
 
-    // Layer 2 (Pass 1): Political territory fills
+    // Layer 2 (Pass 1): Political territory fills (under rivers & coastlines so waterways stay luminous)
     if (layerVisibility.territories) {
       drawTerritoriesLayer(
         ctx,
@@ -2491,7 +2735,25 @@ export class RuntimeMapRenderer {
         hoveredRegionId,
         scaleComp,
         'fills',
+        lodTier,
       );
+    }
+
+    // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & LOD terrain symbols
+    if (worldGeom.renderScene && layerVisibility.terrain) {
+      renderWaterAndCoastlinesToContext(
+        ctx,
+        worldGeom.renderScene,
+        theme,
+        this.buildStaticLayerVis(layerVisibility),
+        isHighZoom ? scaleComp : 1,
+      );
+      if (worldGeom.renderScene.featureSymbols.length > 0) {
+        drawFeatureSymbols(ctx, worldGeom.renderScene.featureSymbols, theme, {
+          lodTier,
+          visibleWorldBounds: visibleBounds,
+        });
+      }
     }
 
     // Layer 1: Active terrain mutations (all 11 ops)
@@ -2519,10 +2781,11 @@ export class RuntimeMapRenderer {
         hoveredRegionId,
         scaleComp,
         'borders',
+        lodTier,
       );
     }
 
-    // Layer 3: Routes & infrastructure (all 8 kinds, exact arc-length progress slicing)
+    // Layer 3: Routes & infrastructure (all 8 kinds, exact arc-length progress slicing, 3-tier LOD)
     if (layerVisibility.routes) {
       drawRoutesLayer(
         ctx,
@@ -2532,6 +2795,7 @@ export class RuntimeMapRenderer {
         selectedRouteId,
         hoveredRouteId,
         scaleComp,
+        lodTier,
       );
     }
 
@@ -2558,7 +2822,7 @@ export class RuntimeMapRenderer {
       ctx.restore();
     }
 
-    // Layer 4a: Base & bound places
+    // Layer 4a: Base & bound places (shared cartographic settlement icons + 3-tier LOD)
     const resolvedPlaces = collectResolvedPlaces(evaluated, bindings);
     if (layerVisibility.places) {
       drawPlacesLayer(
@@ -2569,10 +2833,11 @@ export class RuntimeMapRenderer {
         selectedPlaceId,
         hoveredPlaceId,
         scaleComp,
+        lodTier,
       );
     }
 
-    // Layer 4b: Activity pins
+    // Layer 4b: Activity pins (3-tier LOD)
     if (layerVisibility.pins) {
       drawActivityPinsLayer(
         ctx,
@@ -2583,6 +2848,7 @@ export class RuntimeMapRenderer {
         hoveredPinId,
         scaleComp,
         nowMs,
+        lodTier,
       );
     }
 
@@ -2602,9 +2868,31 @@ export class RuntimeMapRenderer {
       ctx.restore();
     }
 
-    // Cartographic labels
+    // Italic major river labels along channels (`region` / `detail` tiers)
+    if (
+      worldGeom.renderScene &&
+      worldGeom.renderScene.rivers.length > 0 &&
+      layerVisibility.terrain &&
+      layerVisibility.labels
+    ) {
+      drawRiverLabels(ctx, worldGeom.renderScene.rivers, theme, viewport.scale, {
+        visibleWorldBounds: visibleBounds,
+      });
+    }
+
+    // Cartographic labels (CJK/Latin width estimation + 4-quadrant avoidance + faction/region priority)
     if (layerVisibility.labels) {
-      drawRuntimeLabels(ctx, evaluated, resolvedPlaces, theme, viewport, layerVisibility);
+      drawRuntimeLabels(
+        ctx,
+        evaluated,
+        resolvedPlaces,
+        theme,
+        viewport,
+        layerVisibility,
+        lodTier,
+        highlightedSet,
+        options.selectedHit,
+      );
     }
 
     ctx.restore();
@@ -2648,6 +2936,11 @@ export class RuntimeMapRenderer {
       this.baseCacheCanvas = null;
     }
     this.baseCacheKey = '';
+    if (this.detailBaseCache) {
+      this.detailBaseCache.canvas.width = 0;
+      this.detailBaseCache.canvas.height = 0;
+      this.detailBaseCache = null;
+    }
     for (const tile of this.grainTiles.values()) {
       if (tile) {
         tile.width = 0;

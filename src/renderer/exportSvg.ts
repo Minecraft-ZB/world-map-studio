@@ -28,7 +28,11 @@ import {
   type Vec2,
 } from '../schema';
 import { getThemeTokens } from '../themes';
-import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
+import {
+  extractContourSegments,
+  resolveLabelColor,
+  resolveLabelFontFamily,
+} from './canvasRenderer';
 import {
   offsetPolyline,
   sampleRouteAlongArc,
@@ -39,6 +43,9 @@ import {
   getSettlementRadius,
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
+  resolveRealmBorderColor,
+  resolveRealmPaletteColor,
+  selectMajorRiverLabels,
 } from './drawSymbols';
 import {
   getLabelLetterSpacing,
@@ -51,8 +58,8 @@ export const SVG_LAYER_IDS = [
   'layer-background',
   'layer-biomes',
   'layer-terrain',
-  'layer-water',
   'layer-realms',
+  'layer-water',
   'layer-routes',
   'layer-settlements',
   'layer-annotations',
@@ -649,7 +656,7 @@ function buildLabelTextSvg(
         : '500';
   const italic =
     label.italic || label.style === 'water' ? ' font-style="italic"' : '';
-  const spacing = getLabelLetterSpacing(label);
+  const spacing = getLabelLetterSpacing(label, theme.id);
   const spacingAttr =
     spacing > 0.2 ? ` letter-spacing="${fmt(spacing)}"` : '';
   const text = label.uppercase ? label.text.toUpperCase() : label.text;
@@ -804,47 +811,42 @@ export function exportToSvg(
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 3. layer-terrain (relief shading + hand-drawn mountain/forest symbols) */
+  /* 3. layer-terrain (elevation contours + hand-drawn terrain symbols)     */
   /* ---------------------------------------------------------------------- */
   const terrainParts: string[] = [];
-  if (visibility.terrain && scene.featureSymbols.length > 0) {
-    const sortedSymbols = [...scene.featureSymbols].sort(
-      (a, b) => a.position[1] - b.position[1],
-    );
-    for (const sym of sortedSymbols) {
-      terrainParts.push(buildFeatureSymbolSvg(sym, activeTheme, fmt));
-    }
-  }
-
-  /* ---------------------------------------------------------------------- */
-  /* 4. layer-water (lakes, flow-tapered rivers, crisp coastline ink)       */
-  /* ---------------------------------------------------------------------- */
-  const waterParts: string[] = [];
-  if (visibility.water) {
-    if (scene.lakes.length > 0) {
-      const lakesD = scene.lakes
-        .map((lk) => polygonRingToPath(lk.points, fmt))
-        .filter(Boolean)
-        .join('');
-      if (lakesD) {
-        waterParts.push(
-          `<path id="water-lakes" d="${lakesD}" fill="${sanitizeColor(activeTheme.water.lakeFill, '#b8d0d5')}" stroke="${sanitizeColor(activeTheme.water.lakeStroke, '#577582')}" stroke-width="1.25" stroke-linejoin="round"/>`,
+  if (visibility.terrain) {
+    const contourSegs = extractContourSegments(scene);
+    if (contourSegs.length > 0 && activeTheme.land.contourLine) {
+      let contourD = '';
+      for (let i = 0; i < contourSegs.length; i += 1) {
+        const [a, b] = contourSegs[i];
+        contourD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+      }
+      if (contourD) {
+        const contourStroke = sanitizeColor(
+          activeTheme.land.contourLine,
+          'rgba(116,86,54,0.24)',
+        );
+        terrainParts.push(
+          `<path id="terrain-contours" d="${contourD}" fill="none" stroke="${contourStroke}" stroke-width="${activeTheme.id === 'modern-atlas' ? '1' : '0.85'}" stroke-linecap="round"${landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
         );
       }
     }
-    for (const river of scene.rivers) {
-      const rSvg = buildRiverSvg(river, activeTheme, fmt);
-      if (rSvg) waterParts.push(rSvg);
+
+    if (scene.featureSymbols.length > 0) {
+      const sortedSymbols = [...scene.featureSymbols].sort(
+        (a, b) => a.position[1] - b.position[1],
+      );
+      for (const sym of sortedSymbols) {
+        terrainParts.push(buildFeatureSymbolSvg(sym, activeTheme, fmt));
+      }
     }
-  }
-  if ((visibility.terrain || visibility.biomes || visibility.water) && landmassCombinedD) {
-    waterParts.push(
-      `<path id="water-coastlines" d="${landmassCombinedD}" fill="none" stroke="${sanitizeColor(activeTheme.land.coastlineStroke, '#583d27')}" stroke-width="${fmt(activeTheme.land.coastlineWidth)}" stroke-linejoin="round" stroke-linecap="round"/>`,
-    );
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 5. layer-realms (territory watercolor fills + border segments)         */
+  /* 4. layer-realms (territory watercolor fills + border segments)         */
+  /*    Positioned ABOVE biomes/terrain and BELOW water so rivers & lakes   */
+  /*    stay crisp and unobstructed, matching the live Canvas renderer.     */
   /* ---------------------------------------------------------------------- */
   const realmParts: string[] = [];
   if (visibility.realms && scene.realms.length > 0) {
@@ -853,9 +855,15 @@ export function exportToSvg(
         ? ` stroke-dasharray="${activeTheme.realms.borderDash.map(fmt).join(' ')}"`
         : '';
 
-    for (const realm of scene.realms) {
-      const fill = sanitizeColor(realm.color, activeTheme.realms.palette[0] ?? '#a84b3e');
-      const stroke = sanitizeColor(realm.borderColor || realm.color, fill);
+    scene.realms.forEach((realm, idx) => {
+      const fill = sanitizeColor(
+        resolveRealmPaletteColor(realm, idx, activeTheme),
+        activeTheme.realms.palette[0] ?? '#a84b3e',
+      );
+      const stroke = sanitizeColor(
+        resolveRealmBorderColor(realm, idx, activeTheme),
+        fill,
+      );
       const rPieces: string[] = [];
 
       const polyD = realm.polygons
@@ -880,6 +888,11 @@ export function exportToSvg(
           : polyD;
 
       if (borderD) {
+        if (activeTheme.id === 'modern-atlas') {
+          rPieces.push(
+            `<path d="${borderD}" fill="none" stroke="${fill}" stroke-opacity="${fmt(activeTheme.realms.innerGlowOpacity ?? 0.36)}" stroke-width="${fmt(activeTheme.realms.innerBorderWidth ?? 6)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
         rPieces.push(
           `<path d="${borderD}" fill="none" stroke="${stroke}" stroke-width="${fmt(activeTheme.realms.borderWidth)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
         );
@@ -890,7 +903,43 @@ export function exportToSvg(
           `<g id="realm-${sanitizeId(realm.id)}" data-realm-id="${escapeXml(realm.id)}" data-realm-name="${escapeXml(realm.name)}">${rPieces.join('')}</g>`,
         );
       }
+    });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* 5. layer-water (lakes, flow-tapered rivers, crisp coastline ink)       */
+  /* ---------------------------------------------------------------------- */
+  const waterParts: string[] = [];
+  if (visibility.water) {
+    if (scene.lakes.length > 0) {
+      const lakesD = scene.lakes
+        .map((lk) => polygonRingToPath(lk.points, fmt))
+        .filter(Boolean)
+        .join('');
+      if (lakesD) {
+        waterParts.push(
+          `<path id="water-lakes" d="${lakesD}" fill="${sanitizeColor(activeTheme.water.lakeFill, '#b8d0d5')}" stroke="${sanitizeColor(activeTheme.water.lakeStroke, '#577582')}" stroke-width="1.25" stroke-linejoin="round"/>`,
+        );
+      }
     }
+    for (const river of scene.rivers) {
+      const rSvg = buildRiverSvg(river, activeTheme, fmt);
+      if (rSvg) waterParts.push(rSvg);
+    }
+  }
+  if ((visibility.terrain || visibility.biomes || visibility.water) && landmassCombinedD) {
+    if (activeTheme.id === 'dark-tactical' || activeTheme.land.coastGlow) {
+      const glow = sanitizeColor(
+        activeTheme.land.coastGlow ?? activeTheme.land.coastlineStroke,
+        '#4d8bc4',
+      );
+      waterParts.push(
+        `<path id="water-coast-glow" d="${landmassCombinedD}" fill="none" stroke="${glow}" stroke-opacity="${activeTheme.isDark ? '0.28' : '0.16'}" stroke-width="${fmt(activeTheme.land.coastlineWidth * 3.1)}" stroke-linejoin="round" stroke-linecap="round"/>`,
+      );
+    }
+    waterParts.push(
+      `<path id="water-coastlines" d="${landmassCombinedD}" fill="none" stroke="${sanitizeColor(activeTheme.land.coastlineStroke, '#583d27')}" stroke-width="${fmt(activeTheme.land.coastlineWidth)}" stroke-linejoin="round" stroke-linecap="round"/>`,
+    );
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1078,16 +1127,23 @@ export function exportToSvg(
       `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Road</text>`,
     );
 
-    for (const realm of shownRealms) {
+    shownRealms.forEach((realm, idx) => {
       cy += 19;
-      const rColor = sanitizeColor(realm.color, activeTheme.realms.palette[0] ?? '#a84b3e');
+      const rColor = sanitizeColor(
+        resolveRealmPaletteColor(realm, idx, activeTheme),
+        activeTheme.realms.palette[0] ?? '#a84b3e',
+      );
+      const rBorder = sanitizeColor(
+        resolveRealmBorderColor(realm, idx, activeTheme),
+        rColor,
+      );
       legendParts.push(
-        `<rect x="${fmt(lx + 14)}" y="${fmt(cy - 5)}" width="16" height="10" fill="${rColor}" fill-opacity="0.6" stroke="${sanitizeColor(realm.borderColor || realm.color, rColor)}" stroke-width="1"/>`,
+        `<rect x="${fmt(lx + 14)}" y="${fmt(cy - 5)}" width="16" height="10" fill="${rColor}" fill-opacity="0.6" stroke="${rBorder}" stroke-width="1"/>`,
       );
       decorationTextParts.push(
         `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">${escapeXml(realm.name)}</text>`,
       );
-    }
+    });
 
     decorationParts.push(`<g id="decoration-legend">${legendParts.join('')}</g>`);
   }
@@ -1105,9 +1161,26 @@ export function exportToSvg(
     });
     const positioned = layoutVisibleLabels(filtered, 1, 220, {
       disableZoomFiltering: true,
+      themeId: activeTheme.id,
     });
     for (const lbl of positioned) {
       labelParts.push(buildLabelTextSvg(lbl, activeTheme, fmt));
+    }
+  }
+
+  // Italic along-river waterway labels (placed cleanly inside layer-labels!)
+  if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+    const riverLabels = selectMajorRiverLabels(scene.rivers, 6);
+    const waterFill = sanitizeColor(activeTheme.typography.waterColor, '#3b6070');
+    const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
+    const waterFamily =
+      activeTheme.id === 'modern-atlas'
+        ? activeTheme.typography.sansFamily
+        : activeTheme.typography.serifFamily;
+    for (const rl of riverLabels) {
+      labelParts.push(
+        `<text id="label-river-${sanitizeId(rl.riverId)}" data-river-id="${escapeXml(rl.riverId)}" data-label-style="water" transform="translate(${fmt(rl.position[0])},${fmt(rl.position[1])}) rotate(${fmt(rl.angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(waterFamily)}" font-size="${fmt(rl.fontSize)}" font-weight="500" font-style="italic" fill="${waterFill}" fill-opacity="${activeTheme.isDark ? '0.88' : '0.84'}" stroke="${halo}" stroke-width="${fmt(activeTheme.typography.haloWidth * 0.92)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(rl.name)}</text>`,
+      );
     }
   }
 
@@ -1140,8 +1213,8 @@ export function exportToSvg(
     `  <g id="layer-background">${bgParts.join('')}</g>`,
     `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
     `  <g id="layer-terrain"${visibility.terrain ? '' : ' display="none"'}>${terrainParts.join('')}</g>`,
-    `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}>${waterParts.join('')}</g>`,
     `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}>${realmParts.join('')}</g>`,
+    `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}>${waterParts.join('')}</g>`,
     `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,
     `  <g id="layer-settlements"${visibility.settlements ? '' : ' display="none"'}>${settlementParts.join('')}</g>`,
     `  <g id="layer-annotations"${visibility.annotations || options.includeOverlays ? '' : ' display="none"'}>${annotationParts.join('')}</g>`,

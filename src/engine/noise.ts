@@ -9,8 +9,26 @@
  * - 'inland-sea'
  */
 
-import type { ContinentTemplate } from '../schema/types';
+import {
+  ALL_CONTINENT_TEMPLATES,
+  type ContinentTemplate,
+} from '../schema/types';
 import type { Prng } from './prng';
+
+/**
+ * Safely normalizes any runtime template string to a valid `ContinentTemplate`,
+ * silently falling back to `'single-continent'` so unrecognized values can never
+ * produce empty landmass lobes (100% ocean submergence).
+ */
+export function normalizeContinentTemplate(template: unknown): ContinentTemplate {
+  if (
+    typeof template === 'string' &&
+    (ALL_CONTINENT_TEMPLATES as readonly string[]).includes(template)
+  ) {
+    return template as ContinentTemplate;
+  }
+  return 'single-continent';
+}
 
 const F2 = 0.5 * (Math.sqrt(3) - 1);
 const G2 = (3 - Math.sqrt(3)) / 6;
@@ -206,6 +224,7 @@ export function createElevationField(
   template: ContinentTemplate,
   roughness: number,
 ): ElevationFieldEvaluator {
+  const safeTemplate = normalizeContinentTemplate(template);
   const baseNoise = createSimplex2D(rng.fork('base'));
   const ridgeNoise = createSimplex2D(rng.fork('ridge'));
   const warpNoise = createSimplex2D(rng.fork('warp'));
@@ -229,7 +248,7 @@ export function createElevationField(
   }
 
   const lobes: Lobe[] = [];
-  if (template === 'single-continent') {
+  if (safeTemplate === 'single-continent') {
     lobes.push(
       {
         x: 0.5 + centerJitterX,
@@ -260,7 +279,7 @@ export function createElevationField(
         weight: 0.52,
       },
     );
-  } else if (template === 'archipelago') {
+  } else if (safeTemplate === 'archipelago') {
     const islandCount = 9;
     for (let i = 0; i < islandCount; i++) {
       const t = i / (islandCount - 1);
@@ -275,7 +294,7 @@ export function createElevationField(
         weight: shapeRng.range(0.62, 0.88),
       });
     }
-  } else if (template === 'shattered') {
+  } else if (safeTemplate === 'shattered') {
     const shardCount = 5;
     const anchors: Array<[number, number]> = [
       [0.27, 0.34],
@@ -310,7 +329,7 @@ export function createElevationField(
     const ax = wx * 1.6;
     const ay = wy * 1.0;
 
-    const baseFreq = template === 'archipelago' ? 2.6 : template === 'shattered' ? 2.1 : 1.7;
+    const baseFreq = safeTemplate === 'archipelago' ? 2.6 : safeTemplate === 'shattered' ? 2.1 : 1.7;
     const fbmVal = fbm2D(baseNoise, ax, ay, {
       octaves: 5,
       lacunarity: 2.05,
@@ -332,7 +351,7 @@ export function createElevationField(
 
     let shapeMask = 0;
 
-    if (template === 'inland-sea') {
+    if (safeTemplate === 'inland-sea') {
       const dx = (wx - (0.5 + centerJitterX * 0.5)) * 1.15;
       const dy = (wy - (0.5 + centerJitterY * 0.5)) * 1.25;
       const dist = Math.hypot(dx, dy);
@@ -363,11 +382,11 @@ export function createElevationField(
     const detail = normalizedFbm * (1 - ridgeWeight) + ridgeVal * ridgeWeight;
 
     let combined: number;
-    if (template === 'archipelago') {
+    if (safeTemplate === 'archipelago') {
       combined = shapeMask * 0.56 + detail * 0.52 - 0.08;
-    } else if (template === 'shattered') {
+    } else if (safeTemplate === 'shattered') {
       combined = shapeMask * 0.58 + detail * 0.48 - 0.06;
-    } else if (template === 'inland-sea') {
+    } else if (safeTemplate === 'inland-sea') {
       combined = shapeMask * 0.64 + detail * 0.44 - 0.05;
     } else {
       // single-continent

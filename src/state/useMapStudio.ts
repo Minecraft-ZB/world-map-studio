@@ -34,10 +34,13 @@ import {
   createSnapshot,
   createUndoManager,
   deepClone,
+  deleteSnapshot,
   findEntityBounds,
   generateDocument,
   getEntityCounts,
+  hasUnsavedChangesComparedToActiveSnapshot,
   switchSnapshot,
+  updateSnapshot,
   type UndoRedoManager,
 } from '../engine';
 import {
@@ -89,6 +92,7 @@ import type {
   ImportExportTab,
   LeftPanelTab,
   PendingRegenerateState,
+  PendingSnapshotSwitchState,
   RouteDraftState,
   SaveIndicatorState,
   SelectableLayer,
@@ -99,6 +103,35 @@ import type {
 } from './types';
 
 const DEFAULT_STUDIO_SEED = 'emerald-crown-108';
+const TOUCH_BRUSH_HINT_KEY = 'wms_touch_brush_hint_dismissed_v1';
+const TIMELINE_PLAYBACK_INTERVAL_MS = 1800;
+
+function readTouchBrushHintDismissed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(TOUCH_BRUSH_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function persistTouchBrushHintDismissed(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TOUCH_BRUSH_HINT_KEY, '1');
+  } catch {
+    // Ignore storage quota or sandbox restrictions
+  }
+}
+
+function getSnapshotById(doc: MapDocumentV1, snapshotId: string) {
+  if (snapshotId === 'base' || snapshotId === doc.timeline.base.id) {
+    return doc.timeline.base;
+  }
+  return (
+    doc.timeline.snapshots.find((s) => s.id === snapshotId) ?? doc.timeline.base
+  );
+}
 
 const SEED_ADJECTIVES = [
   'emerald',
@@ -269,6 +302,19 @@ export interface UseMapStudioReturn {
   setLeftPanelOpen: (open: boolean) => void;
   leftPanelTab: LeftPanelTab;
   setLeftPanelTab: (tab: LeftPanelTab) => void;
+  generateDrawerOpen: boolean;
+  setGenerateDrawerOpen: (open: boolean) => void;
+  layersSearchOpen: boolean;
+  setLayersSearchOpen: (open: boolean) => void;
+  layersSearchFocusToken: number;
+  openLayersSearch: (focusInput?: boolean) => void;
+  mobileSheetRequest: {
+    tab: 'generate' | 'layers' | 'timeline' | 'inspector';
+    seq: number;
+  } | null;
+  requestMobileSheetTab: (
+    tab: 'generate' | 'layers' | 'timeline' | 'inspector',
+  ) => void;
   panelsHidden: boolean;
   setPanelsHidden: (hidden: boolean) => void;
   togglePanelsHidden: () => void;
@@ -313,6 +359,8 @@ export interface UseMapStudioReturn {
   setActiveTool: (tool: StudioTool) => void;
   toolSettings: ToolSettings;
   updateToolSettings: (patch: Partial<ToolSettings>) => void;
+  touchBrushHintDismissed: boolean;
+  dismissTouchBrushHint: () => void;
   routeDraft: RouteDraftState | null;
   setRouteDraft: (draft: RouteDraftState | null) => void;
   selection: EntitySelection | null;
@@ -342,12 +390,36 @@ export interface UseMapStudioReturn {
   redo: () => void;
   setTheme: (themeId: ThemeId) => void;
   toggleLayerVisibility: (layerId: LayerId, value?: boolean) => void;
+  hasUnsavedSnapshotChanges: boolean;
+  timelinePlaying: boolean;
+  setTimelinePlaying: (playing: boolean) => void;
+  toggleTimelinePlayback: () => void;
   createTimelineSnapshot: (input: CreateSnapshotInput) => void;
   switchTimelineSnapshot: (snapshotId: string) => void;
+  requestSwitchTimelineSnapshot: (
+    snapshotId: string,
+    options?: { resumePlayback?: boolean },
+  ) => void;
+  updateTimelineSnapshot: (
+    snapshotId: string,
+    patch: {
+      label?: string;
+      era?: string;
+      description?: string;
+      overwriteState?: boolean;
+    },
+  ) => void;
+  deleteTimelineSnapshot: (snapshotId: string) => void;
+  pendingSnapshotSwitch: PendingSnapshotSwitchState | null;
+  resolveSnapshotSwitchOverwrite: () => void;
+  resolveSnapshotSwitchSaveAsNew: (input: CreateSnapshotInput) => void;
+  resolveSnapshotSwitchDiscard: () => void;
+  cancelSnapshotSwitch: () => void;
   requestRegenerate: (
     seed: string,
     params: GeneratorParams,
     description?: string,
+    options?: { closeDrawerOnSuccess?: boolean },
   ) => void;
   requestRandomWorld: () => void;
   pendingRegenerate: PendingRegenerateState | null;
@@ -377,11 +449,22 @@ export function useMapStudio(): UseMapStudioReturn {
   const [revision, setRevision] = useState<number>(1);
   const [mode, setModeState] = useState<AppMode>(initialBundle.config.mode);
 
-  const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(
-    initialBundle.config.mode === 'editor',
-  );
+  // Desktop director's desk: both drawers closed by default so map canvas >= 85%
+  const [generateDrawerOpen, setGenerateDrawerOpen] = useState<boolean>(false);
+  const [layersSearchOpen, setLayersSearchOpen] = useState<boolean>(false);
+  const [layersSearchFocusToken, setLayersSearchFocusToken] = useState<number>(0);
   const [leftPanelTab, setLeftPanelTab] = useState<LeftPanelTab>('generate');
+  const [mobileSheetRequest, setMobileSheetRequest] = useState<{
+    tab: 'generate' | 'layers' | 'timeline' | 'inspector';
+    seq: number;
+  } | null>(null);
   const [panelsHidden, setPanelsHidden] = useState<boolean>(false);
+  const [timelinePlaying, setTimelinePlaying] = useState<boolean>(false);
+  const [pendingSnapshotSwitch, setPendingSnapshotSwitch] =
+    useState<PendingSnapshotSwitchState | null>(null);
+  const [touchBrushHintDismissed, setTouchBrushHintDismissed] = useState<boolean>(
+    () => readTouchBrushHintDismissed(),
+  );
 
   const [importExportOpen, setImportExportOpen] = useState<boolean>(false);
   const [importExportTab, setImportExportTab] = useState<ImportExportTab>('project');
@@ -409,7 +492,7 @@ export function useMapStudio(): UseMapStudioReturn {
     terrainBrushRadius: 56,
     realmBrushTargetId: initialBundle.document.layers.realms[0]?.id ?? null,
     realmBrushRadius: 56,
-    touchDrawLocked: false,
+    touchDrawLocked: true,
   }));
   const [routeDraft, setRouteDraft] = useState<RouteDraftState | null>(null);
   const [selection, setSelection] = useState<EntitySelection | null>(null);
@@ -487,6 +570,10 @@ export function useMapStudio(): UseMapStudioReturn {
   );
 
   const hasManualEdits = useMemo(() => hasDocumentManualEdits(document), [document]);
+  const hasUnsavedSnapshotChanges = useMemo(
+    () => hasUnsavedChangesComparedToActiveSnapshot(document),
+    [document],
+  );
 
   const showToast = useCallback(
     (message: string, tone: StudioToast['tone'] = 'info') => {
@@ -804,6 +891,7 @@ export function useMapStudio(): UseMapStudioReturn {
   const runMutation = useCallback(
     (mutation: WorldMutation, options?: ApplyMutationOptions): MutationResult => {
       hasUserActedRef.current = true;
+      setTimelinePlaying(false);
       const result = applyMutation(docRef.current, mutation, options);
 
       docRef.current = result.document;
@@ -843,6 +931,7 @@ export function useMapStudio(): UseMapStudioReturn {
   );
 
   const beginBrushStroke = useCallback(() => {
+    setTimelinePlaying(false);
     brushStrokeActiveRef.current = true;
     brushStrokeDirtyRef.current = false;
     brushStrokeLastMutationRef.current = null;
@@ -905,6 +994,7 @@ export function useMapStudio(): UseMapStudioReturn {
   }, [scheduleAutoSave, syncUndoFlags]);
 
   const undo = useCallback(() => {
+    setTimelinePlaying(false);
     const prevDoc = undoManagerRef.current.undo();
     if (!prevDoc) return;
     const rebuilt = buildRenderScene(prevDoc);
@@ -921,6 +1011,7 @@ export function useMapStudio(): UseMapStudioReturn {
   }, [scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
 
   const redo = useCallback(() => {
+    setTimelinePlaying(false);
     const nextDoc = undoManagerRef.current.redo();
     if (!nextDoc) return;
     const rebuilt = buildRenderScene(nextDoc);
@@ -1003,7 +1094,7 @@ export function useMapStudio(): UseMapStudioReturn {
   );
 
   const switchTimelineSnapshot = useCallback(
-    (snapshotId: string) => {
+    (snapshotId: string, options?: { silent?: boolean }) => {
       hasUserActedRef.current = true;
       const switched = switchSnapshot(docRef.current, snapshotId);
       replaceDocumentState(switched.document, switched.scene, 'timeline', {
@@ -1013,12 +1104,10 @@ export function useMapStudio(): UseMapStudioReturn {
       undoManagerRef.current.push(switched.document);
       syncUndoFlags();
 
-      const target =
-        switched.document.timeline.activeSnapshotId === 'base'
-          ? switched.document.timeline.base
-          : switched.document.timeline.snapshots.find(
-              (s) => s.id === switched.document.timeline.activeSnapshotId,
-            ) ?? switched.document.timeline.base;
+      const target = getSnapshotById(
+        switched.document,
+        switched.document.timeline.activeSnapshotId,
+      );
 
       bridgeRef.current?.emit('timeline:changed', {
         mapId: switched.document.meta.id,
@@ -1027,14 +1116,256 @@ export function useMapStudio(): UseMapStudioReturn {
         era: target.era,
         snapshotCount: switched.document.timeline.snapshots.length,
       });
-      showToast(`已切换至「${target.label}」`, 'info');
+      if (!options?.silent) {
+        showToast(`已切换至「${target.label}」`, 'info');
+      }
     },
     [replaceDocumentState, showToast, syncUndoFlags],
   );
 
-  const executeRegenerate = useCallback(
-    (seed: string, params: GeneratorParams) => {
+  const updateTimelineSnapshot = useCallback(
+    (
+      snapshotId: string,
+      patch: {
+        label?: string;
+        era?: string;
+        description?: string;
+        overwriteState?: boolean;
+      },
+    ) => {
       hasUserActedRef.current = true;
+      const nextDoc = updateSnapshot(docRef.current, snapshotId, patch);
+      docRef.current = nextDoc;
+      revisionRef.current += 1;
+      undoManagerRef.current.push(nextDoc);
+      syncUndoFlags();
+      setDocument(nextDoc);
+      setRevision(revisionRef.current);
+      scheduleAutoSave(nextDoc);
+
+      const updated = getSnapshotById(nextDoc, snapshotId);
+      const active = getSnapshotById(nextDoc, nextDoc.timeline.activeSnapshotId);
+      bridgeRef.current?.emit('timeline:changed', {
+        mapId: nextDoc.meta.id,
+        activeSnapshotId: active.id,
+        label: active.label,
+        era: active.era,
+        snapshotCount: nextDoc.timeline.snapshots.length,
+      });
+
+      if (patch.overwriteState) {
+        showToast(`已将当前改动覆盖保存至「${updated.label}」`, 'success');
+      } else {
+        showToast(`已更新章节「${updated.label}」信息`, 'success');
+      }
+    },
+    [scheduleAutoSave, showToast, syncUndoFlags],
+  );
+
+  const deleteTimelineSnapshot = useCallback(
+    (snapshotId: string) => {
+      if (snapshotId === 'base' || snapshotId === docRef.current.timeline.base.id) {
+        showToast('初版快照受保护，无法删除', 'warning');
+        return;
+      }
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+      const prevActiveId = docRef.current.timeline.activeSnapshotId;
+      const removedLabel = getSnapshotById(docRef.current, snapshotId).label;
+      const nextDoc = deleteSnapshot(docRef.current, snapshotId);
+
+      if (prevActiveId === snapshotId) {
+        const nextScene = buildRenderScene(nextDoc);
+        replaceDocumentState(nextDoc, nextScene, 'timeline', {
+          resetUndo: false,
+          fitViewport: false,
+        });
+        undoManagerRef.current.push(nextDoc);
+        syncUndoFlags();
+      } else {
+        docRef.current = nextDoc;
+        revisionRef.current += 1;
+        undoManagerRef.current.push(nextDoc);
+        syncUndoFlags();
+        setDocument(nextDoc);
+        setRevision(revisionRef.current);
+        scheduleAutoSave(nextDoc);
+      }
+
+      const active = getSnapshotById(nextDoc, nextDoc.timeline.activeSnapshotId);
+      bridgeRef.current?.emit('timeline:changed', {
+        mapId: nextDoc.meta.id,
+        activeSnapshotId: active.id,
+        label: active.label,
+        era: active.era,
+        snapshotCount: nextDoc.timeline.snapshots.length,
+      });
+      showToast(
+        prevActiveId === snapshotId
+          ? `已删除章节「${removedLabel}」，已切回「${active.label}」`
+          : `已删除章节「${removedLabel}」`,
+        'info',
+      );
+    },
+    [replaceDocumentState, scheduleAutoSave, showToast, syncUndoFlags],
+  );
+
+  const requestSwitchTimelineSnapshot = useCallback(
+    (snapshotId: string, options?: { resumePlayback?: boolean }) => {
+      const curDoc = docRef.current;
+      if (snapshotId === curDoc.timeline.activeSnapshotId) {
+        if (options?.resumePlayback) {
+          setTimelinePlaying(true);
+        }
+        return;
+      }
+
+      if (
+        modeRef.current === 'editor' &&
+        hasUnsavedChangesComparedToActiveSnapshot(curDoc)
+      ) {
+        setTimelinePlaying(false);
+        const activeSnap = getSnapshotById(curDoc, curDoc.timeline.activeSnapshotId);
+        const targetSnap = getSnapshotById(curDoc, snapshotId);
+        setPendingSnapshotSwitch({
+          targetSnapshotId: snapshotId,
+          targetLabel: targetSnap.label,
+          activeSnapshotId: activeSnap.id,
+          activeLabel: activeSnap.label,
+          resumePlayback: options?.resumePlayback,
+        });
+        return;
+      }
+
+      setTimelinePlaying(Boolean(options?.resumePlayback));
+      switchTimelineSnapshot(snapshotId, { silent: Boolean(options?.resumePlayback) });
+    },
+    [switchTimelineSnapshot],
+  );
+
+  const resolveSnapshotSwitchOverwrite = useCallback(() => {
+    if (!pendingSnapshotSwitch) return;
+    const { activeSnapshotId, activeLabel, targetSnapshotId, targetLabel, resumePlayback } =
+      pendingSnapshotSwitch;
+    setPendingSnapshotSwitch(null);
+
+    const updatedDoc = updateSnapshot(docRef.current, activeSnapshotId, {
+      overwriteState: true,
+    });
+    docRef.current = updatedDoc;
+    switchTimelineSnapshot(targetSnapshotId, { silent: true });
+    showToast(`已覆盖保存「${activeLabel}」并切换至「${targetLabel}」`, 'success');
+    if (resumePlayback) {
+      setTimelinePlaying(true);
+    }
+  }, [pendingSnapshotSwitch, showToast, switchTimelineSnapshot]);
+
+  const resolveSnapshotSwitchSaveAsNew = useCallback(
+    (input: CreateSnapshotInput) => {
+      if (!pendingSnapshotSwitch) return;
+      const { targetSnapshotId, targetLabel, resumePlayback } = pendingSnapshotSwitch;
+      setPendingSnapshotSwitch(null);
+
+      const savedDoc = createSnapshot(docRef.current, input);
+      docRef.current = savedDoc;
+      const created = getSnapshotById(savedDoc, savedDoc.timeline.activeSnapshotId);
+      switchTimelineSnapshot(targetSnapshotId, { silent: true });
+      showToast(`已另存为「${created.label}」并切换至「${targetLabel}」`, 'success');
+      if (resumePlayback) {
+        setTimelinePlaying(true);
+      }
+    },
+    [pendingSnapshotSwitch, showToast, switchTimelineSnapshot],
+  );
+
+  const resolveSnapshotSwitchDiscard = useCallback(() => {
+    if (!pendingSnapshotSwitch) return;
+    const { targetSnapshotId, resumePlayback } = pendingSnapshotSwitch;
+    setPendingSnapshotSwitch(null);
+    switchTimelineSnapshot(targetSnapshotId, { silent: Boolean(resumePlayback) });
+    if (resumePlayback) {
+      setTimelinePlaying(true);
+    }
+  }, [pendingSnapshotSwitch, switchTimelineSnapshot]);
+
+  const cancelSnapshotSwitch = useCallback(() => {
+    setPendingSnapshotSwitch(null);
+  }, []);
+
+  const toggleTimelinePlayback = useCallback(() => {
+    if (timelinePlaying) {
+      setTimelinePlaying(false);
+      return;
+    }
+    const curDoc = docRef.current;
+    const allSnaps = [curDoc.timeline.base, ...curDoc.timeline.snapshots];
+    if (allSnaps.length <= 1) {
+      showToast('请先保存至少 1 个新章节后再播放演进', 'info');
+      return;
+    }
+
+    const curIdx = Math.max(
+      0,
+      allSnaps.findIndex((s) => s.id === curDoc.timeline.activeSnapshotId),
+    );
+    const nextIdx = curIdx >= allSnaps.length - 1 ? 0 : curIdx + 1;
+    const targetSnap = allSnaps[nextIdx];
+
+    if (
+      modeRef.current === 'editor' &&
+      hasUnsavedChangesComparedToActiveSnapshot(curDoc)
+    ) {
+      const activeSnap = getSnapshotById(curDoc, curDoc.timeline.activeSnapshotId);
+      setPendingSnapshotSwitch({
+        targetSnapshotId: targetSnap.id,
+        targetLabel: targetSnap.label,
+        activeSnapshotId: activeSnap.id,
+        activeLabel: activeSnap.label,
+        resumePlayback: true,
+      });
+      return;
+    }
+
+    if (curIdx >= allSnaps.length - 1) {
+      switchTimelineSnapshot(allSnaps[0].id, { silent: true });
+    }
+    setTimelinePlaying(true);
+  }, [showToast, switchTimelineSnapshot, timelinePlaying]);
+
+  useEffect(() => {
+    if (!timelinePlaying) return;
+    const timer = setInterval(() => {
+      const curDoc = docRef.current;
+      const allSnaps = [curDoc.timeline.base, ...curDoc.timeline.snapshots];
+      if (allSnaps.length <= 1) {
+        setTimelinePlaying(false);
+        return;
+      }
+      const curIdx = allSnaps.findIndex(
+        (s) => s.id === curDoc.timeline.activeSnapshotId,
+      );
+      if (curIdx < 0 || curIdx >= allSnaps.length - 1) {
+        setTimelinePlaying(false);
+        return;
+      }
+      const nextSnap = allSnaps[curIdx + 1];
+      switchTimelineSnapshot(nextSnap.id, { silent: true });
+      if (curIdx + 1 >= allSnaps.length - 1) {
+        setTimelinePlaying(false);
+      }
+    }, TIMELINE_PLAYBACK_INTERVAL_MS);
+
+    return () => clearInterval(timer);
+  }, [switchTimelineSnapshot, timelinePlaying]);
+
+  const executeRegenerate = useCallback(
+    (
+      seed: string,
+      params: GeneratorParams,
+      options?: { closeDrawerOnSuccess?: boolean },
+    ) => {
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
       const cleanSeed = seed.trim() || generateRandomSeed();
       const nextDoc = generateDocument(cleanSeed, params, {
         themeId: docRef.current.view.themeId,
@@ -1049,13 +1380,21 @@ export function useMapStudio(): UseMapStudioReturn {
         resetUndo: true,
         fitViewport: true,
       });
+      if (options?.closeDrawerOnSuccess) {
+        setGenerateDrawerOpen(false);
+      }
       showToast(`已生成新世界「${nextDoc.meta.title}」`, 'success');
     },
     [replaceDocumentState, showToast],
   );
 
   const requestRegenerate = useCallback(
-    (seed: string, params: GeneratorParams, description?: string) => {
+    (
+      seed: string,
+      params: GeneratorParams,
+      description?: string,
+      options?: { closeDrawerOnSuccess?: boolean },
+    ) => {
       if (hasDocumentManualEdits(docRef.current)) {
         setPendingRegenerate({
           seed,
@@ -1063,10 +1402,11 @@ export function useMapStudio(): UseMapStudioReturn {
           description:
             description ??
             '当前地图包含手动编辑、时间线快照或自定义标注，重新生成将覆盖这些修改。建议先导出 .worldmap.json 备份。',
+          closeDrawerOnSuccess: options?.closeDrawerOnSuccess,
         });
         return;
       }
-      executeRegenerate(seed, params);
+      executeRegenerate(seed, params, options);
     },
     [executeRegenerate],
   );
@@ -1082,13 +1422,36 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const confirmRegenerate = useCallback(() => {
     if (!pendingRegenerate) return;
-    const { seed, params } = pendingRegenerate;
+    const { seed, params, closeDrawerOnSuccess } = pendingRegenerate;
     setPendingRegenerate(null);
-    executeRegenerate(seed, params);
+    executeRegenerate(seed, params, {
+      closeDrawerOnSuccess: closeDrawerOnSuccess ?? true,
+    });
   }, [executeRegenerate, pendingRegenerate]);
 
   const cancelRegenerate = useCallback(() => {
     setPendingRegenerate(null);
+  }, []);
+
+  const openLayersSearch = useCallback((focusInput = true) => {
+    setPanelsHidden(false);
+    setLayersSearchOpen(true);
+    if (focusInput) {
+      setLayersSearchFocusToken((prev) => prev + 1);
+    }
+  }, []);
+
+  const requestMobileSheetTab = useCallback(
+    (tab: 'generate' | 'layers' | 'timeline' | 'inspector') => {
+      setPanelsHidden(false);
+      setMobileSheetRequest((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [],
+  );
+
+  const dismissTouchBrushHint = useCallback(() => {
+    setTouchBrushHintDismissed(true);
+    persistTouchBrushHintDismissed();
   }, []);
 
   const clearOverlayNamespace = useCallback((namespace?: string): number => {
@@ -1136,6 +1499,7 @@ export function useMapStudio(): UseMapStudioReturn {
     if (nextMode === 'viewer') {
       setActiveToolState('select');
       setRouteDraft(null);
+      setGenerateDrawerOpen(false);
     }
   }, []);
 
@@ -1873,13 +2237,36 @@ export function useMapStudio(): UseMapStudioReturn {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      // Global quick entity search & layers drawer shortcut: Ctrl+K / Cmd+K
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (typeof window !== 'undefined' && window.innerWidth < 768) {
+          requestMobileSheetTab('layers');
+        } else {
+          openLayersSearch(true);
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
+        if (pendingSnapshotSwitch) {
+          setPendingSnapshotSwitch(null);
+          return;
+        }
         if (importExportOpen) {
           setImportExportOpen(false);
           return;
         }
         if (pendingRegenerate) {
           setPendingRegenerate(null);
+          return;
+        }
+        if (layersSearchOpen) {
+          setLayersSearchOpen(false);
+          return;
+        }
+        if (generateDrawerOpen) {
+          setGenerateDrawerOpen(false);
           return;
         }
         if (routeDraft) {
@@ -1961,9 +2348,14 @@ export function useMapStudio(): UseMapStudioReturn {
   }, [
     activeTool,
     fitToScreen,
+    generateDrawerOpen,
     importExportOpen,
+    layersSearchOpen,
+    openLayersSearch,
     pendingRegenerate,
+    pendingSnapshotSwitch,
     redo,
+    requestMobileSheetTab,
     routeDraft,
     selection,
     setActiveTool,
@@ -1999,10 +2391,18 @@ export function useMapStudio(): UseMapStudioReturn {
     isEmbed,
     isReadOnly,
     controls: configRef.current.controls,
-    leftPanelOpen,
-    setLeftPanelOpen,
+    leftPanelOpen: generateDrawerOpen,
+    setLeftPanelOpen: setGenerateDrawerOpen,
     leftPanelTab,
     setLeftPanelTab,
+    generateDrawerOpen,
+    setGenerateDrawerOpen,
+    layersSearchOpen,
+    setLayersSearchOpen,
+    layersSearchFocusToken,
+    openLayersSearch,
+    mobileSheetRequest,
+    requestMobileSheetTab,
     panelsHidden,
     setPanelsHidden,
     togglePanelsHidden,
@@ -2031,6 +2431,8 @@ export function useMapStudio(): UseMapStudioReturn {
     setActiveTool,
     toolSettings,
     updateToolSettings,
+    touchBrushHintDismissed,
+    dismissTouchBrushHint,
     routeDraft,
     setRouteDraft,
     selection,
@@ -2053,8 +2455,20 @@ export function useMapStudio(): UseMapStudioReturn {
     redo,
     setTheme,
     toggleLayerVisibility,
+    hasUnsavedSnapshotChanges,
+    timelinePlaying,
+    setTimelinePlaying,
+    toggleTimelinePlayback,
     createTimelineSnapshot,
     switchTimelineSnapshot,
+    requestSwitchTimelineSnapshot,
+    updateTimelineSnapshot,
+    deleteTimelineSnapshot,
+    pendingSnapshotSwitch,
+    resolveSnapshotSwitchOverwrite,
+    resolveSnapshotSwitchSaveAsNew,
+    resolveSnapshotSwitchDiscard,
+    cancelSnapshotSwitch,
     requestRegenerate,
     requestRandomWorld,
     pendingRegenerate,

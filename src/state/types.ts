@@ -49,6 +49,15 @@ export interface PendingRegenerateState {
   params: GeneratorParams;
   title?: string;
   description: string;
+  closeDrawerOnSuccess?: boolean;
+}
+
+export interface PendingSnapshotSwitchState {
+  targetSnapshotId: string;
+  targetLabel: string;
+  activeSnapshotId: string;
+  activeLabel: string;
+  resumePlayback?: boolean;
 }
 
 export interface StudioToast {

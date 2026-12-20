@@ -79,7 +79,8 @@
 .wm-root[data-wm-theme='light'] .wm-btn-secondary,
 .wm-root[data-wm-theme='light'] .wm-tab,
 .wm-root[data-wm-theme='light'] .wm-unbound-item,
-.wm-root[data-wm-theme='light'] .wm-panel-close {
+.wm-root[data-wm-theme='light'] .wm-panel-close,
+.wm-root[data-wm-theme='light'] .wm-tooltip-close {
   color: #2b1e12;
   font-weight: 600;
 }
@@ -156,25 +157,38 @@
   z-index: 2;
 }
 
-.wm-top-left {
+.wm-top-bar {
   position: absolute;
   top: 10px;
   left: 10px;
+  right: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.wm-top-left {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  max-width: calc(100% - 148px);
+  min-width: 0;
+  max-width: 100%;
   pointer-events: auto;
 }
 
 .wm-top-right {
-  position: absolute;
-  top: 10px;
-  right: 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  margin-left: auto;
+  max-width: 100%;
   pointer-events: auto;
 }
 
@@ -307,10 +321,10 @@
 /* Floating Popover Panels (Layers / Edit / Unbound Places) */
 .wm-panel {
   position: absolute;
-  top: 48px;
+  top: var(--wm-panel-top, 52px);
   right: 10px;
   width: min(292px, calc(100% - 20px));
-  max-height: calc(100% - 114px);
+  max-height: calc(100% - var(--wm-panel-top, 52px) - 66px);
   overflow-y: auto;
   padding: 10px;
   border-radius: var(--wm-radius);
@@ -550,14 +564,14 @@
 /* Placement / Edit Active Banner */
 .wm-mode-banner {
   position: absolute;
-  top: 50px;
+  top: var(--wm-banner-top, 50px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 20px);
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 5px 11px;
   border-radius: 999px;
   background: var(--wm-surface-solid);
   border: 1px solid var(--wm-warn);
@@ -573,12 +587,12 @@
   display: none !important;
 }
 
-/* Hover Tooltip (Spoiler-Gated) */
+/* Hover Tooltip & Dismissible Touch Info Card (Spoiler-Gated) */
 .wm-tooltip {
   position: absolute;
   left: 0;
   top: 0;
-  max-width: min(260px, calc(100% - 20px));
+  max-width: min(268px, calc(100% - 20px));
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--wm-surface-solid);
@@ -592,14 +606,51 @@
   word-break: break-word;
 }
 
+.wm-tooltip.wm-tooltip-card {
+  pointer-events: auto;
+  border-color: var(--wm-border-strong);
+  padding: 8px 10px;
+}
+
 .wm-tooltip[hidden] {
   display: none !important;
+}
+
+.wm-tooltip-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .wm-tooltip-title {
   font-weight: 700;
   font-size: 12px;
   margin-bottom: 2px;
+  min-width: 0;
+}
+
+.wm-tooltip-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--wm-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wm-tooltip-close:hover {
+  background: var(--wm-surface-hover);
+  color: var(--wm-text);
 }
 
 .wm-tooltip-sub {
@@ -630,22 +681,56 @@
   display: none !important;
 }
 
-/* Ultra-narrow viewport (320px / 390px) Zero Horizontal Overflow */
+/* Ultra-narrow viewport (320px / 390px / 480px) Zero Collision & Zero Horizontal Overflow */
 @media (max-width: 480px) {
-  .wm-top-left {
+  .wm-top-bar {
     top: 8px;
     left: 8px;
-    max-width: calc(100% - 122px);
+    right: 8px;
+    gap: 5px;
+  }
+
+  .wm-top-left,
+  .wm-top-right {
+    gap: 4px;
+  }
+
+  .wm-top-left {
+    flex: 1 1 auto;
   }
 
   .wm-top-right {
-    top: 8px;
-    right: 8px;
+    flex: 0 1 auto;
+  }
+
+  .wm-pill-group {
+    padding: 2px;
+    gap: 1px;
   }
 
   .wm-btn {
     padding: 4px 6px;
     font-size: 11px;
+    gap: 3px;
+  }
+
+  .wm-btn-icon {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
+  }
+
+  .wm-panel,
+  .wm-panel.wm-panel-left {
+    left: 8px;
+    right: 8px;
+    width: auto;
+  }
+
+  .wm-mode-banner {
+    font-size: 10.5px;
+    padding: 4px 9px;
+    gap: 6px;
   }
 
   .wm-timeline {

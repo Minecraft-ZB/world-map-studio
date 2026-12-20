@@ -7,14 +7,318 @@
 
 import type {
   AnnotationEntity,
+  BBox,
+  EntitySource,
   RenderedFeatureSymbol,
   RenderedRealm,
+  RenderedRiver,
   SettlementEntity,
   ThemeTokens,
   TransientOverlayPin,
   Vec2,
 } from '../schema';
-import type { ScaleBarMetrics } from './viewport';
+import {
+  getZoomLodTier,
+  type ScaleBarMetrics,
+  type ZoomLodTier,
+} from './viewport';
+
+export interface DrawFeatureSymbolsOptions {
+  /** Active zoom LOD tier: `'world'` hides minor terrain clutter (hills/dunes/marsh/dense trees). */
+  lodTier?: ZoomLodTier;
+  /** Optional visible world bounding box [minX, minY, maxX, maxY] for frustum culling. */
+  visibleWorldBounds?: BBox;
+}
+
+export interface RiverLabelPlacement {
+  riverId: string;
+  name: string;
+  /** World-space anchor shifted gently above the mid-river channel. */
+  position: Vec2;
+  /** Local river tangent angle in radians, normalized to [-PI/2, PI/2] (never upside-down). */
+  angleRad: number;
+  /** Local river tangent angle in degrees for SVG rotate(). */
+  angleDeg: number;
+  /** Base logical font size before zoom scaling. */
+  fontSize: number;
+  flow: number;
+  length: number;
+}
+
+export interface DrawRiverLabelsOptions {
+  maxCount?: number;
+  minWorldLength?: number;
+  /** When true, ignores zoom LOD gating (useful for full-map exports). */
+  ignoreZoomLod?: boolean;
+  visibleWorldBounds?: BBox;
+}
+
+function darkenHex(hex: string, factor: number): string {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!m) return hex;
+  const num = parseInt(m[1], 16);
+  const r = Math.max(0, Math.min(255, Math.round(((num >> 16) & 255) * factor)));
+  const g = Math.max(0, Math.min(255, Math.round(((num >> 8) & 255) * factor)));
+  const b = Math.max(0, Math.min(255, Math.round((num & 255) * factor)));
+  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+}
+
+/**
+ * Shared realm palette color resolver used by Canvas, SVG export, and Runtime.
+ * - `source === 'edited' | 'manual'` preserves user-customized `realm.color`.
+ * - `source === 'generated'` (or omitted/uncustomized) automatically maps to
+ *   `theme.realms.palette[index % len]` so switching themes harmonizes political colors.
+ */
+export function resolveRealmPaletteColor(
+  realm: Pick<RenderedRealm, 'color'> & { source?: EntitySource },
+  index: number,
+  theme: ThemeTokens,
+): string {
+  const palette = theme.realms.palette;
+  const paletteFallback =
+    palette.length > 0
+      ? palette[((index % palette.length) + palette.length) % palette.length]
+      : realm.color || '#a84b3e';
+
+  if (realm.source === 'edited' || realm.source === 'manual') {
+    return realm.color && realm.color.trim() ? realm.color : paletteFallback;
+  }
+  return paletteFallback;
+}
+
+/**
+ * Resolves the paired political border color for a realm.
+ * Preserves explicit border colors on edited/manual realms and derives theme-harmonized
+ * borders (luminous on dark tactical, richly inked on light atlas/parchment) for generated realms.
+ */
+export function resolveRealmBorderColor(
+  realm: Pick<RenderedRealm, 'color' | 'borderColor'> & { source?: EntitySource },
+  index: number,
+  theme: ThemeTokens,
+): string {
+  if (realm.source === 'edited' || realm.source === 'manual') {
+    if (realm.borderColor && realm.borderColor.trim()) return realm.borderColor;
+    if (realm.color && realm.color.trim()) return realm.color;
+  }
+  const baseFill = resolveRealmPaletteColor(realm, index, theme);
+  if (theme.isDark) {
+    return baseFill;
+  }
+  return darkenHex(baseFill, theme.id === 'modern-atlas' ? 0.66 : 0.72);
+}
+
+function samplePointAtArcDistance(
+  points: readonly Vec2[],
+  cumLens: readonly number[],
+  targetDist: number,
+): Vec2 {
+  const n = points.length;
+  if (n === 0) return [0, 0];
+  if (n === 1 || targetDist <= 0) return [points[0][0], points[0][1]];
+  const total = cumLens[n - 1];
+  if (targetDist >= total) return [points[n - 1][0], points[n - 1][1]];
+
+  for (let i = 0; i < n - 1; i += 1) {
+    const d0 = cumLens[i];
+    const d1 = cumLens[i + 1];
+    if (targetDist >= d0 && targetDist <= d1) {
+      const seg = d1 - d0;
+      const t = seg > 1e-6 ? (targetDist - d0) / seg : 0;
+      return [
+        points[i][0] + (points[i + 1][0] - points[i][0]) * t,
+        points[i][1] + (points[i + 1][1] - points[i][1]) * t,
+      ];
+    }
+  }
+  return [points[n - 1][0], points[n - 1][1]];
+}
+
+/**
+ * Picks up to `maxCount` (default 6) major high-flow rivers and computes
+ * upright tangent angles & channel-offset anchors for italic waterway labels.
+ * 100% headless & shared between Canvas 2D and SVG export.
+ */
+export function selectMajorRiverLabels(
+  rivers: readonly RenderedRiver[],
+  maxCount = 6,
+  minWorldLength = 75,
+): RiverLabelPlacement[] {
+  if (!rivers.length || maxCount <= 0) return [];
+
+  interface ScoredRiver {
+    river: RenderedRiver;
+    cumLens: number[];
+    totalLen: number;
+    score: number;
+  }
+
+  const scored: ScoredRiver[] = [];
+  for (let i = 0; i < rivers.length; i += 1) {
+    const river = rivers[i];
+    const name = river.name?.trim();
+    if (!name || river.points.length < 2) continue;
+
+    const cumLens: number[] = [0];
+    let totalLen = 0;
+    for (let k = 1; k < river.points.length; k += 1) {
+      totalLen += Math.hypot(
+        river.points[k][0] - river.points[k - 1][0],
+        river.points[k][1] - river.points[k - 1][1],
+      );
+      cumLens.push(totalLen);
+    }
+    if (totalLen < minWorldLength) continue;
+
+    const flow = Number.isFinite(river.flow) && river.flow > 0 ? river.flow : 1;
+    scored.push({
+      river,
+      cumLens,
+      totalLen,
+      score: flow * Math.sqrt(totalLen),
+    });
+  }
+
+  scored.sort(
+    (a, b) => b.score - a.score || a.river.id.localeCompare(b.river.id),
+  );
+
+  const placements: RiverLabelPlacement[] = [];
+  const minSepSq = 86 * 86;
+
+  for (let i = 0; i < scored.length; i += 1) {
+    if (placements.length >= maxCount) break;
+    const { river, cumLens, totalLen } = scored[i];
+    const midDist = totalLen * 0.5;
+    const chordHalf = Math.min(34, Math.max(12, totalLen * 0.14));
+
+    const midPt = samplePointAtArcDistance(river.points, cumLens, midDist);
+    const pBefore = samplePointAtArcDistance(
+      river.points,
+      cumLens,
+      Math.max(0, midDist - chordHalf),
+    );
+    const pAfter = samplePointAtArcDistance(
+      river.points,
+      cumLens,
+      Math.min(totalLen, midDist + chordHalf),
+    );
+
+    let angleRad = Math.atan2(pAfter[1] - pBefore[1], pAfter[0] - pBefore[0]);
+    // Auto-correct upside-down text so glyphs always read left-to-right
+    if (angleRad > Math.PI * 0.5) {
+      angleRad -= Math.PI;
+    } else if (angleRad < -Math.PI * 0.5) {
+      angleRad += Math.PI;
+    }
+
+    const midIdx = Math.min(
+      river.widths.length - 1,
+      Math.max(0, Math.floor(river.widths.length * 0.5)),
+    );
+    const midWidth = river.widths[midIdx] ?? 2;
+    const normalOffset = midWidth * 0.5 + 6.5;
+    // Shift gently upward along the upright normal so text clears the river stroke
+    const pos: Vec2 = [
+      midPt[0] + Math.sin(angleRad) * normalOffset,
+      midPt[1] - Math.cos(angleRad) * normalOffset,
+    ];
+
+    let tooClose = false;
+    for (let p = 0; p < placements.length; p += 1) {
+      const dx = pos[0] - placements[p].position[0];
+      const dy = pos[1] - placements[p].position[1];
+      if (dx * dx + dy * dy < minSepSq) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+
+    const fontSize = Math.max(10.5, Math.min(13.5, 10.5 + Math.log10(Math.max(1, river.flow)) * 1.4));
+    placements.push({
+      riverId: river.id,
+      name: river.name!.trim(),
+      position: pos,
+      angleRad,
+      angleDeg: (angleRad * 180) / Math.PI,
+      fontSize,
+      flow: river.flow,
+      length: totalLen,
+    });
+  }
+
+  return placements;
+}
+
+/**
+ * Draws italic major river names along mid-channel tangents with soft halos.
+ * Shown only in `'region'` / `'detail'` zoom tiers (unless `ignoreZoomLod` is true).
+ */
+export function drawRiverLabels(
+  ctx: CanvasRenderingContext2D,
+  rivers: readonly RenderedRiver[],
+  theme: ThemeTokens,
+  viewportScale: number,
+  options: DrawRiverLabelsOptions = {},
+): void {
+  if (!rivers.length) return;
+  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0 ? viewportScale : 1;
+  const tier = getZoomLodTier(safeScale);
+  if (!options.ignoreZoomLod && tier === 'world') {
+    return;
+  }
+
+  const placements = selectMajorRiverLabels(
+    rivers,
+    options.maxCount ?? 6,
+    options.minWorldLength ?? 75,
+  );
+  if (!placements.length) return;
+
+  const bounds = options.visibleWorldBounds;
+  const family =
+    theme.id === 'modern-atlas'
+      ? theme.typography.sansFamily
+      : theme.typography.serifFamily;
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.fillStyle = theme.typography.waterColor;
+  ctx.strokeStyle = theme.typography.haloColor;
+
+  for (let i = 0; i < placements.length; i += 1) {
+    const p = placements[i];
+    if (
+      bounds &&
+      (p.position[0] < bounds[0] - 120 ||
+        p.position[0] > bounds[2] + 120 ||
+        p.position[1] < bounds[1] - 80 ||
+        p.position[1] > bounds[3] + 80)
+    ) {
+      continue;
+    }
+
+    const screenSize = Math.max(
+      10,
+      Math.min(16, p.fontSize * Math.pow(safeScale, 0.35)),
+    );
+    const worldFontSize = screenSize / safeScale;
+
+    ctx.save();
+    ctx.translate(p.position[0], p.position[1]);
+    ctx.rotate(p.angleRad);
+    ctx.font = `italic 500 ${worldFontSize}px ${family}`;
+    ctx.globalAlpha = theme.isDark ? 0.88 : 0.84;
+    ctx.lineWidth = (theme.typography.haloWidth * 0.92) / safeScale;
+    ctx.strokeText(p.name, 0, 0);
+    ctx.fillText(p.name, 0, 0);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
 
 /**
  * Deterministic 32-bit FNV-1a hash normalized to [0, 1) for subtle hand-drawn variation.
@@ -473,16 +777,53 @@ function drawMarshSymbol(
 }
 
 /**
- * Renders all terrain feature symbols depth-sorted north-to-south.
+ * Renders terrain feature symbols depth-sorted north-to-south,
+ * supporting 3-tier Zoom LOD filtering and optional viewport frustum culling.
  */
 export function drawFeatureSymbols(
   ctx: CanvasRenderingContext2D,
   symbols: readonly RenderedFeatureSymbol[],
   theme: ThemeTokens,
+  options: DrawFeatureSymbolsOptions = {},
 ): void {
   if (!symbols.length) return;
 
-  const sorted = [...symbols].sort((a, b) => a.position[1] - b.position[1]);
+  const lodTier = options.lodTier;
+  const bounds = options.visibleWorldBounds;
+  const pad = 42;
+
+  const visibleSymbols: RenderedFeatureSymbol[] = [];
+  for (let i = 0; i < symbols.length; i += 1) {
+    const sym = symbols[i];
+    if (lodTier === 'world') {
+      // At world overview zoom, retain major mountain ranges & volcanoes plus sparse canopy anchors;
+      // hide fine hills, dunes, marsh reeds, and dense secondary trees.
+      if (sym.kind === 'hill' || sym.kind === 'dune' || sym.kind === 'marsh') {
+        continue;
+      }
+      if (
+        (sym.kind === 'pine_tree' ||
+          sym.kind === 'deciduous_tree' ||
+          sym.kind === 'palm_tree') &&
+        sym.cellId % 4 !== 0
+      ) {
+        continue;
+      }
+    }
+    if (
+      bounds &&
+      (sym.position[0] < bounds[0] - pad ||
+        sym.position[0] > bounds[2] + pad ||
+        sym.position[1] < bounds[1] - pad ||
+        sym.position[1] > bounds[3] + pad)
+    ) {
+      continue;
+    }
+    visibleSymbols.push(sym);
+  }
+
+  if (!visibleSymbols.length) return;
+  const sorted = visibleSymbols.sort((a, b) => a.position[1] - b.position[1]);
 
   for (const sym of sorted) {
     const [x, y] = sym.position;
@@ -1337,17 +1678,19 @@ export function drawExportLegend(
     ctx.setLineDash([]);
   });
 
-  for (const realm of shownRealms) {
+  shownRealms.forEach((realm, idx) => {
+    const fill = resolveRealmPaletteColor(realm, idx, theme);
+    const border = resolveRealmBorderColor(realm, idx, theme);
     drawRow(realm.name, () => {
-      ctx.fillStyle = realm.color;
+      ctx.fillStyle = fill;
       ctx.globalAlpha = 0.6;
       ctx.fillRect(x + 14, cy - 5, 16, 10);
       ctx.globalAlpha = 1;
-      ctx.strokeStyle = realm.borderColor || realm.color;
+      ctx.strokeStyle = border;
       ctx.lineWidth = 1.1;
       ctx.strokeRect(x + 14, cy - 5, 16, 10);
     });
-  }
+  });
 
   ctx.restore();
 }

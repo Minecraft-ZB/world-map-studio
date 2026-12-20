@@ -17,6 +17,36 @@ import type {
 export const DEFAULT_MIN_SCALE = 0.25;
 export const DEFAULT_MAX_SCALE = 8;
 
+export type ZoomLodTier = 'world' | 'region' | 'detail';
+
+export const ZOOM_LOD_THRESHOLDS = {
+  worldMax: 0.8,
+  regionMax: 2.0,
+} as const;
+
+export const ZOOM_LOD_LABELS_ZH: Record<ZoomLodTier, string> = {
+  world: '世界',
+  region: '区域',
+  detail: '细部',
+};
+
+/**
+ * Classifies a viewport zoom scale into one of 3 cartographic LOD tiers:
+ *   - `'world'`  (`scale < 0.8`)
+ *   - `'region'` (`0.8 <= scale <= 2.0`)
+ *   - `'detail'` (`scale > 2.0`)
+ */
+export function getZoomLodTier(scale: number): ZoomLodTier {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  if (safeScale < ZOOM_LOD_THRESHOLDS.worldMax) {
+    return 'world';
+  }
+  if (safeScale <= ZOOM_LOD_THRESHOLDS.regionMax) {
+    return 'region';
+  }
+  return 'detail';
+}
+
 export interface ScaleBarMetrics {
   /** Real-world distance represented by the full bar (e.g., 250). */
   distance: number;

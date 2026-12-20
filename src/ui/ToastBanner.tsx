@@ -31,7 +31,7 @@ export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-[62px] z-40 flex justify-center px-2 sm:top-[68px] sm:px-4"
+      className="pointer-events-none fixed inset-x-0 top-[98px] z-40 flex justify-center px-2 sm:top-[104px] sm:px-4 md:top-[66px]"
     >
       <div className="wms-glass-elevated pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:max-w-md sm:rounded-full sm:pl-3.5">
         <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />

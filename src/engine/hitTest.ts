@@ -2,28 +2,118 @@
  * World Map Studio — Layered Precision Hit-Testing (`hitTest`)
  *
  * Pure TypeScript, zero DOM dependencies.
- * Priority hierarchy:
- *   overlay > settlement > annotation > route (point-to-polyline distance) > realm / cell
+ * Priority hierarchy (respecting optional `layerVisibility` filtering):
+ *   overlay > settlement > annotation > route > region (labelAnchor) > realm > region (geometry) > cell > none
  * Uses O(1) amortized `scene.mesh.findCell` and always attaches `terrainInfo` when inside bounds.
  */
 
 import type {
+  HitTestOptions,
   HitTestResult,
   RenderScene,
   TerrainPointInfo,
 } from '../schema/engine-contract';
-import type { TransientOverlayPin, Vec2 } from '../schema/types';
-import { dist, distanceToPolyline, pointInPolygon } from './geometry';
+import type { RegionEntity, TransientOverlayPin, Vec2 } from '../schema/types';
+import {
+  dist,
+  distanceToPolyline,
+  pointInPolygon,
+  pointInPolygonWithHoles,
+  polygonArea,
+} from './geometry';
+
+function findRegionAnchorHit(
+  regions: readonly RegionEntity[],
+  pt: Vec2,
+  anchorTolerance: number,
+): { id: string; distance: number } | null {
+  let bestId: string | null = null;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < regions.length; i++) {
+    const region = regions[i];
+    const d = dist(pt, region.labelAnchor);
+    if (d <= anchorTolerance && d < bestDist) {
+      bestDist = d;
+      bestId = region.id;
+    }
+  }
+
+  return bestId !== null ? { id: bestId, distance: bestDist } : null;
+}
+
+function findRegionGeometryHit(
+  regions: readonly RegionEntity[],
+  pt: Vec2,
+  lineTolerance: number,
+): { id: string; distance: number } | null {
+  let bestLineId: string | null = null;
+  let bestLineDist = Infinity;
+  let bestPolyId: string | null = null;
+  let bestPolyArea = Infinity;
+
+  for (let i = 0; i < regions.length; i++) {
+    const region = regions[i];
+    const geom = region.geometry;
+    if (geom.type === 'LineString') {
+      if (geom.coordinates.length < 2) continue;
+      const d = distanceToPolyline(pt, geom.coordinates);
+      if (d <= lineTolerance && d < bestLineDist) {
+        bestLineDist = d;
+        bestLineId = region.id;
+      }
+    } else if (geom.type === 'Polygon') {
+      if (geom.coordinates.length > 0 && pointInPolygonWithHoles(pt, geom.coordinates)) {
+        const area = polygonArea(geom.coordinates[0]);
+        if (area < bestPolyArea) {
+          bestPolyArea = area;
+          bestPolyId = region.id;
+        }
+      }
+    } else if (geom.type === 'MultiPolygon') {
+      for (let p = 0; p < geom.coordinates.length; p++) {
+        const poly = geom.coordinates[p];
+        if (poly.length > 0 && pointInPolygonWithHoles(pt, poly)) {
+          const area = polygonArea(poly[0]);
+          if (area < bestPolyArea) {
+            bestPolyArea = area;
+            bestPolyId = region.id;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (bestLineId !== null) {
+    return { id: bestLineId, distance: bestLineDist };
+  }
+  if (bestPolyId !== null) {
+    return { id: bestPolyId, distance: 0 };
+  }
+  return null;
+}
 
 export function hitTest(
   scene: RenderScene,
   worldPoint: Vec2,
   tolerance = 14,
   overlays: readonly TransientOverlayPin[] = [],
+  options?: HitTestOptions,
 ): HitTestResult {
   const safeTolerance = Math.max(2, Number.isFinite(tolerance) ? tolerance : 14);
   const [wx, wy] = worldPoint;
   const pt: Vec2 = [wx, wy];
+
+  const vis = options?.layerVisibility;
+  const allowSettlements = vis?.settlements !== false;
+  const allowAnnotations = vis?.annotations !== false;
+  const allowRoutes = vis?.routes !== false;
+  const allowRealms = vis?.realms !== false;
+  const allowLabels = vis?.labels !== false;
+  const allowTerrain = vis?.terrain !== false;
+  const allowRegions =
+    options?.includeRegions !== false && (allowTerrain || allowLabels);
 
   // Resolve underlying Voronoi cell & terrainInfo upfront (O(1) amortized)
   const cellId = scene.mesh.findCell(wx, wy);
@@ -65,7 +155,7 @@ export function hitTest(
   }
 
   // 2. Settlements (weighted slightly by settlement kind)
-  if (scene.settlements.length > 0) {
+  if (allowSettlements && scene.settlements.length > 0) {
     let bestId: string | null = null;
     let bestDist = Infinity;
     for (let i = 0; i < scene.settlements.length; i++) {
@@ -96,7 +186,7 @@ export function hitTest(
   }
 
   // 3. Annotations (point distance or area polygon hit)
-  if (scene.annotations.length > 0) {
+  if (allowAnnotations && scene.annotations.length > 0) {
     let bestId: string | null = null;
     let bestDist = Infinity;
     for (let i = 0; i < scene.annotations.length; i++) {
@@ -128,7 +218,7 @@ export function hitTest(
   }
 
   // 4. Routes (exact point-to-polyline segment distance)
-  if (scene.routes.length > 0) {
+  if (allowRoutes && scene.routes.length > 0) {
     const routeTol = Math.max(6, safeTolerance * 0.7);
     let bestId: string | null = null;
     let bestDist = Infinity;
@@ -154,7 +244,24 @@ export function hitTest(
     }
   }
 
-  // 5. Out-of-bounds check
+  // 5. Geographic Region label anchor hit (takes precedence over realm fill when clicking a visible region label)
+  if (allowRegions && allowLabels && scene.regions.length > 0) {
+    const regionAnchorTol = Math.max(safeTolerance * 1.4, 22);
+    const anchorHit = findRegionAnchorHit(scene.regions, pt, regionAnchorTol);
+    if (anchorHit) {
+      return {
+        kind: 'region',
+        entityId: anchorHit.id,
+        layer: 'regions',
+        cellId: cellId >= 0 ? cellId : undefined,
+        worldPoint: pt,
+        distance: anchorHit.distance,
+        terrainInfo,
+      };
+    }
+  }
+
+  // 6. Out-of-bounds check
   if (cellId < 0 || !cell || !terrainInfo) {
     return {
       kind: 'none',
@@ -162,8 +269,8 @@ export function hitTest(
     };
   }
 
-  // 6. Realm territory hit (via O(1) Voronoi cell lookup)
-  if (cell.realmId !== null) {
+  // 7. Realm territory hit (via O(1) Voronoi cell lookup when realms layer is visible)
+  if (allowRealms && cell.realmId !== null) {
     return {
       kind: 'realm',
       entityId: cell.realmId,
@@ -175,7 +282,27 @@ export function hitTest(
     };
   }
 
-  // 7. Fallback to raw terrain/water Voronoi cell hit
+  // 8. Geographic Region geometry hit (Polygon / MultiPolygon containment or LineString distance)
+  if (allowRegions && scene.regions.length > 0) {
+    const geomHit = findRegionGeometryHit(
+      scene.regions,
+      pt,
+      Math.max(safeTolerance, 14),
+    );
+    if (geomHit) {
+      return {
+        kind: 'region',
+        entityId: geomHit.id,
+        layer: 'regions',
+        cellId,
+        worldPoint: pt,
+        distance: geomHit.distance,
+        terrainInfo,
+      };
+    }
+  }
+
+  // 9. Fallback to raw terrain/water Voronoi cell hit
   return {
     kind: 'cell',
     layer: 'terrain',

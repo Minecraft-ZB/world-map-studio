@@ -22,5 +22,12 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src", "tests", "vite.config.ts", "vitest.config.ts"]
+  "include": [
+    "src",
+    "tests",
+    "examples",
+    "vite.config.ts",
+    "vite.runtime.config.ts",
+    "vitest.config.ts"
+  ]
 }

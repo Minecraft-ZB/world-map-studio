@@ -1,9 +1,10 @@
 /**
- * Theme 2: Modern Relief Atlas (现代地图册地形)
+ * Theme 2: Modern Relief & Grand Strategy Atlas (策略大地图 · 现代地形图册)
  *
- * Classic hypsometric cartography with bathymetric ocean blues, natural
- * lowland greens to alpine ochre/snow gradients, crisp slate political borders,
- * alternating black-and-white railways, and clean sans-serif typography.
+ * Crisp hypsometric relief cartography (bathymetric blues, verdant lowlands,
+ * amber steppes, rocky sienna mountains, alpine snow) paired with cohesive
+ * grand-strategy translucent realm washes and bold inner borders; toggling off
+ * the political layer reveals a clean modern topographic relief atlas.
  */
 
 import type { ThemeTokens } from '../schema';
@@ -11,57 +12,60 @@ import type { ThemeTokens } from '../schema';
 export const MODERN_ATLAS_THEME: ThemeTokens = {
   id: 'modern-atlas',
   name: '现代地图册地形',
-  description: '经典自然分层设色与轻柔和山体立体感，搭配利落无衬线地名与现代黑白间隔铁路，适合写实世界观与百科。',
+  description: '立体自然分层设色底（青绿低地→琥珀荒原→岩褐山脉→雪线）与策略大地图浓郁半透明政区和粗实内描边，关政区即纯净地形图。',
   isDark: false,
   ocean: {
-    deep: '#2f6592',
-    mid: '#4d88b6',
-    shallow: '#93c4df',
-    coastRipple: '#336c99',
+    deep: '#245580',
+    mid: '#3e7aa9',
+    shallow: '#8bc0de',
+    coastRipple: '#2a628f',
     coastRippleCount: 2,
-    gridLine: 'rgba(28, 56, 88, 0.14)',
+    gridLine: 'rgba(24, 52, 82, 0.14)',
   },
   land: {
-    base: '#dce7cf',
-    paperTextureOpacity: 0.03,
-    coastlineStroke: '#2b5478',
-    coastlineWidth: 1.6,
-    contourLine: 'rgba(72, 92, 78, 0.22)',
-    hillshadeOpacity: 0.22,
+    base: '#d9e4c5',
+    paperTextureOpacity: 0.04,
+    coastlineStroke: '#234a6b',
+    coastlineWidth: 1.7,
+    coastGlow: 'rgba(35, 74, 107, 0.16)',
+    contourLine: 'rgba(84, 72, 54, 0.26)',
+    hillshadeOpacity: 0.28,
   },
   biomes: {
-    ocean: '#447fae',
-    shallow_sea: '#8ec0dc',
-    lake: '#6da9d0',
-    tundra: '#cfd7cf',
-    snow: '#f4f7f9',
-    taiga: '#9fbc9f',
-    temperate_forest: '#a7c89a',
-    grassland: '#cde0b2',
-    desert: '#ead7a7',
-    savanna: '#dfda9f',
-    tropical_forest: '#85b887',
-    wetland: '#9ec2b0',
-    mountain: '#b99f83',
+    ocean: '#3973a1',
+    shallow_sea: '#86bcdb',
+    lake: '#61a1cc',
+    tundra: '#c9d2c7',
+    snow: '#f5f8fa',
+    taiga: '#8fb292',
+    temperate_forest: '#97be8a',
+    grassland: '#c4db9e',
+    desert: '#e6c88c',
+    savanna: '#d9cb86',
+    tropical_forest: '#73ad79',
+    wetland: '#8db8a4',
+    mountain: '#a88463',
   },
   water: {
-    riverStroke: '#2e7bb5',
-    lakeFill: '#74b0d6',
-    lakeStroke: '#2c6896',
+    riverStroke: '#2672ad',
+    lakeFill: '#6ba9d2',
+    lakeStroke: '#25608d',
   },
   realms: {
-    fillOpacity: 0.22,
-    borderWidth: 2.0,
+    fillOpacity: 0.3,
+    borderWidth: 2.4,
+    innerBorderWidth: 5.5,
+    innerGlowOpacity: 0.36,
     borderDash: [],
     palette: [
-      '#c85148',
-      '#2e7d9b',
-      '#d48d2a',
-      '#3c8f62',
-      '#7b5ea7',
-      '#c66d3b',
-      '#3f63a8',
-      '#2f8f88',
+      '#b83b3b',
+      '#276d94',
+      '#c9821f',
+      '#2f7f55',
+      '#6f4c9c',
+      '#b85c2c',
+      '#35589e',
+      '#267e79',
     ],
   },
   routes: {
@@ -87,12 +91,12 @@ export const MODERN_ATLAS_THEME: ThemeTokens = {
     buildingColor: '#d97706',
   },
   features: {
-    mountainStroke: '#6c5a4b',
-    mountainFill: '#a89079',
+    mountainStroke: '#5d4a3a',
+    mountainFill: '#9a7d62',
     mountainSnow: '#f8fafc',
-    treeStroke: '#3c6e47',
-    treeFill: '#78ab74',
-    duneStroke: '#b7975c',
+    treeStroke: '#366842',
+    treeFill: '#6ea36b',
+    duneStroke: '#b28f52',
   },
   typography: {
     serifFamily:
@@ -101,12 +105,12 @@ export const MODERN_ATLAS_THEME: ThemeTokens = {
       "'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
     monoFamily:
       "'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace",
-    realmColor: '#1e293b',
-    regionColor: '#475569',
+    realmColor: '#1a2536',
+    regionColor: '#3f5166',
     settlementColor: '#0f172a',
-    waterColor: '#1d5682',
+    waterColor: '#19507a',
     haloColor: '#ffffff',
-    haloWidth: 3.2,
+    haloWidth: 3.4,
   },
   decorations: {
     frameStroke: '#334155',

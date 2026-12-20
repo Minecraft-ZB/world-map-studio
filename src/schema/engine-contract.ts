@@ -10,6 +10,7 @@ import type {
   AnnotationEntity,
   BBox,
   BiomeId,
+  EntitySource,
   GeneratorParams,
   GeoProjectionPreset,
   LayerId,
@@ -103,6 +104,8 @@ export interface RenderedRealm {
   borderSegments: Vec2[][];
   area: number;
   cellIds: number[];
+  /** Origin of this realm ('generated' auto-maps to theme palette; 'edited'/'manual' keeps custom color). */
+  source?: EntitySource;
 }
 
 export type FeatureSymbolKind =
@@ -156,6 +159,12 @@ export interface RenderScene {
   seaLevel: number;
   /** Monotonically increasing revision counter for renderer cache invalidation. */
   revision: number;
+  /** Layered revision incremented only when mesh, elevation, coastlines, lakes, biomes, rivers, or feature symbols change. */
+  geographyRevision?: number;
+  /** Layered revision incremented only when political territories, realm borders, colors, or realm ownership change. */
+  politicalRevision?: number;
+  /** Layered revision incremented when settlements, routes, annotations, regions, or labels change. */
+  entityRevision?: number;
   mesh: MeshData;
   cells: RenderedBiomeCell[];
   landmasses: RenderedCoastline[];
@@ -220,6 +229,7 @@ export interface WorldEngineAPI {
     worldPoint: Vec2,
     tolerance?: number,
     overlays?: readonly TransientOverlayPin[],
+    options?: HitTestOptions,
   ): HitTestResult;
 }
 
@@ -245,6 +255,8 @@ export interface ThemeTokens {
     paperTextureOpacity: number;
     coastlineStroke: string;
     coastlineWidth: number;
+    /** Optional subtle shoreline glow aura color (e.g. dark tactical coastal glow). */
+    coastGlow?: string;
     contourLine: string;
     hillshadeOpacity: number;
   };
@@ -257,6 +269,10 @@ export interface ThemeTokens {
   realms: {
     fillOpacity: number;
     borderWidth: number;
+    /** Optional thick inner-edge border width for grand-strategy / watercolor realms. */
+    innerBorderWidth?: number;
+    /** Optional inner-edge border glow/wash opacity in [0, 1]. */
+    innerGlowOpacity?: number;
     borderDash: number[];
     palette: string[];
   };
@@ -353,6 +369,11 @@ export interface TerrainPointInfo {
   realmId: string | null;
 }
 
+export interface HitTestOptions {
+  layerVisibility?: Partial<LayerVisibility>;
+  includeRegions?: boolean;
+}
+
 export interface HitTestResult {
   kind:
     | 'overlay'
@@ -364,7 +385,7 @@ export interface HitTestResult {
     | 'cell'
     | 'none';
   entityId?: string;
-  layer?: LayerId | 'overlays';
+  layer?: LayerId | 'regions' | 'overlays';
   cellId?: number;
   worldPoint: Vec2;
   distance?: number;

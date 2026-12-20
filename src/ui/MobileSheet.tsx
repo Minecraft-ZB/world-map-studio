@@ -2,16 +2,17 @@
  * World Map Studio — Mobile Three-State Bottom Sheet (`MobileSheet.tsx`)
  *
  * Shown strictly below 768px (`md:hidden`) in editor/viewer modes.
- * Supports three ergonomic states: collapsed / half / full, with >= 44px touch targets
- * hosting Generator, Layers, Timeline Snapshots, and Entity Inspector.
+ * Supports three ergonomic states: collapsed (56px) / half / full, with >= 44px touch targets
+ * hosting Generator, Layers & Entity Search, Chapter Timeline Manager, and Entity Inspector.
+ * Notifies parent whenever expanded (`half` / `full`) so mobile TimelineBar & ToolDock hide cleanly.
  */
 
 import { useEffect, useState } from 'react';
 import { ChevronUp, History, Layers, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { UseMapStudioReturn } from '../state';
 import { InspectorContent } from './InspectorDrawer';
-import { GenerateTabContent, LayersTabContent } from './LeftPanel';
-import { TimelinePopoverContent } from './TopBar';
+import { GenerateTabContent, LayersAndSearchContent } from './LeftPanel';
+import { TimelineManagerContent } from './TimelineBar';
 
 interface MobileSheetProps {
   studio: UseMapStudioReturn;
@@ -22,7 +23,7 @@ type SheetSnap = 'collapsed' | 'half' | 'full';
 type MobileTab = 'generate' | 'layers' | 'timeline' | 'inspector';
 
 export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
-  const { selection, panelsHidden } = studio;
+  const { selection, panelsHidden, mobileSheetRequest } = studio;
   const [snap, setSnap] = useState<SheetSnap>('collapsed');
   const [tab, setTab] = useState<MobileTab>('generate');
 
@@ -34,7 +35,14 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
     }
   }, [selection]);
 
-  // Notify shell so floating mobile ToolDock hides cleanly behind expanded sheets
+  // Respond to external mobile tab open triggers (TopBar / Mini TimelineBar)
+  useEffect(() => {
+    if (!mobileSheetRequest) return;
+    setTab(mobileSheetRequest.tab);
+    setSnap((prev) => (prev === 'collapsed' ? 'half' : prev));
+  }, [mobileSheetRequest]);
+
+  // Notify shell so floating mobile TimelineBar & ToolDock hide cleanly behind expanded sheets
   useEffect(() => {
     onExpandedChange?.(!panelsHidden && snap !== 'collapsed');
   }, [onExpandedChange, panelsHidden, snap]);
@@ -68,7 +76,7 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
 
   const heightClass =
     snap === 'collapsed'
-      ? 'h-[62px]'
+      ? 'h-[56px]'
       : snap === 'half'
         ? 'h-[52vh]'
         : 'h-[82vh]';
@@ -90,18 +98,18 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
                 ? '全屏展开底部面板'
                 : '收起底部面板'
           }
-          className="flex h-5 w-full items-center justify-center"
+          className="flex h-3.5 w-full items-center justify-center"
         >
-          <span className="h-1 w-10 rounded-full bg-[var(--wms-border-strong)]" />
+          <span className="h-1 w-9 rounded-full bg-[var(--wms-border-strong)]" />
         </button>
 
-        {/* 4 Touch-Friendly Tabs (>= 44px height, 320px safe) */}
-        <div className="grid grid-cols-4 gap-0.5 px-1.5 pb-1.5 sm:px-2">
+        {/* 4 Touch-Friendly Tabs (320px safe) */}
+        <div className="grid grid-cols-4 gap-0.5 px-1.5 pb-1 sm:px-2">
           {(
             [
-              { id: 'generate', label: '生成', icon: Sparkles },
+              { id: 'generate', label: '底图', icon: Sparkles },
               { id: 'layers', label: '图层', icon: Layers },
-              { id: 'timeline', label: '快照', icon: History },
+              { id: 'timeline', label: '章节', icon: History },
               { id: 'inspector', label: '属性', icon: SlidersHorizontal },
             ] as const
           ).map((item) => {
@@ -112,13 +120,13 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
                 key={item.id}
                 type="button"
                 onClick={() => selectTab(item.id)}
-                className={`flex min-h-[44px] min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[13px] font-medium transition-colors ${
+                className={`flex min-h-[38px] min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[12px] font-medium transition-colors ${
                   active
                     ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
                     : 'text-[var(--wms-text-muted)]'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -133,7 +141,7 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
             <button
               type="button"
               onClick={cycleSnap}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] text-[var(--wms-text-muted)]"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-[var(--wms-text-muted)]"
             >
               <ChevronUp
                 className={`h-4 w-4 transition-transform ${
@@ -143,15 +151,33 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
               {snap === 'full' ? '收起' : '展开更多'}
             </button>
           </div>
-          {tab === 'generate' && <GenerateTabContent studio={studio} />}
-          {tab === 'layers' && <LayersTabContent studio={studio} />}
+          {tab === 'generate' && (
+            <GenerateTabContent
+              studio={studio}
+              onAfterGenerate={() => setSnap('collapsed')}
+            />
+          )}
+          {tab === 'layers' && (
+            <LayersAndSearchContent
+              studio={studio}
+              onSelectEntity={() => {
+                setTab('inspector');
+                setSnap('half');
+              }}
+            />
+          )}
           {tab === 'timeline' && (
-            <TimelinePopoverContent
+            <TimelineManagerContent
               studio={studio}
               onClose={() => setSnap('collapsed')}
             />
           )}
-          {tab === 'inspector' && <InspectorContent studio={studio} />}
+          {tab === 'inspector' && (
+            <InspectorContent
+              key={selection ? `${selection.layer}:${selection.entityId}` : 'empty'}
+              studio={studio}
+            />
+          )}
         </div>
       )}
     </section>

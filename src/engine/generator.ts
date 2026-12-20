@@ -74,9 +74,14 @@ import {
   generateSettlementName,
   generateWorldTitle,
 } from './names';
-import { createElevationField, createSimplex2D, fbm2D } from './noise';
+import {
+  createElevationField,
+  createSimplex2D,
+  fbm2D,
+  normalizeContinentTemplate,
+} from './noise';
 import { findTerrainPath, type PathfindingTerrain } from './pathfinding';
-import { createPrng } from './prng';
+import { createPrng, cyrb128 } from './prng';
 import { REALM_COLOR_PALETTE, darkenHexColor, deepClone } from './utils';
 
 /* -------------------------------------------------------------------------- */
@@ -160,7 +165,33 @@ const hydroCache = new LruCache<string, HydrologyStageData>(6);
 const proceduralRealmCache = new LruCache<string, ProceduralRealmStageData>(6);
 const resolvedRealmCache = new LruCache<string, ResolvedRealmsCacheEntry>(6);
 
+const geoRevisionCache = new LruCache<string, number>(64);
+const politicalRevisionCache = new LruCache<string, number>(64);
+const entityRevisionCache = new LruCache<string, number>(64);
+
 let sceneRevisionCounter = 0;
+let geoRevisionCounter = 0;
+let politicalRevisionCounter = 0;
+let entityRevisionCounter = 0;
+
+function digestFingerprint(input: string): string {
+  const [h0, h1, h2, h3] = cyrb128(input);
+  return `${input.length}:${h0.toString(16)}_${h1.toString(16)}_${h2.toString(16)}_${h3.toString(16)}`;
+}
+
+function resolveStageRevision(
+  cache: LruCache<string, number>,
+  digest: string,
+  increment: () => number,
+): number {
+  const existing = cache.get(digest);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const next = increment();
+  cache.set(digest, next);
+  return next;
+}
 
 /**
  * Clears all internal stage caches (useful for cold-start benchmarks or memory cleanup).
@@ -171,6 +202,9 @@ export function clearEngineCaches(): void {
   hydroCache.clear();
   proceduralRealmCache.clear();
   resolvedRealmCache.clear();
+  geoRevisionCache.clear();
+  politicalRevisionCache.clear();
+  entityRevisionCache.clear();
 }
 
 function fingerprintRealmState(
@@ -187,9 +221,22 @@ function fingerprintRealmState(
   acc += `|r=${realms.length}:`;
   for (let i = 0; i < realms.length; i++) {
     const r = realms[i];
-    acc += `${r.id},${r.name},${r.type},${r.color},${r.borderColor ?? ''},${r.capitalId ?? ''},${r.locked ? '1' : '0'},${r.labelAnchor[0].toFixed(1)},${r.labelAnchor[1].toFixed(1)},${r.source};`;
+    const manualGeomSig =
+      r.source === 'manual' && r.geometry
+        ? JSON.stringify(r.geometry)
+        : '';
+    acc += `${r.id},${r.name},${r.type},${r.color},${r.borderColor ?? ''},${r.capitalId ?? ''},${r.locked ? '1' : '0'},${r.labelAnchor[0].toFixed(1)},${r.labelAnchor[1].toFixed(1)},${r.source},${manualGeomSig};`;
   }
   return acc;
+}
+
+function fingerprintEntityLayers(doc: MapDocumentV1): string {
+  return JSON.stringify({
+    settlements: doc.layers.settlements,
+    routes: doc.layers.routes,
+    annotations: doc.layers.annotations,
+    regions: doc.layers.regions,
+  });
 }
 
 function fingerprintCellOverrides(cells: Record<string, CellOverride>): string {
@@ -233,12 +280,13 @@ function getOrBuildBaseElevation(
   template: GeneratorParams['template'],
   roughness: number,
 ): Float64Array {
-  const key = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${template}|${roughness.toFixed(4)}`;
+  const safeTemplate = normalizeContinentTemplate(template);
+  const key = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${roughness.toFixed(4)}`;
   const cached = baseElevationCache.get(key);
   if (cached) return cached;
 
   const rng = createPrng(seed).fork('elevation');
-  const field = createElevationField(rng, template, roughness);
+  const field = createElevationField(rng, safeTemplate, roughness);
   const base = new Float64Array(mesh.cellCount);
   const invW = 1 / mesh.width;
   const invH = 1 / mesh.height;
@@ -298,9 +346,10 @@ export function getOrBuildHydrologyStage(
 ): HydrologyStageData {
   const { width, height } = doc.coordinateSystem;
   const { seed, params } = doc.generator;
+  const safeTemplate = normalizeContinentTemplate(params.template);
   const mesh = getOrBuildMesh(width, height, params.cellCount, seed);
   const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
-  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${params.template}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
 
   const cached = hydroCache.get(hydroKey);
   if (cached) return cached;
@@ -308,7 +357,7 @@ export function getOrBuildHydrologyStage(
   const baseElevation = getOrBuildBaseElevation(
     mesh,
     seed,
-    params.template,
+    safeTemplate,
     params.roughness,
   );
   const n = mesh.cellCount;
@@ -1300,6 +1349,7 @@ function resolveRenderedRealms(
         borderSegments: fallbackBorders,
         area: fallbackArea,
         cellIds: [],
+        source: realm.source,
       });
       continue;
     }
@@ -1343,6 +1393,7 @@ function resolveRenderedRealms(
       borderSegments,
       area: Math.max(0, totalArea),
       cellIds,
+      source: realm.source,
     });
   }
 
@@ -2038,9 +2089,10 @@ export function buildRenderScene(doc: MapDocumentV1): RenderScene {
   const hydro = getOrBuildHydrologyStage(doc);
   const { mesh } = hydro;
   const { seed, params } = doc.generator;
+  const safeTemplate = normalizeContinentTemplate(params.template);
 
   const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
-  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${params.template}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
 
   const procRealms = getOrBuildProceduralRealms(
     hydro,
@@ -2076,12 +2128,40 @@ export function buildRenderScene(doc: MapDocumentV1): RenderScene {
   const labels = buildRenderedLabels(doc, renderedRealms);
   sceneRevisionCounter += 1;
 
+  const geographyRevision = resolveStageRevision(
+    geoRevisionCache,
+    digestFingerprint(hydroPrefix),
+    () => {
+      geoRevisionCounter += 1;
+      return geoRevisionCounter;
+    },
+  );
+  const politicalRevision = resolveStageRevision(
+    politicalRevisionCache,
+    digestFingerprint(resolvedKey),
+    () => {
+      politicalRevisionCounter += 1;
+      return politicalRevisionCounter;
+    },
+  );
+  const entityRevision = resolveStageRevision(
+    entityRevisionCache,
+    digestFingerprint(`${resolvedKey}|${fingerprintEntityLayers(doc)}`),
+    () => {
+      entityRevisionCounter += 1;
+      return entityRevisionCounter;
+    },
+  );
+
   return {
     width: mesh.width,
     height: mesh.height,
     seed,
     seaLevel: hydro.seaLevel,
     revision: sceneRevisionCounter,
+    geographyRevision,
+    politicalRevision,
+    entityRevision,
     mesh,
     cells,
     landmasses: hydro.landmasses.map((c) => ({
@@ -2137,7 +2217,7 @@ export function generateDocument(
   const normalizedSeed = seed.trim().length > 0 ? seed.trim() : 'avalon-42';
   const defaultParams = createDefaultGeneratorParams();
   const mergedParams: GeneratorParams = {
-    template: params?.template ?? defaultParams.template,
+    template: normalizeContinentTemplate(params?.template ?? defaultParams.template),
     cellCount: clamp(
       Math.round(params?.cellCount ?? defaultParams.cellCount),
       100,

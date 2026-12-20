@@ -20,8 +20,10 @@ import { Maximize2, Minus, Plus } from 'lucide-react';
 import { hitTest } from '../engine';
 import {
   MapCanvasRenderer,
+  ZOOM_LOD_LABELS_ZH,
   buildInteractiveOverlayModel,
   buildStarPolygon,
+  getZoomLodTier,
   panViewport,
   screenToWorld,
   worldToScreen,
@@ -373,7 +375,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     mode,
     isEmbed,
     controls,
-    leftPanelOpen,
+    generateDrawerOpen,
+    layersSearchOpen,
     panelsHidden,
     activeTool,
     toolSettings,
@@ -424,6 +427,11 @@ export function MapViewport({ studio }: MapViewportProps) {
     lastMid: Vec2;
   } | null>(null);
   const brushActivePointerRef = useRef<number | null>(null);
+  const pendingTouchBrushRef = useRef<{
+    pointerId: number;
+    startScreen: Vec2;
+    startWorld: Vec2;
+  } | null>(null);
   const lastBrushTimeRef = useRef<number>(0);
   const lastBrushWorldRef = useRef<Vec2 | null>(null);
   const dragSettleRef = useRef<DragSettlementState | null>(null);
@@ -511,27 +519,34 @@ export function MapViewport({ studio }: MapViewportProps) {
   }, [setViewportDirect]);
 
   // Compute UI-aware safe insets so compass rose & scale bar stay 100% unobstructed
+  // alongside the 48px vertical left ToolDock, bottom-center TimelineBar, and mobile chrome.
   const canvasSafeInsets = useMemo(() => {
     if (isEmbed || panelsHidden) {
       return { left: 0, bottom: 0, right: 0, top: 0 };
     }
     const vw = viewport.viewportWidth;
     if (vw < 768) {
-      // Mobile: clear collapsed MobileSheet (62px) + editor ToolDock (+ contextual sub-bar)
+      // Mobile: clear collapsed MobileSheet (56px) + Mini TimelineBar (46px) + editor entry/sub-bar
       const mobileBottom =
-        mode === 'editor' ? (activeTool === 'select' ? 140 : 204) : 76;
+        mode === 'editor' ? (activeTool === 'select' ? 154 : 212) : 112;
       return { left: 0, bottom: mobileBottom, right: 0, top: 0 };
     }
-    // Desktop: offset past floating 288px LeftPanel (16px + 288px + 8px gap = 312px)
-    const desktopLeft = leftPanelOpen ? 312 : 0;
-    const desktopRight = selection ? 312 : 0;
-    // Lift slightly above ToolDock only when both panels are open or viewport is narrow
-    const desktopBottom =
-      mode === 'editor' && leftPanelOpen && (selection !== null || vw < 1260)
-        ? 76
-        : 0;
+    // Desktop: clear narrow 48px vertical left ToolDock (72px) or on-demand GenerateDrawer (320px)
+    const desktopLeft = generateDrawerOpen ? 320 : mode === 'editor' ? 72 : 0;
+    const desktopRight = selection || layersSearchOpen ? 320 : 0;
+    // Lift compass + scale bar neatly above bottom-center TimelineBar on narrower desktop widths
+    const desktopBottom = vw < 1280 || generateDrawerOpen ? 72 : 0;
     return { left: desktopLeft, bottom: desktopBottom, right: desktopRight, top: 0 };
-  }, [activeTool, isEmbed, leftPanelOpen, mode, panelsHidden, selection, viewport.viewportWidth]);
+  }, [
+    activeTool,
+    generateDrawerOpen,
+    isEmbed,
+    layersSearchOpen,
+    mode,
+    panelsHidden,
+    selection,
+    viewport.viewportWidth,
+  ]);
 
   // Synchronous Canvas 2D frame paint matched strictly to React's SVG overlay viewport
   useLayoutEffect(() => {
@@ -678,7 +693,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       const worldTolerance = Math.max(10, 15 / Math.max(0.35, viewportRef.current.scale));
 
       if (mode !== 'editor' || activeTool === 'select') {
-        const hit = hitTest(scene, worldPt, worldTolerance, allOverlays);
+        const hit = hitTest(scene, worldPt, worldTolerance, allOverlays, {
+          layerVisibility: doc.view.layerVisibility,
+          includeRegions: true,
+        });
         notifyMapClick(hit, screenPt, modifiers);
         return;
       }
@@ -709,7 +727,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       }
 
       if (activeTool === 'route') {
-        const hit = hitTest(scene, worldPt, worldTolerance * 1.25, []);
+        const hit = hitTest(scene, worldPt, worldTolerance * 1.25, [], {
+          layerVisibility: doc.view.layerVisibility,
+          includeRegions: false,
+        });
         const snappedSettlement =
           hit.kind === 'settlement' && hit.entityId
             ? doc.layers.settlements.find((s) => s.id === hit.entityId)
@@ -825,6 +846,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       allOverlays,
       doc.layers.routes.length,
       doc.layers.settlements,
+      doc.view.layerVisibility,
       mode,
       notifyMapClick,
       routeDraft,
@@ -861,6 +883,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const mid: Vec2 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
         pinchStateRef.current = { lastDist: Math.max(1, dist), lastMid: mid };
         panStateRef.current = null;
+        pendingTouchBrushRef.current = null;
         if (brushActivePointerRef.current !== null) {
           brushActivePointerRef.current = null;
           endBrushStroke();
@@ -880,6 +903,15 @@ export function MapViewport({ studio }: MapViewportProps) {
         (e.pointerType !== 'touch' || toolSettings.touchDrawLocked);
 
       if (canBrushWithPointer) {
+        if (e.pointerType === 'touch') {
+          // Defer touch stroke start slightly so a 2-finger pinch-zoom never leaves an accidental dab
+          pendingTouchBrushRef.current = {
+            pointerId: e.pointerId,
+            startScreen: screenPt,
+            startWorld: worldPt,
+          };
+          return;
+        }
         brushActivePointerRef.current = e.pointerId;
         lastBrushTimeRef.current = 0;
         lastBrushWorldRef.current = null;
@@ -891,7 +923,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       // Settlement direct drag in editor select mode (mouse / pen / touch)
       if (mode === 'editor' && activeTool === 'select' && !isForcePan && e.button === 0) {
         const tol = Math.max(11, 15 / Math.max(0.35, viewportRef.current.scale));
-        const hit = hitTest(scene, worldPt, tol, allOverlays);
+        const hit = hitTest(scene, worldPt, tol, allOverlays, {
+          layerVisibility: doc.view.layerVisibility,
+          includeRegions: false,
+        });
         if (hit.kind === 'settlement' && hit.entityId) {
           const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
           if (stl) {
@@ -931,6 +966,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       applyBrushAtWorld,
       beginBrushStroke,
       doc.layers.settlements,
+      doc.view.layerVisibility,
       endBrushStroke,
       getLocalScreenPoint,
       mode,
@@ -965,6 +1001,26 @@ export function MapViewport({ studio }: MapViewportProps) {
         setViewportDirect(nextVp);
 
         pinchStateRef.current = { lastDist: dist, lastMid: mid };
+        return;
+      }
+
+      // Promote pending single-finger touch brush once finger moves past jitter threshold
+      const pendingTouch = pendingTouchBrushRef.current;
+      if (pendingTouch && pendingTouch.pointerId === e.pointerId) {
+        const movedDist = Math.hypot(
+          screenPt[0] - pendingTouch.startScreen[0],
+          screenPt[1] - pendingTouch.startScreen[1],
+        );
+        if (movedDist >= 3) {
+          pendingTouchBrushRef.current = null;
+          brushActivePointerRef.current = e.pointerId;
+          lastBrushTimeRef.current = 0;
+          lastBrushWorldRef.current = null;
+          beginBrushStroke();
+          applyBrushAtWorld(pendingTouch.startWorld, true);
+          const worldPt = screenToWorld(screenPt, viewportRef.current);
+          applyBrushAtWorld(worldPt, false);
+        }
         return;
       }
 
@@ -1029,12 +1085,16 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (e.pointerType === 'mouse') {
         const worldPt = screenToWorld(screenPt, viewportRef.current);
         const tol = Math.max(10, 14 / Math.max(0.35, viewportRef.current.scale));
-        const hit = hitTest(scene, worldPt, tol, allOverlays);
+        const hit = hitTest(scene, worldPt, tol, allOverlays, {
+          layerVisibility: doc.view.layerVisibility,
+          includeRegions: true,
+        });
         const nextHover =
           hit.kind === 'overlay' ||
           hit.kind === 'settlement' ||
           hit.kind === 'annotation' ||
-          hit.kind === 'route'
+          hit.kind === 'route' ||
+          hit.kind === 'region'
             ? (hit.entityId ?? null)
             : null;
         if (nextHover !== hoveredEntityId) {
@@ -1046,6 +1106,8 @@ export function MapViewport({ studio }: MapViewportProps) {
       activeTool,
       allOverlays,
       applyBrushAtWorld,
+      beginBrushStroke,
+      doc.view.layerVisibility,
       getLocalScreenPoint,
       hoveredEntityId,
       mode,
@@ -1064,6 +1126,19 @@ export function MapViewport({ studio }: MapViewportProps) {
 
       if (activePointersRef.current.size < 2) {
         pinchStateRef.current = null;
+      }
+
+      const pendingTouch = pendingTouchBrushRef.current;
+      if (pendingTouch && pendingTouch.pointerId === e.pointerId) {
+        pendingTouchBrushRef.current = null;
+        if (!cancelled) {
+          lastBrushTimeRef.current = 0;
+          lastBrushWorldRef.current = null;
+          beginBrushStroke();
+          applyBrushAtWorld(pendingTouch.startWorld, true);
+          endBrushStroke();
+        }
+        return;
       }
 
       if (brushActivePointerRef.current === e.pointerId) {
@@ -1123,6 +1198,8 @@ export function MapViewport({ studio }: MapViewportProps) {
       }
     },
     [
+      applyBrushAtWorld,
+      beginBrushStroke,
       endBrushStroke,
       getLocalScreenPoint,
       handleEditorToolClick,
@@ -1161,6 +1238,8 @@ export function MapViewport({ studio }: MapViewportProps) {
 
   const showZoomControls = !(isEmbed && controls === 'none');
   const zoomPercent = Math.round(viewport.scale * 100);
+  const zoomLodTier = getZoomLodTier(viewport.scale);
+  const zoomLodLabel = ZOOM_LOD_LABELS_ZH[zoomLodTier];
 
   return (
     <div
@@ -1338,31 +1417,38 @@ export function MapViewport({ studio }: MapViewportProps) {
         </g>
       </svg>
 
-      {/* Minimal Zoom / Reset Capsule: top-right on mobile (<768px) to avoid ToolDock/MobileSheet overlap; bottom-right on desktop & embed */}
+      {/* Minimal Zoom / LOD / Reset Capsule: top-right on mobile (<768px) cleanly above ToastBanner; bottom-right on desktop & embed */}
       {showZoomControls && (
         <div
           className={`wms-glass pointer-events-auto absolute z-20 flex max-w-[calc(100vw-16px)] items-center gap-0.5 rounded-full p-1 ${
             isEmbed || panelsHidden
               ? 'bottom-4 right-4'
-              : 'top-[62px] right-2 sm:top-[68px] sm:right-3 md:top-auto md:bottom-4 md:right-4'
+              : 'top-[54px] right-2 sm:top-[60px] sm:right-3 md:top-auto md:bottom-3 md:right-4'
           }`}
           onPointerDown={(e) => e.stopPropagation()}
         >
+          <span
+            aria-label={`当前缩放级别：${zoomLodLabel}`}
+            title="缩放分级：世界 (<80%) · 区域 (80%-200%) · 细部 (>200%)"
+            className="ml-1 shrink-0 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--wms-accent)]"
+          >
+            {zoomLodLabel}
+          </span>
           <button
             type="button"
             onClick={() => zoomByFactor(0.8)}
             aria-label="缩小地图"
             title="缩小地图"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
           >
-            <Minus className="h-4 w-4" />
+            <Minus className="h-3.5 w-3.5 md:h-4 md:w-4" />
           </button>
           <button
             type="button"
             onClick={() => fitToScreen(true)}
             aria-label="重置缩放并适配全图 (0)"
             title="点击适配全图 (快捷键 0)"
-            className="min-w-[52px] rounded-full px-2 py-1 text-center font-mono text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            className="min-w-[46px] rounded-full px-1.5 py-0.5 text-center font-mono text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:min-w-[50px] md:px-2 md:py-1 md:text-[13px]"
           >
             {zoomPercent}%
           </button>
@@ -1371,9 +1457,9 @@ export function MapViewport({ studio }: MapViewportProps) {
             onClick={() => zoomByFactor(1.25)}
             aria-label="放大地图"
             title="放大地图"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-3.5 w-3.5 md:h-4 md:w-4" />
           </button>
           <div className="mx-0.5 h-4 w-px bg-[var(--wms-border)]" />
           <button
@@ -1381,7 +1467,7 @@ export function MapViewport({ studio }: MapViewportProps) {
             onClick={() => fitToScreen(true)}
             aria-label="适配全图视野 (0)"
             title="适配全图视野 (0)"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
           >
             <Maximize2 className="h-3.5 w-3.5" />
           </button>

@@ -4,10 +4,15 @@
  * Hidden by default on desktop; slides out on entity selection (288px) and closes
  * on Escape, close button, or clicking empty map canvas.
  * Supports editing Settlements, Routes, Realms, Annotations, Regions, read-only
- * Living World Overlay Pins, and collapsible `extensions` JSON inspection/editing.
+ * Living World Overlay Pins, collapsible `extensions` JSON inspection/editing,
+ * and 0-cost local AI geographic briefings.
+ *
+ * Text / numeric / color / slider inputs keep local drafts and commit via
+ * 450ms debounce, `onBlur`, or `Enter` (no-op when unchanged, IME-safe),
+ * preventing keystroke-by-keystroke Undo stack & event log flooding.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -51,17 +56,491 @@ interface InspectorDrawerProps {
   studio: UseMapStudioReturn;
 }
 
+const TEXT_COMMIT_DEBOUNCE_MS = 450;
+const COLOR_COMMIT_DEBOUNCE_MS = 280;
+
+/* -------------------------------------------------------------------------- */
+/* Debounced / Draft-Buffered Form Controls (Zero Undo-Stack Flooding)        */
+/* -------------------------------------------------------------------------- */
+
+function DebouncedTextInput({
+  value,
+  disabled,
+  placeholder,
+  ariaLabel,
+  className,
+  debounceMs = TEXT_COMMIT_DEBOUNCE_MS,
+  onCommit,
+}: {
+  value: string;
+  disabled?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  debounceMs?: number;
+  onCommit: (nextValue: string) => void;
+}) {
+  const [localDraft, setLocalDraft] = useState(value);
+  const draftRef = useRef(value);
+  const committedRef = useRef(value);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isComposingRef = useRef(false);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const flush = useCallback(() => {
+    clearTimer();
+    const next = draftRef.current;
+    if (next === committedRef.current) return;
+    committedRef.current = next;
+    onCommitRef.current(next);
+  }, [clearTimer]);
+
+  // Sync external updates (e.g. Undo / Redo / timeline switch)
+  useEffect(() => {
+    clearTimer();
+    setLocalDraft(value);
+    draftRef.current = value;
+    committedRef.current = value;
+  }, [clearTimer, value]);
+
+  // Flush any pending unsaved text edit cleanly on unmount (e.g. closing drawer or switching entity)
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        const pending = draftRef.current;
+        if (pending !== committedRef.current) {
+          committedRef.current = pending;
+          onCommitRef.current(pending);
+        }
+      }
+    };
+  }, []);
+
+  const scheduleCommit = () => {
+    clearTimer();
+    if (isComposingRef.current) return;
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      flush();
+    }, debounceMs);
+  };
+
+  return (
+    <input
+      type="text"
+      disabled={disabled}
+      value={localDraft}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      onChange={(e) => {
+        const next = e.target.value;
+        setLocalDraft(next);
+        draftRef.current = next;
+        scheduleCommit();
+      }}
+      onCompositionStart={() => {
+        isComposingRef.current = true;
+        clearTimer();
+      }}
+      onCompositionEnd={(e) => {
+        isComposingRef.current = false;
+        const next = e.currentTarget.value;
+        setLocalDraft(next);
+        draftRef.current = next;
+        scheduleCommit();
+      }}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !isComposingRef.current) {
+          flush();
+        } else if (e.key === 'Escape') {
+          clearTimer();
+          setLocalDraft(committedRef.current);
+          draftRef.current = committedRef.current;
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
+function DebouncedTextArea({
+  value,
+  rows = 3,
+  disabled,
+  placeholder,
+  ariaLabel,
+  className,
+  debounceMs = TEXT_COMMIT_DEBOUNCE_MS,
+  onCommit,
+}: {
+  value: string;
+  rows?: number;
+  disabled?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  debounceMs?: number;
+  onCommit: (nextValue: string) => void;
+}) {
+  const [localDraft, setLocalDraft] = useState(value);
+  const draftRef = useRef(value);
+  const committedRef = useRef(value);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isComposingRef = useRef(false);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const flush = useCallback(() => {
+    clearTimer();
+    const next = draftRef.current;
+    if (next === committedRef.current) return;
+    committedRef.current = next;
+    onCommitRef.current(next);
+  }, [clearTimer]);
+
+  useEffect(() => {
+    clearTimer();
+    setLocalDraft(value);
+    draftRef.current = value;
+    committedRef.current = value;
+  }, [clearTimer, value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        const pending = draftRef.current;
+        if (pending !== committedRef.current) {
+          committedRef.current = pending;
+          onCommitRef.current(pending);
+        }
+      }
+    };
+  }, []);
+
+  const scheduleCommit = () => {
+    clearTimer();
+    if (isComposingRef.current) return;
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      flush();
+    }, debounceMs);
+  };
+
+  return (
+    <textarea
+      rows={rows}
+      disabled={disabled}
+      value={localDraft}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      onChange={(e) => {
+        const next = e.target.value;
+        setLocalDraft(next);
+        draftRef.current = next;
+        scheduleCommit();
+      }}
+      onCompositionStart={() => {
+        isComposingRef.current = true;
+        clearTimer();
+      }}
+      onCompositionEnd={(e) => {
+        isComposingRef.current = false;
+        const next = e.currentTarget.value;
+        setLocalDraft(next);
+        draftRef.current = next;
+        scheduleCommit();
+      }}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          flush();
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
+function DebouncedNumberInput({
+  value,
+  disabled,
+  min,
+  step,
+  placeholder,
+  ariaLabel,
+  className,
+  onCommit,
+}: {
+  value: number | undefined;
+  disabled?: boolean;
+  min?: number;
+  step?: number;
+  placeholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  onCommit: (nextValue: number | undefined) => void;
+}) {
+  const stringified = value === undefined ? '' : String(value);
+  const [localDraft, setLocalDraft] = useState(stringified);
+  const draftRef = useRef(stringified);
+  const committedNumRef = useRef<number | undefined>(value);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const parseValue = useCallback(
+    (raw: string): number | undefined => {
+      const trimmed = raw.trim();
+      if (trimmed === '') return undefined;
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed)) return committedNumRef.current;
+      return min !== undefined ? Math.max(min, parsed) : parsed;
+    },
+    [min],
+  );
+
+  const parseValueRef = useRef(parseValue);
+  parseValueRef.current = parseValue;
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const flush = useCallback(() => {
+    clearTimer();
+    const parsed = parseValueRef.current(draftRef.current);
+    if (parsed === committedNumRef.current) return;
+    committedNumRef.current = parsed;
+    onCommitRef.current(parsed);
+  }, [clearTimer]);
+
+  useEffect(() => {
+    clearTimer();
+    const nextStr = value === undefined ? '' : String(value);
+    setLocalDraft(nextStr);
+    draftRef.current = nextStr;
+    committedNumRef.current = value;
+  }, [clearTimer, value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        const parsed = parseValueRef.current(draftRef.current);
+        if (parsed !== committedNumRef.current) {
+          committedNumRef.current = parsed;
+          onCommitRef.current(parsed);
+        }
+      }
+    };
+  }, []);
+
+  return (
+    <input
+      type="number"
+      min={min}
+      step={step}
+      disabled={disabled}
+      value={localDraft}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      onChange={(e) => {
+        const next = e.target.value;
+        setLocalDraft(next);
+        draftRef.current = next;
+        clearTimer();
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          flush();
+        }, TEXT_COMMIT_DEBOUNCE_MS);
+      }}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          flush();
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
+function DebouncedColorInput({
+  value,
+  disabled,
+  ariaLabel,
+  className,
+  onCommit,
+}: {
+  value: string;
+  disabled?: boolean;
+  ariaLabel?: string;
+  className?: string;
+  onCommit: (nextColor: string) => void;
+}) {
+  const [localColor, setLocalColor] = useState(value);
+  const draftRef = useRef(value);
+  const committedRef = useRef(value);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const flush = useCallback(() => {
+    clearTimer();
+    const next = draftRef.current;
+    if (next.toLowerCase() === committedRef.current.toLowerCase()) return;
+    committedRef.current = next;
+    onCommitRef.current(next);
+  }, [clearTimer]);
+
+  useEffect(() => {
+    clearTimer();
+    setLocalColor(value);
+    draftRef.current = value;
+    committedRef.current = value;
+  }, [clearTimer, value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        if (draftRef.current.toLowerCase() !== committedRef.current.toLowerCase()) {
+          committedRef.current = draftRef.current;
+          onCommitRef.current(draftRef.current);
+        }
+      }
+    };
+  }, []);
+
+  return (
+    <input
+      type="color"
+      disabled={disabled}
+      value={localColor}
+      aria-label={ariaLabel}
+      onChange={(e) => {
+        const next = e.target.value;
+        setLocalColor(next);
+        draftRef.current = next;
+        clearTimer();
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          flush();
+        }, COLOR_COMMIT_DEBOUNCE_MS);
+      }}
+      onBlur={flush}
+      className={className}
+    />
+  );
+}
+
+function CommitRangeInput({
+  value,
+  min,
+  max,
+  step,
+  disabled,
+  className,
+  onCommit,
+  onLiveChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  disabled?: boolean;
+  className?: string;
+  onCommit: (nextValue: number) => void;
+  onLiveChange?: (nextValue: number) => void;
+}) {
+  const [localVal, setLocalVal] = useState(value);
+  const valRef = useRef(value);
+  const committedRef = useRef(value);
+
+  useEffect(() => {
+    setLocalVal(value);
+    valRef.current = value;
+    committedRef.current = value;
+  }, [value]);
+
+  const flush = () => {
+    if (valRef.current === committedRef.current) return;
+    committedRef.current = valRef.current;
+    onCommit(valRef.current);
+  };
+
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      disabled={disabled}
+      value={localVal}
+      onChange={(e) => {
+        const next = Number(e.target.value);
+        setLocalVal(next);
+        valRef.current = next;
+        onLiveChange?.(next);
+      }}
+      onPointerUp={flush}
+      onKeyUp={flush}
+      onBlur={flush}
+      className={className}
+    />
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Local 0-Cost AI Geographic Briefing & Extensions Editor                    */
+/* -------------------------------------------------------------------------- */
+
 function LocationBriefingSection({
   studio,
   layer,
   entityId,
+  defaultOpen = false,
 }: {
   studio: UseMapStudioReturn;
   layer: 'settlements' | 'realms' | 'regions';
   entityId: string;
+  defaultOpen?: boolean;
 }) {
   const { generateLocationBriefing, revision, showToast } = studio;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -233,6 +712,10 @@ function ExtensionsEditor({
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* Main Inspector Content                                                     */
+/* -------------------------------------------------------------------------- */
+
 export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
   const {
     document: doc,
@@ -248,10 +731,16 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     showToast,
   } = studio;
 
+  const [liveImportance, setLiveImportance] = useState<number | null>(null);
+
+  useEffect(() => {
+    setLiveImportance(null);
+  }, [selection?.entityId, selection?.layer]);
+
   if (!selection) {
     return (
       <div className="py-8 text-center text-[13px] text-[var(--wms-text-muted)]">
-        在地图上点击任意城镇、国家、路线、标注或棋子即可查看与编辑属性。
+        在地图上点击任意城镇、国家、路线、地理区域、标注或棋子即可查看与编辑属性。
       </div>
     );
   }
@@ -283,15 +772,21 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       );
     };
 
+    const shownImportance = liveImportance ?? stl.importance;
+
     return (
       <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">聚落名称</label>
-          <input
-            type="text"
+          <DebouncedTextInput
             disabled={isReadOnly}
             value={stl.name}
-            onChange={(e) => patchSettlement({ name: e.target.value })}
+            ariaLabel="聚落名称"
+            onCommit={(nextName) => {
+              if (nextName !== stl.name) {
+                patchSettlement({ name: nextName }, `重命名聚落为「${nextName}」`);
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
           />
         </div>
@@ -302,9 +797,12 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={stl.kind}
-              onChange={(e) =>
-                patchSettlement({ kind: e.target.value as SettlementKind })
-              }
+              onChange={(e) => {
+                const nextKind = e.target.value as SettlementKind;
+                if (nextKind !== stl.kind) {
+                  patchSettlement({ kind: nextKind });
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
             >
               {ALL_SETTLEMENT_KINDS.map((k) => (
@@ -320,12 +818,12 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={stl.status}
-              onChange={(e) =>
-                patchSettlement(
-                  { status: e.target.value as SettlementStatus },
-                  `变更「${stl.name}」状态`,
-                )
-              }
+              onChange={(e) => {
+                const nextStatus = e.target.value as SettlementStatus;
+                if (nextStatus !== stl.status) {
+                  patchSettlement({ status: nextStatus }, `变更「${stl.name}」状态`);
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
             >
               {ALL_SETTLEMENT_STATUSES.map((st) => (
@@ -342,9 +840,12 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           <select
             disabled={isReadOnly}
             value={stl.realmId ?? ''}
-            onChange={(e) =>
-              patchSettlement({ realmId: e.target.value || null })
-            }
+            onChange={(e) => {
+              const nextRealmId = e.target.value || null;
+              if (nextRealmId !== (stl.realmId ?? null)) {
+                patchSettlement({ realmId: nextRealmId });
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
           >
             <option value="">中立 / 无归属</option>
@@ -359,18 +860,17 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         <div className="grid grid-cols-2 gap-2">
           <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">人口估算</label>
-            <input
-              type="number"
+            <DebouncedNumberInput
               min={0}
               step={500}
               disabled={isReadOnly}
-              value={stl.population ?? ''}
+              value={stl.population}
               placeholder="选填"
-              onChange={(e) => {
-                const val = e.target.value;
-                patchSettlement({
-                  population: val === '' ? undefined : Math.max(0, Number(val)),
-                });
+              ariaLabel="人口估算"
+              onCommit={(nextPop) => {
+                if (nextPop !== stl.population) {
+                  patchSettlement({ population: nextPop }, `更新「${stl.name}」人口`);
+                }
               }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
             />
@@ -378,18 +878,21 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
           <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">
-              地标权重（{stl.importance}）
+              地标权重（{shownImportance}）
             </label>
-            <input
-              type="range"
+            <CommitRangeInput
               min={1}
               max={5}
               step={1}
               disabled={isReadOnly}
               value={stl.importance}
-              onChange={(e) =>
-                patchSettlement({ importance: Number(e.target.value) })
-              }
+              onLiveChange={(v) => setLiveImportance(v)}
+              onCommit={(nextImp) => {
+                setLiveImportance(null);
+                if (nextImp !== stl.importance) {
+                  patchSettlement({ importance: nextImp }, `调整「${stl.name}」地标权重`);
+                }
+              }}
               className="wms-range mt-2"
             />
           </div>
@@ -397,12 +900,17 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">世界观简介</label>
-          <textarea
+          <DebouncedTextArea
             rows={3}
             disabled={isReadOnly}
             value={stl.summary ?? ''}
             placeholder="记录这座城镇的历史、特产或当前局势..."
-            onChange={(e) => patchSettlement({ summary: e.target.value })}
+            ariaLabel="聚落世界观简介"
+            onCommit={(nextSummary) => {
+              if (nextSummary !== (stl.summary ?? '')) {
+                patchSettlement({ summary: nextSummary }, `更新「${stl.name}」简介`);
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -475,16 +983,18 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">路线名称</label>
-          <input
-            type="text"
+          <DebouncedTextInput
             disabled={isReadOnly}
             value={rte.name}
-            onChange={(e) =>
-              runMutation(
-                { type: 'route:update', id: rte.id, patch: { name: e.target.value } },
-                { actor: 'user' },
-              )
-            }
+            ariaLabel="路线名称"
+            onCommit={(nextName) => {
+              if (nextName !== rte.name) {
+                runMutation(
+                  { type: 'route:update', id: rte.id, patch: { name: nextName } },
+                  { actor: 'user', summary: `重命名路线为「${nextName}」` },
+                );
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -495,16 +1005,19 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={rte.kind}
-              onChange={(e) =>
-                runMutation(
-                  {
-                    type: 'route:update',
-                    id: rte.id,
-                    patch: { kind: e.target.value as RouteKind },
-                  },
-                  { actor: 'user' },
-                )
-              }
+              onChange={(e) => {
+                const nextKind = e.target.value as RouteKind;
+                if (nextKind !== rte.kind) {
+                  runMutation(
+                    {
+                      type: 'route:update',
+                      id: rte.id,
+                      patch: { kind: nextKind },
+                    },
+                    { actor: 'user' },
+                  );
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ROUTE_KINDS.map((k) => (
@@ -520,16 +1033,19 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={rte.status}
-              onChange={(e) =>
-                runMutation(
-                  {
-                    type: 'route:update',
-                    id: rte.id,
-                    patch: { status: e.target.value as RouteStatus },
-                  },
-                  { actor: 'user', summary: `调整路线「${rte.name}」状态` },
-                )
-              }
+              onChange={(e) => {
+                const nextStatus = e.target.value as RouteStatus;
+                if (nextStatus !== rte.status) {
+                  runMutation(
+                    {
+                      type: 'route:update',
+                      id: rte.id,
+                      patch: { status: nextStatus },
+                    },
+                    { actor: 'user', summary: `调整路线「${rte.name}」状态` },
+                  );
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ROUTE_STATUSES.map((st) => (
@@ -549,17 +1065,20 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">线路说明</label>
-          <textarea
+          <DebouncedTextArea
             rows={3}
             disabled={isReadOnly}
             value={rte.summary ?? ''}
             placeholder="记录通行物资、工期或中断原因..."
-            onChange={(e) =>
-              runMutation(
-                { type: 'route:update', id: rte.id, patch: { summary: e.target.value } },
-                { actor: 'user' },
-              )
-            }
+            ariaLabel="线路说明"
+            onCommit={(nextSummary) => {
+              if (nextSummary !== (rte.summary ?? '')) {
+                runMutation(
+                  { type: 'route:update', id: rte.id, patch: { summary: nextSummary } },
+                  { actor: 'user', summary: `更新路线「${rte.name}」说明` },
+                );
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -626,16 +1145,18 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">势力名称</label>
-          <input
-            type="text"
+          <DebouncedTextInput
             disabled={isReadOnly}
             value={realm.name}
-            onChange={(e) =>
-              runMutation(
-                { type: 'realm:update', id: realm.id, patch: { name: e.target.value } },
-                { actor: 'user' },
-              )
-            }
+            ariaLabel="势力名称"
+            onCommit={(nextName) => {
+              if (nextName !== realm.name) {
+                runMutation(
+                  { type: 'realm:update', id: realm.id, patch: { name: nextName } },
+                  { actor: 'user', summary: `重命名势力为「${nextName}」` },
+                );
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -646,16 +1167,19 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={realm.type}
-              onChange={(e) =>
-                runMutation(
-                  {
-                    type: 'realm:update',
-                    id: realm.id,
-                    patch: { type: e.target.value as RealmType },
-                  },
-                  { actor: 'user' },
-                )
-              }
+              onChange={(e) => {
+                const nextType = e.target.value as RealmType;
+                if (nextType !== realm.type) {
+                  runMutation(
+                    {
+                      type: 'realm:update',
+                      id: realm.id,
+                      patch: { type: nextType },
+                    },
+                    { actor: 'user' },
+                  );
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_REALM_TYPES.map((t) => (
@@ -671,16 +1195,19 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={realm.capitalId ?? ''}
-              onChange={(e) =>
-                runMutation(
-                  {
-                    type: 'realm:update',
-                    id: realm.id,
-                    patch: { capitalId: e.target.value || null },
-                  },
-                  { actor: 'user' },
-                )
-              }
+              onChange={(e) => {
+                const nextCapitalId = e.target.value || null;
+                if (nextCapitalId !== (realm.capitalId ?? null)) {
+                  runMutation(
+                    {
+                      type: 'realm:update',
+                      id: realm.id,
+                      patch: { capitalId: nextCapitalId },
+                    },
+                    { actor: 'user' },
+                  );
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               <option value="">暂未指定</option>
@@ -698,17 +1225,18 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between">
             <label className="text-[var(--wms-text-muted)]">疆域代表色</label>
-            <input
-              type="color"
+            <DebouncedColorInput
               disabled={isReadOnly}
               value={realm.color}
-              aria-label="自定义势力颜色"
-              onChange={(e) =>
-                runMutation(
-                  { type: 'realm:update', id: realm.id, patch: { color: e.target.value } },
-                  { actor: 'user' },
-                )
-              }
+              ariaLabel="自定义势力颜色"
+              onCommit={(nextColor) => {
+                if (nextColor.toLowerCase() !== realm.color.toLowerCase()) {
+                  runMutation(
+                    { type: 'realm:update', id: realm.id, patch: { color: nextColor } },
+                    { actor: 'user', summary: `调整势力「${realm.name}」配色` },
+                  );
+                }
+              }}
               className="h-7 w-10 cursor-pointer rounded border border-[var(--wms-border)] bg-transparent"
             />
           </div>
@@ -719,12 +1247,14 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                 type="button"
                 disabled={isReadOnly}
                 aria-label={`选择颜色 ${swatch}`}
-                onClick={() =>
-                  runMutation(
-                    { type: 'realm:update', id: realm.id, patch: { color: swatch } },
-                    { actor: 'user' },
-                  )
-                }
+                onClick={() => {
+                  if (swatch.toLowerCase() !== realm.color.toLowerCase()) {
+                    runMutation(
+                      { type: 'realm:update', id: realm.id, patch: { color: swatch } },
+                      { actor: 'user', summary: `调整势力「${realm.name}」配色` },
+                    );
+                  }
+                }}
                 className={`h-6 w-6 rounded-full border-2 transition-transform hover:scale-110 ${
                   realm.color.toLowerCase() === swatch.toLowerCase()
                     ? 'border-[var(--wms-text)]'
@@ -738,17 +1268,20 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">势力设定</label>
-          <textarea
+          <DebouncedTextArea
             rows={3}
             disabled={isReadOnly}
             value={realm.summary ?? ''}
             placeholder="记录政权背景、外交关系与文化特征..."
-            onChange={(e) =>
-              runMutation(
-                { type: 'realm:update', id: realm.id, patch: { summary: e.target.value } },
-                { actor: 'user' },
-              )
-            }
+            ariaLabel="势力设定"
+            onCommit={(nextSummary) => {
+              if (nextSummary !== (realm.summary ?? '')) {
+                runMutation(
+                  { type: 'realm:update', id: realm.id, patch: { summary: nextSummary } },
+                  { actor: 'user', summary: `更新势力「${realm.name}」设定` },
+                );
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -842,11 +1375,15 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">标注文字</label>
-          <input
-            type="text"
+          <DebouncedTextInput
             disabled={isReadOnly}
             value={ann.text}
-            onChange={(e) => updateAnn({ text: e.target.value })}
+            ariaLabel="标注文字"
+            onCommit={(nextText) => {
+              if (nextText !== ann.text) {
+                updateAnn({ text: nextText }, `修改标注文字为「${nextText}」`);
+              }
+            }}
             className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
           />
         </div>
@@ -857,7 +1394,12 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             <select
               disabled={isReadOnly}
               value={ann.kind}
-              onChange={(e) => updateAnn({ kind: e.target.value as AnnotationKind })}
+              onChange={(e) => {
+                const nextKind = e.target.value as AnnotationKind;
+                if (nextKind !== ann.kind) {
+                  updateAnn({ kind: nextKind });
+                }
+              }}
               className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ANNOTATION_KINDS.map((k) => (
@@ -870,15 +1412,18 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
           <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">标注颜色</label>
-            <input
-              type="color"
+            <DebouncedColorInput
               disabled={isReadOnly}
               value={ann.style?.color ?? '#d97706'}
-              onChange={(e) =>
-                updateAnn({
-                  style: { ...(ann.style ?? {}), color: e.target.value },
-                })
-              }
+              ariaLabel="标注颜色"
+              onCommit={(nextColor) => {
+                if (nextColor.toLowerCase() !== (ann.style?.color ?? '#d97706').toLowerCase()) {
+                  updateAnn(
+                    { style: { ...(ann.style ?? {}), color: nextColor } },
+                    '调整标注颜色',
+                  );
+                }
+              }}
               className="h-[34px] w-full cursor-pointer rounded-lg border border-[var(--wms-border)] bg-transparent p-0.5"
             />
           </div>
@@ -924,10 +1469,16 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     );
   }
 
-  /* ---- 5. Region Inspector ---- */
+  /* ---- 5. Region Inspector (Geographic Regions + 0-Cost AI Briefing) ---- */
   if (selection.layer === 'regions') {
     const reg = doc.layers.regions.find((r) => r.id === selection.entityId);
-    if (!reg) return null;
+    if (!reg) {
+      return (
+        <div className="py-6 text-center text-[13px] text-[var(--wms-text-muted)]">
+          该地理区域已不存在。
+        </div>
+      );
+    }
 
     return (
       <div className="flex flex-col gap-3 text-[13px] text-[var(--wms-text)]">
@@ -935,7 +1486,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         <div className="text-[var(--wms-text-muted)]">
           地理区域 · {REGION_KIND_LABELS[reg.kind]}
         </div>
-        {reg.summary && <p className="leading-relaxed">{reg.summary}</p>}
+        {reg.summary && <p className="m-0 leading-relaxed">{reg.summary}</p>}
         <button
           type="button"
           onClick={() => focusEntity('regions', reg.id, { animate: true })}
@@ -945,7 +1496,12 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           定位至该区域
         </button>
 
-        <LocationBriefingSection studio={studio} layer="regions" entityId={reg.id} />
+        <LocationBriefingSection
+          studio={studio}
+          layer="regions"
+          entityId={reg.id}
+          defaultOpen
+        />
       </div>
     );
   }
@@ -967,7 +1523,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         动态临时棋子 · {OVERLAY_PIN_KIND_LABELS[pin.kind]} · 命名空间{' '}
         <code>{pin.namespace}</code>
       </div>
-      {pin.tooltip && <p className="leading-relaxed">{pin.tooltip}</p>}
+      {pin.tooltip && <p className="m-0 leading-relaxed">{pin.tooltip}</p>}
       {pin.metadata && Object.keys(pin.metadata).length > 0 && (
         <pre className="wms-scroll max-h-48 overflow-auto rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2.5 font-mono text-[13px]">
           {JSON.stringify(pin.metadata, null, 2)}
@@ -1027,7 +1583,10 @@ export function InspectorDrawer({ studio }: InspectorDrawerProps) {
       </div>
 
       <div className="wms-scroll flex-1 overflow-y-auto p-4">
-        <InspectorContent studio={studio} />
+        <InspectorContent
+          key={`${selection.layer}:${selection.entityId}`}
+          studio={studio}
+        />
       </div>
     </aside>
   );
