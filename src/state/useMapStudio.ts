@@ -16,8 +16,17 @@ import {
   IndexedDbStorageAdapter,
   LocalFileStorageAdapter,
   StorageAdapterError,
+  WORLDMAP_FILE_EXTENSION,
   type ImportFileLike,
 } from '../adapters';
+import {
+  describeLocationAtTick,
+  makeRealmRegionId,
+  makeZoneRegionId,
+  mapDocumentToBaseMap,
+  mapDocumentToSnapshotAtTick,
+  type WorldMapLocationQuery,
+} from '../bridge';
 import {
   REALM_COLOR_PALETTE,
   applyMutation,
@@ -276,10 +285,16 @@ export interface UseMapStudioReturn {
   loadSavedDraft: (id: string) => Promise<void>;
   deleteSavedDraft: (id: string) => Promise<void>;
   exportProjectFile: () => Promise<void>;
+  exportBaseMapFile: () => void;
   importProjectFileViaPicker: () => Promise<{ ok: boolean; error?: string; warnings?: string[] }>;
   importProjectFileBlob: (
     file: ImportFileLike,
   ) => Promise<{ ok: boolean; error?: string; warnings?: string[] }>;
+  generateLocationBriefing: (query: {
+    layer: 'settlements' | 'realms' | 'regions';
+    entityId: string;
+    locale?: 'zh' | 'en';
+  }) => string | null;
 
   // Viewport
   viewport: ViewportTransform;
@@ -1047,7 +1062,7 @@ export function useMapStudio(): UseMapStudioReturn {
           params: { ...params },
           description:
             description ??
-            '当前地图包含手动编辑、时间线快照或自定义标注，重新生成将覆盖这些修改。建议先导出 .wms.json 备份。',
+            '当前地图包含手动编辑、时间线快照或自定义标注，重新生成将覆盖这些修改。建议先导出 .worldmap.json 备份。',
         });
         return;
       }
@@ -1188,12 +1203,106 @@ export function useMapStudio(): UseMapStudioReturn {
           viewport: viewportTransformToState(viewportRef.current),
         },
       };
-      await getLocalFileAdapter().save(docToExport);
-      showToast('已导出无损工程文件 (.wms.json)', 'success');
+      await getLocalFileAdapter().save(docToExport, { extension: WORLDMAP_FILE_EXTENSION });
+      showToast('已导出原生无损工程文件 (.worldmap.json)', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '导出工程文件失败', 'error');
     }
   }, [getLocalFileAdapter, showToast]);
+
+  const exportBaseMapFile = useCallback(() => {
+    try {
+      const docToExport: MapDocumentV1 = {
+        ...docRef.current,
+        view: {
+          ...docRef.current.view,
+          viewport: viewportTransformToState(viewportRef.current),
+        },
+      };
+      getLocalFileAdapter().exportBaseMap(docToExport, sceneRef.current);
+      showToast('已导出 WorldLoom 基准底图 (BaseMapDocument .worldmap.json)', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导出 WorldLoom 基准底图失败', 'error');
+    }
+  }, [getLocalFileAdapter, showToast]);
+
+  const generateLocationBriefing = useCallback(
+    (query: {
+      layer: 'settlements' | 'realms' | 'regions';
+      entityId: string;
+      locale?: 'zh' | 'en';
+    }): string | null => {
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+
+      let locationQuery: WorldMapLocationQuery | null = null;
+      if (query.layer === 'settlements') {
+        const stl = curDoc.layers.settlements.find((s) => s.id === query.entityId);
+        if (!stl) return null;
+        locationQuery = {
+          placeId: stl.id,
+          coord: [stl.position[0], stl.position[1]],
+          radius: 220,
+        };
+      } else if (query.layer === 'realms') {
+        const realm = curDoc.layers.realms.find((r) => r.id === query.entityId);
+        if (!realm) return null;
+        locationQuery = {
+          regionId: makeRealmRegionId(realm.id),
+          coord: [realm.labelAnchor[0], realm.labelAnchor[1]],
+          radius: 260,
+        };
+      } else if (query.layer === 'regions') {
+        const reg = curDoc.layers.regions.find((r) => r.id === query.entityId);
+        if (!reg) return null;
+        locationQuery = {
+          regionId: makeZoneRegionId(reg.id),
+          coord: [reg.labelAnchor[0], reg.labelAnchor[1]],
+          radius: 240,
+        };
+      }
+
+      if (!locationQuery) return null;
+
+      // Keep active snapshot layers aligned with current live canvas edits for real-time briefing
+      const activeId = curDoc.timeline.activeSnapshotId;
+      const liveDoc: MapDocumentV1 = {
+        ...curDoc,
+        timeline: {
+          ...curDoc.timeline,
+          base:
+            activeId === 'base'
+              ? {
+                  ...curDoc.timeline.base,
+                  state: {
+                    ...curDoc.timeline.base.state,
+                    layers: curDoc.layers,
+                  },
+                }
+              : curDoc.timeline.base,
+          snapshots: curDoc.timeline.snapshots.map((snap) =>
+            snap.id === activeId
+              ? {
+                  ...snap,
+                  state: {
+                    ...snap.state,
+                    layers: curDoc.layers,
+                  },
+                }
+              : snap,
+          ),
+        },
+      };
+
+      const baseMap = mapDocumentToBaseMap(curDoc, curScene);
+      const snapshot = mapDocumentToSnapshotAtTick(liveDoc, curScene, { baseMap });
+      return describeLocationAtTick(baseMap, snapshot, snapshot.tick, locationQuery, {
+        locale: query.locale ?? 'zh',
+        spoilers: false,
+      });
+    },
+    [],
+  );
 
   const importProjectFileViaPicker = useCallback(async () => {
     try {
@@ -1205,10 +1314,15 @@ export function useMapStudio(): UseMapStudioReturn {
         fitViewport: true,
       });
       const warnings = res.warnings.map((w) => w.message);
+      const baseTitle = res.document.meta.title;
+      const successText =
+        res.sourceFormat === 'base-map'
+          ? res.hasEmbeddedStudioGeometry
+            ? `已从 WorldLoom 基准底图无损导入「${baseTitle}」`
+            : `已导入外部 WorldLoom 基准底图「${baseTitle}」（已自动合成可编辑地形）`
+          : `已成功导入「${baseTitle}」`;
       showToast(
-        warnings.length > 0
-          ? `已导入「${res.document.meta.title}」（含 ${warnings.length} 条兼容提示）`
-          : `已成功导入「${res.document.meta.title}」`,
+        warnings.length > 0 ? `${successText}（含 ${warnings.length} 条兼容提示）` : successText,
         warnings.length > 0 ? 'warning' : 'success',
       );
       return { ok: true, warnings };
@@ -1232,10 +1346,15 @@ export function useMapStudio(): UseMapStudioReturn {
           fitViewport: true,
         });
         const warnings = res.warnings.map((w) => w.message);
+        const baseTitle = res.document.meta.title;
+        const successText =
+          res.sourceFormat === 'base-map'
+            ? res.hasEmbeddedStudioGeometry
+              ? `已从 WorldLoom 基准底图无损导入「${baseTitle}」`
+              : `已导入外部 WorldLoom 基准底图「${baseTitle}」（已自动合成可编辑地形）`
+            : `已成功导入「${baseTitle}」`;
         showToast(
-          warnings.length > 0
-            ? `已导入「${res.document.meta.title}」（含 ${warnings.length} 条兼容提示）`
-            : `已成功导入「${res.document.meta.title}」`,
+          warnings.length > 0 ? `${successText}（含 ${warnings.length} 条兼容提示）` : successText,
           warnings.length > 0 ? 'warning' : 'success',
         );
         return { ok: true, warnings };
@@ -1898,8 +2017,10 @@ export function useMapStudio(): UseMapStudioReturn {
     loadSavedDraft,
     deleteSavedDraft,
     exportProjectFile,
+    exportBaseMapFile,
     importProjectFileViaPicker,
     importProjectFileBlob,
+    generateLocationBriefing,
     viewport,
     setViewportDirect,
     handleViewportResize,

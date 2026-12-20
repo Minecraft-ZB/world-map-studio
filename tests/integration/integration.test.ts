@@ -33,10 +33,12 @@ import {
   MemoryAssetAdapter,
   MemoryStorageAdapter,
   StorageAdapterError,
+  WORLDMAP_FILE_EXTENSION,
   parseMapFileBlob,
   sanitizeDownloadFilename,
   validateImportFileMeta,
 } from '../../src/adapters';
+import type { BaseMapDocument } from '../../src/bridge';
 
 /* -------------------------------------------------------------------------- */
 /* Headless In-Memory Window / Iframe PostMessage Harness                     */
@@ -1094,7 +1096,118 @@ describe('Storage & Asset Adapters', () => {
       text: async () => downloads[0].content,
     });
     expect(imported.document.meta.title).toBe('裂海群岛');
+    expect(imported.sourceFormat).toBe('map-document');
     expect((await localAdapter.load('map_export_01')).document.meta.id).toBe('map_export_01');
+  });
+
+  it('LocalFileStorageAdapter supports bidirectional .worldmap.json and WorldLoom BaseMapDocument import/export', async () => {
+    expect(validateImportFileMeta({ name: 'chronicle.worldmap.json', size: 2048 }).ok).toBe(true);
+    expect(sanitizeDownloadFilename('星海列国', WORLDMAP_FILE_EXTENSION)).toBe('星海列国.worldmap.json');
+    expect(sanitizeDownloadFilename('星海列国.worldmap.json', WORLDMAP_FILE_EXTENSION)).toBe(
+      '星海列国.worldmap.json',
+    );
+
+    const downloads: Array<{ filename: string; content: string; mimeType: string }> = [];
+    const adapter = new LocalFileStorageAdapter({
+      onDownload: (content, filename, mimeType) => {
+        downloads.push({ content, filename, mimeType });
+      },
+    });
+
+    const doc = createRichTestDoc('map_worldloom_01', '铁冠大陆');
+
+    // 1. Native lossless .worldmap.json export & re-import
+    await adapter.save(doc, { extension: WORLDMAP_FILE_EXTENSION });
+    expect(downloads).toHaveLength(1);
+    expect(downloads[0].filename).toBe('铁冠大陆.worldmap.json');
+
+    const nativeReimported = await adapter.importFileBlob({
+      name: downloads[0].filename,
+      size: downloads[0].content.length,
+      text: async () => downloads[0].content,
+    });
+    expect(nativeReimported.sourceFormat).toBe('map-document');
+    expect(nativeReimported.document.meta.id).toBe('map_worldloom_01');
+
+    // 2. WorldLoom BaseMapDocument export & lossless re-import
+    const exportedBase = adapter.exportBaseMap(doc);
+    expect(exportedBase.filename).toBe('铁冠大陆-basemap.worldmap.json');
+    expect(exportedBase.baseMap.schemaVersion).toBe('1.0.0');
+    expect(exportedBase.baseMap.places.some((p) => p.placeId === 'stl_crown')).toBe(true);
+    expect(downloads).toHaveLength(2);
+
+    const baseReimported = await adapter.importFileBlob({
+      name: downloads[1].filename,
+      size: downloads[1].content.length,
+      text: async () => downloads[1].content,
+    });
+    expect(baseReimported.sourceFormat).toBe('base-map');
+    expect(baseReimported.hasEmbeddedStudioGeometry).toBe(true);
+    expect(baseReimported.document.meta.title).toBe('铁冠大陆');
+    expect(baseReimported.document.layers.settlements.map((s) => s.id)).toContain('stl_crown');
+
+    // 3. External WorldLoom BaseMapDocument with geometry: null & complex opaque IDs
+    const externalBaseMap: BaseMapDocument = {
+      schemaVersion: '1.0.0',
+      mapId: 'w_worldA::map_01',
+      worldKey: 'w_worldA::prime',
+      title: '外部世界织机底图',
+      originTick: 0,
+      bounds: { width: 1600, height: 1000 },
+      geometry: null,
+      regions: [
+        { regionId: 'w_worldA::reg/north.01', name: '北境行省', center: [420, 320] },
+        { regionId: 'w_worldA::reg/south.02', name: '南溟群岛', center: [1180, 680] },
+      ],
+      places: [
+        {
+          placeId: 'w_worldA::place/harbor:01',
+          name: '霜湾要塞',
+          regionId: 'w_worldA::reg/north.01',
+          coord: [440, 340],
+          kind: 'fortress',
+        },
+      ],
+    };
+
+    const externalText = `{"__proto__":{"polluted":true},${JSON.stringify(externalBaseMap).slice(1)}`;
+    const parsedExternal = await parseMapFileBlob({
+      name: 'external-worldloom.worldmap.json',
+      size: externalText.length,
+      text: async () => externalText,
+    });
+    expect(parsedExternal.ok).toBe(true);
+    if (parsedExternal.ok) {
+      expect(parsedExternal.sourceFormat).toBe('base-map');
+      expect(parsedExternal.hasEmbeddedStudioGeometry).toBe(false);
+      expect(parsedExternal.document.meta.id).toBe('w_worldA::map_01');
+      expect(parsedExternal.document.layers.settlements[0]?.id).toBe('w_worldA::place/harbor:01');
+      expect(parsedExternal.document.layers.regions.map((r) => r.id)).toContain(
+        'w_worldA::reg/north.01',
+      );
+      expect(parsedExternal.warnings.some((w) => w.code === 'PROTOTYPE_POLLUTION_STRIPPED')).toBe(
+        true,
+      );
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // 4. Malformed BaseMapDocument fails safely with clear error
+    const badBase = await parseMapFileBlob({
+      name: 'bad-base.worldmap.json',
+      size: 80,
+      text: async () =>
+        JSON.stringify({
+          schemaVersion: '1.0.0',
+          mapId: '',
+          title: '',
+          originTick: 0,
+          bounds: { width: -10, height: 0 },
+          geometry: null,
+          regions: [],
+          places: [],
+        }),
+    });
+    expect(badBase.ok).toBe(false);
   });
 
   it('MemoryAssetAdapter stores safe images, resolves URLs, deletes cleanly, and rejects unsafe MIME types', async () => {

@@ -23,6 +23,46 @@
     'Palatino Linotype', 'Songti SC', 'STSong', 'Noto Serif SC', Georgia, serif;
   --wms-font-mono:
     'Cascadia Mono', ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+
+  /* Harmonized .wm-* runtime bridge custom properties (light default) */
+  --wm-bg: var(--wms-surface-solid);
+  --wm-surface: var(--wms-surface);
+  --wm-surface-elevated: var(--wms-surface-elevated);
+  --wm-surface-hover: var(--wms-surface-hover);
+  --wm-border: var(--wms-border);
+  --wm-border-strong: var(--wms-border-strong);
+  --wm-text: var(--wms-text);
+  --wm-text-muted: var(--wms-text-muted);
+  --wm-accent: var(--wms-accent);
+  --wm-accent-soft: var(--wms-accent-soft);
+  --wm-accent-text: var(--wms-accent-text);
+  --wm-danger: var(--wms-danger);
+  --wm-danger-soft: var(--wms-danger-soft);
+  --wm-shadow: var(--wms-shadow);
+  --wm-font-sans: var(--wms-font-sans);
+  --wm-font-serif: var(--wms-font-serif);
+  --wm-font-mono: var(--wms-font-mono);
+}
+
+[data-wm-theme='dark'] {
+  color-scheme: dark;
+  --wm-bg: #101723;
+  --wm-surface: rgba(18, 26, 39, 0.88);
+  --wm-surface-elevated: rgba(24, 34, 51, 0.94);
+  --wm-surface-hover: rgba(96, 165, 250, 0.16);
+  --wm-border: rgba(148, 163, 184, 0.28);
+  --wm-border-strong: rgba(96, 165, 250, 0.45);
+  --wm-text: #e2e8f0;
+  --wm-text-muted: #94a3b8;
+  --wm-accent: #60a5fa;
+  --wm-accent-soft: rgba(96, 165, 250, 0.2);
+  --wm-accent-text: #0b1220;
+  --wm-danger: #f87171;
+  --wm-danger-soft: rgba(248, 113, 113, 0.2);
+}
+
+[data-wm-theme='light'] {
+  color-scheme: light;
 }
 
 html,
@@ -31,6 +71,7 @@ body,
   margin: 0;
   padding: 0;
   width: 100%;
+  max-width: 100%;
   height: 100%;
   overflow: hidden;
   font-family: var(--wms-font-sans);
@@ -113,6 +154,31 @@ body,
     background: var(--wms-accent);
     border: 2px solid var(--wms-surface-solid);
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  }
+
+  /* Bridge & briefing `.wm-*` scoped components harmonized with studio & runtime themes */
+  .wm-briefing-card {
+    border-radius: 0.75rem;
+    border: 1px solid var(--wm-border);
+    background: var(--wm-surface-elevated);
+    padding: 0.65rem 0.75rem;
+    color: var(--wm-text);
+  }
+
+  .wm-briefing-text {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--wm-text);
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .wm-bridge-callout {
+    border-radius: 0.75rem;
+    border: 1px solid var(--wm-border-strong);
+    background: var(--wm-accent-soft);
+    color: var(--wm-text);
   }
 }
 

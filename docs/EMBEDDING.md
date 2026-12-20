@@ -1,6 +1,20 @@
 # 跨网页嵌入与活地图联动协议（EMBEDDING）
 
-> 协议版本：`world-map-studio/v1` · 零私有域名、零硬编码密钥、强制 Origin 白名单
+> 协议版本：`world-map-studio/v1`（iframe 双向协议） & `BaseMapDocument / WorldMapSnapshotAtTick v1.0.0`（离线 ESM 无框架运行时） · 零私有域名、零硬编码密钥、强制 Origin 白名单
+
+## 0. 两种嵌入方式选型对比
+
+World Map Studio 提供两种互补的跨网页集成路径，可按宿主形态自由选用：
+
+| 维度 | 方式 A：独立离线 ESM 运行时（`mountWorldMap()`） | 方式 B：`iframe + postMessage`（`?mode=embed`） |
+| :--- | :--- | :--- |
+| **产物与依赖** | `dist/world-map-runtime.mjs` + `dist/world-map-runtime.css`（**零 React 依赖、零外部 CDN**） | 静态托管完整应用并通过 `<iframe>` 加载 |
+| **典型宿主** | SillyTavern 酒馆扩展、WorldLoom 世界织机、单页应用面板与 `[popover]` 浮层 | 文档站点、Wiki、策略游戏网页、跨源隔离站点 |
+| **时间轴与防剧透** | 原生 60 FPS 四层增量渲染、弧长铁轨延伸、盲玩防剧透门卫、0 费用本地 AI 地理简报 | 通过 `world:mutate` / `timeline:snapshot` / `timeline:switch` / `overlay:setPins` 驱动 |
+| **样式与安全隔离** | `.wm-*` 前缀隔离 + `data-wm-theme="dark" \| "light"` + 零原生弹窗 | 浏览器跨源 iframe 沙盒 + 严格 `VITE_EMBED_ALLOWED_ORIGINS` 白名单 |
+| **参考文档与演示** | [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md) · `examples/worldloom-bridge-demo.html` | 本文第 1–6 节 · `examples/embed-host-demo.html` |
+
+---
 
 ## 1. URL 启动模式
 
@@ -81,5 +95,30 @@ type ProtocolMessage =
 ## 6. 可插拔外部存储与资源适配器
 
 应用不内建任何私有后端端点，而是通过 `src/schema/engine-contract.ts` 中冻结的 `StorageAdapter` 与 `AssetAdapter` 倒置注入：
-- 默认内置纯浏览器开箱实现：`IndexedDbStorageAdapter`（多草稿自动持久化）与 `LocalFileStorageAdapter`（`.wms.json` 本地导入导出）；
+- 默认内置纯浏览器开箱实现：`IndexedDbStorageAdapter`（多草稿自动持久化）与 `LocalFileStorageAdapter`（`.worldmap.json` / `.wms.json` 与 WorldLoom `BaseMapDocument` 双向本地导入导出）；
 - 第三方站点接入自有云端或对象存储时，仅需实现 `StorageAdapter` / `AssetAdapter` 并在应用挂载点注入即可。
+
+## 7. 独立离线 ESM 运行时快速接入（SillyTavern / WorldLoom）
+
+若宿主希望零 React、零 iframe 直接在本地挂载 60 FPS 四层时序地图，可直接加载生产构建产出的 `dist/world-map-runtime.mjs` 与 `dist/world-map-runtime.css`：
+
+```html
+<link rel="stylesheet" href="./dist/world-map-runtime.css" />
+<div id="world-map-host" style="width: 100%; height: 540px;"></div>
+<script type="module">
+  import { mountWorldMap } from './dist/world-map-runtime.mjs';
+
+  const map = mountWorldMap(document.getElementById('world-map-host'), {
+    theme: 'dark',
+    spoilers: false,
+    baseMaps: [baseMapDocument],
+    initialSnapshot: snapshotAtTick,
+    callbacks: {
+      onTimeCursorChange: (tick) => console.log('当前时间刻度', tick),
+      onProposeDelta: (proposal) => console.log('收到编辑提案', proposal),
+    },
+  });
+</script>
+```
+
+完整的四层契约、防剧透规则、编辑提案与 0 费用地理简报接口详见 [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md)，可交互实测页面见 `examples/worldloom-bridge-demo.html`。

@@ -64,7 +64,7 @@ export function MobileSheet({ studio }: MobileSheetProps) {
   return (
     <section
       aria-label="移动端控制抽屉"
-      className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex flex-col rounded-t-2xl transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
+      className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex max-w-full flex-col overflow-hidden rounded-t-2xl transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
     >
       {/* Drag / Snap Handle Bar */}
       <div className="flex shrink-0 flex-col border-b border-[var(--wms-border)]">
@@ -83,8 +83,8 @@ export function MobileSheet({ studio }: MobileSheetProps) {
           <span className="h-1 w-10 rounded-full bg-[var(--wms-border-strong)]" />
         </button>
 
-        {/* 4 Touch-Friendly Tabs (>= 44px height) */}
-        <div className="grid grid-cols-4 px-2 pb-1.5">
+        {/* 4 Touch-Friendly Tabs (>= 44px height, 320px safe) */}
+        <div className="grid grid-cols-4 gap-0.5 px-1.5 pb-1.5 sm:px-2">
           {(
             [
               { id: 'generate', label: '生成', icon: Sparkles },
@@ -100,14 +100,14 @@ export function MobileSheet({ studio }: MobileSheetProps) {
                 key={item.id}
                 type="button"
                 onClick={() => selectTab(item.id)}
-                className={`flex min-h-[44px] items-center justify-center gap-1 rounded-xl px-1 text-[13px] font-medium transition-colors ${
+                className={`flex min-h-[44px] min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[13px] font-medium transition-colors ${
                   active
                     ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
                     : 'text-[var(--wms-text-muted)]'
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="truncate">{item.label}</span>
               </button>
             );
           })}
@@ -116,7 +116,7 @@ export function MobileSheet({ studio }: MobileSheetProps) {
 
       {/* Expandable Body */}
       {snap !== 'collapsed' && (
-        <div className="wms-scroll relative flex-1 overflow-y-auto p-4">
+        <div className="wms-scroll relative flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-4">
           <div className="mb-2 flex justify-end">
             <button
               type="button"

@@ -31,11 +31,11 @@ export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-[68px] z-40 flex justify-center px-4"
+      className="pointer-events-none fixed inset-x-0 top-[62px] z-40 flex justify-center px-2 sm:top-[68px] sm:px-4"
     >
-      <div className="wms-glass-elevated pointer-events-auto flex max-w-md items-center gap-2 rounded-full py-2 pl-3.5 pr-2 text-[13px] text-[var(--wms-text)]">
+      <div className="wms-glass-elevated pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:max-w-md sm:rounded-full sm:pl-3.5">
         <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />
-        <span className="leading-snug">{toast.message}</span>
+        <span className="min-w-0 flex-1 break-words leading-snug">{toast.message}</span>
         <button
           type="button"
           onClick={onDismiss}

@@ -1341,10 +1341,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       {/* Minimal Zoom / Reset Capsule: top-right on mobile (<768px) to avoid ToolDock/MobileSheet overlap; bottom-right on desktop & embed */}
       {showZoomControls && (
         <div
-          className={`wms-glass pointer-events-auto absolute z-20 flex items-center gap-0.5 rounded-full p-1 ${
+          className={`wms-glass pointer-events-auto absolute z-20 flex max-w-[calc(100vw-16px)] items-center gap-0.5 rounded-full p-1 ${
             isEmbed || panelsHidden
               ? 'bottom-4 right-4'
-              : 'top-[68px] right-3 md:top-auto md:bottom-4 md:right-4'
+              : 'top-[62px] right-2 sm:top-[68px] sm:right-3 md:top-auto md:bottom-4 md:right-4'
           }`}
           onPointerDown={(e) => e.stopPropagation()}
         >

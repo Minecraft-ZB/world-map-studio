@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>World Map Studio · SillyTavern / WorldLoom 双向桥接实测演示页</title>
+    <style>
+      :root {
+        --demo-bg: #0b111b;
+        --demo-panel: #121a28;
+        --demo-card: #182235;
+        --demo-border: rgba(148, 163, 184, 0.2);
+        --demo-text: #eef2f8;
+        --demo-muted: #94a3b8;
+        --demo-accent: #38bdf8;
+        --demo-accent-soft: rgba(56, 189, 248, 0.14);
+        --demo-warn: #f59e0b;
+        --demo-ok: #34d399;
+        --demo-danger: #f43f5e;
+        --demo-font: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        --demo-mono: 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--demo-bg);
+        color: var(--demo-text);
+        font-family: var(--demo-font);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+
+      .demo-shell {
+        display: grid;
+        grid-template-columns: minmax(320px, 410px) minmax(0, 1fr);
+        width: 100%;
+        height: 100vh;
+        overflow: hidden;
+      }
+
+      .demo-sidebar {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        background: var(--demo-panel);
+        border-right: 1px solid var(--demo-border);
+        overflow-y: auto;
+        padding: 14px;
+        gap: 12px;
+      }
+
+      .demo-header h1 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+      }
+
+      .demo-header p {
+        margin: 4px 0 0;
+        font-size: 12px;
+        color: var(--demo-muted);
+      }
+
+      .demo-card {
+        background: var(--demo-card);
+        border: 1px solid var(--demo-border);
+        border-radius: 10px;
+        padding: 11px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .demo-card-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--demo-text);
+      }
+
+      .demo-metrics {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      .demo-metric {
+        background: rgba(15, 23, 42, 0.55);
+        border: 1px solid var(--demo-border);
+        border-radius: 8px;
+        padding: 6px 8px;
+      }
+
+      .demo-metric-label {
+        font-size: 10px;
+        color: var(--demo-muted);
+      }
+
+      .demo-metric-val {
+        font-family: var(--demo-mono);
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--demo-accent);
+      }
+
+      .demo-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+
+      .demo-btn {
+        appearance: none;
+        border: 1px solid var(--demo-border);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--demo-text);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 9px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+
+      .demo-btn:hover {
+        background: rgba(255, 255, 255, 0.1);
+        border-color: rgba(56, 189, 248, 0.5);
+      }
+
+      .demo-btn.primary {
+        background: var(--demo-accent);
+        color: #071320;
+        border-color: transparent;
+        font-weight: 700;
+      }
+
+      .demo-btn.active {
+        background: var(--demo-accent-soft);
+        border-color: var(--demo-accent);
+        color: #7dd3fc;
+      }
+
+      .demo-btn.warn {
+        border-color: rgba(245, 158, 11, 0.5);
+        color: #fcd34d;
+      }
+
+      .demo-btn.danger {
+        border-color: rgba(244, 63, 94, 0.5);
+        color: #fda4af;
+      }
+
+      .demo-slider {
+        width: 100%;
+        accent-color: var(--demo-accent);
+        cursor: pointer;
+      }
+
+      .demo-select {
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--demo-border);
+        background: #0f172a;
+        color: var(--demo-text);
+        font-family: inherit;
+        font-size: 12px;
+      }
+
+      .demo-briefing-box {
+        background: rgba(7, 14, 24, 0.72);
+        border: 1px solid var(--demo-border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        color: #e2e8f0;
+        min-height: 54px;
+        white-space: pre-wrap;
+      }
+
+      .demo-log {
+        background: rgba(7, 14, 24, 0.8);
+        border: 1px solid var(--demo-border);
+        border-radius: 8px;
+        padding: 8px;
+        max-height: 170px;
+        overflow-y: auto;
+        font-family: var(--demo-mono);
+        font-size: 11px;
+        color: #cbd5e1;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .demo-log-entry {
+        padding-bottom: 6px;
+        border-bottom: 1px dashed rgba(148, 163, 184, 0.2);
+        word-break: break-all;
+      }
+
+      .demo-log-entry:last-child {
+        border-bottom: none;
+        padding-bottom: 0;
+      }
+
+      .demo-pill {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: rgba(52, 211, 153, 0.16);
+        color: var(--demo-ok);
+      }
+
+      .demo-pill.spoiler {
+        background: rgba(244, 63, 94, 0.18);
+        color: #fda4af;
+      }
+
+      .demo-stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+        min-height: 360px;
+      }
+
+      #worldloom-map-mount {
+        width: 100%;
+        height: 100%;
+      }
+
+      @media (max-width: 820px) {
+        .demo-shell {
+          grid-template-columns: 1fr;
+          grid-template-rows: minmax(340px, 52vh) minmax(0, 1fr);
+          height: auto;
+          min-height: 100vh;
+          overflow: visible;
+        }
+
+        .demo-stage {
+          order: -1;
+          height: 52vh;
+        }
+
+        .demo-sidebar {
+          height: auto;
+          border-right: none;
+          border-top: 1px solid var(--demo-border);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-shell">
+      <aside class="demo-sidebar">
+        <header class="demo-header">
+          <h1>WorldLoom × World Map 双向桥接实测台</h1>
+          <p>
+            无 React 纯 ESM 运行时 (`mountWorldMap`) · Layer 0 离屏缓存 + 60FPS 四层增量渲染 ·
+            星历 1001-11-10 ~ 1001-11-20
+          </p>
+        </header>
+
+        <!-- 1. External 60FPS Timeline Scrubber -->
+        <section class="demo-card">
+          <div class="demo-card-title">
+            <span>1. 外部 60FPS 时间轴（silent 双向同步防死循环）</span>
+            <span id="demo-clock-badge" class="demo-pill">星历 1001-11-10</span>
+          </div>
+          <input
+            id="demo-tick-slider"
+            class="demo-slider"
+            type="range"
+            min="0"
+            max="14400"
+            step="60"
+            value="4800"
+            aria-label="外部时间轴"
+          />
+          <div class="demo-row">
+            <button id="demo-play-btn" type="button" class="demo-btn primary">播放演进</button>
+            <button type="button" class="demo-btn" data-jump-tick="1800">T=1800 铁路25%</button>
+            <button type="button" class="demo-btn" data-jump-tick="4800">T=4800 铁路65%</button>
+            <button type="button" class="demo-btn" data-jump-tick="7200">T=7200 陨击+洪涝</button>
+            <button type="button" class="demo-btn" data-jump-tick="11800">T=11800 退水+跨界</button>
+          </div>
+          <div class="demo-metrics">
+            <div class="demo-metric">
+              <div class="demo-metric-label">当前 Tick</div>
+              <div id="metric-tick" class="demo-metric-val">4800</div>
+            </div>
+            <div class="demo-metric">
+              <div class="demo-metric-label">Layer 0 底图重建次数</div>
+              <div id="metric-cache-builds" class="demo-metric-val">1</div>
+            </div>
+            <div class="demo-metric">
+              <div class="demo-metric-label">onTimeCursorChange 回调</div>
+              <div id="metric-cursor-cb" class="demo-metric-val">0</div>
+            </div>
+            <div class="demo-metric">
+              <div class="demo-metric-label">累计渲染帧数</div>
+              <div id="metric-frames" class="demo-metric-val">1</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Blind-Play Anti-Spoiler Switch -->
+        <section class="demo-card">
+          <div class="demo-card-title">
+            <span>2. 盲玩防剧透门卫（spoilers: false vs true）</span>
+            <span id="demo-spoiler-badge" class="demo-pill">盲玩安全 (false)</span>
+          </div>
+          <div class="demo-row">
+            <button id="demo-spoiler-toggle" type="button" class="demo-btn warn">
+              切换为上帝剧透视角 (spoilers: true)
+            </button>
+          </div>
+          <div id="demo-spoiler-hint" style="font-size: 11px; color: var(--demo-muted)">
+            盲玩开启时：机密核井、未来 T=12400 终末裂海协议在画布、Tooltip、待落点与 AI 简报中 100% 隐身；玩家已知密令照常显示。
+          </div>
+        </section>
+
+        <!-- 3. Zero-Cost Local AI Geographic Briefing -->
+        <section class="demo-card">
+          <div class="demo-card-title">
+            <span>3. 0 费用本地 AI 地理简报 (`describeLocationAtTick`)</span>
+          </div>
+          <select id="demo-briefing-select" class="demo-select" aria-label="选择简报查询目标"></select>
+          <div class="demo-row">
+            <button id="demo-briefing-btn" type="button" class="demo-btn primary">
+              生成当前 Tick 地理简报
+            </button>
+          </div>
+          <div id="demo-briefing-output" class="demo-briefing-box">
+            点击上方按钮或点击地图任意地块/城镇，即可生成 1～3 句本地中文局势简报。
+          </div>
+        </section>
+
+        <!-- 4. Cross-Panel Highlight, Focus, Theme & Lifecycle -->
+        <section class="demo-card">
+          <div class="demo-card-title">
+            <span>4. 时空联动高亮、跨界飞镜、主题与销毁重建</span>
+          </div>
+          <div class="demo-row">
+            <button id="demo-theme-btn" type="button" class="demo-btn">切换亮色羊皮纸主题</button>
+            <button id="demo-hl-iron" type="button" class="demo-btn">高亮铁誓帝国</button>
+            <button id="demo-hl-azure" type="button" class="demo-btn">高亮蔚蓝同盟</button>
+            <button id="demo-hl-clear" type="button" class="demo-btn">清除高亮</button>
+          </div>
+          <div class="demo-row">
+            <button id="demo-focus-rail" type="button" class="demo-btn">飞镜：跨陆铁路</button>
+            <button id="demo-focus-mirror" type="button" class="demo-btn">跨世界飞镜：以太镜像界</button>
+            <button id="demo-lifecycle-btn" type="button" class="demo-btn danger">
+              测试 destroy() 卸载
+            </button>
+          </div>
+        </section>
+
+        <!-- 5. Proposal Ledger & Unbound Binding Acceptance -->
+        <section class="demo-card">
+          <div class="demo-card-title">
+            <span>5. 地图编辑提案账本 (`onProposeDelta`)</span>
+            <span id="demo-proposal-count" class="demo-pill">0 条待接纳</span>
+          </div>
+          <div class="demo-row">
+            <button id="demo-accept-proposals" type="button" class="demo-btn primary">
+              模拟 WorldLoom 接纳写入账本并回推快照
+            </button>
+          </div>
+          <div id="demo-proposal-log" class="demo-log">
+            <div class="demo-log-entry">
+              点击地图右上角「待落点」或「编辑提案」，在地图上操作后，标准 MapEditorProposal 会记录在此（绝不私自篡改静态底图）。
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <main class="demo-stage">
+        <div id="worldloom-map-mount" aria-label="WorldLoom 运行时地图画布"></div>
+      </main>
+    </div>
+
+    <script type="module" src="./worldloom-bridge-demo.ts"></script>
+  </body>
+</html>

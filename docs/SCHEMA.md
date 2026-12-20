@@ -1,6 +1,8 @@
 # 活地图文档 Schema 与 WorldMutation 协议（SCHEMA）
 
-> Schema 格式：`world-map-studio/document` · 当前版本：`1.0.0` · 静态 JSON Schema：`schemas/map-document.v1.schema.json`
+> Schema 格式：`world-map-studio/document` · 当前版本：`1.0.0` · 静态 JSON Schema：`schemas/map-document.v1.schema.json` · 推荐文件后缀：`.worldmap.json`（完全兼容 `.wms.json` / `.json`）
+
+> 若需对接 SillyTavern / WorldLoom（世界织机）的四层时序模型（`BaseMapDocument` + `WorldMapSnapshotAtTick`），请同步参阅 [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md)。
 
 ## 1. 设计原则
 
@@ -102,3 +104,12 @@
 - `full-world`：`[-180, -85, 180, 85]`；
 - 变换公式：`lon = west + (x / width) * (east - west)`，`lat = north - (y / height) * (north - south)`（翻转 Y 轴）；
 - 自动保证闭环首尾闭合、外环逆时针（CCW）/内孔顺时针（CW）右手法则，并在 `FeatureCollection` 顶层输出 `bbox`。
+
+## 8. `.worldmap.json` 与 `BaseMapDocument` 双向文件兼容
+
+独立工作台的文件适配器（`LocalFileStorageAdapter`）同时支持两种 JSON 载荷：
+
+1. **原生无损工程文件（`MapDocumentV1`）**：默认导出为 `.worldmap.json`（同时无缝导入历史 `.wms.json` 与 `.json`），包含完整程序化配方、稀疏增量、矢量层、时间线快照与 `extensions`。
+2. **WorldLoom 基准底图（`BaseMapDocument`，v1.0.0）**：
+   - 通过 `mapDocumentToBaseMap()` 导出 `.worldmap.json` 基准底图，打包稳定不透明字符串 `regionId` / `placeId` 及内嵌 `wms-base-geometry/v1` 完整几何；
+   - 导入时自动识别 `BaseMapDocument`，并通过 `baseMapToMapDocument()` 转为可编辑 `MapDocumentV1`（内嵌工作室几何时 100% 无损还原；外部 `geometry: null` 底图时自动基于区域中心合成水密 Voronoi 区域与可编辑地形）。

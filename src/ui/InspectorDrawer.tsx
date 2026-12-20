@@ -7,12 +7,15 @@
  * Living World Overlay Pins, and collapsible `extensions` JSON inspection/editing.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   Code2,
+  Copy,
   Crosshair,
   Paintbrush,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -46,6 +49,88 @@ import {
 
 interface InspectorDrawerProps {
   studio: UseMapStudioReturn;
+}
+
+function LocationBriefingSection({
+  studio,
+  layer,
+  entityId,
+}: {
+  studio: UseMapStudioReturn;
+  layer: 'settlements' | 'realms' | 'regions';
+  entityId: string;
+}) {
+  const { generateLocationBriefing, revision, showToast } = studio;
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [entityId, layer, revision]);
+
+  const briefingText = useMemo(() => {
+    if (!open) return null;
+    return generateLocationBriefing({ layer, entityId, locale: 'zh' });
+  }, [entityId, generateLocationBriefing, layer, open, revision]);
+
+  const handleCopyBriefing = () => {
+    if (!briefingText) return;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(briefingText).then(
+        () => {
+          setCopied(true);
+          showToast('已复制地理局势简报，可直接粘贴至世界书或剧情上下文', 'success');
+          setTimeout(() => setCopied(false), 1800);
+        },
+        () => {
+          showToast('浏览器未授权剪贴板，请直接选中上方文字复制', 'warning');
+        },
+      );
+    } else {
+      showToast('请直接选中上方简报文字手动复制', 'info');
+    }
+  };
+
+  return (
+    <div className="border-t border-[var(--wm-border)] pt-3">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        className="flex min-h-[36px] w-full items-center justify-between gap-2 text-left text-[13px] font-medium text-[var(--wm-text-muted)] transition-colors hover:text-[var(--wm-text)]"
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Sparkles className="h-4 w-4 shrink-0 text-[var(--wm-accent)]" />
+          <span className="truncate">AI 地理局势简报（0 费用本地生成）</span>
+        </span>
+        <ChevronDown
+          className={`h-4 w-4 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+
+      {open && (
+        <div className="mt-2 flex flex-col gap-2">
+          <div className="wm-briefing-card">
+            <p className="wm-briefing-text">
+              {briefingText ?? '暂无法生成该位置的地理局势简报。'}
+            </p>
+          </div>
+          <p className="m-0 text-[12px] leading-relaxed text-[var(--wm-text-muted)]">
+            完全离线本地计算，不消耗任何模型费用，可直接贴入 SillyTavern 世界书或剧情上下文。
+          </p>
+          <button
+            type="button"
+            disabled={!briefingText}
+            onClick={handleCopyBriefing}
+            className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wm-border-strong)] bg-[var(--wm-accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--wm-accent)] transition-opacity hover:opacity-90 disabled:opacity-45"
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? '已复制简报' : '一键复制简报'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ExtensionsEditor({
@@ -212,7 +297,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">类型规模</label>
             <select
               disabled={isReadOnly}
@@ -220,7 +305,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
               onChange={(e) =>
                 patchSettlement({ kind: e.target.value as SettlementKind })
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
             >
               {ALL_SETTLEMENT_KINDS.map((k) => (
                 <option key={k} value={k}>
@@ -230,7 +315,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             </select>
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">当前状态</label>
             <select
               disabled={isReadOnly}
@@ -241,7 +326,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   `变更「${stl.name}」状态`,
                 )
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none"
             >
               {ALL_SETTLEMENT_STATUSES.map((st) => (
                 <option key={st} value={st}>
@@ -272,7 +357,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">人口估算</label>
             <input
               type="number"
@@ -287,11 +372,11 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   population: val === '' ? undefined : Math.max(0, Number(val)),
                 });
               }}
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
             />
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">
               地标权重（{stl.importance}）
             </label>
@@ -362,6 +447,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             showToast('已保存扩展数据', 'success');
           }}
         />
+
+        <LocationBriefingSection studio={studio} layer="settlements" entityId={stl.id} />
       </div>
     );
   }
@@ -403,7 +490,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">线路类型</label>
             <select
               disabled={isReadOnly}
@@ -418,7 +505,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   { actor: 'user' },
                 )
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ROUTE_KINDS.map((k) => (
                 <option key={k} value={k}>
@@ -428,7 +515,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             </select>
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">运营状态</label>
             <select
               disabled={isReadOnly}
@@ -443,7 +530,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   { actor: 'user', summary: `调整路线「${rte.name}」状态` },
                 )
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ROUTE_STATUSES.map((st) => (
                 <option key={st} value={st}>
@@ -554,7 +641,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">政体类型</label>
             <select
               disabled={isReadOnly}
@@ -569,7 +656,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   { actor: 'user' },
                 )
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_REALM_TYPES.map((t) => (
                 <option key={t} value={t}>
@@ -579,7 +666,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             </select>
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">首都聚落</label>
             <select
               disabled={isReadOnly}
@@ -594,7 +681,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   { actor: 'user' },
                 )
               }
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               <option value="">暂未指定</option>
               {(realmSettlements.length > 0 ? realmSettlements : doc.layers.settlements).map(
@@ -721,6 +808,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             showToast('已保存扩展数据', 'success');
           }}
         />
+
+        <LocationBriefingSection studio={studio} layer="realms" entityId={realm.id} />
       </div>
     );
   }
@@ -763,13 +852,13 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">标注类型</label>
             <select
               disabled={isReadOnly}
               value={ann.kind}
               onChange={(e) => updateAnn({ kind: e.target.value as AnnotationKind })}
-              className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
+              className="w-full min-w-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] outline-none"
             >
               {ALL_ANNOTATION_KINDS.map((k) => (
                 <option key={k} value={k}>
@@ -779,7 +868,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             </select>
           </div>
 
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label className="text-[var(--wms-text-muted)]">标注颜色</label>
             <input
               type="color"
@@ -855,6 +944,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           <Crosshair className="h-3.5 w-3.5" />
           定位至该区域
         </button>
+
+        <LocationBriefingSection studio={studio} layer="regions" entityId={reg.id} />
       </div>
     );
   }

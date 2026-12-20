@@ -2,10 +2,19 @@
  * World Map Studio — Local File Storage Adapter & Browser Download/Open Helpers
  *
  * Pure TypeScript, zero React dependencies.
- * Safely validates `.wms.json` / `.json` files before parsing, supports browser
- * Blob downloads and `<input type="file">` opening, and tracks session documents.
+ * Safely validates `.worldmap.json` / `.wms.json` / `.json` files before parsing,
+ * supports both native `MapDocumentV1` and WorldLoom `BaseMapDocument` bidirectional
+ * import/export, browser Blob downloads, `<input type="file">` opening, and session caching.
  */
 
+import {
+  baseMapToMapDocument,
+  isWmsBaseMapGeometry,
+  mapDocumentToBaseMap,
+  validateBaseMapDocument,
+  type BaseMapDocument,
+  type MapDocumentToBaseMapOptions,
+} from '../bridge';
 import {
   parseDocumentJson,
   serializeDocument,
@@ -13,6 +22,7 @@ import {
   type DocumentValidationResult,
   type MapDocumentV1,
   type MapSummary,
+  type RenderScene,
   type StorageAdapter,
   type StorageCapabilities,
   type ValidationIssue,
@@ -25,7 +35,10 @@ import {
 } from './errors';
 
 export const DEFAULT_MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB
-export const ALLOWED_MAP_FILE_EXTENSIONS = ['.wms.json', '.json'] as const;
+export const ALLOWED_MAP_FILE_EXTENSIONS = ['.worldmap.json', '.wms.json', '.json'] as const;
+export const WORLDMAP_FILE_EXTENSION = '.worldmap.json' as const;
+export type MapExportExtension = '.worldmap.json' | '.wms.json';
+export type ImportedMapSourceFormat = 'map-document' | 'base-map';
 
 export interface ImportFileLike {
   readonly name: string;
@@ -44,6 +57,9 @@ export type MapFileParseResult =
       filename: string;
       document: MapDocumentV1;
       warnings: ValidationIssue[];
+      sourceFormat: ImportedMapSourceFormat;
+      baseMap?: BaseMapDocument;
+      hasEmbeddedStudioGeometry?: boolean;
     }
   | {
       ok: false;
@@ -83,7 +99,8 @@ export function sanitizeDownloadFilename(baseName: string, extension = '.wms.jso
 }
 
 /**
- * Validates file extension (`.wms.json` / `.json`) and byte size before reading file contents.
+ * Validates file extension (`.worldmap.json` / `.wms.json` / `.json`) and byte size
+ * before reading file contents.
  */
 export function validateImportFileMeta(
   file: Pick<ImportFileLike, 'name' | 'size' | 'type'>,
@@ -122,8 +139,128 @@ export function validateImportFileMeta(
   return { ok: true };
 }
 
+function isLikelyBaseMapObject(raw: unknown): boolean {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return false;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.format === 'world-map-studio/document') {
+    return false;
+  }
+  return (
+    typeof rec.mapId === 'string' ||
+    Array.isArray(rec.regions) ||
+    Array.isArray(rec.places) ||
+    rec.bounds !== undefined ||
+    rec.originTick !== undefined
+  );
+}
+
+/**
+ * Serializes a WorldLoom `BaseMapDocument` into formatted UTF-8 JSON.
+ */
+export function serializeBaseMapDocument(baseMap: BaseMapDocument): string {
+  return JSON.stringify(baseMap, null, 2);
+}
+
+/**
+ * Parses UTF-8 JSON text as either a native `MapDocumentV1` or a WorldLoom
+ * `BaseMapDocument` (converting the latter cleanly into an editable `MapDocumentV1`).
+ */
+export function parseMapJsonText(
+  rawText: string,
+  filename = 'map.worldmap.json',
+): MapFileParseResult {
+  let rawParsed: unknown;
+  try {
+    rawParsed = JSON.parse(rawText);
+  } catch (err) {
+    const message = `JSON 语法解析失败：${err instanceof Error ? err.message : String(err)}`;
+    return {
+      ok: false,
+      filename,
+      code: 'INVALID_JSON',
+      message,
+      errors: [{ path: '$', code: 'INVALID_JSON', severity: 'error', message }],
+      warnings: [],
+    };
+  }
+
+  if (isLikelyBaseMapObject(rawParsed)) {
+    const baseChecked = validateBaseMapDocument(rawParsed);
+    const bridgeWarnings: ValidationIssue[] = baseChecked.warnings.map((w) => ({
+      path: w.path,
+      code: w.code,
+      severity: 'warning',
+      message: w.message,
+    }));
+
+    if (!baseChecked.ok) {
+      const bridgeErrors: ValidationIssue[] = baseChecked.errors.map((e) => ({
+        path: e.path,
+        code: e.code,
+        severity: 'error',
+        message: e.message,
+      }));
+      return {
+        ok: false,
+        filename,
+        code: bridgeErrors[0]?.code ?? 'INVALID_BASE_MAP',
+        message: `WorldLoom 基准底图校验失败：${bridgeErrors[0]?.message ?? '格式不符合 BaseMapDocument v1.0.0 规范。'}`,
+        errors: bridgeErrors,
+        warnings: bridgeWarnings,
+      };
+    }
+
+    const hasEmbeddedStudioGeometry = isWmsBaseMapGeometry(baseChecked.value.geometry);
+    const convertedDoc = baseMapToMapDocument(baseChecked.value);
+    const docChecked = validateDocument(convertedDoc);
+    if (!docChecked.ok) {
+      return {
+        ok: false,
+        filename,
+        code: docChecked.errors[0]?.code ?? 'INVALID_DOCUMENT',
+        message: `基准底图转换为工作室文档失败：${docChecked.errors[0]?.message ?? '文档结构异常'}`,
+        errors: docChecked.errors,
+        warnings: [...bridgeWarnings, ...docChecked.warnings],
+      };
+    }
+
+    return {
+      ok: true,
+      filename,
+      document: docChecked.document,
+      warnings: [...bridgeWarnings, ...docChecked.warnings],
+      sourceFormat: 'base-map',
+      baseMap: baseChecked.value,
+      hasEmbeddedStudioGeometry,
+    };
+  }
+
+  const parsed: DocumentValidationResult = parseDocumentJson(rawText);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      filename,
+      code: parsed.errors[0]?.code ?? 'INVALID_DOCUMENT',
+      message: parsed.errors[0]?.message ?? '地图文件校验失败。',
+      errors: parsed.errors,
+      warnings: parsed.warnings,
+    };
+  }
+
+  return {
+    ok: true,
+    filename,
+    document: parsed.document,
+    warnings: parsed.warnings,
+    sourceFormat: 'map-document',
+  };
+}
+
 /**
  * Validates and parses a `File` or `Blob`-like map object without throwing on bad JSON/schema.
+ * Automatically accepts both native `MapDocumentV1` and WorldLoom `BaseMapDocument`.
  */
 export async function parseMapFileBlob(
   file: ImportFileLike,
@@ -163,24 +300,7 @@ export async function parseMapFileBlob(
     };
   }
 
-  const parsed: DocumentValidationResult = parseDocumentJson(rawText);
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      filename: file.name,
-      code: parsed.errors[0]?.code ?? 'INVALID_DOCUMENT',
-      message: parsed.errors[0]?.message ?? '地图文件校验失败。',
-      errors: parsed.errors,
-      warnings: parsed.warnings,
-    };
-  }
-
-  return {
-    ok: true,
-    filename: file.name,
-    document: parsed.document,
-    warnings: parsed.warnings,
-  };
+  return parseMapJsonText(rawText, file.name);
 }
 
 /**
@@ -231,8 +351,8 @@ export function downloadTextFile(
 }
 
 /**
- * Opens the native browser file picker restricted to `.wms.json` / `.json`, safely
- * validates file metadata and schema, and resolves with the parsed result.
+ * Opens the native browser file picker restricted to `.worldmap.json` / `.wms.json` / `.json`,
+ * safely validates file metadata and schema, and resolves with the parsed result.
  */
 export function triggerJsonFileOpen(options?: {
   accept?: string;
@@ -250,7 +370,7 @@ export function triggerJsonFileOpen(options?: {
   return new Promise<MapFileParseResult>((resolve, reject) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = options?.accept ?? '.wms.json,.json,application/json';
+    input.accept = options?.accept ?? '.worldmap.json,.wms.json,.json,application/json';
     input.style.display = 'none';
     document.body.appendChild(input);
 
@@ -299,6 +419,18 @@ export interface LocalFileStorageOptions {
   onOpenFile?: () => Promise<MapFileParseResult>;
   /** Whether exported JSON uses canonical sorted keys (default `true`). */
   canonicalExport?: boolean;
+  /** Default extension for `save()` exports (defaults to `.wms.json` for backwards compatibility). */
+  defaultExtension?: MapExportExtension;
+}
+
+export interface LocalFileImportOutcome {
+  document: MapDocumentV1;
+  revision: string;
+  filename: string;
+  warnings: ValidationIssue[];
+  sourceFormat: ImportedMapSourceFormat;
+  baseMap?: BaseMapDocument;
+  hasEmbeddedStudioGeometry?: boolean;
 }
 
 export class LocalFileStorageAdapter implements StorageAdapter {
@@ -314,12 +446,14 @@ export class LocalFileStorageAdapter implements StorageAdapter {
   private readonly onDownload: (content: string, filename: string, mimeType: string) => void;
   private readonly onOpenFile: () => Promise<MapFileParseResult>;
   private readonly canonicalExport: boolean;
+  private readonly defaultExtension: MapExportExtension;
   private saveCounter = 0;
 
   constructor(options: LocalFileStorageOptions = {}) {
     this.onDownload = options.onDownload ?? downloadTextFile;
     this.onOpenFile = options.onOpenFile ?? triggerJsonFileOpen;
     this.canonicalExport = options.canonicalExport !== false;
+    this.defaultExtension = options.defaultExtension ?? '.wms.json';
   }
 
   async list(query?: {
@@ -350,6 +484,7 @@ export class LocalFileStorageAdapter implements StorageAdapter {
 
   async save(
     document: MapDocumentV1,
+    options?: { expectedRevision?: string; extension?: MapExportExtension },
   ): Promise<{ id: string; revision: string; updatedAt: string }> {
     const checked = validateDocument(document);
     if (!checked.ok) {
@@ -362,7 +497,8 @@ export class LocalFileStorageAdapter implements StorageAdapter {
 
     const cleanDoc = cloneDocument(checked.document);
     const jsonText = serializeDocument(cleanDoc, { canonical: this.canonicalExport });
-    const filename = sanitizeDownloadFilename(cleanDoc.meta.title || cleanDoc.meta.id, '.wms.json');
+    const extension = options?.extension ?? this.defaultExtension;
+    const filename = sanitizeDownloadFilename(cleanDoc.meta.title || cleanDoc.meta.id, extension);
 
     this.onDownload(jsonText, filename, 'application/json;charset=utf-8');
 
@@ -377,13 +513,36 @@ export class LocalFileStorageAdapter implements StorageAdapter {
     };
   }
 
-  /** Opens a local `.wms.json` / `.json` file via the configured file picker and caches it in session. */
-  async openFromFile(): Promise<{
-    document: MapDocumentV1;
-    revision: string;
-    filename: string;
-    warnings: ValidationIssue[];
-  }> {
+  /**
+   * Exports a WorldLoom-compatible `BaseMapDocument` (`.worldmap.json`) containing
+   * stable opaque `regionId` / `placeId` entries and full lossless studio geometry.
+   */
+  exportBaseMap(
+    document: MapDocumentV1,
+    scene?: RenderScene,
+    options?: MapDocumentToBaseMapOptions & { filename?: string },
+  ): { baseMap: BaseMapDocument; filename: string } {
+    const checked = validateDocument(document);
+    if (!checked.ok) {
+      throw new StorageAdapterError(
+        'INVALID_DOCUMENT',
+        `无法导出无效的基准底图文档：${checked.errors[0]?.message ?? '格式错误'}`,
+        checked.errors,
+      );
+    }
+
+    const cleanDoc = cloneDocument(checked.document);
+    const baseMap = mapDocumentToBaseMap(cleanDoc, scene, options);
+    const jsonText = serializeBaseMapDocument(baseMap);
+    const stem = options?.filename ?? `${cleanDoc.meta.title || cleanDoc.meta.id}-basemap`;
+    const filename = sanitizeDownloadFilename(stem, WORLDMAP_FILE_EXTENSION);
+
+    this.onDownload(jsonText, filename, 'application/json;charset=utf-8');
+    return { baseMap, filename };
+  }
+
+  /** Opens a local `.worldmap.json` / `.wms.json` / `.json` file via the configured picker and caches it in session. */
+  async openFromFile(): Promise<LocalFileImportOutcome> {
     const parsed = await this.onOpenFile();
     if (!parsed.ok) {
       throw new StorageAdapterError('INVALID_DOCUMENT', parsed.message, parsed.errors);
@@ -397,19 +556,17 @@ export class LocalFileStorageAdapter implements StorageAdapter {
       revision,
       filename: parsed.filename,
       warnings: parsed.warnings,
+      sourceFormat: parsed.sourceFormat,
+      baseMap: parsed.baseMap,
+      hasEmbeddedStudioGeometry: parsed.hasEmbeddedStudioGeometry,
     };
   }
 
-  /** Imports a drag-and-dropped or programmatically provided `.wms.json` file blob. */
+  /** Imports a drag-and-dropped or programmatically provided `.worldmap.json` / `.wms.json` file blob. */
   async importFileBlob(
     file: ImportFileLike,
     options?: { maxBytes?: number },
-  ): Promise<{
-    document: MapDocumentV1;
-    revision: string;
-    filename: string;
-    warnings: ValidationIssue[];
-  }> {
+  ): Promise<LocalFileImportOutcome> {
     const parsed = await parseMapFileBlob(file, options);
     if (!parsed.ok) {
       throw new StorageAdapterError(
@@ -431,6 +588,9 @@ export class LocalFileStorageAdapter implements StorageAdapter {
       revision,
       filename: parsed.filename,
       warnings: parsed.warnings,
+      sourceFormat: parsed.sourceFormat,
+      baseMap: parsed.baseMap,
+      hasEmbeddedStudioGeometry: parsed.hasEmbeddedStudioGeometry,
     };
   }
 }

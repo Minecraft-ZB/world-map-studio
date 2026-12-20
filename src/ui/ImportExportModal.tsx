@@ -2,11 +2,12 @@
  * World Map Studio — Multi-Format Import / Export & Cross-Web Embed Modal (`ImportExportModal.tsx`)
  *
  * Tabs:
- * - 工程文件 (.wms.json lossless export, validated import + drag-and-drop, IndexedDB local drafts)
+ * - 工程文件 (.worldmap.json / .wms.json lossless export, WorldLoom BaseMapDocument export,
+ *   validated bidirectional import + drag-and-drop, IndexedDB local drafts)
  * - 高清图片 (PNG 1x–4x, full/viewport, theme/transparent, decorations & overlays)
  * - 矢量图 (10-layer true-vector SVG)
  * - 地理数据 (RFC 7946 GeoJSON export-only with projection preset & layers)
- * - 跨网页嵌入 (URL builder, iframe snippet copy, link to interactive living-world host demo)
+ * - 跨网页嵌入 (URL builder, iframe snippet copy, offline ESM runtime & WorldLoom bridge demo)
  */
 
 import { useMemo, useState, type DragEvent } from 'react';
@@ -20,6 +21,7 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Layers,
   Trash2,
   Upload,
   X,
@@ -70,6 +72,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     loadSavedDraft,
     deleteSavedDraft,
     exportProjectFile,
+    exportBaseMapFile,
     importProjectFileViaPicker,
     importProjectFileBlob,
     showToast,
@@ -138,6 +141,12 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     () =>
       `<iframe\n  src="${embedUrl}"\n  title="${doc.meta.title}"\n  style="width:100%;height:560px;border:0;border-radius:12px;"\n  loading="lazy"\n></iframe>`,
     [doc.meta.title, embedUrl],
+  );
+
+  const esmRuntimeSnippet = useMemo(
+    () =>
+      `<link rel="stylesheet" href="./dist/world-map-runtime.css" />\n<div id="world-map-host" style="width:100%;height:540px;"></div>\n<script type="module">\n  import { mountWorldMap } from './dist/world-map-runtime.mjs';\n  const map = mountWorldMap(document.getElementById('world-map-host'), {\n    theme: '${theme.isDark ? 'dark' : 'light'}',\n    baseMaps: [baseMapDocument],\n    initialSnapshot: snapshotAtTick,\n    callbacks: {\n      onTimeCursorChange: (tick) => console.log('当前时间刻度', tick),\n    },\n  });\n</script>`,
+    [theme.isDark],
   );
 
   if (!importExportOpen) {
@@ -294,28 +303,30 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="导入导出与跨网页嵌入"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-xs md:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-2 backdrop-blur-xs sm:p-4 md:p-6"
       onClick={closeImportExport}
     >
       <div
-        className="wms-glass-elevated flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
+        className="wms-glass-elevated flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--wms-border)] px-5 py-3.5">
-          <h2 className="m-0 text-[16px] font-semibold">导入、导出与跨网页嵌入</h2>
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--wms-border)] px-3.5 py-3 sm:px-5 sm:py-3.5">
+          <h2 className="m-0 truncate text-[15px] font-semibold sm:text-[16px]">
+            导入、导出与跨网页嵌入
+          </h2>
           <button
             type="button"
             onClick={closeImportExport}
             aria-label="关闭窗口 (Esc)"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Tab Strip */}
-        <div className="flex gap-1 overflow-x-auto border-b border-[var(--wms-border)] px-4 py-2">
+        <div className="wms-scroll flex gap-1 overflow-x-auto border-b border-[var(--wms-border)] px-2.5 py-2 sm:px-4">
           {MODAL_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = importExportTab === tab.id;
@@ -324,7 +335,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                 key={tab.id}
                 type="button"
                 onClick={() => openImportExport(tab.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-colors sm:px-3 ${
                   active
                     ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
                     : 'text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
@@ -338,14 +349,14 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
         </div>
 
         {/* Body */}
-        <div className="wms-scroll flex-1 overflow-y-auto p-5">
-          {/* Tab 1: Native .wms.json & Local Drafts */}
+        <div className="wms-scroll flex-1 overflow-y-auto overflow-x-hidden p-3.5 sm:p-5">
+          {/* Tab 1: Native .worldmap.json / WorldLoom BaseMapDocument & Local Drafts */}
           {importExportTab === 'project' && (
-            <div className="flex flex-col gap-5">
+            <div className="flex flex-col gap-4 sm:gap-5">
               <div className="grid gap-3 sm:grid-cols-2">
-                <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-4">
+                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3.5 sm:p-4">
                   <div>
-                    <h3 className="m-0 text-[14px] font-semibold">导出无损工程文件</h3>
+                    <h3 className="m-0 text-[14px] font-semibold">导出原生无损工程</h3>
                     <p className="mt-1 text-[13px] leading-relaxed text-[var(--wms-text-muted)]">
                       完整保留世界种子、手绘地形与疆域修改、时间线快照、演进日志与所有外部扩展数据。
                     </p>
@@ -353,10 +364,10 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                   <button
                     type="button"
                     onClick={() => void exportProjectFile()}
-                    className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-4 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] hover:opacity-90"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] hover:opacity-90"
                   >
-                    <Download className="h-4 w-4" />
-                    下载 .wms.json
+                    <Download className="h-4 w-4 shrink-0" />
+                    下载 .worldmap.json
                   </button>
                 </div>
 
@@ -367,27 +378,48 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                   }}
                   onDragLeave={() => setDragOver(false)}
                   onDrop={(e) => void handleDropImport(e)}
-                  className={`flex flex-col justify-between gap-3 rounded-xl border-2 border-dashed p-4 transition-colors ${
+                  className={`flex min-w-0 flex-col justify-between gap-3 rounded-xl border-2 border-dashed p-3.5 transition-colors sm:p-4 ${
                     dragOver
                       ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
                       : 'border-[var(--wms-border)] bg-[var(--wms-surface)]'
                   }`}
                 >
                   <div>
-                    <h3 className="m-0 text-[14px] font-semibold">导入工程文件</h3>
+                    <h3 className="m-0 text-[14px] font-semibold">导入工程或基准底图</h3>
                     <p className="mt-1 text-[13px] leading-relaxed text-[var(--wms-text-muted)]">
-                      点击选择或拖拽本地 <code>.wms.json</code> 文件至此，导入前自动执行安全与版本校验。
+                      支持选择或拖拽 <code>.worldmap.json</code>、<code>.wms.json</code>、<code>.json</code>，自动识别工作室工程与 WorldLoom 基准底图并做安全校验。
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => void handlePickerImport()}
-                    className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-4 py-2 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3.5 py-2 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
                   >
-                    <Upload className="h-4 w-4" />
+                    <Upload className="h-4 w-4 shrink-0" />
                     选择本地文件
                   </button>
                 </div>
+              </div>
+
+              {/* WorldLoom BaseMapDocument Dedicated Export Card */}
+              <div className="wm-bridge-callout flex flex-col justify-between gap-3 p-3.5 sm:flex-row sm:items-center sm:p-4">
+                <div className="min-w-0 flex-1">
+                  <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wm-text)]">
+                    <Layers className="h-4 w-4 shrink-0 text-[var(--wm-accent)]" />
+                    导出 WorldLoom 基准底图（BaseMapDocument）
+                  </h3>
+                  <p className="mt-1 mb-0 text-[13px] leading-relaxed text-[var(--wm-text-muted)]">
+                    打包稳定的区域与地点编号及完整底图几何，可直接供 SillyTavern / WorldLoom 做四层时序叠绘，也能随时重新导回本工作台无损继续编辑。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={exportBaseMapFile}
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--wm-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wm-accent-text)] transition-opacity hover:opacity-90"
+                >
+                  <Download className="h-4 w-4 shrink-0" />
+                  导出 WorldLoom 基准底图
+                </button>
               </div>
 
               {importError && (
@@ -642,7 +674,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
           {importExportTab === 'geojson' && (
             <div className="flex flex-col gap-4">
               <p className="m-0 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3.5 text-[13px] leading-relaxed text-[var(--wms-text-muted)]">
-                遵循 RFC 7946 标准导出（含合法环闭合与右手定则），适合接入 MapLibre、Leaflet、QGIS 等地理与游戏引擎。如需再次编辑请保留 <code>.wms.json</code> 工程文件。
+                遵循 RFC 7946 标准导出（含合法环闭合与右手定则），适合接入 MapLibre、Leaflet、QGIS 等地理与游戏引擎。如需再次编辑请保留 <code>.worldmap.json</code> 工程文件。
               </p>
 
               <div className="flex flex-col gap-1.5">
@@ -731,15 +763,57 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
             </div>
           )}
 
-          {/* Tab 5: Cross-Web Embed & Living Map Demo */}
+          {/* Tab 5: Cross-Web Embed, Offline ESM Runtime & Living Map Demos */}
           {importExportTab === 'embed' && (
             <div className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-accent-soft)] p-3.5">
+              {/* WorldLoom / SillyTavern Bidirectional Bridge & Offline ESM Runtime */}
+              <div className="wm-bridge-callout flex flex-col gap-3 p-3.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-[var(--wm-text)]">
+                      WorldLoom / SillyTavern 双向对接与独立离线 ESM 运行时
+                    </div>
+                    <p className="mt-1 mb-0 text-[13px] leading-relaxed text-[var(--wm-text-muted)]">
+                      零 React 依赖的独立离线模块 <code>dist/world-map-runtime.mjs</code>（搭配 <code>dist/world-map-runtime.css</code>），通过 <code>mountWorldMap()</code> 直接挂载 60 FPS 四层时序地图，原生支持盲玩防剧透、多世界切换与 0 费用本地地理简报。
+                    </p>
+                  </div>
+                  <a
+                    href="./examples/worldloom-bridge-demo.html"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-[var(--wm-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wm-accent-text)] no-underline hover:opacity-90"
+                  >
+                    打开 WorldLoom 演示页
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[var(--wm-text-muted)]">
+                      离线 ESM 快速挂载代码
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(esmRuntimeSnippet, '离线 ESM 接入代码')}
+                      className="inline-flex shrink-0 items-center gap-1 text-[13px] font-medium text-[var(--wm-accent)] hover:underline"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制代码
+                    </button>
+                  </div>
+                  <pre className="wms-scroll m-0 max-w-full overflow-x-auto rounded-xl border border-[var(--wm-border)] bg-[var(--wm-surface-elevated)] p-3 font-mono text-[12px] leading-relaxed text-[var(--wm-text)]">
+                    {esmRuntimeSnippet}
+                  </pre>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3.5">
                 <div className="min-w-0 flex-1">
                   <div className="font-semibold text-[var(--wms-text)]">
-                    活地图跨网页联动演示页
+                    活地图跨网页 iframe 联动演示页
                   </div>
-                  <p className="mt-0.5 text-[13px] text-[var(--wms-text-muted)]">
+                  <p className="mt-0.5 mb-0 text-[13px] text-[var(--wms-text-muted)]">
                     体验外部网站通过 <code>world-map-studio/v1</code> 实时修铁路、改疆域、沉陆地、派小队与双向点击联动。
                   </p>
                 </div>
@@ -747,9 +821,9 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                   href="./examples/embed-host-demo.html"
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] no-underline hover:opacity-90"
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-text)] no-underline hover:bg-[var(--wms-surface-hover)]"
                 >
-                  打开演示页
+                  打开 iframe 演示页
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
               </div>

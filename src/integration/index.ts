@@ -6,4 +6,5 @@
 export * from './urlMode';
 export * from './protocol';
 export * from './hostBridge';
+export * from './bridgeTransport';
 export * from './sdk/embedClient';

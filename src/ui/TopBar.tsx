@@ -290,9 +290,9 @@ export function TopBar({ studio }: TopBarProps) {
   }
 
   return (
-    <header className="pointer-events-none fixed inset-x-0 top-3 z-30 flex items-start justify-between gap-2 px-3 md:px-4">
+    <header className="pointer-events-none fixed inset-x-0 top-2.5 z-30 flex items-start justify-between gap-1.5 px-2 sm:top-3 sm:gap-2 sm:px-3 md:px-4">
       {/* Left Floating Capsule: Panel toggle + Map Title + Seed + Random */}
-      <div className="wms-glass pointer-events-auto flex min-w-0 max-w-[62vw] items-center gap-1.5 rounded-full px-2 py-1.5 md:max-w-[440px] lg:max-w-[520px] xl:max-w-[600px]">
+      <div className="wms-glass pointer-events-auto flex min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 py-1 sm:gap-1.5 sm:px-2 sm:py-1.5 md:flex-none md:max-w-[440px] lg:max-w-[520px] xl:max-w-[600px]">
         <button
           type="button"
           onClick={() => setLeftPanelOpen(!leftPanelOpen)}
@@ -307,11 +307,11 @@ export function TopBar({ studio }: TopBarProps) {
           <PanelLeft className="h-4 w-4" />
         </button>
 
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--wms-accent-soft)] text-[var(--wms-accent)] md:hidden">
+        <div className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--wms-accent-soft)] text-[var(--wms-accent)] min-[380px]:flex md:hidden">
           <Compass className="h-4 w-4" />
         </div>
 
-        <div className="min-w-0 flex-1 px-1">
+        <div className="min-w-0 flex-1 px-0.5 sm:px-1">
           {editingTitle && !isReadOnly ? (
             <input
               ref={titleInputRef}
@@ -327,7 +327,7 @@ export function TopBar({ studio }: TopBarProps) {
                 }
               }}
               aria-label="编辑地图标题"
-              className="w-full rounded-md border border-[var(--wms-accent)] bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[14px] font-semibold text-[var(--wms-text)] outline-none"
+              className="w-full min-w-0 rounded-md border border-[var(--wms-accent)] bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[14px] font-semibold text-[var(--wms-text)] outline-none"
             />
           ) : (
             <button
@@ -335,7 +335,7 @@ export function TopBar({ studio }: TopBarProps) {
               disabled={isReadOnly}
               onClick={() => !isReadOnly && setEditingTitle(true)}
               title={isReadOnly ? doc.meta.title : '点击修改地图名称'}
-              className="group flex max-w-full items-center gap-1.5 truncate rounded-md px-1 py-0.5 text-left text-[14px] font-semibold text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:cursor-default disabled:hover:bg-transparent"
+              className="group flex max-w-full items-center gap-1 truncate rounded-md px-1 py-0.5 text-left text-[13px] font-semibold text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:cursor-default disabled:hover:bg-transparent sm:gap-1.5 sm:text-[14px]"
             >
               <span className="truncate">{doc.meta.title}</span>
               {!isReadOnly && (
@@ -362,9 +362,9 @@ export function TopBar({ studio }: TopBarProps) {
             onClick={requestRandomWorld}
             aria-label="随机生成新世界"
             title="随机生成新世界"
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--wms-accent)] px-3 text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--wms-accent)] text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 sm:w-auto sm:px-3"
           >
-            <Shuffle className="h-3.5 w-3.5" />
+            <Shuffle className="h-3.5 w-3.5 shrink-0" />
             <span className="hidden sm:inline">新世界</span>
           </button>
         )}
@@ -408,7 +408,7 @@ export function TopBar({ studio }: TopBarProps) {
       </div>
 
       {/* Right Floating Capsule: Themes + Mode + Import/Export + Hide Panels */}
-      <div className="wms-glass pointer-events-auto flex shrink-0 items-center gap-1 rounded-full p-1.5">
+      <div className="wms-glass pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-full p-1 sm:gap-1 sm:p-1.5">
         {/* 3 Theme quick switch */}
         <div
           className="hidden items-center gap-0.5 rounded-full bg-[var(--wms-surface-hover)] p-0.5 xl:flex"
@@ -443,7 +443,7 @@ export function TopBar({ studio }: TopBarProps) {
 
         {/* Compact theme dot cycle on smaller screens */}
         <div
-          className="flex items-center gap-1 px-1 xl:hidden"
+          className="flex items-center gap-1 px-0.5 sm:px-1 xl:hidden"
           role="group"
           aria-label="切换地图主题"
         >
@@ -456,7 +456,7 @@ export function TopBar({ studio }: TopBarProps) {
                 onClick={() => setTheme(t.id)}
                 aria-label={`切换至${t.name}`}
                 title={t.name}
-                className={`h-6 w-6 rounded-full border-2 transition-transform ${
+                className={`h-6 w-6 shrink-0 rounded-full border-2 transition-transform ${
                   active ? 'scale-110 border-[var(--wms-accent)]' : 'border-[var(--wms-border)]'
                 }`}
                 style={{
@@ -498,11 +498,11 @@ export function TopBar({ studio }: TopBarProps) {
           title={
             saveState === 'saving'
               ? '正在自动保存草稿 · 点击导入/导出'
-              : '导入或导出工程、PNG、SVG、GeoJSON 与嵌入链接'
+              : '导入或导出工程、WorldLoom 基准底图、PNG、SVG、GeoJSON 与嵌入链接'
           }
-          className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] sm:w-auto sm:px-2.5"
         >
-          <Download className="h-3.5 w-3.5" />
+          <Download className="h-3.5 w-3.5 shrink-0" />
           <span className="hidden sm:inline">导入导出</span>
         </button>
 

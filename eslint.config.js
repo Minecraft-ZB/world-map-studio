@@ -46,7 +46,13 @@ export default tseslint.config(
     },
   },
   {
-    files: ['scripts/**/*.mjs', 'vite.config.ts', 'vitest.config.ts', 'eslint.config.js'],
+    files: [
+      'scripts/**/*.mjs',
+      'vite.config.ts',
+      'vite.runtime.config.ts',
+      'vitest.config.ts',
+      'eslint.config.js',
+    ],
     languageOptions: {
       globals: {
         ...globals.node,
@@ -60,6 +66,7 @@ export default tseslint.config(
       'src/schema/**/*.ts',
       'src/engine/**/*.ts',
       'src/bridge/**/*.ts',
+      'src/runtime/**/*.ts',
       'src/renderer/**/*.ts',
       'src/themes/**/*.ts',
       'src/integration/**/*.ts',
@@ -72,11 +79,11 @@ export default tseslint.config(
           paths: [
             {
               name: 'react',
-              message: 'Core layers (schema/engine/bridge/renderer/themes/integration/adapters) must remain 100% React-free.',
+              message: 'Core layers (schema/engine/bridge/runtime/renderer/themes/integration/adapters) must remain 100% React-free.',
             },
             {
               name: 'react-dom',
-              message: 'Core layers (schema/engine/bridge/renderer/themes/integration/adapters) must remain 100% React-free.',
+              message: 'Core layers (schema/engine/bridge/runtime/renderer/themes/integration/adapters) must remain 100% React-free.',
             },
             {
               name: 'lucide-react',

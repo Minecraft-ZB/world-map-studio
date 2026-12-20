@@ -21,6 +21,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, 'index.html'),
         'embed-host-demo': path.resolve(__dirname, 'examples/embed-host-demo.html'),
+        'worldloom-bridge-demo': path.resolve(__dirname, 'examples/worldloom-bridge-demo.html'),
       },
       output: {
         manualChunks(id) {
@@ -36,6 +37,8 @@ export default defineConfig({
           if (
             id.includes('/src/schema/') ||
             id.includes('/src/engine/') ||
+            id.includes('/src/bridge/') ||
+            id.includes('/src/runtime/') ||
             id.includes('/src/renderer/') ||
             id.includes('/src/themes/') ||
             id.includes('/src/integration/') ||
