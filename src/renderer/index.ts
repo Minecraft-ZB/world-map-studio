@@ -44,11 +44,15 @@ export {
   sampleRouteAlongArc,
   offsetPolyline,
   computeRouteScaleComp,
+  buildAirLaneGeometry,
+  drawAirplaneGlyph,
+  drawAirLaneStroke,
   drawRailwayStroke,
   drawRoadStroke,
   drawSeaLaneStroke,
   drawRoutes,
   type RouteArcSample,
+  type AirLaneGeometry,
   type DrawRoutesOptions,
 } from './drawRoutes';
 
@@ -71,14 +75,29 @@ export {
   drawMapFrameAndVignette,
   drawExportTitleCartouche,
   drawExportLegend,
+  formatBoundaryAnchorText,
+  drawBoundaryAnchors,
   type DrawFeatureSymbolsOptions,
   type RiverLabelPlacement,
   type DrawRiverLabelsOptions,
 } from './drawSymbols';
 
 export {
+  resolveBackdropBounds,
+  isDrawableImageSource,
+  hasRenderableBackdrop,
+  selectVisibleBackdropTiles,
+  drawBackdropToContext,
+  type CanvasBackdropSource,
+  type VisibleBackdropTile,
+  type BackdropDrawResult,
+} from './backdropRenderer';
+
+export {
   MapCanvasRenderer,
   extractContourSegments,
+  resolveCellBathymetryZone,
+  getBathymetryZonePalette,
   renderGeographyBaseToContext,
   renderRealmsToContext,
   renderWaterAndCoastlinesToContext,
@@ -87,6 +106,7 @@ export {
   resolveLabelColor,
   resolveLabelFontFamily,
   type CanvasSafeInsets,
+  type CanvasOnionSkinOptions,
   type CanvasRenderOptions,
   type MapCanvasRendererStats,
 } from './canvasRenderer';
@@ -106,6 +126,7 @@ export {
 export {
   clampExportDimensions,
   exportToPng,
+  type ExportPngExtras,
   type ExportPngResult,
 } from './exportPng';
 

@@ -6,6 +6,7 @@
  * MUST implement and consume these exact interfaces.
  */
 
+import type { BoundaryAnchor } from './atlas';
 import type {
   AnnotationEntity,
   BBox,
@@ -74,6 +75,27 @@ export interface RenderedRiver {
   flow: number;
 }
 
+export const ALL_BATHYMETRY_ZONES = [
+  'shoal',
+  'shelf',
+  'slope',
+  'basin',
+  'trench',
+] as const;
+export type BathymetryZone = (typeof ALL_BATHYMETRY_ZONES)[number];
+
+export interface BathymetryContourLevel {
+  level: number;
+  depthMeters: number;
+  segments: Array<[Vec2, Vec2]>;
+}
+
+export interface RenderedBathymetry {
+  maxDepthMeters: number;
+  zoneThresholds: number[];
+  contourSegments?: BathymetryContourLevel[];
+}
+
 export interface RenderedBiomeCell {
   cellId: number;
   polygon: Vec2[];
@@ -88,6 +110,12 @@ export interface RenderedBiomeCell {
   isLake: boolean;
   biome: BiomeId;
   realmId: string | null;
+  /** Normalized ocean depth in [0, 1] for marine cells (undefined for land). */
+  waterDepthNormalized?: number;
+  /** Estimated ocean depth in meters for marine cells (undefined for land). */
+  waterDepthMeters?: number;
+  /** Classified bathymetric zone for marine cells (undefined for land). */
+  bathymetryZone?: BathymetryZone;
 }
 
 export interface RenderedRealm {
@@ -179,6 +207,9 @@ export interface RenderScene {
   routes: RouteEntity[];
   annotations: AnnotationEntity[];
   labels: RenderedLabel[];
+  bathymetry?: RenderedBathymetry;
+  boundaryAnchors?: BoundaryAnchor[];
+  activeZLayerId?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -367,6 +398,8 @@ export interface TerrainPointInfo {
   elevation: number;
   biome: BiomeId;
   realmId: string | null;
+  waterDepthMeters?: number;
+  bathymetryZone?: BathymetryZone;
 }
 
 export interface HitTestOptions {

@@ -5,6 +5,7 @@
 import type {
   AnnotationKind,
   AppMode,
+  BathymetryZone,
   BiomeId,
   EmbedControlsMode,
   GeneratorParams,
@@ -72,6 +73,31 @@ export type ImportExportTab = 'project' | 'png' | 'svg' | 'geojson' | 'embed';
 
 export type LeftPanelTab = 'generate' | 'layers';
 
+export type GenerateDrawerTab = 'backdrop' | 'generate';
+
+export type LayersDrawerTab = 'layers' | 'atlas';
+
+export type BackdropImportStage =
+  | 'idle'
+  | 'reading'
+  | 'overview'
+  | 'tiling'
+  | 'done'
+  | 'error';
+
+export interface BackdropImportState {
+  stage: BackdropImportStage;
+  percent: number;
+  fileName?: string;
+  error?: string;
+}
+
+export interface BathymetryHoverInfo {
+  depthMeters: number;
+  zone: BathymetryZone;
+  worldPoint: Vec2;
+}
+
 export interface ToolSettings {
   settlementKind: SettlementKind;
   routeKind: RouteKind;
@@ -80,6 +106,8 @@ export interface ToolSettings {
   terrainBrushMode: TerrainBrushMode;
   terrainBrushBiome: BiomeId;
   terrainBrushRadius: number;
+  terrainBrushJagged: boolean;
+  terrainBrushJaggedStrength: number;
   realmBrushTargetId: string | null;
   realmBrushRadius: number;
   touchDrawLocked: boolean;

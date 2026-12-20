@@ -8,6 +8,7 @@
 import type {
   AnnotationEntity,
   BBox,
+  BoundaryAnchor,
   EntitySource,
   RenderedFeatureSymbol,
   RenderedRealm,
@@ -17,6 +18,7 @@ import type {
   TransientOverlayPin,
   Vec2,
 } from '../schema';
+import { drawAirplaneGlyph } from './drawRoutes';
 import {
   getZoomLodTier,
   type ScaleBarMetrics,
@@ -868,16 +870,20 @@ export function getSettlementRadius(kind: SettlementEntity['kind']): number {
       return 7.5;
     case 'city':
       return 5.8;
+    case 'airport':
+      return 5.8;
     case 'fortress':
       return 5.6;
     case 'port':
       return 5.4;
-    case 'town':
-      return 4.4;
     case 'landmark':
       return 5.0;
     case 'ruin':
       return 4.6;
+    case 'town':
+      return 4.5;
+    case 'village':
+      return 2.8;
     default:
       return 3.5;
   }
@@ -901,7 +907,8 @@ export function drawSettlementIcon(
       ? theme.settlements.capitalFill
       : settlement.kind === 'city' ||
           settlement.kind === 'fortress' ||
-          settlement.kind === 'port'
+          settlement.kind === 'port' ||
+          settlement.kind === 'airport'
         ? theme.settlements.cityFill
         : theme.settlements.townFill;
 
@@ -911,7 +918,8 @@ export function drawSettlementIcon(
       ? theme.settlements.capitalStroke
       : settlement.kind === 'city' ||
           settlement.kind === 'fortress' ||
-          settlement.kind === 'port'
+          settlement.kind === 'port' ||
+          settlement.kind === 'airport'
         ? theme.settlements.cityStroke
         : theme.settlements.townStroke;
 
@@ -919,11 +927,17 @@ export function drawSettlementIcon(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Crisp halo backing so icons pop on any terrain or realm
+  // Crisp halo backing so icons pop on any terrain, realm, or backdrop artwork
   ctx.beginPath();
-  ctx.arc(x, y, r + 2.2 * scaleComp, 0, Math.PI * 2);
+  ctx.arc(
+    x,
+    y,
+    r + (settlement.kind === 'village' ? 1.5 : 2.2) * scaleComp,
+    0,
+    Math.PI * 2,
+  );
   ctx.fillStyle = theme.typography.haloColor;
-  ctx.globalAlpha = 0.72;
+  ctx.globalAlpha = settlement.kind === 'village' ? 0.58 : 0.74;
   ctx.fill();
   ctx.globalAlpha = isRuined ? 0.72 : 1;
 
@@ -981,6 +995,41 @@ export function drawSettlementIcon(
     ctx.moveTo(x - r * 0.5, y + r * 0.18);
     ctx.quadraticCurveTo(x, y + r * 0.72, x + r * 0.5, y + r * 0.18);
     ctx.stroke();
+  } else if (settlement.kind === 'airport') {
+    // Modern aviation badge: rounded medallion + runway guide + NE aircraft silhouette
+    const aviationAccent = isRuined
+      ? theme.settlements.ruinedColor
+      : theme.isDark
+        ? '#38bdf8'
+        : '#0284c7';
+    ctx.beginPath();
+    ctx.arc(x, y, r * 1.06, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = aviationAccent;
+    ctx.lineWidth = 1.5 * scaleComp;
+    ctx.stroke();
+
+    // Subtle dashed runway guide behind aircraft
+    ctx.save();
+    ctx.strokeStyle = aviationAccent;
+    ctx.globalAlpha *= 0.35;
+    ctx.lineWidth = 0.9 * scaleComp;
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.62, y + r * 0.62);
+    ctx.lineTo(x + r * 0.62, y - r * 0.62);
+    ctx.stroke();
+    ctx.restore();
+
+    drawAirplaneGlyph(
+      ctx,
+      x,
+      y,
+      -Math.PI * 0.25,
+      r * 0.68,
+      isRuined ? theme.settlements.ruinedColor : stroke,
+      fill,
+    );
   } else if (settlement.kind === 'city') {
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
@@ -1012,15 +1061,31 @@ export function drawSettlementIcon(
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 1.45 * scaleComp;
     ctx.stroke();
+  } else if (settlement.kind === 'village') {
+    // Distinctly lighter, smaller open hollow micro-dot separating village from town
+    ctx.globalAlpha *= 0.86;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = theme.typography.haloColor;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.05 * scaleComp;
+    ctx.stroke();
   } else {
-    // town / village
+    // town: crisp filled circle + subtle center pip (heavier than village, lighter than city)
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fillStyle = fill;
     ctx.fill();
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1.3 * scaleComp;
+    ctx.lineWidth = 1.35 * scaleComp;
     ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.26, 0, Math.PI * 2);
+    ctx.fillStyle = stroke;
+    ctx.globalAlpha *= 0.65;
+    ctx.fill();
   }
 
   // Living World status indicators
@@ -1433,21 +1498,31 @@ export function drawScaleBar(
     halfLeft - zeroRight >= minGap &&
     endLeft - halfRight >= minGap;
 
-  // Translucent card backdrop sized to comfortably frame bar + labels
+  // Soft low-glare translucent card backdrop harmonious across all 4 built-in themes
   const boxX = x - 10;
   const boxRight = Math.max(x + w + 16, endAnchorRight + 10);
   const boxW = boxRight - boxX;
 
-  ctx.fillStyle = theme.isDark
-    ? 'rgba(6, 13, 24, 0.84)'
-    : 'rgba(255, 251, 242, 0.78)';
+  const backingFill = theme.isDark
+    ? 'rgba(10, 18, 32, 0.72)'
+    : theme.id === 'tracing-overlay'
+      ? 'rgba(255, 255, 255, 0.76)'
+      : theme.id === 'modern-atlas'
+        ? 'rgba(248, 250, 252, 0.74)'
+        : 'rgba(251, 245, 232, 0.72)';
+
+  ctx.fillStyle = backingFill;
   ctx.strokeStyle = theme.decorations.scaleBarStroke;
-  ctx.globalAlpha = theme.isDark ? 0.94 : 0.88;
-  ctx.lineWidth = theme.isDark ? 1 : 0.85;
+  ctx.globalAlpha = theme.isDark ? 0.9 : 0.86;
+  ctx.lineWidth = 0.85;
   ctx.beginPath();
-  ctx.rect(boxX, y - 20, boxW, 34);
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(boxX, y - 20, boxW, 34, 6);
+  } else {
+    ctx.rect(boxX, y - 20, boxW, 34);
+  }
   ctx.fill();
-  ctx.globalAlpha = theme.isDark ? 0.55 : 0.34;
+  ctx.globalAlpha = theme.isDark ? 0.34 : 0.24;
   ctx.stroke();
   ctx.globalAlpha = 1;
 
@@ -1691,6 +1766,186 @@ export function drawExportLegend(
       ctx.strokeRect(x + 14, cy - 5, 16, 10);
     });
   });
+
+  ctx.restore();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Child Map Four-Edge External Junction Anchors (`scene.boundaryAnchors`)    */
+/* -------------------------------------------------------------------------- */
+
+export function formatBoundaryAnchorText(anchor: BoundaryAnchor): string {
+  const arrow =
+    anchor.edge === 'north'
+      ? '↑'
+      : anchor.edge === 'south'
+        ? '↓'
+        : anchor.edge === 'west'
+          ? '←'
+          : '→';
+  const kindPrefix =
+    anchor.kind === 'sea_lane'
+      ? '⚓ '
+      : anchor.kind === 'air_lane'
+        ? '✈ '
+        : anchor.kind === 'railway'
+          ? '═ '
+          : anchor.kind === 'river'
+            ? '≈ '
+            : '';
+  const raw = anchor.label.trim();
+  const base =
+    anchor.targetName && !raw.includes(anchor.targetName)
+      ? `${raw} · 往${anchor.targetName}`
+      : raw || (anchor.targetName ? `往${anchor.targetName}` : '外部路口');
+  const clipped = base.length > 22 ? `${base.slice(0, 21)}…` : base;
+  const alreadyPrefixed = /^[↑↓←→⚓✈═≈]/.test(clipped);
+  return alreadyPrefixed ? clipped : `${arrow} ${kindPrefix}${clipped}`;
+}
+
+function resolveBoundaryAnchorColor(
+  kind: BoundaryAnchor['kind'],
+  theme: ThemeTokens,
+): string {
+  switch (kind) {
+    case 'railway':
+      return theme.routes.railwayColor;
+    case 'sea_lane':
+      return theme.routes.seaLaneColor;
+    case 'air_lane':
+      return theme.isDark ? '#38bdf8' : '#0284c7';
+    case 'river':
+      return theme.water.riverStroke;
+    case 'coastline':
+      return theme.land.coastlineStroke;
+    default:
+      return theme.routes.roadColor;
+  }
+}
+
+/**
+ * Draws refined directional signpost badges along the 4 edges of a materialized child map
+ * (`scene.boundaryAnchors`), showing where parent roads, rails, rivers, and sea/air lanes
+ * enter the map without obstructing the central editing workspace.
+ */
+export function drawBoundaryAnchors(
+  ctx: CanvasRenderingContext2D,
+  anchors: readonly BoundaryAnchor[],
+  sceneWidth: number,
+  sceneHeight: number,
+  theme: ThemeTokens,
+  viewportScale = 1,
+): void {
+  if (!anchors.length) return;
+  const safeScale = Math.max(0.35, Number.isFinite(viewportScale) ? viewportScale : 1);
+  const inv = 1 / Math.pow(safeScale, 0.55);
+
+  const fontSize = Math.max(9.5, Math.min(13, 11.2 * inv));
+  const padX = 9 * inv;
+  const pillH = Math.max(18, 22 * inv);
+  const edgeInset = 18 * inv;
+  const stubLen = 28 * inv;
+
+  const pillBg = theme.isDark
+    ? 'rgba(13, 21, 34, 0.86)'
+    : theme.id === 'tracing-overlay'
+      ? 'rgba(255, 255, 255, 0.9)'
+      : 'rgba(253, 249, 240, 0.9)';
+  const textFill = theme.typography.settlementColor;
+
+  ctx.save();
+  ctx.font = `600 ${fontSize}px ${theme.typography.sansFamily}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  for (let i = 0; i < anchors.length; i += 1) {
+    const anchor = anchors[i];
+    const accent = resolveBoundaryAnchorColor(anchor.kind, theme);
+    const label = formatBoundaryAnchorText(anchor);
+    const textW = ctx.measureText(label).width;
+    const pillW = Math.min(Math.max(76 * inv, textW + padX * 2), sceneWidth * 0.34);
+
+    const rawX = Number.isFinite(anchor.position[0])
+      ? anchor.position[0]
+      : anchor.edge === 'west'
+        ? 0
+        : anchor.edge === 'east'
+          ? sceneWidth
+          : anchor.edgeOffset * sceneWidth;
+    const rawY = Number.isFinite(anchor.position[1])
+      ? anchor.position[1]
+      : anchor.edge === 'north'
+        ? 0
+        : anchor.edge === 'south'
+          ? sceneHeight
+          : anchor.edgeOffset * sceneHeight;
+
+    let cx = rawX;
+    let cy = rawY;
+    let inwardX = 0;
+    let inwardY = 0;
+
+    if (anchor.edge === 'north') {
+      cx = Math.max(pillW * 0.5 + 10, Math.min(sceneWidth - pillW * 0.5 - 10, rawX));
+      cy = edgeInset + pillH * 0.5;
+      inwardY = 1;
+    } else if (anchor.edge === 'south') {
+      cx = Math.max(pillW * 0.5 + 10, Math.min(sceneWidth - pillW * 0.5 - 10, rawX));
+      cy = sceneHeight - edgeInset - pillH * 0.5;
+      inwardY = -1;
+    } else if (anchor.edge === 'west') {
+      cx = edgeInset + pillW * 0.5;
+      cy = Math.max(pillH * 0.5 + 14, Math.min(sceneHeight - pillH * 0.5 - 14, rawY));
+      inwardX = 1;
+    } else {
+      cx = sceneWidth - edgeInset - pillW * 0.5;
+      cy = Math.max(pillH * 0.5 + 14, Math.min(sceneHeight - pillH * 0.5 - 14, rawY));
+      inwardX = -1;
+    }
+
+    const edgePtX =
+      anchor.edge === 'west' ? 0 : anchor.edge === 'east' ? sceneWidth : cx;
+    const edgePtY =
+      anchor.edge === 'north' ? 0 : anchor.edge === 'south' ? sceneHeight : cy;
+
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.58;
+    ctx.lineWidth = Math.max(1.2, 2.0 * inv);
+    ctx.setLineDash([4 * inv, 3 * inv]);
+    ctx.beginPath();
+    ctx.moveTo(edgePtX, edgePtY);
+    ctx.lineTo(
+      edgePtX + inwardX * (edgeInset + pillH + stubLen),
+      edgePtY + inwardY * (edgeInset + pillH + stubLen),
+    );
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    const rx = cx - pillW * 0.5;
+    const ry = cy - pillH * 0.5;
+    ctx.save();
+    ctx.fillStyle = pillBg;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = Math.max(1.0, 1.35 * inv);
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(rx, ry, pillW, pillH, pillH * 0.45);
+    } else {
+      ctx.rect(rx, ry, pillW, pillH);
+    }
+    ctx.fill();
+    ctx.globalAlpha = 0.78;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = textFill;
+    ctx.fillText(label, cx, cy + 0.5 * inv);
+    ctx.restore();
+  }
 
   ctx.restore();
 }

@@ -477,8 +477,9 @@ function createFixtureDocAndScene(): { doc: MapDocumentV1; scene: RenderScene } 
 }
 
 describe('Themes Registry & Token Completeness', () => {
-  it('exposes all 3 built-in themes and safely resolves fallback', () => {
-    expect(THEME_LIST).toHaveLength(3);
+  it('exposes all 4 built-in themes (including tracing-overlay) and safely resolves fallback', () => {
+    expect(THEME_LIST).toHaveLength(4);
+    expect(THEME_LIST.map((t) => t.id)).toContain('tracing-overlay');
     expect(Object.keys(THEMES).sort()).toEqual([...ALL_THEME_IDS].sort());
     expect(getThemeTokens()).toBe(THEMES[DEFAULT_THEME_ID]);
     expect(getThemeTokens('unknown-theme')).toBe(THEMES['parchment-fantasy']);
@@ -491,7 +492,7 @@ describe('Themes Registry & Token Completeness', () => {
     }
   });
 
-  it('validates all CSS colors, biome coverage, and offline font stacks across all 3 themes', () => {
+  it('validates all CSS colors, biome coverage, and offline font stacks across all 4 themes', () => {
     for (const theme of THEME_LIST) {
       assertValidCssColor(theme.ocean.deep, `${theme.id}.ocean.deep`);
       assertValidCssColor(theme.ocean.mid, `${theme.id}.ocean.mid`);

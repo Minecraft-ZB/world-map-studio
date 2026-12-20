@@ -9,7 +9,7 @@
  *   `MobileSheet` expands to `half` / `full`.
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ChevronDown,
   Hand,
@@ -20,14 +20,14 @@ import {
   Plus,
   Redo2,
   Route,
+  Sparkles,
   StickyNote,
   Undo2,
   Wrench,
   X,
 } from 'lucide-react';
 import {
-  ALL_ROUTE_KINDS,
-  ALL_SETTLEMENT_KINDS,
+  ERA_PRESET_CONFIG,
   type BiomeId,
   type RouteKind,
   type SettlementKind,
@@ -39,6 +39,7 @@ import {
   type UseMapStudioReturn,
 } from '../state';
 import {
+  ERA_PRESET_LABELS,
   PAINTABLE_BIOMES,
   ROUTE_KIND_LABELS,
   SETTLEMENT_KIND_LABELS,
@@ -75,6 +76,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   const {
     document: doc,
     scene,
+    eraPreset,
     isReadOnly,
     panelsHidden,
     activeTool,
@@ -94,11 +96,19 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   } = studio;
 
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [moreSettlementsOpen, setMoreSettlementsOpen] = useState(false);
+  const [moreRoutesOpen, setMoreRoutesOpen] = useState(false);
+
+  useEffect(() => {
+    setMoreSettlementsOpen(false);
+    setMoreRoutesOpen(false);
+  }, [activeTool, eraPreset]);
 
   if (isReadOnly || panelsHidden) {
     return null;
   }
 
+  const eraConfig = ERA_PRESET_CONFIG[eraPreset] ?? ERA_PRESET_CONFIG.fantasy;
   const activeToolMeta =
     CORE_TOOLS.find((t) => t.id === activeTool) ?? CORE_TOOLS[0];
   const ActiveToolIcon = activeToolMeta.icon;
@@ -134,14 +144,28 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     const isDesktop = compactLayout === 'desktop';
 
     if (activeTool === 'settlement') {
+      const primaryKinds = eraConfig.primarySettlementKinds;
+      const secondaryKinds = eraConfig.secondarySettlementKinds;
+      const selectedInSecondary = secondaryKinds.includes(
+        toolSettings.settlementKind,
+      );
+
       return (
         <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-[11px] text-[var(--wms-text-muted)]">
+            <span>时代：{ERA_PRESET_LABELS[eraPreset].name}</span>
+          </div>
           <div className="grid grid-cols-2 gap-1">
-            {ALL_SETTLEMENT_KINDS.map((kind: SettlementKind) => (
+            {primaryKinds.map((kind: SettlementKind) => (
               <button
                 key={kind}
                 type="button"
-                onClick={() => updateToolSettings({ settlementKind: kind })}
+                aria-label={`选择地点类型：${SETTLEMENT_KIND_LABELS[kind]}`}
+                aria-pressed={toolSettings.settlementKind === kind}
+                onClick={() => {
+                  updateToolSettings({ settlementKind: kind });
+                  setMoreSettlementsOpen(false);
+                }}
                 className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] transition-colors ${
                   toolSettings.settlementKind === kind
                     ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
@@ -152,6 +176,57 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
               </button>
             ))}
           </div>
+
+          {secondaryKinds.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="展开更多地点类型"
+                aria-expanded={moreSettlementsOpen}
+                onClick={() => setMoreSettlementsOpen((prev) => !prev)}
+                className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                  selectedInSecondary
+                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+                    : 'border-[var(--wms-border)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
+                }`}
+              >
+                <span>
+                  {selectedInSecondary
+                    ? `更多 · ${SETTLEMENT_KIND_LABELS[toolSettings.settlementKind]}`
+                    : '更多地点类型'}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    moreSettlementsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {moreSettlementsOpen && (
+                <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-1">
+                  {secondaryKinds.map((kind: SettlementKind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-label={`选择地点类型：${SETTLEMENT_KIND_LABELS[kind]}`}
+                      aria-pressed={toolSettings.settlementKind === kind}
+                      onClick={() => {
+                        updateToolSettings({ settlementKind: kind });
+                        setMoreSettlementsOpen(false);
+                      }}
+                      className={`whitespace-nowrap rounded-lg px-2 py-1 text-[12px] transition-colors ${
+                        toolSettings.settlementKind === kind
+                          ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                          : 'hover:bg-[var(--wms-surface-hover)]'
+                      }`}
+                    >
+                      {SETTLEMENT_KIND_LABELS[kind]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
             点击地图空白处即可放置聚落
           </p>
@@ -160,14 +235,23 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     }
 
     if (activeTool === 'route') {
+      const primaryRoutes = eraConfig.primaryRouteKinds;
+      const secondaryRoutes = eraConfig.secondaryRouteKinds;
+      const selectedInSecondary = secondaryRoutes.includes(toolSettings.routeKind);
+
       return (
         <div className="flex flex-col gap-2">
-          <div className="grid grid-cols-3 gap-1">
-            {ALL_ROUTE_KINDS.map((kind: RouteKind) => (
+          <div className="grid grid-cols-2 gap-1">
+            {primaryRoutes.map((kind: RouteKind) => (
               <button
                 key={kind}
                 type="button"
-                onClick={() => updateToolSettings({ routeKind: kind })}
+                aria-label={`选择路网类型：${ROUTE_KIND_LABELS[kind]}`}
+                aria-pressed={toolSettings.routeKind === kind}
+                onClick={() => {
+                  updateToolSettings({ routeKind: kind });
+                  setMoreRoutesOpen(false);
+                }}
                 className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] transition-colors ${
                   toolSettings.routeKind === kind
                     ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
@@ -178,6 +262,57 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
               </button>
             ))}
           </div>
+
+          {secondaryRoutes.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="展开更多路网类型"
+                aria-expanded={moreRoutesOpen}
+                onClick={() => setMoreRoutesOpen((prev) => !prev)}
+                className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                  selectedInSecondary
+                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+                    : 'border-[var(--wms-border)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
+                }`}
+              >
+                <span>
+                  {selectedInSecondary
+                    ? `更多 · ${ROUTE_KIND_LABELS[toolSettings.routeKind]}`
+                    : '更多路网类型'}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    moreRoutesOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {moreRoutesOpen && (
+                <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-1">
+                  {secondaryRoutes.map((kind: RouteKind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-label={`选择路网类型：${ROUTE_KIND_LABELS[kind]}`}
+                      aria-pressed={toolSettings.routeKind === kind}
+                      onClick={() => {
+                        updateToolSettings({ routeKind: kind });
+                        setMoreRoutesOpen(false);
+                      }}
+                      className={`whitespace-nowrap rounded-lg px-2 py-1 text-[12px] transition-colors ${
+                        toolSettings.routeKind === kind
+                          ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                          : 'hover:bg-[var(--wms-surface-hover)]'
+                      }`}
+                    >
+                      {ROUTE_KIND_LABELS[kind]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--wms-text-muted)]">
             <span className="leading-snug">
               {routeDraft
@@ -187,6 +322,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             {routeDraft && (
               <button
                 type="button"
+                aria-label="取消当前路线起止绘制"
                 onClick={() => setRouteDraft(null)}
                 className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
               >
@@ -286,6 +422,30 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
               {toolSettings.terrainBrushRadius}
             </span>
           </div>
+
+          <button
+            type="button"
+            aria-label="开关自然海岸锯齿笔刷"
+            aria-pressed={toolSettings.terrainBrushJagged}
+            onClick={() =>
+              updateToolSettings({
+                terrainBrushJagged: !toolSettings.terrainBrushJagged,
+              })
+            }
+            className={`flex min-h-[32px] w-full items-center justify-between rounded-lg border px-2 py-1 text-[12px] transition-colors ${
+              toolSettings.terrainBrushJagged
+                ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
+                : 'border-[var(--wms-border)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              自然海岸锯齿
+            </span>
+            <span className="font-mono text-[11px]">
+              {toolSettings.terrainBrushJagged ? '开' : '关'}
+            </span>
+          </button>
 
           {!isDesktop && (
             <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -427,7 +587,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                 aria-label={`${tool.label} (${tool.shortcut})`}
                 aria-pressed={active}
                 title={`${tool.label} (${tool.shortcut})`}
-                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-all ${
+                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors duration-150 ${
                   active
                     ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
                     : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'

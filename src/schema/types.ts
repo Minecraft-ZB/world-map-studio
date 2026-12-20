@@ -5,6 +5,16 @@
  * All layers (engine, renderer, themes, integration, adapters, state, ui) align to these types.
  */
 
+import type {
+  BackdropImageConfig,
+  EraPresetId,
+  ImageTilePyramidMeta,
+  MapScaleKind,
+  OnionSkinConfig,
+  VerticalPortal,
+  ZLayer,
+} from './atlas';
+
 export const DOCUMENT_FORMAT = 'world-map-studio/document' as const;
 export const CURRENT_SCHEMA_VERSION = '1.0.0' as const;
 export const SUPPORTED_SCHEMA_MAJOR = 1 as const;
@@ -27,6 +37,7 @@ export const ALL_THEME_IDS = [
   'parchment-fantasy',
   'modern-atlas',
   'dark-tactical',
+  'tracing-overlay',
 ] as const;
 export type ThemeId = (typeof ALL_THEME_IDS)[number];
 
@@ -35,6 +46,7 @@ export const ALL_CONTINENT_TEMPLATES = [
   'archipelago',
   'shattered',
   'inland-sea',
+  'blank-ocean',
 ] as const;
 export type ContinentTemplate = (typeof ALL_CONTINENT_TEMPLATES)[number];
 
@@ -78,6 +90,7 @@ export const ALL_SETTLEMENT_KINDS = [
   'village',
   'fortress',
   'port',
+  'airport',
   'ruin',
   'landmark',
 ] as const;
@@ -91,7 +104,7 @@ export const ALL_SETTLEMENT_STATUSES = [
 ] as const;
 export type SettlementStatus = (typeof ALL_SETTLEMENT_STATUSES)[number];
 
-export const ALL_ROUTE_KINDS = ['road', 'railway', 'sea_lane'] as const;
+export const ALL_ROUTE_KINDS = ['road', 'railway', 'sea_lane', 'air_lane'] as const;
 export type RouteKind = (typeof ALL_ROUTE_KINDS)[number];
 
 export const ALL_ROUTE_STATUSES = ['active', 'building', 'disrupted'] as const;
@@ -339,16 +352,24 @@ export interface ViewState {
   themeId: ThemeId;
   layerVisibility: LayerVisibility;
   viewport: ViewportState;
+  activeZLayerId?: string;
+  onionSkin?: OnionSkinConfig;
+  backdrop?: BackdropImageConfig | null;
+  eraPreset?: EraPresetId;
 }
+
+export type AssetPurpose = 'icon' | 'overlay' | 'thumbnail' | 'backdrop' | 'tile';
 
 export interface AssetRecord {
   id: string;
   mimeType: string;
   filename?: string;
-  purpose: 'icon' | 'overlay' | 'thumbnail';
+  purpose: AssetPurpose;
   width?: number;
   height?: number;
+  byteSize?: number;
   hash?: string;
+  tilePyramid?: ImageTilePyramidMeta;
   /** Optional safe inline data URL (images only, never text/html or javascript:). */
   dataUrl?: string;
 }
@@ -372,6 +393,10 @@ export interface TerrainModifyMutation {
   /** Target biome for 'set_biome'. */
   biome?: BiomeId;
   falloff?: 'smooth' | 'flat';
+  /** Fractal natural coastline jaggedness in [0, 1]. */
+  jagged?: number;
+  /** Skip full hydrology/river recomputation during interactive drag preview. */
+  skipHydrology?: boolean;
   reason?: string;
 }
 
@@ -634,6 +659,9 @@ export interface MapDocumentV1 {
   layers: MapLayers;
   timeline: WorldTimeline;
   assets: Record<string, AssetRecord>;
+  zLayers?: ZLayer[];
+  verticalPortals?: VerticalPortal[];
+  scaleKind?: MapScaleKind;
   extensionsUsed: string[];
   extensions: ExtensionMap;
 }

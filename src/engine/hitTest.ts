@@ -125,6 +125,12 @@ export function hitTest(
         elevation: cell.elevation,
         biome: cell.biome,
         realmId: cell.realmId,
+        ...(cell.waterDepthMeters !== undefined
+          ? { waterDepthMeters: cell.waterDepthMeters }
+          : {}),
+        ...(cell.bathymetryZone !== undefined
+          ? { bathymetryZone: cell.bathymetryZone }
+          : {}),
       }
     : undefined;
 
@@ -163,7 +169,7 @@ export function hitTest(
       const radius =
         s.kind === 'capital'
           ? safeTolerance * 1.25
-          : s.kind === 'city'
+          : s.kind === 'city' || s.kind === 'airport'
             ? safeTolerance * 1.1
             : safeTolerance * 0.95;
       const d = dist(pt, s.position);

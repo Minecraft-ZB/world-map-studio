@@ -79,6 +79,7 @@ const SETTLEMENT_KIND_SUFFIXES: Record<SettlementKind, readonly string[]> = {
   village: ['村', '庄', '屯', '坞'],
   fortress: ['要塞', '关', '堡', '铁卫'],
   port: ['港', '湾', '津', '锚地'],
+  airport: ['国际机场', '空港', '航空港', '机场'],
   ruin: ['古墟', '遗迹', '断壁', '废城'],
   landmark: ['圣碑', '高塔', '奇峰', '遗殿'],
 };
@@ -270,7 +271,13 @@ export function generateRouteName(
   index = 1,
 ): string {
   const suffix =
-    kind === 'railway' ? '铁道' : kind === 'sea_lane' ? '航线' : '官道';
+    kind === 'railway'
+      ? '铁道'
+      : kind === 'sea_lane'
+        ? '航线'
+        : kind === 'air_lane'
+          ? '飞行航线'
+          : '官道';
   if (fromName && toName) {
     const shortA = fromName.slice(0, 2);
     const shortB = toName.slice(0, 2);

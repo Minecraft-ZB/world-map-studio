@@ -12,6 +12,12 @@
  */
 
 import type {
+  BackdropImageConfig,
+  MapScaleKind,
+  VerticalPortal,
+  ZLayer,
+} from '../schema/atlas';
+import type {
   CreateSnapshotInput,
   RenderScene,
 } from '../schema/engine-contract';
@@ -19,6 +25,7 @@ import type {
   AssetRecord,
   MapDocumentV1,
   TimelineSnapshot,
+  ViewState,
   WorldTimeline,
 } from '../schema/types';
 import { buildRenderScene } from './generator';
@@ -272,11 +279,66 @@ interface ActiveEditableState {
   coordinateSystem: MapDocumentV1['coordinateSystem'];
   generator: MapDocumentV1['generator'];
   overrides: MapDocumentV1['overrides'];
-  view: MapDocumentV1['view'];
+  view: ViewState;
   layers: MapDocumentV1['layers'];
+  zLayers?: ZLayer[];
+  verticalPortals?: VerticalPortal[];
+  scaleKind?: MapScaleKind;
   activeSnapshotId: string;
   extensionsUsed: string[];
   extensions: MapDocumentV1['extensions'];
+}
+
+function shallowCloneBackdropRef(
+  backdrop: BackdropImageConfig | null | undefined,
+): BackdropImageConfig | null | undefined {
+  if (backdrop === undefined || backdrop === null) return backdrop;
+  // Preserve heavy tilePyramid reference without deep-cloning 50x across undo history
+  return {
+    ...backdrop,
+    ...(backdrop.bounds ? { bounds: [...backdrop.bounds] as typeof backdrop.bounds } : {}),
+  };
+}
+
+function cloneViewLight(view: ViewState): ViewState {
+  const cloned: ViewState = {
+    themeId: view.themeId,
+    layerVisibility: { ...view.layerVisibility },
+    viewport: {
+      center: [view.viewport.center[0], view.viewport.center[1]],
+      zoom: view.viewport.zoom,
+    },
+  };
+  if (view.activeZLayerId !== undefined) cloned.activeZLayerId = view.activeZLayerId;
+  if (view.onionSkin !== undefined) cloned.onionSkin = { ...view.onionSkin };
+  if (view.backdrop !== undefined) {
+    cloned.backdrop = shallowCloneBackdropRef(view.backdrop);
+  }
+  if (view.eraPreset !== undefined) cloned.eraPreset = view.eraPreset;
+  return cloned;
+}
+
+function cloneZLayersLight(
+  zLayers: readonly ZLayer[] | undefined,
+): ZLayer[] | undefined {
+  if (zLayers === undefined) return undefined;
+  return zLayers.map((layer) => {
+    const next: ZLayer = {
+      id: layer.id,
+      kind: layer.kind,
+      zIndex: layer.zIndex,
+      label: layer.label,
+      enabled: layer.enabled,
+    };
+    if (layer.annotations !== undefined) next.annotations = deepClone(layer.annotations);
+    if (layer.settlements !== undefined) next.settlements = deepClone(layer.settlements);
+    if (layer.routes !== undefined) next.routes = deepClone(layer.routes);
+    if (layer.backdrop !== undefined) {
+      next.backdrop = shallowCloneBackdropRef(layer.backdrop) ?? undefined;
+    }
+    if (layer.extensions !== undefined) next.extensions = deepClone(layer.extensions);
+    return next;
+  });
 }
 
 function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
@@ -287,7 +349,7 @@ function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
     coordinateSystem: deepClone(doc.coordinateSystem),
     generator: deepClone(doc.generator),
     overrides: deepClone(doc.overrides),
-    view: deepClone(doc.view),
+    view: cloneViewLight(doc.view),
     layers: deepClone(doc.layers),
     activeSnapshotId: doc.timeline.activeSnapshotId,
     extensionsUsed: [...doc.extensionsUsed],
@@ -295,6 +357,15 @@ function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
   };
   if (doc.$schema !== undefined) {
     state.$schema = doc.$schema;
+  }
+  if (doc.zLayers !== undefined) {
+    state.zLayers = cloneZLayersLight(doc.zLayers);
+  }
+  if (doc.verticalPortals !== undefined) {
+    state.verticalPortals = deepClone(doc.verticalPortals);
+  }
+  if (doc.scaleKind !== undefined) {
+    state.scaleKind = doc.scaleKind;
   }
   return state;
 }
@@ -334,7 +405,7 @@ function assembleDocument(
     coordinateSystem: deepClone(state.coordinateSystem),
     generator: deepClone(state.generator),
     overrides: deepClone(state.overrides),
-    view: deepClone(state.view),
+    view: cloneViewLight(state.view),
     layers: deepClone(state.layers),
     timeline: {
       base: latestTimeline.base,
@@ -348,6 +419,15 @@ function assembleDocument(
   };
   if (state.$schema !== undefined) {
     assembled.$schema = state.$schema;
+  }
+  if (state.zLayers !== undefined) {
+    assembled.zLayers = cloneZLayersLight(state.zLayers);
+  }
+  if (state.verticalPortals !== undefined) {
+    assembled.verticalPortals = deepClone(state.verticalPortals);
+  }
+  if (state.scaleKind !== undefined) {
+    assembled.scaleKind = state.scaleKind;
   }
   return assembled;
 }

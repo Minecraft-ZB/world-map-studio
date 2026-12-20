@@ -22,6 +22,8 @@ import {
   type TransientOverlayPin,
   type Vec2,
   type ViewportTransform,
+  type ZLayer,
+  type ZLayerKind,
 } from '../schema';
 import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
 import {
@@ -50,6 +52,10 @@ export interface OverlayInteractionState {
   scaleConfig?: MapScaleConfig;
   /** Optional override for total node cap (hard-clamped to <= 295). */
   maxNodes?: number;
+  /** Optional active vertical Z-layer kind (defaults to `'surface'`). */
+  activeZLayerKind?: ZLayerKind;
+  /** Optional active non-surface Z-layer entity payload (annotations/settlements). */
+  activeZLayer?: ZLayer | null;
 }
 
 export interface OverlaySettlementNode {
@@ -223,7 +229,8 @@ function resolveSettlementColors(
       ? theme.settlements.capitalFill
       : settlement.kind === 'city' ||
           settlement.kind === 'fortress' ||
-          settlement.kind === 'port'
+          settlement.kind === 'port' ||
+          settlement.kind === 'airport'
         ? theme.settlements.cityFill
         : theme.settlements.townFill;
 
@@ -233,7 +240,8 @@ function resolveSettlementColors(
       ? theme.settlements.capitalStroke
       : settlement.kind === 'city' ||
           settlement.kind === 'fortress' ||
-          settlement.kind === 'port'
+          settlement.kind === 'port' ||
+          settlement.kind === 'airport'
         ? theme.settlements.cityStroke
         : theme.settlements.townStroke;
 
@@ -364,18 +372,33 @@ export function buildInteractiveOverlayModel(
     }
   }
 
+  // Resolve active vertical Z-layer entities (surface uses full scene; non-surface scopes to activeZLayer)
+  const activeZKind: ZLayerKind =
+    state.activeZLayer?.kind ?? state.activeZLayerKind ?? 'surface';
+  const isSurface = activeZKind === 'surface';
+  const effectiveSettlements: readonly SettlementEntity[] = isSurface
+    ? scene.settlements
+    : state.activeZLayer?.settlements ?? [];
+  const effectiveAnnotations: readonly AnnotationEntity[] = isSurface
+    ? scene.annotations
+    : state.activeZLayer?.annotations ?? [];
+
   // 2. Settlements (3-tier LOD filtered & sorted by selection/highlight/importance)
   const projectedSettlementIds = new Set<string>();
-  if (visibility.settlements && scene.settlements.length > 0 && remainingBudget > 0) {
+  if (visibility.settlements && effectiveSettlements.length > 0 && remainingBudget > 0) {
     const settlementCap = Math.min(remainingBudget, Math.max(40, Math.floor(budgetCap * 0.42)));
-    const visibleSettlements = scene.settlements
+    const visibleSettlements = effectiveSettlements
       .filter((s) => {
         if (boostedIds.has(s.id) || lodTier === 'detail') return true;
         if (lodTier === 'region') {
           return s.kind !== 'village' && s.kind !== 'ruin';
         }
-        // world tier: capitals and major cities only
-        return s.kind === 'capital' || (s.kind === 'city' && s.importance >= 4);
+        // world tier: capitals, major cities, and major airport hubs
+        return (
+          s.kind === 'capital' ||
+          (s.kind === 'city' && s.importance >= 4) ||
+          (s.kind === 'airport' && s.importance >= 3)
+        );
       })
       .map((s) => ({
         entity: s,
@@ -384,7 +407,11 @@ export function buildInteractiveOverlayModel(
           (selectedId === s.id ? 100 : 0) +
           (highlightedSet.has(s.id) ? 50 : 0) +
           (hoveredId === s.id ? 25 : 0) +
-          (s.kind === 'capital' ? 12 : s.kind === 'city' ? 6 : 0) +
+          (s.kind === 'capital'
+            ? 12
+            : s.kind === 'city' || s.kind === 'airport'
+              ? 7
+              : 0) +
           s.importance,
       }))
       .filter((item) => isInViewportBounds(item.screenPosition, viewport, 36))
@@ -405,7 +432,7 @@ export function buildInteractiveOverlayModel(
         viewport.scale > 2.0
           ? Math.max(0.86, 1.12 - (viewport.scale - 2.0) * 0.055)
           : Math.pow(Math.max(0.4, viewport.scale), 0.16);
-      const radius = Math.max(3.5, Math.min(10.5, baseR * zoomFactor));
+      const radius = Math.max(2.4, Math.min(10.5, baseR * zoomFactor));
 
       settlements.push({
         id: `ov_stl_${s.id}`,
@@ -453,9 +480,9 @@ export function buildInteractiveOverlayModel(
 
   // 3. Custom annotations (3-tier LOD filtered: warning/battle in world, plain notes in detail)
   const projectedAnnotationIds = new Set<string>();
-  if (visibility.annotations && scene.annotations.length > 0 && remainingBudget > 0) {
+  if (visibility.annotations && effectiveAnnotations.length > 0 && remainingBudget > 0) {
     const annCap = Math.min(remainingBudget, Math.max(20, Math.floor(budgetCap * 0.18)));
-    for (const ann of scene.annotations) {
+    for (const ann of effectiveAnnotations) {
       if (annotations.length >= annCap || remainingBudget <= 0) break;
 
       const selected = selectedId === ann.id;
@@ -525,8 +552,8 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 4. Realm / Region focus rings if selected or highlighted by host
-  if (remainingBudget > 0) {
+  // 4. Realm / Region focus rings if selected or highlighted by host (surface layer only)
+  if (isSurface && remainingBudget > 0) {
     if (visibility.realms) {
       for (const realm of scene.realms) {
         if (remainingBudget <= 0) break;
@@ -574,18 +601,49 @@ export function buildInteractiveOverlayModel(
   }
 
   // 5. Collision-avoided labels filling remaining interactive node budget
-  if (visibility.labels && scene.labels.length > 0 && remainingBudget > 0) {
-    const filteredSourceLabels = scene.labels.filter((lbl) => {
+  if (visibility.labels && remainingBudget > 0) {
+    const sourceLabels = isSurface
+      ? scene.labels
+      : [
+          ...effectiveSettlements.map((s) => ({
+            id: `z_lbl_stl_${s.id}`,
+            entityId: s.id,
+            layer: 'settlements' as const,
+            text: s.name,
+            position: s.position,
+            priority: s.kind === 'capital' ? 88 : s.kind === 'city' || s.kind === 'airport' ? 74 : 52,
+            fontSize: s.kind === 'capital' ? 14 : s.kind === 'city' || s.kind === 'airport' ? 12.5 : 11,
+            style: (s.kind === 'capital' ? 'capital' : s.kind === 'city' || s.kind === 'airport' ? 'city' : 'town') as
+              | 'capital'
+              | 'city'
+              | 'town',
+          })),
+          ...effectiveAnnotations
+            .filter((ann) => ann.text.trim().length > 0)
+            .map((ann) => ({
+              id: `z_lbl_ann_${ann.id}`,
+              entityId: ann.id,
+              layer: 'annotations' as const,
+              text: ann.text,
+              position: ann.position,
+              priority: 64,
+              fontSize: ann.style?.fontSize ?? 12,
+              style: 'annotation' as const,
+              color: ann.style?.color,
+            })),
+        ];
+
+    const filteredSourceLabels = sourceLabels.filter((lbl) => {
       if (lbl.layer === 'realms' && !visibility.realms) return false;
       if (lbl.layer === 'settlements') {
         if (!visibility.settlements) return false;
-        if (scene.settlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
+        if (effectiveSettlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
           return false;
         }
       }
       if (lbl.layer === 'annotations') {
         if (!visibility.annotations) return false;
-        if (scene.annotations.length > 0 && !projectedAnnotationIds.has(lbl.entityId)) {
+        if (effectiveAnnotations.length > 0 && !projectedAnnotationIds.has(lbl.entityId)) {
           return false;
         }
       }

@@ -7,6 +7,7 @@
  * - 'archipelago'
  * - 'shattered'
  * - 'inland-sea'
+ * - 'blank-ocean'
  */
 
 import {
@@ -319,6 +320,21 @@ export function createElevationField(
   const straitAngle = shapeRng.range(0, Math.PI * 2);
 
   const sample = (nx: number, ny: number): number => {
+    if (safeTemplate === 'blank-ocean') {
+      const seaFbm = fbm2D(baseNoise, nx * 1.6 * 1.9, ny * 1.9, {
+        octaves: 4,
+        lacunarity: 2.0,
+        gain: 0.48,
+      });
+      const trenchNoise = ridgedFbm2D(ridgeNoise, nx * 2.2 + 3.1, ny * 2.2 + 1.7, {
+        octaves: 3,
+        lacunarity: 2.0,
+        gain: 0.5,
+      });
+      const seabed = 0.21 + seaFbm * 0.095 - trenchNoise * 0.085;
+      return clamp01(Math.min(0.34, Math.max(0.03, seabed)));
+    }
+
     // Domain warp for natural peninsulas and fjords
     const warpAmt = 0.065 + r * 0.045;
     const wx = nx + fbm2D(warpNoise, nx * 2.4, ny * 2.4, { octaves: 3 }) * warpAmt;

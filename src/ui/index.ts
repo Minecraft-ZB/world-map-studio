@@ -1,5 +1,7 @@
 export * from './MapViewport';
 export * from './TopBar';
+export * from './AtlasBreadcrumb';
+export * from './ZLayerElevator';
 export * from './LeftPanel';
 export * from './ToolDock';
 export * from './TimelineBar';

@@ -118,6 +118,58 @@
   color: #fffbeb;
 }
 
+/* Tracing-overlay light chrome: calm neutral paper & crisp slate ink without harsh glare */
+.wm-root[data-wm-style='tracing-overlay'] {
+  color-scheme: light;
+  --wm-bg: #f8f7f4;
+  --wm-surface: rgba(255, 255, 255, 0.88);
+  --wm-surface-solid: #ffffff;
+  --wm-surface-hover: rgba(2, 132, 199, 0.1);
+  --wm-border: rgba(100, 116, 139, 0.26);
+  --wm-border-strong: rgba(2, 132, 199, 0.62);
+  --wm-text: #0f172a;
+  --wm-text-muted: #475569;
+  --wm-accent: #0284c7;
+  --wm-accent-fg: #ffffff;
+  --wm-accent-soft: rgba(2, 132, 199, 0.12);
+  --wm-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+}
+
+.wm-root[data-wm-style='tracing-overlay'] .wm-pill-group,
+.wm-root[data-wm-style='tracing-overlay'] .wm-timeline,
+.wm-root[data-wm-style='tracing-overlay'] .wm-panel,
+.wm-root[data-wm-style='tracing-overlay'] .wm-mode-banner,
+.wm-root[data-wm-style='tracing-overlay'] .wm-tooltip,
+.wm-root[data-wm-style='tracing-overlay'] .wm-toast,
+.wm-root[data-wm-style='tracing-overlay'] .wm-btn,
+.wm-root[data-wm-style='tracing-overlay'] .wm-timeline-clock,
+.wm-root[data-wm-style='tracing-overlay'] .wm-panel-title,
+.wm-root[data-wm-style='tracing-overlay'] .wm-check-item,
+.wm-root[data-wm-style='tracing-overlay'] .wm-input,
+.wm-root[data-wm-style='tracing-overlay'] .wm-select {
+  color: #0f172a;
+}
+
+.wm-root[data-wm-style='tracing-overlay'] .wm-timeline-tick,
+.wm-root[data-wm-style='tracing-overlay'] .wm-field-label,
+.wm-root[data-wm-style='tracing-overlay'] .wm-hint,
+.wm-root[data-wm-style='tracing-overlay'] .wm-unbound-id,
+.wm-root[data-wm-style='tracing-overlay'] .wm-tooltip-sub {
+  color: #475569;
+}
+
+.wm-root[data-wm-style='tracing-overlay'] .wm-btn:not(.wm-active):not(.wm-btn-primary):hover,
+.wm-root[data-wm-style='tracing-overlay'] .wm-tab:not(.wm-active):hover {
+  background: rgba(2, 132, 199, 0.1);
+  color: #0f172a;
+}
+
+.wm-root[data-wm-style='tracing-overlay'] .wm-btn.wm-active,
+.wm-root[data-wm-style='tracing-overlay'] .wm-btn-primary {
+  background: #0284c7;
+  color: #ffffff;
+}
+
 .wm-root[data-wm-theme='dark'] .wm-btn {
   color: var(--wm-text);
 }
@@ -737,6 +789,7 @@
     bottom: 8px;
     padding: 6px 9px;
     gap: 7px;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
   }
 
   .wm-timeline-meta {

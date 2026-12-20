@@ -9,10 +9,29 @@
 
 import type { WorldEngineAPI } from '../schema/engine-contract';
 import {
+  computeBoundaryAnchors,
+  createAtlasManifest,
+  ensureNodeStub,
+  exportAtlasNodesToBaseMaps,
+  getNodeBreadcrumb,
+  listMaterializedNodes,
+  materializeChildNode,
+  type CreateAtlasManifestOptions,
+  type EnsureNodeStubOptions,
+  type EnsureNodeStubResult,
+  type ExportAtlasBaseMapsOptions,
+  type MaterializeChildNodeOptions,
+  type MaterializeChildNodeResult,
+  type MaterializeTargetInput,
+} from './atlasTree';
+import {
+  BATHYMETRY_ZONE_THRESHOLDS,
   buildRenderScene,
+  classifyBathymetry,
   clearEngineCaches,
   generateDocument,
   getOrBuildMesh,
+  type BuildRenderSceneOptions,
 } from './generator';
 import { hitTest } from './hitTest';
 import { buildMesh } from './mesh';
@@ -27,8 +46,20 @@ import {
   type FbmOptions,
   type SimplexNoise2D,
 } from './noise';
-import { findTerrainPath, type PathfindingTerrain } from './pathfinding';
+import {
+  buildAirLaneArc,
+  findTerrainPath,
+  type PathfindingTerrain,
+} from './pathfinding';
 import { createPrng, cyrb128, type Prng } from './prng';
+import {
+  getMapGenerator,
+  hasMapGenerator,
+  listMapGenerators,
+  registerMapGenerator,
+  type MapGeneratorContext,
+  type MapGeneratorPlugin,
+} from './registry';
 import {
   createSnapshot,
   createUndoManager,
@@ -67,6 +98,21 @@ export {
   deleteSnapshot,
   hasUnsavedChangesComparedToActiveSnapshot,
   hitTest,
+  // Bathymetry helpers
+  BATHYMETRY_ZONE_THRESHOLDS,
+  classifyBathymetry,
+  // Infinite Atlas Tree & Pluggable Generator Registry
+  registerMapGenerator,
+  getMapGenerator,
+  hasMapGenerator,
+  listMapGenerators,
+  createAtlasManifest,
+  ensureNodeStub,
+  computeBoundaryAnchors,
+  materializeChildNode,
+  getNodeBreadcrumb,
+  listMaterializedNodes,
+  exportAtlasNodesToBaseMaps,
   // Undo / Redo & Caches
   createUndoManager,
   clearEngineCaches,
@@ -87,6 +133,7 @@ export {
   buildMesh,
   getOrBuildMesh,
   findTerrainPath,
+  buildAirLaneArc,
 };
 
 export type {
@@ -97,4 +144,14 @@ export type {
   PathfindingTerrain,
   UndoRedoManager,
   UpdateSnapshotPatch,
+  BuildRenderSceneOptions,
+  MapGeneratorContext,
+  MapGeneratorPlugin,
+  CreateAtlasManifestOptions,
+  EnsureNodeStubOptions,
+  EnsureNodeStubResult,
+  MaterializeTargetInput,
+  MaterializeChildNodeOptions,
+  MaterializeChildNodeResult,
+  ExportAtlasBaseMapsOptions,
 };

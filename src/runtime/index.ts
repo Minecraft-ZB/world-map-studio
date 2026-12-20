@@ -19,8 +19,13 @@ export {
 export {
   RuntimeMapRenderer,
   collectResolvedPlaces,
+  extractRuntimeGeometrySlots,
+  isSafeRuntimeBackdropUrl,
   resolveRuntimeThemeTokens,
+  type RuntimeBackdropImageSlot,
+  type RuntimeBathymetrySlot,
   type RuntimeHitResult,
+  type RuntimeIncrementalGeometrySlots,
   type RuntimePlacePoint,
   type RuntimeRenderOptions,
   type RuntimeRendererStats,

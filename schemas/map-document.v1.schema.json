@@ -76,7 +76,7 @@
           "type": "object",
           "required": ["template", "cellCount", "seaLevel", "roughness", "moisture", "realmCount", "settlementDensity"],
           "properties": {
-            "template": { "enum": ["single-continent", "archipelago", "shattered", "inland-sea"] },
+            "template": { "enum": ["single-continent", "archipelago", "shattered", "inland-sea", "blank-ocean"] },
             "cellCount": { "type": "integer", "minimum": 100, "maximum": 50000 },
             "seaLevel": { "type": "number", "minimum": 0, "maximum": 1 },
             "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -92,7 +92,7 @@
       "type": "object",
       "required": ["themeId", "layerVisibility", "viewport"],
       "properties": {
-        "themeId": { "enum": ["parchment-fantasy", "modern-atlas", "dark-tactical"] },
+        "themeId": { "enum": ["parchment-fantasy", "modern-atlas", "dark-tactical", "tracing-overlay"] },
         "layerVisibility": {
           "type": "object",
           "required": [
@@ -127,7 +127,16 @@
             "center": { "$ref": "#/$defs/Vec2" },
             "zoom": { "type": "number", "exclusiveMinimum": 0 }
           }
-        }
+        },
+        "activeZLayerId": { "type": "string", "minLength": 1 },
+        "onionSkin": { "$ref": "#/$defs/OnionSkinConfig" },
+        "backdrop": {
+          "oneOf": [
+            { "$ref": "#/$defs/BackdropImageConfig" },
+            { "type": "null" }
+          ]
+        },
+        "eraPreset": { "$ref": "#/$defs/EraPresetId" }
       }
     },
     "layers": { "$ref": "#/$defs/MapLayers" },
@@ -151,6 +160,15 @@
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/AssetRecord" }
     },
+    "zLayers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ZLayer" }
+    },
+    "verticalPortals": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/VerticalPortal" }
+    },
+    "scaleKind": { "$ref": "#/$defs/MapScaleKind" },
     "extensionsUsed": {
       "type": "array",
       "items": {
@@ -334,7 +352,7 @@
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string", "minLength": 1 },
         "kind": {
-          "enum": ["capital", "city", "town", "village", "fortress", "port", "ruin", "landmark"]
+          "enum": ["capital", "city", "town", "village", "fortress", "port", "airport", "ruin", "landmark"]
         },
         "status": {
           "enum": ["thriving", "building", "damaged", "ruined"]
@@ -355,7 +373,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string", "minLength": 1 },
-        "kind": { "enum": ["road", "railway", "sea_lane"] },
+        "kind": { "enum": ["road", "railway", "sea_lane", "air_lane"] },
         "status": { "enum": ["active", "building", "disrupted"] },
         "fromId": { "type": ["string", "null"] },
         "toId": { "type": ["string", "null"] },
@@ -484,11 +502,105 @@
         "id": { "type": "string", "minLength": 1 },
         "mimeType": { "type": "string", "minLength": 1 },
         "filename": { "type": "string" },
-        "purpose": { "enum": ["icon", "overlay", "thumbnail"] },
+        "purpose": { "enum": ["icon", "overlay", "thumbnail", "backdrop", "tile"] },
         "width": { "type": "integer", "minimum": 1 },
         "height": { "type": "integer", "minimum": 1 },
+        "byteSize": { "type": "integer", "minimum": 0 },
         "hash": { "type": "string" },
+        "tilePyramid": { "$ref": "#/$defs/ImageTilePyramidMeta" },
         "dataUrl": { "type": "string" }
+      }
+    },
+    "MapScaleKind": {
+      "enum": ["world", "region", "settlement", "district", "manor", "interior"]
+    },
+    "EraPresetId": {
+      "enum": ["fantasy", "steam", "modern", "mixed"]
+    },
+    "OnionSkinConfig": {
+      "type": "object",
+      "required": ["enabled", "opacity"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "targetZLayerId": { "type": "string", "minLength": 1 },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "ImageTilePyramidLevel": {
+      "type": "object",
+      "required": ["level", "width", "height", "cols", "rows", "tiles"],
+      "properties": {
+        "level": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "cols": { "type": "integer", "minimum": 1 },
+        "rows": { "type": "integer", "minimum": 1 },
+        "tiles": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "ImageTilePyramidMeta": {
+      "type": "object",
+      "required": ["tileSize", "maxZoomLevel", "levels"],
+      "properties": {
+        "tileSize": { "type": "integer", "minimum": 64 },
+        "maxZoomLevel": { "type": "integer", "minimum": 0 },
+        "overviewHash": { "type": "string" },
+        "overviewWidth": { "type": "integer", "minimum": 1 },
+        "overviewHeight": { "type": "integer", "minimum": 1 },
+        "levels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ImageTilePyramidLevel" }
+        }
+      }
+    },
+    "BackdropImageConfig": {
+      "type": "object",
+      "required": ["assetId", "hash", "mimeType", "width", "height", "byteSize", "opacity", "brightness"],
+      "properties": {
+        "assetId": { "type": "string", "minLength": 1 },
+        "hash": { "type": "string", "minLength": 1 },
+        "mimeType": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "byteSize": { "type": "integer", "minimum": 0 },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "brightness": { "type": "number", "minimum": 0, "maximum": 2 },
+        "bounds": { "$ref": "#/$defs/BBox" },
+        "calibratedUnitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 },
+        "tilePyramid": { "$ref": "#/$defs/ImageTilePyramidMeta" },
+        "previewUrl": { "type": "string" }
+      }
+    },
+    "ZLayer": {
+      "type": "object",
+      "required": ["id", "kind", "zIndex", "label", "enabled"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["sky", "surface", "bathymetry", "subterranean", "floor"] },
+        "zIndex": { "type": "integer" },
+        "label": { "type": "string", "minLength": 1 },
+        "enabled": { "type": "boolean" },
+        "annotations": { "type": "array", "items": { "$ref": "#/$defs/AnnotationEntity" } },
+        "settlements": { "type": "array", "items": { "$ref": "#/$defs/SettlementEntity" } },
+        "routes": { "type": "array", "items": { "$ref": "#/$defs/RouteEntity" } },
+        "backdrop": { "$ref": "#/$defs/BackdropImageConfig" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "VerticalPortal": {
+      "type": "object",
+      "required": ["id", "label", "fromZLayerId", "toZLayerId", "position", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "fromZLayerId": { "type": "string", "minLength": 1 },
+        "toZLayerId": { "type": "string", "minLength": 1 },
+        "position": { "$ref": "#/$defs/Vec2" },
+        "kind": { "enum": ["stairs", "cave_mouth", "dive_site", "elevator", "sky_dock", "portal"] },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
       }
     }
   }

@@ -6,5 +6,7 @@
 export * from './errors';
 export * from './memoryStorage';
 export * from './indexedDbStorage';
+export * from './zipArchive';
+export * from './imageTilePyramid';
 export * from './localFileStorage';
 export * from './memoryAsset';

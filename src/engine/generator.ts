@@ -15,10 +15,14 @@
  *   Changing `realmCount` or `settlementDensity` NEVER alters Stages 1-3 (mesh, coastlines, lakes, rivers, biomes).
  */
 
+import type { BoundaryAnchor } from '../schema/atlas';
 import type {
+  BathymetryContourLevel,
+  BathymetryZone,
   FeatureSymbolKind,
   MeshData,
   RenderScene,
+  RenderedBathymetry,
   RenderedBiomeCell,
   RenderedCoastline,
   RenderedFeatureSymbol,
@@ -91,6 +95,71 @@ import { REALM_COLOR_PALETTE, darkenHexColor, deepClone } from './utils';
 const DEFAULT_TIMESTAMP = '2026-01-01T00:00:00Z';
 const MAX_CACHE_ENTRIES = 6;
 
+export const BATHYMETRY_ZONE_THRESHOLDS: readonly number[] = [
+  0.14,
+  0.34,
+  0.58,
+  0.82,
+];
+const BATHYMETRY_CONTOUR_DEPTHS: readonly number[] = [180, 600, 2800, 5500];
+
+/**
+ * Classifies a normalized marine depth in [0, 1] into one of five bathymetric zones
+ * and maps it continuously to an estimated physical water depth in meters (10..9600m).
+ */
+export function classifyBathymetry(
+  waterDepthNormalized: number,
+): { zone: BathymetryZone; depthMeters: number } {
+  const d = clamp01(waterDepthNormalized);
+  if (d < 0.14) {
+    const t = d / 0.14;
+    return { zone: 'shoal', depthMeters: Math.round(10 + t * (180 - 10)) };
+  }
+  if (d < 0.34) {
+    const t = (d - 0.14) / (0.34 - 0.14);
+    return { zone: 'shelf', depthMeters: Math.round(180 + t * (600 - 180)) };
+  }
+  if (d < 0.58) {
+    const t = (d - 0.34) / (0.58 - 0.34);
+    return { zone: 'slope', depthMeters: Math.round(600 + t * (2800 - 600)) };
+  }
+  if (d < 0.82) {
+    const t = (d - 0.58) / (0.82 - 0.58);
+    return { zone: 'basin', depthMeters: Math.round(2800 + t * (5500 - 2800)) };
+  }
+  const t = (d - 0.82) / (1 - 0.82);
+  return { zone: 'trench', depthMeters: Math.round(5500 + t * (9600 - 5500)) };
+}
+
+function mixUint32(h: number): number {
+  let x = h >>> 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x85ebca6b) >>> 0;
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35) >>> 0;
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+
+function cellHashUint32(
+  seedHashes: readonly [number, number, number, number],
+  cellId: number,
+  salt: number,
+): number {
+  const a = (seedHashes[0] ^ Math.imul(cellId + 1, 0x9e3779b1)) >>> 0;
+  const b = (seedHashes[1] ^ Math.imul(salt + 1, 0x85ebca6b)) >>> 0;
+  const c = (seedHashes[2] ^ Math.imul(cellId ^ salt, 0xc2b2ae35)) >>> 0;
+  return mixUint32(a ^ Math.imul(b, 0x27d4eb2d) ^ c ^ seedHashes[3]);
+}
+
+function cellHashUnit(
+  seedHashes: readonly [number, number, number, number],
+  cellId: number,
+  salt: number,
+): number {
+  return cellHashUint32(seedHashes, cellId, salt) / 4294967296;
+}
+
 class LruCache<K, V> {
   private readonly map = new Map<K, V>();
   private readonly maxEntries: number;
@@ -125,6 +194,11 @@ class LruCache<K, V> {
   }
 }
 
+export interface BuildRenderSceneOptions {
+  /** Skip expensive Priority-Flood hydrology, river extraction, and contour passes for 60FPS drag preview. */
+  skipHydrology?: boolean;
+}
+
 export interface HydrologyStageData {
   readonly mesh: MeshData;
   readonly seaLevel: number;
@@ -139,6 +213,10 @@ export interface HydrologyStageData {
   readonly temperature: Float64Array;
   readonly moisture: Float64Array;
   readonly biomes: readonly BiomeId[];
+  readonly waterDepthNormalized: Float64Array;
+  readonly waterDepthMeters: Int32Array;
+  readonly bathymetryZones: readonly (BathymetryZone | undefined)[];
+  readonly bathymetry: RenderedBathymetry;
   readonly landmasses: readonly RenderedCoastline[];
   readonly lakes: readonly RenderedCoastline[];
   readonly shallowWaterPolygons: readonly Vec2[][];
@@ -343,16 +421,20 @@ function classifyBiome(
 
 export function getOrBuildHydrologyStage(
   doc: MapDocumentV1,
+  options?: BuildRenderSceneOptions,
 ): HydrologyStageData {
+  const skipHydrology = options?.skipHydrology === true;
   const { width, height } = doc.coordinateSystem;
   const { seed, params } = doc.generator;
   const safeTemplate = normalizeContinentTemplate(params.template);
   const mesh = getOrBuildMesh(width, height, params.cellCount, seed);
   const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
-  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}${skipHydrology ? '|fast' : ''}`;
 
-  const cached = hydroCache.get(hydroKey);
-  if (cached) return cached;
+  if (!skipHydrology) {
+    const cached = hydroCache.get(hydroKey);
+    if (cached) return cached;
+  }
 
   const baseElevation = getOrBuildBaseElevation(
     mesh,
@@ -363,8 +445,18 @@ export function getOrBuildHydrologyStage(
   const n = mesh.cellCount;
   const seaLevel = clamp01(params.seaLevel);
 
-  // Apply sparse cell elevation overrides
+  // Apply template floor guard (blank-ocean starts strictly underwater before sparse user edits)
   const elevation = new Float64Array(baseElevation);
+  if (safeTemplate === 'blank-ocean') {
+    const maxOceanBase = Math.max(0, seaLevel - 0.04);
+    for (let i = 0; i < n; i++) {
+      if (elevation[i] > maxOceanBase) {
+        elevation[i] = maxOceanBase;
+      }
+    }
+  }
+
+  // Apply sparse cell elevation overrides
   const cellOverrides = doc.overrides.cells;
   for (const key of Object.keys(cellOverrides)) {
     const cid = Number(key);
@@ -427,6 +519,77 @@ export function getOrBuildHydrologyStage(
     }
   }
 
+  // Continuous seafloor bathymetry depth & zone classification for marine cells
+  const waterDepthNormalized = new Float64Array(n).fill(-1);
+  const waterDepthMeters = new Int32Array(n).fill(-1);
+  const bathymetryZones: Array<BathymetryZone | undefined> = new Array(n);
+  const depthDenom = Math.max(seaLevel, 0.05);
+  let maxDepthMeters = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (isOcean[i] === 1) {
+      const norm = clamp01((seaLevel - elevation[i]) / depthDenom);
+      waterDepthNormalized[i] = norm;
+      const classified = classifyBathymetry(norm);
+      waterDepthMeters[i] = classified.depthMeters;
+      bathymetryZones[i] = classified.zone;
+      if (classified.depthMeters > maxDepthMeters) {
+        maxDepthMeters = classified.depthMeters;
+      }
+    }
+  }
+
+  // Bathymetric contour segments across Voronoi shared edges between marine depth zones
+  const contourBuckets: Array<Array<[Vec2, Vec2]>> = BATHYMETRY_ZONE_THRESHOLDS.map(
+    () => [],
+  );
+  if (!skipHydrology) {
+    const halfEdges = new Map<string, { cellId: number; a: Vec2; b: Vec2 }>();
+    for (let i = 0; i < n; i++) {
+      if (isOcean[i] === 0) continue;
+      const poly = mesh.cellPolygons[i];
+      const plen = poly.length;
+      for (let k = 0; k < plen; k++) {
+        const a = poly[k];
+        const b = poly[(k + 1) % plen];
+        const ka = vertexKey(a);
+        const kb = vertexKey(b);
+        if (ka === kb) continue;
+        const revKey = `${kb}->${ka}`;
+        const mate = halfEdges.get(revKey);
+        if (mate !== undefined) {
+          halfEdges.delete(revKey);
+          const dA = waterDepthNormalized[i];
+          const dB = waterDepthNormalized[mate.cellId];
+          for (let tIdx = 0; tIdx < BATHYMETRY_ZONE_THRESHOLDS.length; tIdx++) {
+            const thr = BATHYMETRY_ZONE_THRESHOLDS[tIdx];
+            if ((dA < thr) !== (dB < thr)) {
+              contourBuckets[tIdx].push([
+                [a[0], a[1]],
+                [b[0], b[1]],
+              ]);
+            }
+          }
+        } else {
+          halfEdges.set(`${ka}->${kb}`, { cellId: i, a, b });
+        }
+      }
+    }
+  }
+
+  const contourSegments: BathymetryContourLevel[] = BATHYMETRY_ZONE_THRESHOLDS.map(
+    (level, idx) => ({
+      level,
+      depthMeters: BATHYMETRY_CONTOUR_DEPTHS[idx],
+      segments: contourBuckets[idx],
+    }),
+  );
+  const bathymetry: RenderedBathymetry = {
+    maxDepthMeters,
+    zoneThresholds: [...BATHYMETRY_ZONE_THRESHOLDS],
+    contourSegments,
+  };
+
   // Shallow sea detection: ocean cells within 2 hops of land (or high seafloor)
   const isShallow = new Uint8Array(n);
   const waterDistFromLand = new Int32Array(n).fill(999);
@@ -459,14 +622,15 @@ export function getOrBuildHydrologyStage(
   }
 
   // Extract smooth closed coastlines: landmasses, lakes, and coastal shallow shelf
+  const smoothPasses = skipHydrology ? 1 : 2;
   const landOrLakeIds: number[] = [];
   const lakeIds: number[] = [];
   const shelfIds: number[] = [];
   for (let i = 0; i < n; i++) {
     if (isLand[i] === 1 || isLake[i] === 1) {
       landOrLakeIds.push(i);
-      shelfIds.push(i);
-    } else if (isShallow[i] === 1) {
+      if (!skipHydrology) shelfIds.push(i);
+    } else if (!skipHydrology && isShallow[i] === 1) {
       shelfIds.push(i);
     }
     if (isLake[i] === 1) {
@@ -476,7 +640,7 @@ export function getOrBuildHydrologyStage(
 
   const rawLandBoundary = extractBoundaryRings(landOrLakeIds, mesh.cellPolygons);
   const smoothedLandRings = rawLandBoundary.outerRings
-    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+    .map((ring) => chaikinSmoothClosed(ring, smoothPasses, width, height))
     .filter((ring) => ring.length >= 4)
     .map((ring) => ({
       ring,
@@ -498,7 +662,7 @@ export function getOrBuildHydrologyStage(
 
   const rawLakeBoundary = extractBoundaryRings(lakeIds, mesh.cellPolygons);
   const lakes: RenderedCoastline[] = rawLakeBoundary.outerRings
-    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+    .map((ring) => chaikinSmoothClosed(ring, smoothPasses, width, height))
     .filter((ring) => ring.length >= 4)
     .map((ring) => ({
       ring,
@@ -516,260 +680,277 @@ export function getOrBuildHydrologyStage(
       bbox: item.bbox,
     }));
 
-  const rawShelfBoundary = extractBoundaryRings(shelfIds, mesh.cellPolygons);
-  const shallowWaterPolygons: Vec2[][] = rawShelfBoundary.outerRings
-    .map((ring) => chaikinSmoothClosed(ring, 2, width, height))
-    .filter((ring) => ring.length >= 4 && polygonArea(ring) > 20);
+  const shallowWaterPolygons: Vec2[][] = skipHydrology
+    ? []
+    : extractBoundaryRings(shelfIds, mesh.cellPolygons)
+        .outerRings.map((ring) => chaikinSmoothClosed(ring, 2, width, height))
+        .filter((ring) => ring.length >= 4 && polygonArea(ring) > 20);
 
-  // Stage 3A: Priority-Flood depression filling (guarantees strictly downhill, cycle-free drainage)
   const filledElevation = new Float64Array(n);
-  const visited = new Uint8Array(n);
   const downhill = new Int32Array(n).fill(-1);
-  const heap = new MinHeap(n);
+  const flux = new Float64Array(n);
+  const temperature = new Float64Array(n);
+  const moisture = new Float64Array(n);
+  const globalMoisture = clamp01(params.moisture);
+  let rivers: RenderedRiver[] = [];
 
-  for (let i = 0; i < n; i++) {
-    if (isOcean[i] === 1 || isLake[i] === 1) {
-      visited[i] = 1;
-      filledElevation[i] = elevation[i];
-      heap.push(i, elevation[i]);
-    }
-  }
-
-  // Fallback for 100% land maps (seaLevel === 0): map boundary cells act as outlets
-  if (heap.size === 0) {
+  if (skipHydrology) {
+    // Lightweight drag-preview path: skip Priority-Flood, climate fBm, and river tracing
+    filledElevation.set(elevation);
     for (let i = 0; i < n; i++) {
-      if (mesh.cellIsBoundary[i] === 1) {
+      const ny = mesh.points[i * 2 + 1] / height;
+      const lat = 1 - Math.abs(ny * 2 - 1);
+      const aboveSea =
+        isLand[i] === 1 && seaLevel < 0.99
+          ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel))
+          : 0;
+      temperature[i] = clamp01(lat * 0.85 + 0.1 - aboveSea * 0.62);
+      moisture[i] = clamp01(globalMoisture * 0.78 + 0.14 - aboveSea * 0.14);
+    }
+  } else {
+    // Stage 3A: Priority-Flood depression filling (guarantees strictly downhill, cycle-free drainage)
+    const visited = new Uint8Array(n);
+    const heap = new MinHeap(n);
+
+    for (let i = 0; i < n; i++) {
+      if (isOcean[i] === 1 || isLake[i] === 1) {
         visited[i] = 1;
         filledElevation[i] = elevation[i];
         heap.push(i, elevation[i]);
       }
     }
-  }
 
-  const FILL_EPS = 1e-4;
-  while (heap.size > 0) {
-    const u = heap.pop();
-    const uElev = filledElevation[u];
-    const nbs = mesh.cellNeighbors[u];
-    for (let j = 0; j < nbs.length; j++) {
-      const v = nbs[j];
-      if (visited[v] === 0) {
-        visited[v] = 1;
-        const vElev = Math.max(elevation[v], uElev + FILL_EPS);
-        filledElevation[v] = vElev;
-        downhill[v] = u;
-        heap.push(v, vElev);
-      }
-    }
-  }
-
-  // Refine downhill pointer to steepest strictly-lower neighbor (preserves strict DAG monotonicity)
-  for (let i = 0; i < n; i++) {
-    if (isLand[i] === 0) continue;
-    const myElev = filledElevation[i];
-    const nbs = mesh.cellNeighbors[i];
-    let bestNb = downhill[i];
-    let bestSlope = -1;
-    const ix = mesh.points[i * 2];
-    const iy = mesh.points[i * 2 + 1];
-    for (let j = 0; j < nbs.length; j++) {
-      const nb = nbs[j];
-      const drop = myElev - filledElevation[nb];
-      if (drop > 0) {
-        const d = Math.hypot(mesh.points[nb * 2] - ix, mesh.points[nb * 2 + 1] - iy);
-        const slope = drop / Math.max(1e-3, d);
-        if (slope > bestSlope) {
-          bestSlope = slope;
-          bestNb = nb;
+    // Fallback for 100% land maps (seaLevel === 0): map boundary cells act as outlets
+    if (heap.size === 0) {
+      for (let i = 0; i < n; i++) {
+        if (mesh.cellIsBoundary[i] === 1) {
+          visited[i] = 1;
+          filledElevation[i] = elevation[i];
+          heap.push(i, elevation[i]);
         }
       }
     }
-    downhill[i] = bestNb;
-  }
 
-  // Distance from water (ocean or lake) for climate moisture diffusion
-  const distFromWater = new Int32Array(n).fill(999);
-  qHead = 0;
-  qTail = 0;
-  for (let i = 0; i < n; i++) {
-    if (isOcean[i] === 1 || isLake[i] === 1) {
-      distFromWater[i] = 0;
-      queue[qTail++] = i;
-    }
-  }
-  while (qHead < qTail) {
-    const u = queue[qHead++];
-    const d = distFromWater[u];
-    if (d >= 18) continue;
-    const nbs = mesh.cellNeighbors[u];
-    for (let j = 0; j < nbs.length; j++) {
-      const nb = nbs[j];
-      if (distFromWater[nb] > d + 1) {
-        distFromWater[nb] = d + 1;
-        queue[qTail++] = nb;
+    const FILL_EPS = 1e-4;
+    while (heap.size > 0) {
+      const u = heap.pop();
+      const uElev = filledElevation[u];
+      const nbs = mesh.cellNeighbors[u];
+      for (let j = 0; j < nbs.length; j++) {
+        const v = nbs[j];
+        if (visited[v] === 0) {
+          visited[v] = 1;
+          const vElev = Math.max(elevation[v], uElev + FILL_EPS);
+          filledElevation[v] = vElev;
+          downhill[v] = u;
+          heap.push(v, vElev);
+        }
       }
     }
-  }
 
-  // Preliminary climate noise for precipitation & temperature
-  const riverRng = createPrng(seed).fork('rivers');
-  const climateNoise = createSimplex2D(riverRng.fork('climate'));
-  const globalMoisture = clamp01(params.moisture);
+    // Refine downhill pointer to steepest strictly-lower neighbor (preserves strict DAG monotonicity)
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 0) continue;
+      const myElev = filledElevation[i];
+      const nbs = mesh.cellNeighbors[i];
+      let bestNb = downhill[i];
+      let bestSlope = -1;
+      const ix = mesh.points[i * 2];
+      const iy = mesh.points[i * 2 + 1];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        const drop = myElev - filledElevation[nb];
+        if (drop > 0) {
+          const d = Math.hypot(mesh.points[nb * 2] - ix, mesh.points[nb * 2 + 1] - iy);
+          const slope = drop / Math.max(1e-3, d);
+          if (slope > bestSlope) {
+            bestSlope = slope;
+            bestNb = nb;
+          }
+        }
+      }
+      downhill[i] = bestNb;
+    }
 
-  const temperature = new Float64Array(n);
-  const moisture = new Float64Array(n);
-  const landIndices: number[] = [];
+    // Distance from water (ocean or lake) for climate moisture diffusion
+    const distFromWater = new Int32Array(n).fill(999);
+    qHead = 0;
+    qTail = 0;
+    for (let i = 0; i < n; i++) {
+      if (isOcean[i] === 1 || isLake[i] === 1) {
+        distFromWater[i] = 0;
+        queue[qTail++] = i;
+      }
+    }
+    while (qHead < qTail) {
+      const u = queue[qHead++];
+      const d = distFromWater[u];
+      if (d >= 18) continue;
+      const nbs = mesh.cellNeighbors[u];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (distFromWater[nb] > d + 1) {
+          distFromWater[nb] = d + 1;
+          queue[qTail++] = nb;
+        }
+      }
+    }
 
-  for (let i = 0; i < n; i++) {
-    const nx = mesh.points[i * 2] / width;
-    const ny = mesh.points[i * 2 + 1] / height;
-    const climNoise = fbm2D(climateNoise, nx * 2.4, ny * 1.8, { octaves: 3 });
+    // Preliminary climate noise for precipitation & temperature
+    const riverRng = createPrng(seed).fork('rivers');
+    const climateNoise = createSimplex2D(riverRng.fork('climate'));
+    const landIndices: number[] = [];
 
-    // Latitude gradient (poles cold, center warm) + altitude lapse rate
-    const lat = 1 - Math.abs(ny * 2 - 1);
-    const aboveSea =
-      isLand[i] === 1 && seaLevel < 0.99
-        ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel))
-        : 0;
-    temperature[i] = clamp01(lat * 0.85 + 0.1 + climNoise * 0.12 - aboveSea * 0.62);
+    for (let i = 0; i < n; i++) {
+      const nx = mesh.points[i * 2] / width;
+      const ny = mesh.points[i * 2 + 1] / height;
+      const climNoise = fbm2D(climateNoise, nx * 2.4, ny * 1.8, { octaves: 3 });
 
-    // Coastal moisture decay + climate variation
-    const coastFactor = Math.exp(-distFromWater[i] * 0.15);
-    moisture[i] = clamp01(
-      globalMoisture * 0.68 + coastFactor * 0.34 + climNoise * 0.16 - aboveSea * 0.14,
+      // Latitude gradient (poles cold, center warm) + altitude lapse rate
+      const lat = 1 - Math.abs(ny * 2 - 1);
+      const aboveSea =
+        isLand[i] === 1 && seaLevel < 0.99
+          ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel))
+          : 0;
+      temperature[i] = clamp01(lat * 0.85 + 0.1 + climNoise * 0.12 - aboveSea * 0.62);
+
+      // Coastal moisture decay + climate variation
+      const coastFactor = Math.exp(-distFromWater[i] * 0.15);
+      moisture[i] = clamp01(
+        globalMoisture * 0.68 + coastFactor * 0.34 + climNoise * 0.16 - aboveSea * 0.14,
+      );
+
+      if (isLand[i] === 1) {
+        landIndices.push(i);
+      }
+    }
+
+    // Flow accumulation in descending filledElevation order
+    landIndices.sort((a, b) => filledElevation[b] - filledElevation[a]);
+    for (let k = 0; k < landIndices.length; k++) {
+      const cid = landIndices[k];
+      flux[cid] += 0.45 + moisture[cid] * 0.9;
+      const target = downhill[cid];
+      if (target >= 0) {
+        flux[target] += flux[cid];
+      }
+    }
+
+    // Boost moisture slightly near major rivers
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 1 && flux[i] > 6) {
+        moisture[i] = clamp01(moisture[i] + Math.min(0.28, Math.log10(flux[i]) * 0.14));
+      }
+    }
+
+    // Extract main river network (strictly monotonic, cycle-free)
+    const riverFluxThreshold = Math.max(
+      10,
+      Math.min(48, landCellCount * (0.017 - globalMoisture * 0.007)),
     );
+    const isRiverCell = new Uint8Array(n);
+    const upstreamRiverCount = new Int32Array(n);
 
-    if (isLand[i] === 1) {
-      landIndices.push(i);
-    }
-  }
-
-  // Flow accumulation in descending filledElevation order
-  landIndices.sort((a, b) => filledElevation[b] - filledElevation[a]);
-  const flux = new Float64Array(n);
-  for (let k = 0; k < landIndices.length; k++) {
-    const cid = landIndices[k];
-    flux[cid] += 0.45 + moisture[cid] * 0.9;
-    const target = downhill[cid];
-    if (target >= 0) {
-      flux[target] += flux[cid];
-    }
-  }
-
-  // Boost moisture slightly near major rivers
-  for (let i = 0; i < n; i++) {
-    if (isLand[i] === 1 && flux[i] > 6) {
-      moisture[i] = clamp01(moisture[i] + Math.min(0.28, Math.log10(flux[i]) * 0.14));
-    }
-  }
-
-  // Extract main river network (strictly monotonic, cycle-free)
-  const riverFluxThreshold = Math.max(
-    10,
-    Math.min(48, landCellCount * (0.017 - globalMoisture * 0.007)),
-  );
-  const isRiverCell = new Uint8Array(n);
-  const upstreamRiverCount = new Int32Array(n);
-
-  for (let i = 0; i < n; i++) {
-    if (isLand[i] === 1 && flux[i] >= riverFluxThreshold && downhill[i] >= 0) {
-      isRiverCell[i] = 1;
-      upstreamRiverCount[downhill[i]]++;
-    }
-  }
-
-  // Order candidate river headwaters (river cells with 0 river-threshold tributaries)
-  // Trace longest/highest-discharge stems first so major rivers claim the full trunk to sea
-  const riverHeadwaters: number[] = [];
-  for (let i = 0; i < n; i++) {
-    if (isRiverCell[i] === 1 && upstreamRiverCount[i] === 0) {
-      riverHeadwaters.push(i);
-    }
-  }
-
-  // Pre-evaluate downstream mouth discharge for each headwater so trunks sort first
-  const headwaterScore = new Float64Array(n);
-  for (const hw of riverHeadwaters) {
-    let curr = hw;
-    let peak = flux[hw];
-    let steps = 0;
-    while (curr >= 0 && isLand[curr] === 1 && steps < n) {
-      if (flux[curr] > peak) peak = flux[curr];
-      curr = downhill[curr];
-      steps++;
-    }
-    headwaterScore[hw] = peak * 10 + steps;
-  }
-  riverHeadwaters.sort((a, b) => headwaterScore[b] - headwaterScore[a]);
-
-  const claimedByRiver = new Uint8Array(n);
-  const riverNameRng = createPrng(seed).fork('names').fork('rivers');
-  const usedRiverNames = new Set<string>();
-  const rawRivers: Array<{
-    points: Vec2[];
-    widths: number[];
-    flow: number;
-  }> = [];
-
-  for (const hw of riverHeadwaters) {
-    if (rawRivers.length >= 26) break;
-    const chain: number[] = [];
-    const seen = new Set<number>();
-    let curr = hw;
-    let joinedExisting = false;
-
-    while (curr >= 0 && !seen.has(curr)) {
-      seen.add(curr);
-      chain.push(curr);
-      if (isLand[curr] === 0) {
-        break; // Reached ocean or lake mouth!
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 1 && flux[i] >= riverFluxThreshold && downhill[i] >= 0) {
+        isRiverCell[i] = 1;
+        upstreamRiverCount[downhill[i]]++;
       }
-      if (claimedByRiver[curr] === 1) {
-        joinedExisting = true;
-        break;
+    }
+
+    // Order candidate river headwaters (river cells with 0 river-threshold tributaries)
+    // Trace longest/highest-discharge stems first so major rivers claim the full trunk to sea
+    const riverHeadwaters: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (isRiverCell[i] === 1 && upstreamRiverCount[i] === 0) {
+        riverHeadwaters.push(i);
       }
-      curr = downhill[curr];
     }
 
-    if (chain.length < (joinedExisting ? 4 : 4)) {
-      continue;
+    // Pre-evaluate downstream mouth discharge for each headwater so trunks sort first
+    const headwaterScore = new Float64Array(n);
+    for (const hw of riverHeadwaters) {
+      let curr = hw;
+      let peak = flux[hw];
+      let steps = 0;
+      while (curr >= 0 && isLand[curr] === 1 && steps < n) {
+        if (flux[curr] > peak) peak = flux[curr];
+        curr = downhill[curr];
+        steps++;
+      }
+      headwaterScore[hw] = peak * 10 + steps;
+    }
+    riverHeadwaters.sort((a, b) => headwaterScore[b] - headwaterScore[a]);
+
+    const claimedByRiver = new Uint8Array(n);
+    const riverNameRng = createPrng(seed).fork('names').fork('rivers');
+    const usedRiverNames = new Set<string>();
+    const rawRivers: Array<{
+      points: Vec2[];
+      widths: number[];
+      flow: number;
+    }> = [];
+
+    for (const hw of riverHeadwaters) {
+      if (rawRivers.length >= 26) break;
+      const chain: number[] = [];
+      const seen = new Set<number>();
+      let curr = hw;
+      let joinedExisting = false;
+
+      while (curr >= 0 && !seen.has(curr)) {
+        seen.add(curr);
+        chain.push(curr);
+        if (isLand[curr] === 0) {
+          break; // Reached ocean or lake mouth!
+        }
+        if (claimedByRiver[curr] === 1) {
+          joinedExisting = true;
+          break;
+        }
+        curr = downhill[curr];
+      }
+
+      if (chain.length < (joinedExisting ? 4 : 4)) {
+        continue;
+      }
+
+      for (let k = 0; k < chain.length - 1; k++) {
+        claimedByRiver[chain[k]] = 1;
+      }
+
+      const rawPts: Vec2[] = chain.map((cid) => [mesh.points[cid * 2], mesh.points[cid * 2 + 1]]);
+      const rawWidths: number[] = chain.map((cid, idx) => {
+        const f = idx === chain.length - 1 && idx > 0 ? flux[chain[idx - 1]] : flux[cid];
+        return Math.min(4.8, 0.9 + Math.sqrt(Math.max(1, f)) * 0.24);
+      });
+
+      const peakFlow = rawWidths.length > 0 ? flux[chain[Math.max(0, chain.length - 2)]] : 0;
+      const smoothedPts = chaikinSmoothOpen(rawPts, 1, width, height);
+
+      // Resample widths smoothly along the smoothed polyline
+      const widths: number[] = new Array(smoothedPts.length);
+      for (let k = 0; k < smoothedPts.length; k++) {
+        const t = smoothedPts.length > 1 ? k / (smoothedPts.length - 1) : 0;
+        const fIdx = t * (rawWidths.length - 1);
+        const lo = Math.floor(fIdx);
+        const hi = Math.min(rawWidths.length - 1, lo + 1);
+        const frac = fIdx - lo;
+        widths[k] = rawWidths[lo] * (1 - frac) + rawWidths[hi] * frac;
+      }
+
+      rawRivers.push({ points: smoothedPts, widths, flow: peakFlow });
     }
 
-    for (let k = 0; k < chain.length - 1; k++) {
-      claimedByRiver[chain[k]] = 1;
-    }
-
-    const rawPts: Vec2[] = chain.map((cid) => [mesh.points[cid * 2], mesh.points[cid * 2 + 1]]);
-    const rawWidths: number[] = chain.map((cid, idx) => {
-      const f = idx === chain.length - 1 && idx > 0 ? flux[chain[idx - 1]] : flux[cid];
-      return Math.min(4.8, 0.9 + Math.sqrt(Math.max(1, f)) * 0.24);
-    });
-
-    const peakFlow = rawWidths.length > 0 ? flux[chain[Math.max(0, chain.length - 2)]] : 0;
-    const smoothedPts = chaikinSmoothOpen(rawPts, 1, width, height);
-
-    // Resample widths smoothly along the smoothed polyline
-    const widths: number[] = new Array(smoothedPts.length);
-    for (let k = 0; k < smoothedPts.length; k++) {
-      const t = smoothedPts.length > 1 ? k / (smoothedPts.length - 1) : 0;
-      const fIdx = t * (rawWidths.length - 1);
-      const lo = Math.floor(fIdx);
-      const hi = Math.min(rawWidths.length - 1, lo + 1);
-      const frac = fIdx - lo;
-      widths[k] = rawWidths[lo] * (1 - frac) + rawWidths[hi] * frac;
-    }
-
-    rawRivers.push({ points: smoothedPts, widths, flow: peakFlow });
+    rawRivers.sort((a, b) => b.flow - a.flow);
+    rivers = rawRivers.map((r, idx) => ({
+      id: `river_${idx}`,
+      name: generateRiverName(riverNameRng, usedRiverNames),
+      points: r.points,
+      widths: r.widths,
+      flow: r.flow,
+    }));
   }
-
-  rawRivers.sort((a, b) => b.flow - a.flow);
-  const rivers: RenderedRiver[] = rawRivers.map((r, idx) => ({
-    id: `river_${idx}`,
-    name: generateRiverName(riverNameRng, usedRiverNames),
-    points: r.points,
-    widths: r.widths,
-    flow: r.flow,
-  }));
 
   // Compute biomes (applying explicit biome overrides last)
   const biomes: BiomeId[] = new Array(n);
@@ -790,12 +971,21 @@ export function getOrBuildHydrologyStage(
     }
   }
 
-  // Scatter deterministic cartographic feature symbols (mountains, hills, trees, dunes, marshes)
-  const featureRng = createPrng(seed).fork('rivers').fork('features');
-  const featureSymbols: RenderedFeatureSymbol[] = [];
+  // Scatter deterministic cartographic feature symbols via independent per-cell hashing.
+  // Eliminates sequential PRNG butterfly effects: editing cell C never shifts any non-adjacent cell.
+  interface FeatureCandidate {
+    kind: FeatureSymbolKind;
+    position: Vec2;
+    scale: number;
+    variant: number;
+    priority: number;
+  }
+
+  const featureSeedHashes = cyrb128(`${seed}::rivers::features`);
+  const candidates: Array<FeatureCandidate | undefined> = new Array(n);
   const spacingScale = Math.sqrt((width * height) / Math.max(100, n));
   const minSymbolSpacingSq = Math.pow(spacingScale * 0.85, 2);
-  const placedPositions: Vec2[] = [];
+  const jitter = spacingScale * 0.22;
 
   for (let i = 0; i < n; i++) {
     if (isLand[i] === 0) continue;
@@ -803,68 +993,92 @@ export function getOrBuildHydrologyStage(
     const aboveSea =
       seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
 
+    const uVolcano = cellHashUnit(featureSeedHashes, i, 1);
+    const uScale = cellHashUnit(featureSeedHashes, i, 2);
+    const uProb = cellHashUnit(featureSeedHashes, i, 3);
+    const uJx = cellHashUnit(featureSeedHashes, i, 4);
+    const uJy = cellHashUnit(featureSeedHashes, i, 5);
+    const uVar = cellHashUint32(featureSeedHashes, i, 6) & 3;
+    const uPriority = cellHashUint32(featureSeedHashes, i, 7);
+
     let kind: FeatureSymbolKind | null = null;
     let prob = 0;
     let baseScale = 1.0;
 
     if (biome === 'mountain' || (biome === 'snow' && aboveSea > 0.6)) {
-      kind = aboveSea > 0.88 && params.roughness > 0.65 && featureRng.chance(0.08)
-        ? 'volcano'
-        : 'mountain';
+      kind =
+        aboveSea > 0.88 && params.roughness > 0.65 && uVolcano < 0.08
+          ? 'volcano'
+          : 'mountain';
       prob = 0.52;
       baseScale = 0.85 + aboveSea * 0.55;
     } else if (aboveSea > 0.42 && aboveSea <= 0.56) {
       kind = 'hill';
       prob = 0.34;
-      baseScale = 0.85 + featureRng.range(0, 0.25);
+      baseScale = 0.85 + uScale * 0.25;
     } else if (biome === 'taiga') {
       kind = 'pine_tree';
       prob = 0.32;
-      baseScale = 0.8 + featureRng.range(0, 0.35);
+      baseScale = 0.8 + uScale * 0.35;
     } else if (biome === 'temperate_forest') {
       kind = 'deciduous_tree';
       prob = 0.3;
-      baseScale = 0.82 + featureRng.range(0, 0.32);
+      baseScale = 0.82 + uScale * 0.32;
     } else if (biome === 'tropical_forest') {
       kind = 'palm_tree';
       prob = 0.28;
-      baseScale = 0.85 + featureRng.range(0, 0.3);
+      baseScale = 0.85 + uScale * 0.3;
     } else if (biome === 'desert') {
       kind = 'dune';
       prob = 0.22;
-      baseScale = 0.85 + featureRng.range(0, 0.3);
+      baseScale = 0.85 + uScale * 0.3;
     } else if (biome === 'wetland') {
       kind = 'marsh';
       prob = 0.36;
-      baseScale = 0.85 + featureRng.range(0, 0.25);
+      baseScale = 0.85 + uScale * 0.25;
     }
 
-    if (!kind || !featureRng.chance(prob)) continue;
+    if (!kind || uProb >= prob) continue;
 
-    const jitter = spacingScale * 0.22;
-    const px = clamp(mesh.points[i * 2] + featureRng.range(-jitter, jitter), 8, width - 8);
-    const py = clamp(mesh.points[i * 2 + 1] + featureRng.range(-jitter, jitter), 8, height - 8);
-    const pos: Vec2 = [px, py];
+    const px = clamp(mesh.points[i * 2] + (uJx * 2 - 1) * jitter, 8, width - 8);
+    const py = clamp(mesh.points[i * 2 + 1] + (uJy * 2 - 1) * jitter, 8, height - 8);
+    candidates[i] = {
+      kind,
+      position: [px, py],
+      scale: Math.round(baseScale * 100) / 100,
+      variant: uVar,
+      priority: uPriority,
+    };
+  }
 
-    // Quick local crowding guard against last ~40 symbols
+  const featureSymbols: RenderedFeatureSymbol[] = [];
+  for (let i = 0; i < n; i++) {
+    const cand = candidates[i];
+    if (!cand) continue;
     let crowded = false;
-    const startCheck = Math.max(0, placedPositions.length - 48);
-    for (let p = startCheck; p < placedPositions.length; p++) {
-      if (distSq(pos, placedPositions[p]) < minSymbolSpacingSq) {
-        crowded = true;
-        break;
+    const nbs = mesh.cellNeighbors[i];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      const nbCand = candidates[nb];
+      if (!nbCand) continue;
+      if (distSq(cand.position, nbCand.position) < minSymbolSpacingSq) {
+        if (
+          nbCand.priority > cand.priority ||
+          (nbCand.priority === cand.priority && nb < i)
+        ) {
+          crowded = true;
+          break;
+        }
       }
     }
     if (crowded) continue;
-
-    placedPositions.push(pos);
     featureSymbols.push({
-      id: `feat_${featureSymbols.length}`,
-      kind,
-      position: pos,
-      scale: Math.round(baseScale * 100) / 100,
+      id: `feat_${i}`,
+      kind: cand.kind,
+      position: cand.position,
+      scale: cand.scale,
       cellId: i,
-      variant: featureRng.nextInt(0, 3),
+      variant: cand.variant,
     });
   }
 
@@ -882,6 +1096,10 @@ export function getOrBuildHydrologyStage(
     temperature,
     moisture,
     biomes,
+    waterDepthNormalized,
+    waterDepthMeters,
+    bathymetryZones,
+    bathymetry,
     landmasses,
     lakes,
     shallowWaterPolygons,
@@ -890,7 +1108,9 @@ export function getOrBuildHydrologyStage(
     landCellCount,
   };
 
-  hydroCache.set(hydroKey, stage);
+  if (!skipHydrology) {
+    hydroCache.set(hydroKey, stage);
+  }
   return stage;
 }
 
@@ -923,9 +1143,9 @@ function getOrBuildProceduralRealms(
     return empty;
   }
 
-  const rng = createPrng(seed).fork('states');
+  const stateSeedHashes = cyrb128(`${seed}::states`);
 
-  // Score candidate capital cells on habitable land
+  // Score candidate capital cells on habitable land (per-cell hash prevents stream shifts)
   const candidateScores: Array<{ cellId: number; score: number }> = [];
   for (let i = 0; i < n; i++) {
     if (isLand[i] === 0) continue;
@@ -952,7 +1172,7 @@ function getOrBuildProceduralRealms(
       }
     }
 
-    score += rng.range(0, 1.4);
+    score += cellHashUnit(stateSeedHashes, i, 1) * 1.4;
     candidateScores.push({ cellId: i, score });
   }
 
@@ -1004,7 +1224,7 @@ function getOrBuildProceduralRealms(
 
   for (let r = 0; r < actualCount; r++) {
     const cap = capitals[r];
-    expansionPower[r] = rng.range(0.84, 1.18);
+    expansionPower[r] = 0.84 + cellHashUnit(stateSeedHashes, r, 2) * (1.18 - 0.84);
     bestCost[cap] = 0;
     owner[cap] = r;
     heap.push(cap, 0);
@@ -1225,6 +1445,10 @@ function resolveRenderedRealms(
   }
 
   const cellRealmIds: Array<string | null> = new Array(n).fill(null);
+
+  if (doc.layers.realms.length === 0) {
+    return { cellRealmIds, renderedRealms: [] };
+  }
 
   // 1. Seed from procedural realm assignment (only if that realm still exists in doc.layers.realms)
   for (let i = 0; i < n; i++) {
@@ -2017,7 +2241,7 @@ function buildRenderedLabels(
   // Settlements
   for (const s of doc.layers.settlements) {
     const isCapital = s.kind === 'capital';
-    const isCity = s.kind === 'city';
+    const isCity = s.kind === 'city' || s.kind === 'airport';
     const style: RenderedLabel['style'] = isCapital
       ? 'capital'
       : isCity
@@ -2081,37 +2305,110 @@ function buildRenderedLabels(
 /* Public Engine Core Functions: buildRenderScene & generateDocument          */
 /* -------------------------------------------------------------------------- */
 
+function extractBoundaryAnchorsFromDoc(
+  doc: MapDocumentV1,
+): BoundaryAnchor[] | undefined {
+  const atlasExt = doc.extensions?.['wms.atlas'];
+  if (!atlasExt || !Array.isArray(atlasExt.boundaryAnchors)) {
+    return undefined;
+  }
+  const anchors: BoundaryAnchor[] = [];
+  for (const item of atlasExt.boundaryAnchors) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<BoundaryAnchor>;
+    if (
+      typeof rec.id !== 'string' ||
+      typeof rec.edge !== 'string' ||
+      typeof rec.edgeOffset !== 'number' ||
+      !Array.isArray(rec.position) ||
+      rec.position.length !== 2 ||
+      typeof rec.angleRad !== 'number' ||
+      typeof rec.kind !== 'string' ||
+      typeof rec.label !== 'string'
+    ) {
+      continue;
+    }
+    const anchor: BoundaryAnchor = {
+      id: rec.id,
+      edge: rec.edge,
+      edgeOffset: rec.edgeOffset,
+      position: [rec.position[0], rec.position[1]],
+      angleRad: rec.angleRad,
+      kind: rec.kind,
+      label: rec.label,
+    };
+    if (rec.targetName !== undefined) anchor.targetName = rec.targetName;
+    if (rec.parentRouteId !== undefined) anchor.parentRouteId = rec.parentRouteId;
+    if (rec.parentEntityId !== undefined) anchor.parentEntityId = rec.parentEntityId;
+    anchors.push(anchor);
+  }
+  return anchors.length > 0 ? anchors : undefined;
+}
+
 /**
  * Pure function building a complete headless `RenderScene` from any valid `MapDocumentV1`.
  * Does NOT mutate `doc`. Uses internal dirty-stage caches for fast incremental rebuilds.
  */
-export function buildRenderScene(doc: MapDocumentV1): RenderScene {
-  const hydro = getOrBuildHydrologyStage(doc);
+export function buildRenderScene(
+  doc: MapDocumentV1,
+  options?: BuildRenderSceneOptions,
+): RenderScene {
+  const skipHydrology = options?.skipHydrology === true;
+  const hydro = getOrBuildHydrologyStage(doc, options);
   const { mesh } = hydro;
   const { seed, params } = doc.generator;
   const safeTemplate = normalizeContinentTemplate(params.template);
 
   const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
-  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}`;
+  const baseHydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|none`;
+  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}${skipHydrology ? '|fast' : ''}`;
 
-  const procRealms = getOrBuildProceduralRealms(
-    hydro,
-    seed,
-    params.realmCount,
-    hydroPrefix,
-  );
+  // Anchor procedural realms to un-overridden base hydrology so local terrain brush edits
+  // never trigger distant political border reshuffles across untouched regions of the map.
+  let procRealms: ProceduralRealmStageData;
+  if (doc.layers.realms.length === 0 || params.realmCount === 0) {
+    procRealms = {
+      cellRealmIdx: new Int32Array(mesh.cellCount).fill(-1),
+      capitalCells: new Int32Array(0),
+      actualCount: 0,
+    };
+  } else {
+    const baseHydro =
+      cellOvSig === 'none' && !skipHydrology
+        ? hydro
+        : getOrBuildHydrologyStage(
+            {
+              ...doc,
+              overrides: {
+                format: 'engine-delta/v1',
+                cells: {},
+                realmCells: {},
+              },
+            },
+            { skipHydrology: false },
+          );
+    procRealms = getOrBuildProceduralRealms(
+      baseHydro,
+      seed,
+      params.realmCount,
+      baseHydroPrefix,
+    );
+  }
+
   const resolvedKey = `${hydroPrefix}|rc=${params.realmCount}|${fingerprintRealmState(doc.overrides.realmCells, doc.layers.realms)}`;
-  let resolved = resolvedRealmCache.get(resolvedKey);
+  let resolved = skipHydrology ? undefined : resolvedRealmCache.get(resolvedKey);
   if (!resolved) {
     resolved = resolveRenderedRealms(doc, hydro, procRealms);
-    resolvedRealmCache.set(resolvedKey, resolved);
+    if (!skipHydrology) {
+      resolvedRealmCache.set(resolvedKey, resolved);
+    }
   }
   const { cellRealmIds, renderedRealms } = resolved;
 
   const n = mesh.cellCount;
   const cells: RenderedBiomeCell[] = new Array(n);
   for (let i = 0; i < n; i++) {
-    cells[i] = {
+    const cell: RenderedBiomeCell = {
       cellId: i,
       polygon: mesh.cellPolygons[i],
       center: mesh.cellCenters[i],
@@ -2123,9 +2420,18 @@ export function buildRenderScene(doc: MapDocumentV1): RenderScene {
       biome: hydro.biomes[i],
       realmId: cellRealmIds[i],
     };
+    const depthNorm = hydro.waterDepthNormalized[i];
+    if (depthNorm >= 0) {
+      cell.waterDepthNormalized = depthNorm;
+      cell.waterDepthMeters = hydro.waterDepthMeters[i];
+      cell.bathymetryZone = hydro.bathymetryZones[i];
+    }
+    cells[i] = cell;
   }
 
   const labels = buildRenderedLabels(doc, renderedRealms);
+  const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
+  const activeZLayerId = doc.view.activeZLayerId ?? 'surface';
   sceneRevisionCounter += 1;
 
   const geographyRevision = resolveStageRevision(
@@ -2146,14 +2452,16 @@ export function buildRenderScene(doc: MapDocumentV1): RenderScene {
   );
   const entityRevision = resolveStageRevision(
     entityRevisionCache,
-    digestFingerprint(`${resolvedKey}|${fingerprintEntityLayers(doc)}`),
+    digestFingerprint(
+      `${resolvedKey}|${fingerprintEntityLayers(doc)}|z=${activeZLayerId}|ba=${boundaryAnchors ? boundaryAnchors.length : 0}`,
+    ),
     () => {
       entityRevisionCounter += 1;
       return entityRevisionCounter;
     },
   );
 
-  return {
+  const scene: RenderScene = {
     width: mesh.width,
     height: mesh.height,
     seed,
@@ -2202,7 +2510,29 @@ export function buildRenderScene(doc: MapDocumentV1): RenderScene {
     routes: deepClone(doc.layers.routes),
     annotations: deepClone(doc.layers.annotations),
     labels,
+    bathymetry: {
+      maxDepthMeters: hydro.bathymetry.maxDepthMeters,
+      zoneThresholds: [...hydro.bathymetry.zoneThresholds],
+      contourSegments: hydro.bathymetry.contourSegments?.map((lvl) => ({
+        level: lvl.level,
+        depthMeters: lvl.depthMeters,
+        segments: lvl.segments.map(
+          ([a, b]) =>
+            [
+              [a[0], a[1]],
+              [b[0], b[1]],
+            ] as [Vec2, Vec2],
+        ),
+      })),
+    },
+    activeZLayerId,
   };
+
+  if (boundaryAnchors !== undefined) {
+    scene.boundaryAnchors = boundaryAnchors;
+  }
+
+  return scene;
 }
 
 /**
@@ -2216,8 +2546,12 @@ export function generateDocument(
 ): MapDocumentV1 {
   const normalizedSeed = seed.trim().length > 0 ? seed.trim() : 'avalon-42';
   const defaultParams = createDefaultGeneratorParams();
+  const normalizedTemplate = normalizeContinentTemplate(
+    params?.template ?? defaultParams.template,
+  );
+  const isBlankOcean = normalizedTemplate === 'blank-ocean';
   const mergedParams: GeneratorParams = {
-    template: normalizeContinentTemplate(params?.template ?? defaultParams.template),
+    template: normalizedTemplate,
     cellCount: clamp(
       Math.round(params?.cellCount ?? defaultParams.cellCount),
       100,
@@ -2226,14 +2560,12 @@ export function generateDocument(
     seaLevel: clamp01(params?.seaLevel ?? defaultParams.seaLevel),
     roughness: clamp01(params?.roughness ?? defaultParams.roughness),
     moisture: clamp01(params?.moisture ?? defaultParams.moisture),
-    realmCount: clamp(
-      Math.round(params?.realmCount ?? defaultParams.realmCount),
-      0,
-      32,
-    ),
-    settlementDensity: clamp01(
-      params?.settlementDensity ?? defaultParams.settlementDensity,
-    ),
+    realmCount: isBlankOcean
+      ? 0
+      : clamp(Math.round(params?.realmCount ?? defaultParams.realmCount), 0, 32),
+    settlementDensity: isBlankOcean
+      ? 0
+      : clamp01(params?.settlementDensity ?? defaultParams.settlementDensity),
   };
 
   const coordinateSystem = createDefaultCoordinateSystem();

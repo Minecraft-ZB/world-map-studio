@@ -14,9 +14,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Maximize2, Minus, Plus } from 'lucide-react';
+import { Maximize2, Minus, Plus, Waves } from 'lucide-react';
 import { hitTest } from '../engine';
 import {
   MapCanvasRenderer,
@@ -28,13 +29,18 @@ import {
   screenToWorld,
   worldToScreen,
   zoomAtPoint,
+  type CanvasBackdropSource,
   type OverlayAnnotationNode,
   type OverlayPinNode,
   type OverlaySettlementNode,
 } from '../renderer';
 import type { Vec2, ViewportTransform } from '../schema';
-import type { UseMapStudioReturn } from '../state';
-import { ROUTE_KIND_LABELS, SETTLEMENT_KIND_LABELS } from './labelsZh';
+import type { BathymetryHoverInfo, UseMapStudioReturn } from '../state';
+import {
+  BATHYMETRY_ZONE_LABELS,
+  ROUTE_KIND_LABELS,
+  SETTLEMENT_KIND_LABELS,
+} from './labelsZh';
 
 interface MapViewportProps {
   studio: UseMapStudioReturn;
@@ -50,7 +56,8 @@ interface DragSettlementState {
 const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 6;
 const DRAG_THRESHOLD_PX = 5;
-const BRUSH_THROTTLE_MS = 80;
+const TERRAIN_BRUSH_THROTTLE_MS = 18;
+const REALM_BRUSH_THROTTLE_MS = 72;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -60,7 +67,12 @@ function pointsToSvgAttr(points: readonly Vec2[]): string {
   return points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
 }
 
-function renderSettlementGlyph(node: OverlaySettlementNode, screenPos: Vec2) {
+function renderSettlementGlyph(
+  node: OverlaySettlementNode,
+  screenPos: Vec2,
+  hasChildMap: boolean,
+  accentColor: string,
+) {
   const [x, y] = screenPos;
   const r = node.radius;
   const isRuined = node.status === 'ruined';
@@ -118,6 +130,21 @@ function renderSettlementGlyph(node: OverlaySettlementNode, screenPos: Vec2) {
             strokeLinecap="round"
           />
         </>
+      ) : node.kind === 'airport' ? (
+        <>
+          <circle
+            cx={x}
+            cy={y}
+            r={r * 1.08}
+            fill={node.fill}
+            stroke={node.stroke}
+            strokeWidth={1.4}
+          />
+          <path
+            d={`M${x},${y - r * 0.68}L${x + r * 0.16},${y - r * 0.14}L${x + r * 0.68},${y + r * 0.08}L${x + r * 0.68},${y + r * 0.24}L${x + r * 0.14},${y + r * 0.14}L${x + r * 0.1},${y + r * 0.46}L${x + r * 0.34},${y + r * 0.62}L${x + r * 0.34},${y + r * 0.72}L${x},${y + r * 0.62}L${x - r * 0.34},${y + r * 0.72}L${x - r * 0.34},${y + r * 0.62}L${x - r * 0.1},${y + r * 0.46}L${x - r * 0.14},${y + r * 0.14}L${x - r * 0.68},${y + r * 0.24}L${x - r * 0.68},${y + r * 0.08}L${x - r * 0.16},${y - r * 0.14}Z`}
+            fill={node.stroke}
+          />
+        </>
       ) : node.kind === 'city' ? (
         <>
           <circle
@@ -130,6 +157,16 @@ function renderSettlementGlyph(node: OverlaySettlementNode, screenPos: Vec2) {
           />
           <circle cx={x} cy={y} r={r * 0.42} fill={node.stroke} />
         </>
+      ) : node.kind === 'village' ? (
+        <circle
+          cx={x}
+          cy={y}
+          r={Math.max(2.6, r * 0.8)}
+          fill={node.haloColor}
+          stroke={node.stroke}
+          strokeWidth={1.2}
+          fillOpacity={0.86}
+        />
       ) : node.kind === 'landmark' ? (
         <polygon
           points={`${x},${y - r} ${x + r * 0.82},${y} ${x},${y + r} ${x - r * 0.82},${y}`}
@@ -180,7 +217,25 @@ function renderSettlementGlyph(node: OverlaySettlementNode, screenPos: Vec2) {
         />
       )}
 
-      <title>{node.name}</title>
+      {/* Subtle corner badge strictly for settlements that ALREADY have a materialized child map */}
+      {hasChildMap && (
+        <g aria-hidden="true">
+          <circle
+            cx={x + r * 0.92}
+            cy={y + r * 0.92}
+            r={4.2}
+            fill={accentColor}
+            stroke={node.haloColor}
+            strokeWidth={1.4}
+          />
+          <polygon
+            points={`${x + r * 0.92},${y + r * 0.92 - 2} ${x + r * 0.92 + 2},${y + r * 0.92} ${x + r * 0.92},${y + r * 0.92 + 2} ${x + r * 0.92 - 2},${y + r * 0.92}`}
+            fill="#ffffff"
+          />
+        </g>
+      )}
+
+      <title>{hasChildMap ? `${node.name}（双击潜入内部详图）` : node.name}</title>
     </g>
   );
 }
@@ -389,6 +444,19 @@ export function MapViewport({ studio }: MapViewportProps) {
     highlightedEntityIds,
     highlightColors,
     allOverlays,
+    activeBackdrop,
+    backdropOverviewImage,
+    backdropVersion,
+    resolveBackdropTileImage,
+    zLayers,
+    activeZLayerId,
+    activeZLayer,
+    onionSkin,
+    getChildNodeForEntity,
+    enterChildNode,
+    upsertActiveZLayerAnnotation,
+    upsertActiveZLayerSettlement,
+    upsertActiveZLayerRoute,
     setViewportDirect,
     handleViewportResize,
     zoomByFactor,
@@ -409,6 +477,13 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [pointerScreen, setPointerScreen] = useState<Vec2 | null>(null);
   const [dragSettlement, setDragSettlement] = useState<DragSettlementState | null>(null);
+  const [bathymetryHover, setBathymetryHover] = useState<BathymetryHoverInfo | null>(null);
+
+  useEffect(() => {
+    if (activeZLayer.kind !== 'bathymetry') {
+      setBathymetryHover(null);
+    }
+  }, [activeZLayer.kind]);
 
   // Refs for low-latency pointer handling without re-subscribing listeners
   const viewportRef = useRef<ViewportTransform>(viewport);
@@ -548,6 +623,29 @@ export function MapViewport({ studio }: MapViewportProps) {
     viewport.viewportWidth,
   ]);
 
+  const backdropSource = useMemo<CanvasBackdropSource | null>(() => {
+    if (!activeBackdrop) return null;
+    return {
+      config: activeBackdrop,
+      overviewImage: backdropOverviewImage,
+      resolveTileImage: resolveBackdropTileImage,
+    };
+  }, [activeBackdrop, backdropOverviewImage, resolveBackdropTileImage]);
+
+  const onionSkinOption = useMemo(() => {
+    if (!onionSkin.enabled) return null;
+    const refLayer = onionSkin.targetZLayerId
+      ? zLayers.find((l) => l.id === onionSkin.targetZLayerId) ?? null
+      : null;
+    return {
+      enabled: true,
+      opacity: onionSkin.opacity,
+      targetZLayerId: onionSkin.targetZLayerId,
+      targetZLayerKind: refLayer?.kind ?? 'surface',
+      referenceLayer: refLayer,
+    };
+  }, [onionSkin.enabled, onionSkin.opacity, onionSkin.targetZLayerId, zLayers]);
+
   // Synchronous Canvas 2D frame paint matched strictly to React's SVG overlay viewport
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -568,14 +666,24 @@ export function MapViewport({ studio }: MapViewportProps) {
       decorationLayout: 'bottom-left',
       safeInsets: canvasSafeInsets,
       showFrame: false,
+      backdropSource,
+      activeZLayerKind: activeZLayer.kind,
+      activeZLayer,
+      onionSkin: onionSkinOption,
+      verticalPortals: doc.verticalPortals,
     });
   }, [
+    activeZLayer,
     allOverlays,
+    backdropSource,
+    backdropVersion,
     canvasSafeInsets,
     doc.coordinateSystem.scale,
+    doc.verticalPortals,
     doc.view.layerVisibility,
     highlightColors,
     highlightedEntityIds,
+    onionSkinOption,
     scene,
     selection?.entityId,
     theme,
@@ -592,8 +700,11 @@ export function MapViewport({ studio }: MapViewportProps) {
         highlightColors,
         overlays: allOverlays,
         scaleConfig: doc.coordinateSystem.scale,
+        activeZLayerKind: activeZLayer.kind,
+        activeZLayer,
       }),
     [
+      activeZLayer,
       allOverlays,
       doc.coordinateSystem.scale,
       doc.view.layerVisibility,
@@ -620,6 +731,10 @@ export function MapViewport({ studio }: MapViewportProps) {
         activeTool === 'terrain'
           ? toolSettings.terrainBrushRadius
           : toolSettings.realmBrushRadius;
+      const throttleMs =
+        activeTool === 'terrain'
+          ? TERRAIN_BRUSH_THROTTLE_MS
+          : REALM_BRUSH_THROTTLE_MS;
 
       if (!force) {
         const dt = now - lastBrushTimeRef.current;
@@ -627,7 +742,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const distMoved = prevPt
           ? Math.hypot(worldPt[0] - prevPt[0], worldPt[1] - prevPt[1])
           : Infinity;
-        if (dt < BRUSH_THROTTLE_MS && distMoved < radius * 0.35) {
+        if (dt < throttleMs && distMoved < radius * 0.25) {
           return;
         }
       }
@@ -636,6 +751,9 @@ export function MapViewport({ studio }: MapViewportProps) {
       lastBrushWorldRef.current = worldPt;
 
       if (activeTool === 'terrain') {
+        const jagged = toolSettings.terrainBrushJagged
+          ? toolSettings.terrainBrushJaggedStrength
+          : 0;
         if (toolSettings.terrainBrushMode === 'set_biome') {
           applyBrushStep(
             {
@@ -645,6 +763,8 @@ export function MapViewport({ studio }: MapViewportProps) {
               radius,
               biome: toolSettings.terrainBrushBiome,
               falloff: 'flat',
+              jagged,
+              skipHydrology: true,
             },
             '绘制生物群系',
           );
@@ -657,6 +777,8 @@ export function MapViewport({ studio }: MapViewportProps) {
               radius,
               delta: 0.14,
               falloff: 'smooth',
+              jagged,
+              skipHydrology: true,
             },
             toolSettings.terrainBrushMode === 'raise' ? '笔刷抬升地形' : '笔刷沉降地形',
           );
@@ -693,6 +815,29 @@ export function MapViewport({ studio }: MapViewportProps) {
       const worldTolerance = Math.max(10, 15 / Math.max(0.35, viewportRef.current.scale));
 
       if (mode !== 'editor' || activeTool === 'select') {
+        // When editing a non-surface Z-layer, prioritize hitting entities owned by this Z-layer
+        if (activeZLayerId !== 'surface') {
+          const zSettle = (activeZLayer.settlements ?? []).find(
+            (s) => Math.hypot(s.position[0] - worldPt[0], s.position[1] - worldPt[1]) <= worldTolerance * 1.25,
+          );
+          if (zSettle) {
+            setSelection({ layer: 'settlements', entityId: zSettle.id });
+            return;
+          }
+          const zAnn = (activeZLayer.annotations ?? []).find(
+            (a) => Math.hypot(a.position[0] - worldPt[0], a.position[1] - worldPt[1]) <= worldTolerance * 1.25,
+          );
+          if (zAnn) {
+            setSelection({ layer: 'annotations', entityId: zAnn.id });
+            return;
+          }
+          // Reference layer under onion skin is strictly locked against accidental clicks
+          if (activeZLayer.kind !== 'bathymetry') {
+            setSelection(null);
+            return;
+          }
+        }
+
         const hit = hitTest(scene, worldPt, worldTolerance, allOverlays, {
           layerVisibility: doc.view.layerVisibility,
           includeRegions: true,
@@ -704,6 +849,22 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (activeTool === 'settlement') {
         const kind = toolSettings.settlementKind;
         const kindLabel = SETTLEMENT_KIND_LABELS[kind];
+        if (activeZLayerId !== 'surface') {
+          const zList = activeZLayer.settlements ?? [];
+          const createdId = upsertActiveZLayerSettlement({
+            name: `${activeZLayer.label}${kindLabel} ${zList.length + 1}`,
+            kind,
+            status: 'thriving',
+            importance: 3,
+            position: clampedWorld,
+            source: 'manual',
+          });
+          if (createdId) {
+            setSelection({ layer: 'settlements', entityId: createdId });
+          }
+          showToast(`已在「${activeZLayer.label}」层新建${kindLabel}`, 'success');
+          return;
+        }
         const nextNum = doc.layers.settlements.length + 1;
         const res = runMutation(
           {
@@ -732,7 +893,7 @@ export function MapViewport({ studio }: MapViewportProps) {
           includeRegions: false,
         });
         const snappedSettlement =
-          hit.kind === 'settlement' && hit.entityId
+          activeZLayerId === 'surface' && hit.kind === 'settlement' && hit.entityId
             ? doc.layers.settlements.find((s) => s.id === hit.entityId)
             : undefined;
 
@@ -765,7 +926,25 @@ export function MapViewport({ studio }: MapViewportProps) {
         const routeName =
           routeDraft.fromId && targetId
             ? `${routeDraft.fromLabel}—${targetLabel}${kindLabel}`
-            : `新${kindLabel} ${doc.layers.routes.length + 1}`;
+            : `新${kindLabel} ${(activeZLayerId === 'surface' ? doc.layers.routes.length : (activeZLayer.routes?.length ?? 0)) + 1}`;
+
+        if (activeZLayerId !== 'surface') {
+          const createdId = upsertActiveZLayerRoute({
+            name: routeName,
+            kind,
+            status: 'active',
+            fromId: null,
+            toId: null,
+            waypoints: [routeDraft.fromPoint, targetPoint],
+            source: 'manual',
+          });
+          setRouteDraft(null);
+          if (createdId) {
+            setSelection({ layer: 'routes', entityId: createdId });
+          }
+          showToast(`已在「${activeZLayer.label}」层修筑「${routeName}」`, 'success');
+          return;
+        }
 
         const res = runMutation(
           {
@@ -801,7 +980,10 @@ export function MapViewport({ studio }: MapViewportProps) {
         const styleMap = {
           pin: {
             kind: 'pin' as const,
-            text: '新地图标注',
+            text:
+              activeZLayer.kind === 'bathymetry'
+                ? '海底遗迹 / 沉船点'
+                : '新地图标注',
             style: { color: theme.overlays.questColor },
           },
           warning: {
@@ -820,6 +1002,21 @@ export function MapViewport({ studio }: MapViewportProps) {
             style: { color: theme.typography.settlementColor, fontSize: 13 },
           },
         }[preset];
+
+        if (activeZLayerId !== 'surface') {
+          const createdId = upsertActiveZLayerAnnotation({
+            kind: styleMap.kind,
+            text: styleMap.text,
+            position: clampedWorld,
+            style: styleMap.style,
+            source: 'manual',
+          });
+          if (createdId) {
+            setSelection({ layer: 'annotations', entityId: createdId });
+          }
+          showToast(`已在「${activeZLayer.label}」层添加标注`, 'success');
+          return;
+        }
 
         const res = runMutation(
           {
@@ -843,6 +1040,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      activeZLayer,
+      activeZLayerId,
       allOverlays,
       doc.layers.routes.length,
       doc.layers.settlements,
@@ -860,6 +1059,9 @@ export function MapViewport({ studio }: MapViewportProps) {
       theme.overlays.questColor,
       theme.typography.settlementColor,
       toolSettings,
+      upsertActiveZLayerAnnotation,
+      upsertActiveZLayerRoute,
+      upsertActiveZLayerSettlement,
     ],
   );
 
@@ -1081,7 +1283,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         return;
       }
 
-      // Lightweight hover detection for pointer feedback (mouse only)
+      // Lightweight hover detection for pointer feedback & bathymetry live depth readout (mouse only)
       if (e.pointerType === 'mouse') {
         const worldPt = screenToWorld(screenPt, viewportRef.current);
         const tol = Math.max(10, 14 / Math.max(0.35, viewportRef.current.scale));
@@ -1100,10 +1302,30 @@ export function MapViewport({ studio }: MapViewportProps) {
         if (nextHover !== hoveredEntityId) {
           setHoveredEntityId(nextHover);
         }
+
+        if (activeZLayer.kind === 'bathymetry') {
+          const info = hit.terrainInfo;
+          if (
+            info &&
+            !info.isLand &&
+            !info.isLake &&
+            info.waterDepthMeters !== undefined &&
+            info.bathymetryZone
+          ) {
+            setBathymetryHover({
+              depthMeters: info.waterDepthMeters,
+              zone: info.bathymetryZone,
+              worldPoint: worldPt,
+            });
+          } else {
+            setBathymetryHover(null);
+          }
+        }
       }
     },
     [
       activeTool,
+      activeZLayer.kind,
       allOverlays,
       applyBrushAtWorld,
       beginBrushStroke,
@@ -1241,6 +1463,36 @@ export function MapViewport({ studio }: MapViewportProps) {
   const zoomLodTier = getZoomLodTier(viewport.scale);
   const zoomLodLabel = ZOOM_LOD_LABELS_ZH[zoomLodTier];
 
+  const handleDoubleClick = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (activeTool !== 'select' && mode === 'editor') return;
+      if (activeZLayerId !== 'surface') return;
+      const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
+      const worldPt = screenToWorld(screenPt, viewportRef.current);
+      const tol = Math.max(12, 16 / Math.max(0.35, viewportRef.current.scale));
+      const hit = hitTest(scene, worldPt, tol, [], {
+        layerVisibility: doc.view.layerVisibility,
+        includeRegions: false,
+      });
+      if (hit.kind === 'settlement' && hit.entityId) {
+        const child = getChildNodeForEntity(hit.entityId, 'settlements');
+        if (child) {
+          enterChildNode(child.nodeId);
+        }
+      }
+    },
+    [
+      activeTool,
+      activeZLayerId,
+      doc.view.layerVisibility,
+      enterChildNode,
+      getChildNodeForEntity,
+      getLocalScreenPoint,
+      mode,
+      scene,
+    ],
+  );
+
   return (
     <div
       ref={containerRef}
@@ -1249,9 +1501,11 @@ export function MapViewport({ studio }: MapViewportProps) {
       onPointerMove={onPointerMove}
       onPointerUp={(e) => finishPointer(e, false)}
       onPointerCancel={(e) => finishPointer(e, true)}
+      onDoubleClick={handleDoubleClick}
       onPointerLeave={() => {
         setPointerScreen(null);
         setHoveredEntityId(null);
+        setBathymetryHover(null);
       }}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -1326,14 +1580,22 @@ export function MapViewport({ studio }: MapViewportProps) {
           )}
         </g>
 
-        {/* 2.4 Settlements (with live position override when user drags a settlement) */}
+        {/* 2.4 Settlements (with live position override when user drags a settlement + sub-map corner badge) */}
         <g id="wms-ov-settlements">
           {overlayModel.settlements.map((node) => {
             const screenPos =
               dragSettlement?.active && dragSettlement.id === node.entityId
                 ? worldToScreen(dragSettlement.worldPos, viewport)
                 : node.screenPosition;
-            return renderSettlementGlyph(node, screenPos);
+            const hasChildMap =
+              activeZLayerId === 'surface' &&
+              getChildNodeForEntity(node.entityId, 'settlements') !== null;
+            return renderSettlementGlyph(
+              node,
+              screenPos,
+              hasChildMap,
+              theme.ui.accent,
+            );
           })}
         </g>
 
@@ -1416,6 +1678,24 @@ export function MapViewport({ studio }: MapViewportProps) {
           )}
         </g>
       </svg>
+
+      {/* Live Bathymetry Depth Readout Pill (visible only while hovering ocean in Bathymetry layer) */}
+      {activeZLayer.kind === 'bathymetry' && bathymetryHover && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="wms-glass-elevated pointer-events-none absolute bottom-[154px] left-2 z-20 inline-flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] md:bottom-[68px] md:left-[72px]"
+        >
+          <Waves className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+          <span className="truncate font-mono">
+            水深约 {Math.round(bathymetryHover.depthMeters).toLocaleString('zh-CN')} m
+          </span>
+          <span className="text-[var(--wms-text-muted)]">·</span>
+          <span className="shrink-0 font-semibold text-[var(--wms-accent)]">
+            {BATHYMETRY_ZONE_LABELS[bathymetryHover.zone]}
+          </span>
+        </div>
+      )}
 
       {/* Minimal Zoom / LOD / Reset Capsule: top-right on mobile (<768px) cleanly above ToastBanner; bottom-right on desktop & embed */}
       {showZoomControls && (

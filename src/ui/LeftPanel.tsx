@@ -11,37 +11,57 @@
  * Exports `GenerateTabContent`, `LayersTabContent`, and `LayersAndSearchContent` for `MobileSheet`.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+  Building2,
   ChevronDown,
+  ChevronRight,
   Compass,
   Dices,
   Eye,
   EyeOff,
   Flag,
+  GitBranch,
+  Globe2,
+  Image as ImageIcon,
   Layers,
   MapPin,
   Mountain,
   Route,
   Search,
   Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
   ALL_CONTINENT_TEMPLATES,
+  ALL_ERA_PRESET_IDS,
   type ContinentTemplate,
+  type EraPresetId,
   type GeneratorParams,
+  type MapNodeStub,
 } from '../schema';
-import { generateRandomSeed, type UseMapStudioReturn } from '../state';
+import {
+  generateRandomSeed,
+  type GenerateDrawerTab,
+  type LayersDrawerTab,
+  type UseMapStudioReturn,
+} from '../state';
 import {
   CONTINENT_TEMPLATE_LABELS,
+  ERA_PRESET_LABELS,
   GRID_DENSITY_PRESETS,
   LAYER_LABELS,
+  MAP_SCALE_LABELS,
   REALM_TYPE_LABELS,
   REGION_KIND_LABELS,
   ROUTE_KIND_LABELS,
   ROUTE_STATUS_LABELS,
   SETTLEMENT_KIND_LABELS,
+  formatBytesZh,
+  formatScaleRatioZh,
 } from './labelsZh';
 
 interface LeftPanelProps {
@@ -59,6 +79,277 @@ interface QuickSearchEntry {
   colorDot?: string;
 }
 
+function BackdropImportTabContent({
+  studio,
+}: {
+  studio: UseMapStudioReturn;
+}) {
+  const {
+    document: doc,
+    isReadOnly,
+    activeBackdrop,
+    backdropImportState,
+    importBackdropImage,
+    updateBackdropConfig,
+    removeBackdropImage,
+    switchToTracingOverlay,
+  } = studio;
+
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleFileSelected = (file: File | null | undefined) => {
+    if (!file || isReadOnly) return;
+    void importBackdropImage(file, { autoSwitchTracing: true });
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    handleFileSelected(file);
+  };
+
+  const isBusy =
+    backdropImportState.stage === 'reading' ||
+    backdropImportState.stage === 'overview' ||
+    backdropImportState.stage === 'tiling';
+
+  const stageLabel =
+    backdropImportState.stage === 'reading'
+      ? '步骤 1/3 · 正在读取原图信息...'
+      : backdropImportState.stage === 'overview'
+        ? '步骤 2/3 · 秒出高清概览预览...'
+        : backdropImportState.stage === 'tiling'
+          ? '步骤 3/3 · 后台静默切片 512px 瓦片金字塔...'
+          : backdropImportState.stage === 'done'
+            ? '高清原图与瓦片金字塔已就绪'
+            : '';
+
+  const isTracingTheme = doc.view.themeId === 'tracing-overlay';
+  const calibratedUnits =
+    activeBackdrop?.calibratedUnitsPerLogicalUnit ??
+    doc.coordinateSystem.scale.unitsPerLogicalUnit;
+  const scaleUnitLabel =
+    doc.coordinateSystem.scale.units === 'km'
+      ? 'km'
+      : doc.coordinateSystem.scale.units === 'mi'
+        ? 'mi'
+        : '里格';
+
+  return (
+    <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
+      {/* Hidden native file input (accepts large PNG/JPG/WebP with zero size blocking) */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/*"
+        aria-label="选择本地地图原图文件"
+        className="hidden"
+        onChange={(e) => {
+          handleFileSelected(e.target.files?.[0]);
+          e.currentTarget.value = '';
+        }}
+      />
+
+      {/* Drag & Drop / File Picker Zone */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isReadOnly) setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+        className={`flex flex-col items-center gap-2.5 rounded-2xl border-2 border-dashed p-4 text-center transition-colors ${
+          dragOver
+            ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
+            : 'border-[var(--wms-border)] bg-[var(--wms-surface)]'
+        }`}
+      >
+        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]">
+          <ImageIcon className="h-5 w-5" />
+        </div>
+        <div>
+          <div className="font-semibold text-[var(--wms-text)]">
+            拖放或选择现成地图图片
+          </div>
+          <p className="mt-1 mb-0 text-[12px] leading-relaxed text-[var(--wms-text-muted)]">
+            支持 70MB+ 超高清 PNG / JPG / WebP，先秒出预览图再后台静默切 512px 瓦片，零卡顿直存本地资产池。
+          </p>
+        </div>
+        {!isReadOnly && (
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="选择本地图片作为地图底图"
+            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-4 py-1.5 text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+          >
+            <Upload className="h-4 w-4 shrink-0" />
+            {activeBackdrop ? '替换底图图片' : '选择图片文件'}
+          </button>
+        )}
+      </div>
+
+      {/* Lightweight 3-Stage Ingestion Progress */}
+      {backdropImportState.stage !== 'idle' && (
+        <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-3">
+          <div className="flex items-center justify-between gap-2 text-[12px]">
+            <span className="truncate font-medium text-[var(--wms-text)]">
+              {backdropImportState.stage === 'error'
+                ? '底图导入失败'
+                : stageLabel}
+            </span>
+            {backdropImportState.stage !== 'error' && (
+              <span className="shrink-0 font-mono text-[11px] text-[var(--wms-accent)]">
+                {Math.round(backdropImportState.percent)}%
+              </span>
+            )}
+          </div>
+          {backdropImportState.stage === 'error' ? (
+            <p className="m-0 text-[12px] text-[var(--wms-danger)]">
+              {backdropImportState.error ?? '无法解析该图片文件'}
+            </p>
+          ) : (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--wms-surface-hover)]">
+              <div
+                className="h-full rounded-full bg-[var(--wms-accent)] transition-[width] duration-200"
+                style={{
+                  width: `${Math.max(4, Math.min(100, backdropImportState.percent))}%`,
+                }}
+              />
+            </div>
+          )}
+          {isBusy && backdropImportState.fileName && (
+            <div className="truncate text-[11px] text-[var(--wms-text-muted)]">
+              {backdropImportState.fileName}（可立即在画布上标注，切片在后台完成）
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Active Backdrop Controls */}
+      {activeBackdrop && (
+        <div className="flex flex-col gap-3 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-3">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--wms-border)] pb-2">
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold text-[var(--wms-text)]">
+                当前底图参数
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--wms-text-muted)]">
+                {activeBackdrop.width} × {activeBackdrop.height} ·{' '}
+                {formatBytesZh(activeBackdrop.byteSize)}
+                {activeBackdrop.tilePyramid ? ' · 瓦片就绪' : ''}
+              </div>
+            </div>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={removeBackdropImage}
+                aria-label="移除当前底图图片"
+                title="移除底图"
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--wms-danger-soft)] px-2 text-[12px] font-medium text-[var(--wms-danger)] hover:opacity-90"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                移除
+              </button>
+            )}
+          </div>
+
+          <SliderField
+            id="wms-backdrop-opacity"
+            label="底图透明度"
+            valueDisplay={`${Math.round(activeBackdrop.opacity * 100)}%`}
+            min={0.1}
+            max={1}
+            step={0.02}
+            value={activeBackdrop.opacity}
+            disabled={isReadOnly}
+            onChange={(v) => updateBackdropConfig({ opacity: v })}
+            onCommit={(v) => updateBackdropConfig({ opacity: v })}
+          />
+
+          <SliderField
+            id="wms-backdrop-brightness"
+            label="底图明暗度"
+            valueDisplay={`${Math.round(activeBackdrop.brightness * 100)}%`}
+            min={0.4}
+            max={1.4}
+            step={0.05}
+            value={activeBackdrop.brightness}
+            disabled={isReadOnly}
+            onChange={(v) => updateBackdropConfig({ brightness: v })}
+            onCommit={(v) => updateBackdropConfig({ brightness: v })}
+          />
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="wms-backdrop-scale"
+                className="text-[13px] text-[var(--wms-text)]"
+              >
+                比例尺校准（1 格 =）
+              </label>
+              <span className="font-mono text-[12px] text-[var(--wms-text-muted)]">
+                {calibratedUnits} {scaleUnitLabel}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="wms-backdrop-scale"
+                type="range"
+                aria-label="比例尺校准滑杆"
+                min={0.05}
+                max={20}
+                step={0.05}
+                value={Math.min(20, Math.max(0.05, calibratedUnits))}
+                disabled={isReadOnly}
+                onChange={(e) =>
+                  updateBackdropConfig({
+                    calibratedUnitsPerLogicalUnit: parseFloat(e.target.value),
+                  })
+                }
+                className="wms-range flex-1"
+              />
+              <input
+                type="number"
+                aria-label="比例尺校准数值"
+                min={0.01}
+                step={0.1}
+                disabled={isReadOnly}
+                value={calibratedUnits}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val > 0) {
+                    updateBackdropConfig({
+                      calibratedUnitsPerLogicalUnit: val,
+                    });
+                  }
+                }}
+                className="w-[68px] shrink-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-right font-mono text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+              />
+            </div>
+          </div>
+
+          {/* One-click Tracing Overlay Style Switch */}
+          <button
+            type="button"
+            onClick={switchToTracingOverlay}
+            aria-label="一键切换透明描图风"
+            className={`inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-medium transition-colors ${
+              isTracingTheme
+                ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+                : 'border-[var(--wms-border-strong)] bg-[var(--wms-surface)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+            }`}
+          >
+            <Wand2 className="h-4 w-4 shrink-0" />
+            {isTracingTheme ? '已启用透明描图风（忠实透出原画）' : '一键切换透明描图风'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function GenerateTabContent({
   studio,
   onAfterGenerate,
@@ -66,8 +357,19 @@ export function GenerateTabContent({
   studio: UseMapStudioReturn;
   onAfterGenerate?: () => void;
 }) {
-  const { document: doc, hasManualEdits, isReadOnly, requestRegenerate } = studio;
+  const {
+    document: doc,
+    eraPreset,
+    setEraPreset,
+    activeBackdrop,
+    hasManualEdits,
+    isReadOnly,
+    requestRegenerate,
+  } = studio;
 
+  const [entryTab, setEntryTab] = useState<GenerateDrawerTab>(() =>
+    activeBackdrop ? 'backdrop' : 'generate',
+  );
   const [seedInput, setSeedInput] = useState<string>(doc.generator.seed);
   const [params, setParams] = useState<GeneratorParams>({
     ...doc.generator.params,
@@ -77,6 +379,8 @@ export function GenerateTabContent({
     setSeedInput(doc.generator.seed);
     setParams({ ...doc.generator.params });
   }, [doc.generator.seed, doc.generator.params]);
+
+  const isBlankOcean = params.template === 'blank-ocean';
 
   const hasUnappliedDiff =
     seedInput.trim() !== doc.generator.seed ||
@@ -127,178 +431,287 @@ export function GenerateTabContent({
   };
 
   return (
-    <div className="flex flex-col gap-4 text-[13px] text-[var(--wms-text)]">
-      {/* Seed + Dice */}
-      <div className="flex flex-col gap-1.5">
-        <label
-          htmlFor="wms-seed-input"
-          className="font-medium text-[var(--wms-text-muted)]"
-        >
-          世界种子
-        </label>
-        <div className="flex items-center gap-1.5">
-          <input
-            id="wms-seed-input"
-            type="text"
-            disabled={isReadOnly}
-            value={seedInput}
-            onChange={(e) => setSeedInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !isReadOnly) {
-                handleConfirmGenerate();
-              }
-            }}
-            placeholder="输入任意文字或编号"
-            className="min-w-0 flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-2 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] disabled:opacity-60"
-          />
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={handleDice}
-            aria-label="掷骰子随机种子"
-            title="掷骰子生成随机种子"
-            className="flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-45"
-          >
-            <Dices className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* 4 Continent Templates */}
-      <div className="flex flex-col gap-1.5">
-        <span className="font-medium text-[var(--wms-text-muted)]">大陆形态</span>
-        <div className="grid grid-cols-2 gap-1.5">
-          {ALL_CONTINENT_TEMPLATES.map((tpl) => {
-            const info = CONTINENT_TEMPLATE_LABELS[tpl];
-            const active = params.template === tpl;
-            return (
-              <button
-                key={tpl}
-                type="button"
-                disabled={isReadOnly}
-                onClick={() => handleTemplateSelect(tpl)}
-                title={info.desc}
-                className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-left text-[13px] transition-colors disabled:opacity-50 ${
-                  active
-                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
-                    : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
-                }`}
-              >
-                {info.name}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 5 Core Sliders */}
-      <div className="flex flex-col gap-3">
-        <SliderField
-          id="wms-slider-sea"
-          label="海平面高度"
-          valueDisplay={`${Math.round(params.seaLevel * 100)}%`}
-          min={0.22}
-          max={0.72}
-          step={0.01}
-          value={params.seaLevel}
-          disabled={isReadOnly}
-          onChange={(v) => setParams((prev) => ({ ...prev, seaLevel: v }))}
-          onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, seaLevel: v })}
-        />
-
-        <SliderField
-          id="wms-slider-roughness"
-          label="地形起伏度"
-          valueDisplay={`${Math.round(params.roughness * 100)}%`}
-          min={0.15}
-          max={0.9}
-          step={0.01}
-          value={params.roughness}
-          disabled={isReadOnly}
-          onChange={(v) => setParams((prev) => ({ ...prev, roughness: v }))}
-          onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, roughness: v })}
-        />
-
-        <SliderField
-          id="wms-slider-moisture"
-          label="气候湿润度"
-          valueDisplay={`${Math.round(params.moisture * 100)}%`}
-          min={0.1}
-          max={0.9}
-          step={0.01}
-          value={params.moisture}
-          disabled={isReadOnly}
-          onChange={(v) => setParams((prev) => ({ ...prev, moisture: v }))}
-          onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, moisture: v })}
-        />
-
-        <SliderField
-          id="wms-slider-realms"
-          label="国家势力数"
-          valueDisplay={`${params.realmCount} 个`}
-          min={0}
-          max={14}
-          step={1}
-          value={params.realmCount}
-          disabled={isReadOnly}
-          onChange={(v) => setParams((prev) => ({ ...prev, realmCount: Math.round(v) }))}
-          onCommit={(v) =>
-            triggerIfSafeOrDirty(seedInput, { ...params, realmCount: Math.round(v) })
-          }
-        />
-
-        <SliderField
-          id="wms-slider-settlements"
-          label="城镇聚落密度"
-          valueDisplay={`${Math.round(params.settlementDensity * 100)}%`}
-          min={0.1}
-          max={1.0}
-          step={0.05}
-          value={params.settlementDensity}
-          disabled={isReadOnly}
-          onChange={(v) => setParams((prev) => ({ ...prev, settlementDensity: v }))}
-          onCommit={(v) =>
-            triggerIfSafeOrDirty(seedInput, { ...params, settlementDensity: v })
-          }
-        />
-      </div>
-
-      {/* Grid Density Preset */}
-      <div className="flex flex-col gap-1.5">
-        <span className="font-medium text-[var(--wms-text-muted)]">网格精细度</span>
-        <div className="grid grid-cols-3 gap-1.5">
-          {GRID_DENSITY_PRESETS.map((preset) => {
-            const active = params.cellCount === preset.count;
-            return (
-              <button
-                key={preset.count}
-                type="button"
-                disabled={isReadOnly}
-                onClick={() => handleDensitySelect(preset.count)}
-                title={preset.hint}
-                className={`min-h-[36px] rounded-lg border px-2 py-1 text-center text-[13px] transition-colors disabled:opacity-50 ${
-                  active
-                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
-                    : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
-                }`}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Apply / Regenerate CTA */}
-      {!isReadOnly && (
+    <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
+      {/* Dual-Entry Tab Switcher: Image Backdrop vs Procedural / Hand-Sculpted World */}
+      <div
+        role="tablist"
+        aria-label="选择地图底图来源"
+        className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-1"
+      >
         <button
           type="button"
-          onClick={handleConfirmGenerate}
-          className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-4 py-2 text-[14px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+          role="tab"
+          aria-selected={entryTab === 'backdrop'}
+          aria-label="导入现成图片当底图"
+          onClick={() => setEntryTab('backdrop')}
+          className={`inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+            entryTab === 'backdrop'
+              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+          }`}
         >
-          <Sparkles className="h-4 w-4" />
-          {hasUnappliedDiff ? '生成底图并收起' : '重新生成当前世界'}
+          <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+          导入图片底图
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={entryTab === 'generate'}
+          aria-label="生成或手捏新世界"
+          onClick={() => setEntryTab('generate')}
+          className={`inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+            entryTab === 'generate'
+              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+          }`}
+        >
+          <Globe2 className="h-3.5 w-3.5 shrink-0" />
+          生成 / 手捏世界
+        </button>
+      </div>
+
+      {entryTab === 'backdrop' ? (
+        <BackdropImportTabContent studio={studio} />
+      ) : (
+        <div className="flex flex-col gap-4">
+          {/* Lightweight Era Preset Switcher */}
+          <div className="flex flex-col gap-1.5">
+            <span className="font-medium text-[var(--wms-text-muted)]">时代预设</span>
+            <div
+              role="group"
+              aria-label="切换世界观时代预设"
+              className="grid grid-cols-2 gap-1.5"
+            >
+              {ALL_ERA_PRESET_IDS.map((id: EraPresetId) => {
+                const info = ERA_PRESET_LABELS[id];
+                const active = eraPreset === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    disabled={isReadOnly}
+                    aria-label={`选择时代预设：${info.name}`}
+                    aria-pressed={active}
+                    onClick={() => setEraPreset(id)}
+                    title={info.desc}
+                    className={`min-h-[34px] rounded-lg border px-2 py-1 text-left text-[12px] transition-colors disabled:opacity-50 ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    {info.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Seed + Dice */}
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="wms-seed-input"
+              className="font-medium text-[var(--wms-text-muted)]"
+            >
+              世界种子
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="wms-seed-input"
+                type="text"
+                disabled={isReadOnly}
+                value={seedInput}
+                onChange={(e) => setSeedInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isReadOnly) {
+                    handleConfirmGenerate();
+                  }
+                }}
+                placeholder="输入任意文字或编号"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-2 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] disabled:opacity-60"
+              />
+              <button
+                type="button"
+                disabled={isReadOnly}
+                onClick={handleDice}
+                aria-label="掷骰子随机种子"
+                title="掷骰子生成随机种子"
+                className="flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-45"
+              >
+                <Dices className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* 5 Continent Templates (including Blank Ocean Hand-Sculpting) */}
+          <div className="flex flex-col gap-1.5">
+            <span className="font-medium text-[var(--wms-text-muted)]">大陆形态</span>
+            <div className="grid grid-cols-2 gap-1.5">
+              {ALL_CONTINENT_TEMPLATES.map((tpl) => {
+                const info = CONTINENT_TEMPLATE_LABELS[tpl];
+                const active = params.template === tpl;
+                const isBlank = tpl === 'blank-ocean';
+                return (
+                  <button
+                    key={tpl}
+                    type="button"
+                    disabled={isReadOnly}
+                    aria-label={`选择大陆形态：${info.name}`}
+                    aria-pressed={active}
+                    onClick={() => handleTemplateSelect(tpl)}
+                    title={info.desc}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-left text-[13px] transition-colors disabled:opacity-50 ${
+                      isBlank ? 'col-span-2 flex items-center justify-between gap-2' : ''
+                    } ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    <span>{info.name}</span>
+                    {isBlank && (
+                      <span className="text-[11px] font-normal opacity-80">
+                        直接涂抹造陆
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {isBlankOcean && (
+              <p className="m-0 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2 text-[12px] leading-snug text-[var(--wms-text-muted)]">
+                生成空白海洋后将自动选中「地形画笔（自然海岸锯齿）」，在海面上自由涂抹即可造出自然半岛与群岛。
+              </p>
+            )}
+          </div>
+
+          {/* 5 Core Sliders (dimmed gently when Blank Ocean is selected) */}
+          <div
+            className={`flex flex-col gap-3 transition-opacity ${
+              isBlankOcean ? 'opacity-45' : ''
+            }`}
+          >
+            <SliderField
+              id="wms-slider-sea"
+              label="海平面高度"
+              valueDisplay={`${Math.round(params.seaLevel * 100)}%`}
+              min={0.22}
+              max={0.72}
+              step={0.01}
+              value={params.seaLevel}
+              disabled={isReadOnly || isBlankOcean}
+              onChange={(v) => setParams((prev) => ({ ...prev, seaLevel: v }))}
+              onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, seaLevel: v })}
+            />
+
+            <SliderField
+              id="wms-slider-roughness"
+              label="地形起伏度"
+              valueDisplay={`${Math.round(params.roughness * 100)}%`}
+              min={0.15}
+              max={0.9}
+              step={0.01}
+              value={params.roughness}
+              disabled={isReadOnly || isBlankOcean}
+              onChange={(v) => setParams((prev) => ({ ...prev, roughness: v }))}
+              onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, roughness: v })}
+            />
+
+            <SliderField
+              id="wms-slider-moisture"
+              label="气候湿润度"
+              valueDisplay={`${Math.round(params.moisture * 100)}%`}
+              min={0.1}
+              max={0.9}
+              step={0.01}
+              value={params.moisture}
+              disabled={isReadOnly || isBlankOcean}
+              onChange={(v) => setParams((prev) => ({ ...prev, moisture: v }))}
+              onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, moisture: v })}
+            />
+
+            <SliderField
+              id="wms-slider-realms"
+              label="国家势力数"
+              valueDisplay={`${params.realmCount} 个`}
+              min={0}
+              max={14}
+              step={1}
+              value={params.realmCount}
+              disabled={isReadOnly || isBlankOcean}
+              onChange={(v) => setParams((prev) => ({ ...prev, realmCount: Math.round(v) }))}
+              onCommit={(v) =>
+                triggerIfSafeOrDirty(seedInput, { ...params, realmCount: Math.round(v) })
+              }
+            />
+
+            <SliderField
+              id="wms-slider-settlements"
+              label="城镇聚落密度"
+              valueDisplay={`${Math.round(params.settlementDensity * 100)}%`}
+              min={0.1}
+              max={1.0}
+              step={0.05}
+              value={params.settlementDensity}
+              disabled={isReadOnly || isBlankOcean}
+              onChange={(v) => setParams((prev) => ({ ...prev, settlementDensity: v }))}
+              onCommit={(v) =>
+                triggerIfSafeOrDirty(seedInput, { ...params, settlementDensity: v })
+              }
+            />
+          </div>
+
+          {/* Grid Density Preset */}
+          <div className="flex flex-col gap-1.5">
+            <span className="font-medium text-[var(--wms-text-muted)]">网格精细度</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {GRID_DENSITY_PRESETS.map((preset) => {
+                const active = params.cellCount === preset.count;
+                return (
+                  <button
+                    key={preset.count}
+                    type="button"
+                    disabled={isReadOnly}
+                    aria-label={`选择网格精细度：${preset.label}`}
+                    aria-pressed={active}
+                    onClick={() => handleDensitySelect(preset.count)}
+                    title={preset.hint}
+                    className={`min-h-[36px] rounded-lg border px-2 py-1 text-center text-[13px] transition-colors disabled:opacity-50 ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Apply / Regenerate CTA */}
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={handleConfirmGenerate}
+              aria-label={
+                isBlankOcean
+                  ? '生成空白海洋画布并开始手绘'
+                  : hasUnappliedDiff
+                    ? '生成底图并收起抽屉'
+                    : '重新生成当前世界'
+              }
+              className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-4 py-2 text-[14px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+            >
+              <Sparkles className="h-4 w-4" />
+              {isBlankOcean
+                ? '创建空白海洋并手绘'
+                : hasUnappliedDiff
+                  ? '生成底图并收起'
+                  : '重新生成当前世界'}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -393,6 +806,134 @@ export function LayersTabContent({ studio }: { studio: UseMapStudioReturn }) {
   );
 }
 
+function AtlasTreeContent({
+  studio,
+  onNavigate,
+}: {
+  studio: UseMapStudioReturn;
+  onNavigate?: () => void;
+}) {
+  const {
+    atlasManifest,
+    activeNodeId,
+    materializedNodes,
+    nodesById,
+    navigateToAtlasNode,
+  } = studio;
+
+  const childrenByParent = useMemo(() => {
+    const map = new Map<string, MapNodeStub[]>();
+    for (const node of materializedNodes) {
+      if (node.parentNodeId) {
+        const list = map.get(node.parentNodeId) ?? [];
+        list.push(node);
+        map.set(node.parentNodeId, list);
+      }
+    }
+    return map;
+  }, [materializedNodes]);
+
+  const rootStub = atlasManifest.nodes[atlasManifest.rootNodeId];
+
+  const renderNodeBranch = (node: MapNodeStub, depth: number) => {
+    const isCurrent = node.nodeId === activeNodeId;
+    const children = childrenByParent.get(node.nodeId) ?? [];
+    const nodeDoc = nodesById[node.nodeId];
+    const hasBackdrop = Boolean(nodeDoc?.view.backdrop);
+    const Icon =
+      node.scaleKind === 'world'
+        ? Globe2
+        : node.scaleKind === 'manor' || node.scaleKind === 'interior'
+          ? Building2
+          : MapPin;
+
+    return (
+      <div key={node.nodeId} className="flex flex-col gap-1">
+        <button
+          type="button"
+          onClick={() => {
+            navigateToAtlasNode(node.nodeId);
+            onNavigate?.();
+          }}
+          aria-label={`切换到图谱节点「${node.title}」`}
+          aria-current={isCurrent ? 'page' : undefined}
+          style={{ paddingLeft: `${8 + Math.min(depth, 5) * 14}px` }}
+          className={`flex min-h-[40px] w-full items-center gap-2 rounded-xl border pr-2.5 py-1.5 text-left transition-colors ${
+            isCurrent
+              ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
+              : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
+          }`}
+        >
+          {depth > 0 && (
+            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--wms-text-muted)] opacity-60" />
+          )}
+          <Icon
+            className={`h-3.5 w-3.5 shrink-0 ${
+              isCurrent ? 'text-[var(--wms-accent)]' : 'text-[var(--wms-text-muted)]'
+            }`}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`truncate text-[13px] ${
+                  isCurrent ? 'font-semibold text-[var(--wms-accent)]' : 'font-medium text-[var(--wms-text)]'
+                }`}
+              >
+                {node.title}
+              </span>
+              {hasBackdrop && (
+                <span className="shrink-0 rounded bg-[var(--wms-surface-elevated)] px-1 py-0.5 text-[10px] text-[var(--wms-text-muted)]">
+                  底图
+                </span>
+              )}
+            </div>
+            <div className="truncate text-[11px] text-[var(--wms-text-muted)]">
+              {MAP_SCALE_LABELS[node.scaleKind]} · {formatScaleRatioZh(node.metersPerUnit)}
+            </div>
+          </div>
+          {isCurrent && (
+            <span className="shrink-0 rounded-full bg-[var(--wms-accent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--wms-accent-text)]">
+              当前
+            </span>
+          )}
+        </button>
+
+        {children.length > 0 && (
+          <div className="flex flex-col gap-1">
+            {children.map((child) => renderNodeBranch(child, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-2.5 text-[13px] text-[var(--wms-text)]">
+      <div className="flex items-center justify-between text-[12px] text-[var(--wms-text-muted)]">
+        <span className="inline-flex items-center gap-1.5 font-semibold">
+          <GitBranch className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+          已展开地图层级树
+        </span>
+        <span className="font-mono text-[11px]">共 {materializedNodes.length} 张</span>
+      </div>
+
+      <div className="wms-scroll flex max-h-[340px] flex-col gap-1 overflow-y-auto pr-0.5">
+        {rootStub ? (
+          renderNodeBranch(rootStub, 0)
+        ) : (
+          <div className="py-4 text-center text-[12px] text-[var(--wms-text-muted)]">
+            暂无已展开节点
+          </div>
+        )}
+      </div>
+
+      <p className="m-0 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--wms-text-muted)]">
+        点击任意节点可跨层直达。选中地图上的城镇并在右侧「内部空间」中点击创建，即可按需展开子图。
+      </p>
+    </div>
+  );
+}
+
 export function LayersAndSearchContent({
   studio,
   focusToken = 0,
@@ -402,7 +943,8 @@ export function LayersAndSearchContent({
   focusToken?: number;
   onSelectEntity?: () => void;
 }) {
-  const { document: doc, focusEntity, setSelection } = studio;
+  const { document: doc, materializedNodes, focusEntity, setSelection } = studio;
+  const [drawerTab, setDrawerTab] = useState<LayersDrawerTab>('layers');
   const [layersExpanded, setLayersExpanded] = useState(true);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<SearchCategory>('all');
@@ -411,6 +953,7 @@ export function LayersAndSearchContent({
 
   useEffect(() => {
     if (focusToken > 0) {
+      setDrawerTab('layers');
       requestAnimationFrame(() => {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -524,30 +1067,82 @@ export function LayersAndSearchContent({
 
   return (
     <div className="flex flex-col gap-3 text-[13px] text-[var(--wms-text)]">
-      {/* Upper Section: Compact Layer Visibility Toggles */}
-      <div className="flex flex-col gap-2">
+      {/* Compact Top Tab Switcher: Layers & Quick Search vs Atlas Tree */}
+      <div
+        role="tablist"
+        aria-label="切换图层快搜或图谱树"
+        className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-1"
+      >
         <button
           type="button"
-          onClick={() => setLayersExpanded((prev) => !prev)}
-          aria-expanded={layersExpanded}
-          className="flex items-center justify-between text-[12px] font-semibold text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]"
+          role="tab"
+          aria-selected={drawerTab === 'layers'}
+          aria-label="图层与实体快搜"
+          onClick={() => setDrawerTab('layers')}
+          className={`inline-flex min-h-[32px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+            drawerTab === 'layers'
+              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+          }`}
         >
-          <span className="inline-flex items-center gap-1.5">
-            <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
-            图层显隐（{visibleLayerCount}/{LAYER_LABELS.length}）
-          </span>
-          <ChevronDown
-            className={`h-3.5 w-3.5 transition-transform ${
-              layersExpanded ? 'rotate-180' : ''
-            }`}
-          />
+          <Layers className="h-3.5 w-3.5 shrink-0" />
+          图层与快搜
         </button>
-
-        {layersExpanded && <LayersTabContent studio={studio} />}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={drawerTab === 'atlas'}
+          aria-label="查看图谱树"
+          onClick={() => setDrawerTab('atlas')}
+          className={`inline-flex min-h-[32px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+            drawerTab === 'atlas'
+              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+          }`}
+        >
+          <GitBranch className="h-3.5 w-3.5 shrink-0" />
+          图谱树
+          <span
+            className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+              drawerTab === 'atlas'
+                ? 'bg-black/15 text-[var(--wms-accent-text)]'
+                : 'bg-[var(--wms-surface-hover)] text-[var(--wms-text-muted)]'
+            }`}
+          >
+            {materializedNodes.length}
+          </span>
+        </button>
       </div>
 
-      {/* Lower Section: Entity Quick Search Directory */}
-      <div className="flex flex-col gap-2 border-t border-[var(--wms-border)] pt-3">
+      {drawerTab === 'atlas' ? (
+        <AtlasTreeContent studio={studio} onNavigate={onSelectEntity} />
+      ) : (
+        <>
+          {/* Upper Section: Compact Layer Visibility Toggles */}
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => setLayersExpanded((prev) => !prev)}
+              aria-expanded={layersExpanded}
+              aria-label="展开或收起图层显隐开关"
+              className="flex items-center justify-between text-[12px] font-semibold text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                图层显隐（{visibleLayerCount}/{LAYER_LABELS.length}）
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition-transform ${
+                  layersExpanded ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {layersExpanded && <LayersTabContent studio={studio} />}
+          </div>
+
+          {/* Lower Section: Entity Quick Search Directory */}
+          <div className="flex flex-col gap-2 border-t border-[var(--wms-border)] pt-3">
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--wms-text-muted)]">
             <Compass className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
@@ -691,12 +1286,14 @@ export function LayersAndSearchContent({
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }
 
 /**
- * On-demand Desktop Generate / Reshape Base Map Drawer (closed by default).
+ * On-demand Desktop Generate / Backdrop Drawer (closed by default).
  */
 export function GenerateDrawer({ studio }: LeftPanelProps) {
   const { generateDrawerOpen, setGenerateDrawerOpen, isReadOnly, panelsHidden } =
@@ -708,13 +1305,13 @@ export function GenerateDrawer({ studio }: LeftPanelProps) {
 
   return (
     <aside
-      aria-label="新建与重塑底图抽屉"
-      className="wms-glass-elevated pointer-events-auto fixed left-4 top-[68px] z-30 hidden max-h-[calc(100vh-148px)] w-[300px] flex-col overflow-hidden rounded-2xl md:flex"
+      aria-label="新建与底图抽屉"
+      className="wms-glass-elevated pointer-events-auto fixed left-4 top-[68px] z-30 hidden max-h-[calc(100vh-148px)] w-[308px] flex-col overflow-hidden rounded-2xl md:flex"
     >
       <div className="flex items-center justify-between border-b border-[var(--wms-border)] px-4 py-3">
         <h2 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wms-text)]">
           <Sparkles className="h-4 w-4 text-[var(--wms-accent)]" />
-          新建 / 重塑底图
+          新建 / 底图
         </h2>
         <button
           type="button"

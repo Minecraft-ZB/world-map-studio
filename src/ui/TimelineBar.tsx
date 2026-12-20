@@ -237,7 +237,7 @@ export function TimelineManagerContent({
                           {snap.label}
                         </span>
                         {active && hasUnsavedSnapshotChanges && !isReadOnly && (
-                          <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-300">
+                          <span className="shrink-0 rounded-full bg-[var(--wms-warning-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--wms-warning)]">
                             未存改动
                           </span>
                         )}

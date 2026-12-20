@@ -4,9 +4,12 @@
 
 import type {
   AnnotationKind,
+  BathymetryZone,
   BiomeId,
   ContinentTemplate,
+  EraPresetId,
   LayerId,
+  MapScaleKind,
   OverlayPinKind,
   RealmType,
   RegionKind,
@@ -14,6 +17,7 @@ import type {
   RouteStatus,
   SettlementKind,
   SettlementStatus,
+  ZLayerKind,
 } from '../schema';
 
 export const CONTINENT_TEMPLATE_LABELS: Record<
@@ -24,6 +28,7 @@ export const CONTINENT_TEMPLATE_LABELS: Record<
   archipelago: { name: '群岛海洋', desc: '星罗棋布的海岛航路' },
   shattered: { name: '破碎群陆', desc: '裂谷海峡分割的多块大陆' },
   'inland-sea': { name: '内海盆地', desc: '环抱地中海式内陆海湾' },
+  'blank-ocean': { name: '空白海洋', desc: '纯净海洋底板，直接手绘涂抹造陆' },
 };
 
 export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
@@ -46,6 +51,7 @@ export const SETTLEMENT_KIND_LABELS: Record<SettlementKind, string> = {
   village: '村庄',
   fortress: '要塞',
   port: '港口',
+  airport: '机场',
   ruin: '遗迹',
   landmark: '地标',
 };
@@ -61,6 +67,7 @@ export const ROUTE_KIND_LABELS: Record<RouteKind, string> = {
   railway: '铁路',
   road: '公路',
   sea_lane: '航线',
+  air_lane: '飞行航线',
 };
 
 export const ROUTE_STATUS_LABELS: Record<RouteStatus, string> = {
@@ -132,4 +139,57 @@ export const THEME_SHORT_LABELS: Record<string, string> = {
   'parchment-fantasy': '羊皮纸',
   'modern-atlas': '地图册',
   'dark-tactical': '深色战术',
+  'tracing-overlay': '透明描图',
 };
+
+export const ERA_PRESET_LABELS: Record<EraPresetId, { name: string; desc: string }> = {
+  fantasy: { name: '奇幻古典', desc: '城邦、要塞、古迹与陆海商路' },
+  steam: { name: '蒸汽工业', desc: '铁道干线、海港、要塞与工业城镇' },
+  modern: { name: '现代近未来', desc: '都市、机场、公路、铁路与高空航线' },
+  mixed: { name: '自由混搭', desc: '开放全部时代地点与路网要素' },
+};
+
+export const MAP_SCALE_LABELS: Record<MapScaleKind, string> = {
+  world: '世界尺度',
+  region: '区域尺度',
+  settlement: '城镇尺度',
+  district: '街区尺度',
+  manor: '庄园建筑',
+  interior: '室内平面',
+};
+
+export const Z_LAYER_KIND_LABELS: Record<ZLayerKind, string> = {
+  sky: '空岛层',
+  surface: '地表',
+  bathymetry: '海深/海床',
+  subterranean: '地下层',
+  floor: '楼层',
+};
+
+export const BATHYMETRY_ZONE_LABELS: Record<BathymetryZone, string> = {
+  shoal: '浅滩',
+  shelf: '大陆架',
+  slope: '大陆坡',
+  basin: '深海盆',
+  trench: '极深海沟',
+};
+
+export function formatBytesZh(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatScaleRatioZh(metersPerUnit: number): string {
+  if (!Number.isFinite(metersPerUnit) || metersPerUnit <= 0) return '-';
+  if (metersPerUnit >= 1000) {
+    const km = metersPerUnit / 1000;
+    return `1 格 ≈ ${km >= 10 ? km.toFixed(0) : km.toFixed(1)} km`;
+  }
+  if (metersPerUnit >= 1) {
+    return `1 格 ≈ ${metersPerUnit >= 10 ? metersPerUnit.toFixed(0) : metersPerUnit.toFixed(1)} m`;
+  }
+  return `1 格 ≈ ${(metersPerUnit * 100).toFixed(0)} cm`;
+}

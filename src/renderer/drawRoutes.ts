@@ -6,7 +6,7 @@
  * are 100% headless and shared with the true-vector SVG exporter.
  */
 
-import type { RouteEntity, ThemeTokens, Vec2 } from '../schema';
+import type { RouteEntity, SettlementEntity, ThemeTokens, Vec2 } from '../schema';
 import { getZoomLodTier, type ZoomLodTier } from './viewport';
 
 export interface RouteArcSample {
@@ -14,6 +14,17 @@ export interface RouteArcSample {
   angle: number;
   normal: Vec2;
   distance: number;
+}
+
+export interface AirLaneGeometry {
+  /** Elevated parabolic flight corridor polyline. */
+  airArc: Vec2[];
+  /** Ground-level shadow projection polyline beneath the flight arc. */
+  groundShadow: Vec2[];
+  /** Arc-length midpoint sample (position + heading angle) for airplane silhouette. */
+  midpoint: RouteArcSample | null;
+  /** Total arc length of the elevated flight path in world units. */
+  totalLength: number;
 }
 
 export interface DrawRoutesOptions {
@@ -26,6 +37,10 @@ export interface DrawRoutesOptions {
   lodTier?: ZoomLodTier;
   /** When true, renders all routes regardless of LOD tier (used for full-map exports). */
   disableLodFiltering?: boolean;
+  /** Optional settlements list for identifying major hubs (capital / airport / city) during world-tier air_lane LOD. */
+  settlements?: readonly SettlementEntity[];
+  /** Optional precomputed major-hub settlement IDs for world-tier air_lane LOD filtering. */
+  hubSettlementIds?: ReadonlySet<string>;
 }
 
 /**
@@ -485,6 +500,311 @@ function drawSeaLane(
   ctx.restore();
 }
 
+function polylineArcLength(points: readonly Vec2[]): number {
+  let len = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    len += Math.hypot(
+      points[i][0] - points[i - 1][0],
+      points[i][1] - points[i - 1][1],
+    );
+  }
+  return len;
+}
+
+function sampleRouteMidpoint(points: readonly Vec2[]): { sample: RouteArcSample | null; totalLength: number } {
+  if (points.length < 2) return { sample: null, totalLength: 0 };
+  const totalLength = polylineArcLength(points);
+  if (totalLength < 1e-4) return { sample: null, totalLength: 0 };
+
+  const target = totalLength * 0.5;
+  let acc = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 1e-6) continue;
+    if (acc + segLen >= target || i === points.length - 2) {
+      const t = Math.max(0, Math.min(1, (target - acc) / segLen));
+      const ux = dx / segLen;
+      const uy = dy / segLen;
+      return {
+        totalLength,
+        sample: {
+          point: [a[0] + dx * t, a[1] + dy * t],
+          angle: Math.atan2(dy, dx),
+          normal: [-uy, ux],
+          distance: target,
+        },
+      };
+    }
+    acc += segLen;
+  }
+  return { sample: null, totalLength };
+}
+
+/**
+ * Computes unified high-altitude parabolic air-lane arc + soft ground-shadow polyline
+ * + arc midpoint sample. Shared identically across Studio Canvas 2D, 10-layer SVG export,
+ * and WorldLoom Runtime.
+ *
+ * Handles both 2-point endpoints (lifts into a smooth parabolic arch) and pre-curved
+ * multi-waypoint great-circle routes (preserves the smooth airborne curve and projects
+ * a subtle ground-chord shadow underneath).
+ */
+export function buildAirLaneGeometry(waypoints: readonly Vec2[]): AirLaneGeometry {
+  if (waypoints.length < 2) {
+    const copy = waypoints.map((p) => [p[0], p[1]] as Vec2);
+    return { airArc: copy, groundShadow: copy, midpoint: null, totalLength: 0 };
+  }
+
+  const start = waypoints[0];
+  const end = waypoints[waypoints.length - 1];
+  const chordDx = end[0] - start[0];
+  const chordDy = end[1] - start[1];
+  const chordLen = Math.hypot(chordDx, chordDy);
+
+  // Measure whether caller already supplied a curved arc (e.g. engine pathfinding)
+  let maxDeviation = 0;
+  if (waypoints.length > 2 && chordLen > 1e-4) {
+    for (let i = 1; i < waypoints.length - 1; i += 1) {
+      const px = waypoints[i][0] - start[0];
+      const py = waypoints[i][1] - start[1];
+      const cross = Math.abs(px * chordDy - py * chordDx) / chordLen;
+      if (cross > maxDeviation) maxDeviation = cross;
+    }
+  }
+
+  let airArc: Vec2[];
+  let groundShadow: Vec2[];
+
+  if (waypoints.length === 2 || maxDeviation < Math.max(4, chordLen * 0.025)) {
+    // Lift straight segment(s) into a graceful parabolic flight arch
+    airArc = [];
+    for (let i = 0; i < waypoints.length - 1; i += 1) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const lift = Math.min(72, Math.max(16, segLen * 0.17));
+      const mx = (a[0] + b[0]) * 0.5;
+      const my = (a[1] + b[1]) * 0.5 - lift;
+      const steps = 14;
+      for (let s = 0; s < steps; s += 1) {
+        const t = s / steps;
+        const omt = 1 - t;
+        airArc.push([
+          omt * omt * a[0] + 2 * omt * t * mx + t * t * b[0],
+          omt * omt * a[1] + 2 * omt * t * my + t * t * b[1],
+        ]);
+      }
+    }
+    airArc.push([end[0], end[1]]);
+    groundShadow = waypoints.map((p) => [p[0], p[1]] as Vec2);
+  } else {
+    // Already curved waypoints: smooth airborne path and project ground chord shadow below
+    airArc = smoothRoutePolyline(waypoints, 4);
+    const shadowSteps = 12;
+    const shadowLift = Math.min(18, Math.max(4, chordLen * 0.025));
+    groundShadow = [];
+    for (let s = 0; s <= shadowSteps; s += 1) {
+      const t = s / shadowSteps;
+      const sag = Math.sin(t * Math.PI) * shadowLift;
+      groundShadow.push([
+        start[0] + chordDx * t,
+        start[1] + chordDy * t + sag,
+      ]);
+    }
+  }
+
+  const { sample, totalLength } = sampleRouteMidpoint(airArc);
+  return { airArc, groundShadow, midpoint: sample, totalLength };
+}
+
+/**
+ * Draws a crisp stylized mid-flight aircraft silhouette oriented along `angleRad`.
+ */
+export function drawAirplaneGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  angleRad: number,
+  size: number,
+  fillColor: string,
+  haloColor: string,
+): void {
+  const s = Math.max(3.6, size);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angleRad);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  const tracePlane = (): void => {
+    ctx.beginPath();
+    // Nose tip -> starboard fuselage -> swept main wing -> tailplane -> port mirror
+    ctx.moveTo(s * 1.05, 0);
+    ctx.lineTo(s * 0.34, s * 0.16);
+    ctx.lineTo(-s * 0.24, s * 0.92);
+    ctx.lineTo(-s * 0.44, s * 0.86);
+    ctx.lineTo(-s * 0.14, s * 0.16);
+    ctx.lineTo(-s * 0.66, s * 0.12);
+    ctx.lineTo(-s * 0.94, s * 0.42);
+    ctx.lineTo(-s * 1.06, s * 0.36);
+    ctx.lineTo(-s * 0.88, 0);
+    ctx.lineTo(-s * 1.06, -s * 0.36);
+    ctx.lineTo(-s * 0.94, -s * 0.42);
+    ctx.lineTo(-s * 0.66, -s * 0.12);
+    ctx.lineTo(-s * 0.14, -s * 0.16);
+    ctx.lineTo(-s * 0.44, -s * 0.86);
+    ctx.lineTo(-s * 0.24, -s * 0.92);
+    ctx.lineTo(s * 0.34, -s * 0.16);
+    ctx.closePath();
+  };
+
+  tracePlane();
+  ctx.strokeStyle = haloColor;
+  ctx.lineWidth = Math.max(1.8, s * 0.42);
+  ctx.stroke();
+
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAirLane(
+  ctx: CanvasRenderingContext2D,
+  rawWaypoints: readonly Vec2[],
+  route: RouteEntity,
+  theme: ThemeTokens,
+  scaleComp: number,
+  options: { drawDisruptedMarks?: boolean } = {},
+): void {
+  const geom = buildAirLaneGeometry(rawWaypoints);
+  if (geom.airArc.length < 2) return;
+
+  const isBuilding = route.status === 'building';
+  const isDisrupted = route.status === 'disrupted';
+
+  const primaryColor = isDisrupted
+    ? theme.routes.disruptedColor
+    : isBuilding
+      ? theme.routes.buildingColor
+      : theme.isDark
+        ? '#38bdf8'
+        : theme.id === 'parchment-fantasy'
+          ? '#0e7490'
+          : '#0284c7';
+
+  const shadowColor = theme.isDark
+    ? 'rgba(56, 189, 248, 0.22)'
+    : 'rgba(15, 23, 42, 0.18)';
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Subtle ground-level shadow projection arc
+  ctx.save();
+  ctx.strokeStyle = shadowColor;
+  ctx.globalAlpha = isBuilding ? 0.55 : 0.82;
+  ctx.lineWidth = Math.max(1.0, 1.35 * scaleComp);
+  ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
+  tracePolyline(ctx, geom.groundShadow);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // 2. Soft halo casing under the elevated flight arc for contrast over artwork/terrain
+  ctx.save();
+  ctx.strokeStyle = theme.typography.haloColor;
+  ctx.globalAlpha = isBuilding ? 0.34 : theme.id === 'tracing-overlay' ? 0.72 : 0.5;
+  ctx.lineWidth = Math.max(2.6, 3.8 * scaleComp);
+  tracePolyline(ctx, geom.airArc);
+  ctx.stroke();
+  ctx.restore();
+
+  // 3. Elevated parabolic flight corridor
+  ctx.globalAlpha = isBuilding ? 0.74 : 0.94;
+  ctx.strokeStyle = primaryColor;
+  ctx.lineWidth = Math.max(1.35, 1.95 * scaleComp);
+  ctx.setLineDash(
+    isDisrupted
+      ? [6 * scaleComp, 8 * scaleComp]
+      : isBuilding
+        ? [5 * scaleComp, 6 * scaleComp]
+        : [10 * scaleComp, 4.8 * scaleComp],
+  );
+  tracePolyline(ctx, geom.airArc);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 4. Crisp mid-flight airplane silhouette at arc midpoint
+  if (geom.midpoint && geom.totalLength >= 36) {
+    drawAirplaneGlyph(
+      ctx,
+      geom.midpoint.point[0],
+      geom.midpoint.point[1],
+      geom.midpoint.angle,
+      6.4 * scaleComp,
+      primaryColor,
+      theme.typography.haloColor,
+    );
+  }
+
+  // 5. Subtle directional flight chevrons on long corridors (skipping center occupied by aircraft)
+  if (route.status === 'active' && geom.totalLength >= 220) {
+    const chevrons = sampleRouteAlongArc(geom.airArc, 96 * scaleComp, 52 * scaleComp);
+    const midDist = geom.totalLength * 0.5;
+    ctx.strokeStyle = primaryColor;
+    ctx.lineWidth = Math.max(1.1, 1.45 * scaleComp);
+    ctx.globalAlpha = 0.78;
+    for (const c of chevrons) {
+      if (Math.abs(c.distance - midDist) < 28 * scaleComp) continue;
+      const sz = 4.0 * scaleComp;
+      const backX = c.point[0] - Math.cos(c.angle) * sz;
+      const backY = c.point[1] - Math.sin(c.angle) * sz;
+      ctx.beginPath();
+      ctx.moveTo(backX + c.normal[0] * sz * 0.65, backY + c.normal[1] * sz * 0.65);
+      ctx.lineTo(c.point[0], c.point[1]);
+      ctx.lineTo(backX - c.normal[0] * sz * 0.65, backY - c.normal[1] * sz * 0.65);
+      ctx.stroke();
+    }
+  } else if (isDisrupted && options.drawDisruptedMarks !== false) {
+    const crosses = sampleRouteAlongArc(geom.airArc, 54 * scaleComp, 27 * scaleComp);
+    drawDisruptedCrosses(
+      ctx,
+      crosses,
+      theme.routes.disruptedColor,
+      3.4 * scaleComp,
+      theme.typography.haloColor,
+    );
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Shared high-altitude air-lane stroke primitive (reused by Studio and WorldLoom Runtime).
+ */
+export function drawAirLaneStroke(
+  ctx: CanvasRenderingContext2D,
+  rawWaypoints: readonly Vec2[],
+  status: RouteEntity['status'],
+  theme: ThemeTokens,
+  scaleComp: number,
+  options: { drawDisruptedMarks?: boolean } = {},
+): void {
+  const pseudoRoute: RouteEntity = {
+    id: '',
+    name: '',
+    kind: 'air_lane',
+    status,
+    waypoints: [],
+    source: 'generated',
+  };
+  drawAirLane(ctx, rawWaypoints, pseudoRoute, theme, scaleComp, options);
+}
 /**
  * Shared cartographic railway stroke primitive (reused by Studio and WorldLoom Runtime).
  * Supports parchment double-track sleepers, dark-tactical luminous corridors,
@@ -620,8 +940,10 @@ export function drawSeaLaneStroke(
 
 /**
  * Renders all routes onto a Canvas 2D context in world coordinates.
- * Painter's order: sea lanes -> roads -> railways (so major rail lines stay prominent).
- * Respects 3-tier Zoom LOD (`world` shows major railways & sea lanes; hides secondary roads).
+ * Painter's order: sea lanes -> roads -> railways -> air lanes (sky corridors topmost).
+ * Respects 3-tier Zoom LOD:
+ *   - `'world'` (`scale < 0.8`): shows trunk railways, sea lanes, and major-hub air lanes
+ *     (connecting capital / airport / city hubs); hides secondary roads and local feeder flights.
  */
 export function drawRoutes(
   ctx: CanvasRenderingContext2D,
@@ -635,10 +957,24 @@ export function drawRoutes(
   const lodTier = options.lodTier ?? getZoomLodTier(zoom);
   const scaleComp = computeRouteScaleComp(zoom);
 
+  // Build major-hub ID set for world-tier air_lane LOD anti-spiderweb filtering
+  let hubSet: ReadonlySet<string> | null = options.hubSettlementIds ?? null;
+  if (!hubSet && options.settlements && options.settlements.length > 0) {
+    const derived = new Set<string>();
+    for (let i = 0; i < options.settlements.length; i += 1) {
+      const s = options.settlements[i];
+      if (s.kind === 'capital' || s.kind === 'airport' || s.kind === 'city') {
+        derived.add(s.id);
+      }
+    }
+    hubSet = derived;
+  }
+
   const orderWeight = (kind: RouteEntity['kind']): number => {
     if (kind === 'sea_lane') return 0;
     if (kind === 'road') return 1;
-    return 2; // railway topmost
+    if (kind === 'railway') return 2;
+    return 3; // air_lane highest in the sky
   };
 
   const sorted = [...routes].sort(
@@ -651,18 +987,27 @@ export function drawRoutes(
     const isSelected = options.selectedEntityId === route.id;
     const isHighlighted = Boolean(options.highlightedEntityIds?.has(route.id));
 
-    // World tier (`scale < 0.8`): spotlight trunk railways & sea lanes; hide secondary roads
-    if (
-      !options.disableLodFiltering &&
-      lodTier === 'world' &&
-      route.kind === 'road' &&
-      !isSelected &&
-      !isHighlighted
-    ) {
-      continue;
+    // World tier (`scale < 0.8`): spotlight trunk railways, sea lanes & major-hub air corridors
+    if (!options.disableLodFiltering && lodTier === 'world' && !isSelected && !isHighlighted) {
+      if (route.kind === 'road') {
+        continue;
+      }
+      if (route.kind === 'air_lane' && hubSet && hubSet.size > 0) {
+        const hasEndpointRef = Boolean(route.fromId || route.toId);
+        if (hasEndpointRef) {
+          const fromIsHub = !route.fromId || hubSet.has(route.fromId);
+          const toIsHub = !route.toId || hubSet.has(route.toId);
+          if (!fromIsHub || !toIsHub) {
+            continue;
+          }
+        }
+      }
     }
 
-    const smoothed = smoothRoutePolyline(route.waypoints, 4);
+    const smoothed =
+      route.kind === 'air_lane'
+        ? buildAirLaneGeometry(route.waypoints).airArc
+        : smoothRoutePolyline(route.waypoints, 4);
 
     if (isSelected || isHighlighted) {
       const glowColor =
@@ -683,6 +1028,8 @@ export function drawRoutes(
       drawRailway(ctx, smoothed, route, theme, scaleComp);
     } else if (route.kind === 'sea_lane') {
       drawSeaLane(ctx, smoothed, route, theme, scaleComp);
+    } else if (route.kind === 'air_lane') {
+      drawAirLane(ctx, route.waypoints, route, theme, scaleComp);
     } else {
       drawRoad(ctx, smoothed, route, theme, scaleComp);
     }

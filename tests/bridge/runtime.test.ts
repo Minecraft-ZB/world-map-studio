@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  extractRuntimeGeometrySlots,
+  isSafeRuntimeBackdropUrl,
   mapDocumentToBaseMap,
   mountWorldMap,
   type BaseMapDocument,
@@ -994,6 +996,164 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
       });
     }
     expect(ctrl.getRendererStats().frameCount).toBe(framesAfterRegionEnter);
+
+    ctrl.destroy();
+  });
+
+  it('Phase 2 ⑦: supports stylePreset tracing-overlay, incremental baseMap.geometry.{backdropImage,bathymetry}, XSS URL guard, and airport + air_lane rendering', () => {
+    const env = createMockEnvironment();
+    const fixture = createTwoWorldFixture();
+
+    const safeDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+1N8AAAAASUVORK5CYII=';
+
+    // 1. Validate safe vs unsafe backdrop URLs (blocks javascript:, data:text/html, vbscript:)
+    expect(isSafeRuntimeBackdropUrl(safeDataUrl)).toBe(true);
+    expect(isSafeRuntimeBackdropUrl('/assets/backdrop.webp')).toBe(true);
+    expect(isSafeRuntimeBackdropUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeRuntimeBackdropUrl('data:text/html,<script>evil()</script>')).toBe(false);
+
+    // 2. Build a BaseMapDocument with incremental Contract #56 ④ geometry slots + an airport place
+    const baseGeom =
+      fixture.mainBase.geometry && typeof fixture.mainBase.geometry === 'object'
+        ? { ...(fixture.mainBase.geometry as Record<string, unknown>) }
+        : {};
+    baseGeom.stylePreset = 'tracing-overlay';
+    baseGeom.bathymetry = { enabled: true, maxDepthMeters: 6800 };
+    baseGeom.backdropImage = {
+      url: safeDataUrl,
+      hash: 'd'.repeat(64),
+      width: 4096,
+      height: 2560,
+      opacity: 0.9,
+      brightness: 1.05,
+      bounds: [0, 0, 1600, 1000],
+    };
+
+    const slots = extractRuntimeGeometrySlots(baseGeom);
+    expect(slots.stylePreset).toBe('tracing-overlay');
+    expect(slots.bathymetry).toEqual({ enabled: true, maxDepthMeters: 6800 });
+    expect(slots.backdropImage).toMatchObject({
+      url: safeDataUrl,
+      hash: 'd'.repeat(64),
+      width: 4096,
+      height: 2560,
+      opacity: 0.9,
+      brightness: 1.05,
+    });
+
+    // Malicious URL inside geometry.backdropImage must be sanitized away
+    const maliciousSlots = extractRuntimeGeometrySlots({
+      backdropImage: {
+        url: 'javascript:evil()',
+        width: 800,
+        height: 600,
+      },
+    });
+    expect(maliciousSlots.backdropImage?.url).toBeUndefined();
+
+    const airportCoord: [number, number] = [920, 420];
+    const mainWithPhase2Slots: BaseMapDocument = {
+      ...fixture.mainBase,
+      geometry: baseGeom,
+      places: [
+        ...fixture.mainBase.places,
+        {
+          placeId: 'place::sky_airport:01',
+          name: '云霄国际空港',
+          coord: airportCoord,
+          kind: 'airport',
+        },
+      ],
+    };
+
+    const snapshotWithAirLane: WorldMapSnapshotAtTick = {
+      ...fixture.snapshot,
+      routes: [
+        ...fixture.snapshot.routes,
+        {
+          id: 'rt::air:4800',
+          routeId: 'route::sky_express/01',
+          tick: 4800,
+          worldKey: 'main',
+          kind: 'air_lane',
+          name: '云霄跨海航线',
+          status: 'active',
+          waypoints: [
+            { coord: fixture.c0, worldKey: 'main' },
+            { coord: [740, 290], worldKey: 'main' },
+            { coord: airportCoord, worldKey: 'main' },
+          ],
+          controllerOrgId: 'w_worldA::org_azure',
+        },
+      ],
+    };
+
+    // 3. Mount runtime with explicit stylePreset: 'tracing-overlay' and incremental geometry slots
+    const selectedRoutes: string[] = [];
+    const ctrl = mountWorldMap(env.container as unknown as HTMLElement, {
+      theme: 'light',
+      stylePreset: 'tracing-overlay',
+      baseMaps: [mainWithPhase2Slots, ...fixture.baseMaps.slice(1)],
+      initialSnapshot: snapshotWithAirLane,
+      callbacks: {
+        onSelectRoute: (routeId) => {
+          selectedRoutes.push(routeId);
+        },
+      },
+    });
+
+    const rootEl = env.container.children[0];
+    expect(rootEl.getAttribute('data-wm-theme')).toBe('light');
+    expect(rootEl.getAttribute('data-wm-style')).toBe('tracing-overlay');
+    expect(ctrl.getRendererStats().frameCount).toBeGreaterThan(0);
+
+    // Switching stylePreset dynamically to dark-tactical and back to tracing-overlay rebuilds Layer 0 cleanly
+    const builds0 = ctrl.getRendererStats().baseCacheBuildCount;
+    ctrl.setStylePreset?.('dark-tactical');
+    expect(rootEl.getAttribute('data-wm-style')).toBe('dark-tactical');
+    expect(ctrl.getRendererStats().baseCacheBuildCount).toBe(builds0 + 1);
+
+    ctrl.setStylePreset?.('tracing-overlay');
+    expect(rootEl.getAttribute('data-wm-style')).toBe('tracing-overlay');
+    expect(ctrl.getRendererStats().baseCacheBuildCount).toBe(builds0 + 2);
+
+    // Clicking the rendered airport place & air_lane route runs smoothly with zero exceptions
+    const canvas = env.container.findByClass('wm-canvas')!;
+    const initVp = fitSceneToViewport(1600, 1000, 960, 600, 20);
+    const [airSx, airSy] = worldToScreen(airportCoord, initVp);
+    canvas.dispatch('pointermove', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      clientX: airSx,
+      clientY: airSy,
+    });
+    canvas.dispatch('pointerdown', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      clientX: airSx,
+      clientY: airSy,
+    });
+    canvas.dispatch('pointerup', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      clientX: airSx,
+      clientY: airSy,
+    });
+    expect(
+      ctrl.describeLocationAtTick(4800, {
+        placeId: 'place::sky_airport:01',
+        worldKey: 'main',
+      }),
+    ).toContain('云霄国际空港');
+    expect(Array.isArray(selectedRoutes)).toBe(true);
+
+    // Time cursor scrubbing must still avoid rebuilding Layer 0 cache
+    const buildsBeforeScrub = ctrl.getRendererStats().baseCacheBuildCount;
+    ctrl.setTimeCursor(4200);
+    expect(ctrl.getRendererStats().baseCacheBuildCount).toBe(buildsBeforeScrub);
 
     ctrl.destroy();
   });

@@ -13,6 +13,7 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { buildThemeCssVariables, useMapStudio } from './state';
 import {
+  AtlasBreadcrumb,
   ConfirmDialog,
   GenerateDrawer,
   ImportExportModal,
@@ -25,6 +26,7 @@ import {
   ToastBanner,
   ToolDock,
   TopBar,
+  ZLayerElevator,
 } from './ui';
 
 export function App() {
@@ -45,7 +47,7 @@ export function App() {
   return (
     <main
       style={themeVars}
-      className="relative h-full w-full overflow-hidden bg-[var(--wms-surface-solid)] text-[var(--wms-text)]"
+      className="relative h-full w-full overflow-hidden bg-[var(--wms-surface-solid)] text-[var(--wms-text)] transition-colors duration-150"
       data-theme={studio.theme.id}
       data-mode={studio.mode}
     >
@@ -56,9 +58,11 @@ export function App() {
       {!studio.isEmbed && (
         <>
           <TopBar studio={studio} />
+          <AtlasBreadcrumb studio={studio} />
           <GenerateDrawer studio={studio} />
           <LayersSearchDrawer studio={studio} />
           <InspectorDrawer studio={studio} />
+          <ZLayerElevator studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <ToolDock studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <TimelineBar studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
@@ -83,7 +87,11 @@ export function App() {
             onDiscardAndSwitch={studio.resolveSnapshotSwitchDiscard}
             onCancel={studio.cancelSnapshotSwitch}
           />
-          <ToastBanner toast={studio.toast} onDismiss={studio.dismissToast} />
+          <ToastBanner
+            toast={studio.toast}
+            onDismiss={studio.dismissToast}
+            offsetForBreadcrumb={studio.atlasBreadcrumb.length > 1}
+          />
         </>
       )}
     </main>

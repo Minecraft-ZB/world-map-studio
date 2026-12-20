@@ -10,12 +10,14 @@
  * - 跨网页嵌入 (URL builder, iframe snippet copy, offline ESM runtime & WorldLoom bridge demo)
  */
 
-import { useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import {
+  Archive,
   Code,
   Copy,
   Download,
   ExternalLink,
+  Feather,
   FileCode2,
   FileJson,
   FolderOpen,
@@ -40,6 +42,7 @@ import {
   type GeoProjectionPreset,
 } from '../schema';
 import type { ImportExportTab, UseMapStudioReturn } from '../state';
+import { MAP_SCALE_LABELS, formatBytesZh } from './labelsZh';
 
 interface ImportExportModalProps {
   studio: UseMapStudioReturn;
@@ -64,6 +67,14 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     theme,
     viewport,
     allOverlays,
+    activeBackdrop,
+    backdropOverviewImage,
+    resolveBackdropTileImage,
+    zLayers,
+    activeZLayer,
+    onionSkin,
+    materializedNodes,
+    activeNodeId,
     importExportOpen,
     importExportTab,
     openImportExport,
@@ -71,8 +82,10 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     savedDrafts,
     loadSavedDraft,
     deleteSavedDraft,
-    exportProjectFile,
-    exportBaseMapFile,
+    exportZipArchive,
+    exportLightweightSyncBundle,
+    exportLightweightWorldLoomBundle,
+    estimateAtlasExportSizes,
     importProjectFileViaPicker,
     importProjectFileBlob,
     showToast,
@@ -82,6 +95,41 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
+
+  // Dual-track export state
+  const [selectedSyncNodeIds, setSelectedSyncNodeIds] = useState<string[]>(() =>
+    materializedNodes.map((n) => n.nodeId),
+  );
+  const [exportEstimate, setExportEstimate] = useState<{
+    zipBytes: number;
+    lightweightJsonBytes: number;
+    nodeCount: number;
+    assetCount: number;
+  } | null>(null);
+  const [exportingZip, setExportingZip] = useState(false);
+  const [exportingLight, setExportingLight] = useState(false);
+  const [exportingWorldLoom, setExportingWorldLoom] = useState(false);
+
+  useEffect(() => {
+    if (!importExportOpen) return;
+    setSelectedSyncNodeIds((prev) => {
+      const validIds = new Set(materializedNodes.map((n) => n.nodeId));
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      return materializedNodes.map((n) => n.nodeId);
+    });
+  }, [importExportOpen, materializedNodes]);
+
+  useEffect(() => {
+    if (!importExportOpen || importExportTab !== 'project') return;
+    let cancelled = false;
+    void estimateAtlasExportSizes(selectedSyncNodeIds).then((res) => {
+      if (!cancelled) setExportEstimate(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [estimateAtlasExportSizes, importExportOpen, importExportTab, selectedSyncNodeIds]);
 
   // PNG export options
   const [pngScale, setPngScale] = useState<1 | 2 | 3 | 4>(2);
@@ -188,6 +236,28 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   const handleExportPng = async () => {
     setExportingPng(true);
     try {
+      const pngBackdropSource = activeBackdrop
+        ? {
+            config: activeBackdrop,
+            overviewImage: backdropOverviewImage,
+            resolveTileImage: resolveBackdropTileImage,
+          }
+        : null;
+      const pngOnionSkin = onionSkin.enabled
+        ? {
+            enabled: true,
+            opacity: onionSkin.opacity,
+            targetZLayerId: onionSkin.targetZLayerId,
+            targetZLayerKind:
+              (onionSkin.targetZLayerId
+                ? zLayers.find((l) => l.id === onionSkin.targetZLayerId)?.kind
+                : undefined) ?? 'surface',
+            referenceLayer: onionSkin.targetZLayerId
+              ? zLayers.find((l) => l.id === onionSkin.targetZLayerId) ?? null
+              : null,
+          }
+        : null;
+
       const result = await exportToPng(
         scene,
         doc,
@@ -207,6 +277,12 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
           },
         },
         allOverlays,
+        {
+          backdropSource: pngBackdropSource,
+          activeZLayerKind: activeZLayer.kind,
+          activeZLayer,
+          onionSkin: pngOnionSkin,
+        },
       );
       const baseTitle = doc.meta.title.trim() || 'world-map';
       const filename = sanitizeDownloadFilename(
@@ -350,75 +426,195 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
 
         {/* Body */}
         <div className="wms-scroll flex-1 overflow-y-auto overflow-x-hidden p-3.5 sm:p-5">
-          {/* Tab 1: Native .worldmap.json / WorldLoom BaseMapDocument & Local Drafts */}
+          {/* Tab 1: Dual-Track Project Export (.worldmap.zip vs Lightweight Sync / WorldLoom) & Unified Import */}
           {importExportTab === 'project' && (
             <div className="flex flex-col gap-4 sm:gap-5">
+              {/* Dual-Track Export Cards */}
               <div className="grid gap-3 sm:grid-cols-2">
-                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3.5 sm:p-4">
-                  <div>
-                    <h3 className="m-0 text-[14px] font-semibold">导出原生无损工程</h3>
-                    <p className="mt-1 text-[13px] leading-relaxed text-[var(--wms-text-muted)]">
-                      完整保留世界种子、手绘地形与疆域修改、时间线快照、演进日志与所有外部扩展数据。
+                {/* Track 1: High-Fidelity ZIP Archive (.worldmap.zip) */}
+                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] p-3.5 sm:p-4">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold">
+                        <Archive className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
+                        完整高保真工程包
+                      </h3>
+                      <span className="shrink-0 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--wms-accent)]">
+                        {exportEstimate
+                          ? `约 ${formatBytesZh(exportEstimate.zipBytes)}`
+                          : '估算中...'}
+                      </span>
+                    </div>
+                    <p className="m-0 text-[12.5px] leading-relaxed text-[var(--wms-text-muted)]">
+                      无损原图二进制直存 + 全部已展开子图（{materializedNodes.length} 张）与立体层，彻底突破 20MB 单 JSON 限制，适合本地存档与二次创作。
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => void exportProjectFile()}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] hover:opacity-90"
+                    disabled={exportingZip}
+                    aria-label="下载完整高保真工程包 .worldmap.zip"
+                    onClick={() => {
+                      setExportingZip(true);
+                      void exportZipArchive().finally(() => setExportingZip(false));
+                    }}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     <Download className="h-4 w-4 shrink-0" />
-                    下载 .worldmap.json
+                    {exportingZip ? '正在打包 .worldmap.zip...' : '下载 .worldmap.zip'}
                   </button>
                 </div>
 
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragOver(true);
-                  }}
-                  onDragLeave={() => setDragOver(false)}
-                  onDrop={(e) => void handleDropImport(e)}
-                  className={`flex min-w-0 flex-col justify-between gap-3 rounded-xl border-2 border-dashed p-3.5 transition-colors sm:p-4 ${
-                    dragOver
-                      ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
-                      : 'border-[var(--wms-border)] bg-[var(--wms-surface)]'
-                  }`}
-                >
-                  <div>
-                    <h3 className="m-0 text-[14px] font-semibold">导入工程或基准底图</h3>
-                    <p className="mt-1 text-[13px] leading-relaxed text-[var(--wms-text-muted)]">
-                      支持选择或拖拽 <code>.worldmap.json</code>、<code>.wms.json</code>、<code>.json</code>，自动识别工作室工程与 WorldLoom 基准底图并做安全校验。
+                {/* Track 2: Lightweight Sync Bundle & WorldLoom BaseMapDocument[] */}
+                <div className="wm-bridge-callout flex min-w-0 flex-col justify-between gap-3 p-3.5 sm:p-4">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wm-text)]">
+                        <Feather className="h-4 w-4 shrink-0 text-[var(--wm-accent)]" />
+                        轻量同步包 / WorldLoom
+                      </h3>
+                      <span className="shrink-0 rounded-full bg-[var(--wm-surface-elevated)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--wm-accent)]">
+                        {exportEstimate
+                          ? `约 ${formatBytesZh(exportEstimate.lightweightJsonBytes)}`
+                          : '估算中...'}
+                      </span>
+                    </div>
+                    <p className="m-0 text-[12.5px] leading-relaxed text-[var(--wm-text-muted)]">
+                      自动将超大底图压缩为 ≤2048px 轻量 WebP，供酒馆 / WorldLoom 秒开叠绘，也可随时重新导回工作台继续编辑。
                     </p>
+
+                    {/* Multi-node selector when child maps have been materialized */}
+                    {materializedNodes.length > 1 && (
+                      <div className="mt-1 flex flex-col gap-1 rounded-xl border border-[var(--wm-border)] bg-[var(--wm-surface-elevated)]/85 p-2">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-[var(--wm-text-muted)]">
+                          <span>勾选同步的地图节点（{selectedSyncNodeIds.length}/{materializedNodes.length}）</span>
+                          <button
+                            type="button"
+                            aria-label="全选或重置同步节点"
+                            onClick={() =>
+                              setSelectedSyncNodeIds(
+                                selectedSyncNodeIds.length === materializedNodes.length
+                                  ? [activeNodeId]
+                                  : materializedNodes.map((n) => n.nodeId),
+                              )
+                            }
+                            className="text-[var(--wm-accent)] hover:underline"
+                          >
+                            {selectedSyncNodeIds.length === materializedNodes.length
+                              ? '仅当前'
+                              : '全选'}
+                          </button>
+                        </div>
+                        <div className="wms-scroll flex max-h-[88px] flex-col gap-1 overflow-y-auto pr-0.5">
+                          {materializedNodes.map((node) => {
+                            const checked = selectedSyncNodeIds.includes(node.nodeId);
+                            return (
+                              <label
+                                key={node.nodeId}
+                                className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-1.5 py-0.5 text-[12px] hover:bg-[var(--wm-surface-hover)]"
+                              >
+                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      if (e.target.checked) {
+                                        setSelectedSyncNodeIds((prev) =>
+                                          prev.includes(node.nodeId)
+                                            ? prev
+                                            : [...prev, node.nodeId],
+                                        );
+                                      } else if (selectedSyncNodeIds.length > 1) {
+                                        setSelectedSyncNodeIds((prev) =>
+                                          prev.filter((id) => id !== node.nodeId),
+                                        );
+                                      }
+                                    }}
+                                    className="h-3.5 w-3.5 accent-[var(--wm-accent)]"
+                                  />
+                                  <span className="truncate font-medium text-[var(--wm-text)]">
+                                    {node.title}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 text-[10px] text-[var(--wm-text-muted)]">
+                                  {MAP_SCALE_LABELS[node.scaleKind]}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handlePickerImport()}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3.5 py-2 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
-                  >
-                    <Upload className="h-4 w-4 shrink-0" />
-                    选择本地文件
-                  </button>
+
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      disabled={exportingWorldLoom || selectedSyncNodeIds.length === 0}
+                      aria-label="导出 WorldLoom 基准底图包"
+                      onClick={() => {
+                        setExportingWorldLoom(true);
+                        void exportLightweightWorldLoomBundle(selectedSyncNodeIds).finally(
+                          () => setExportingWorldLoom(false),
+                        );
+                      }}
+                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wm-accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--wm-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0" />
+                      {exportingWorldLoom
+                        ? '正在生成基准底图...'
+                        : materializedNodes.length > 1
+                          ? `导出 WorldLoom 基准底图（${selectedSyncNodeIds.length} 张）`
+                          : '导出 WorldLoom 基准底图'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportingLight || selectedSyncNodeIds.length === 0}
+                      aria-label="导出轻量同步包 .worldmap.json"
+                      onClick={() => {
+                        setExportingLight(true);
+                        void exportLightweightSyncBundle(selectedSyncNodeIds).finally(
+                          () => setExportingLight(false),
+                        );
+                      }}
+                      className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wm-border-strong)] bg-[var(--wm-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wm-text)] transition-colors hover:bg-[var(--wm-surface-hover)] disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5 shrink-0" />
+                      {exportingLight
+                        ? '正在压缩生成轻量包...'
+                        : '下载轻量同步包 (.worldmap.json)'}
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              {/* WorldLoom BaseMapDocument Dedicated Export Card */}
-              <div className="wm-bridge-callout flex flex-col justify-between gap-3 p-3.5 sm:flex-row sm:items-center sm:p-4">
+              {/* Unified Smart Import Zone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => void handleDropImport(e)}
+                className={`flex flex-col justify-between gap-3 rounded-xl border-2 border-dashed p-3.5 transition-colors sm:flex-row sm:items-center sm:p-4 ${
+                  dragOver
+                    ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
+                    : 'border-[var(--wms-border)] bg-[var(--wms-surface)]'
+                }`}
+              >
                 <div className="min-w-0 flex-1">
-                  <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wm-text)]">
-                    <Layers className="h-4 w-4 shrink-0 text-[var(--wm-accent)]" />
-                    导出 WorldLoom 基准底图（BaseMapDocument）
-                  </h3>
-                  <p className="mt-1 mb-0 text-[13px] leading-relaxed text-[var(--wm-text-muted)]">
-                    打包稳定的区域与地点编号及完整底图几何，可直接供 SillyTavern / WorldLoom 做四层时序叠绘，也能随时重新导回本工作台无损继续编辑。
+                  <h3 className="m-0 text-[14px] font-semibold">导入工程包或基准底图</h3>
+                  <p className="mt-1 mb-0 text-[12.5px] leading-relaxed text-[var(--wms-text-muted)]">
+                    支持拖放或选择 <code>.worldmap.zip</code>、<code>.worldmap.json</code>、<code>.wms.json</code> 与 WorldLoom <code>BaseMapDocument</code>，自动识别格式、还原无损原图资产并做安全校验。
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={exportBaseMapFile}
-                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--wm-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wm-accent-text)] transition-opacity hover:opacity-90"
+                  aria-label="选择本地地图工程文件导入"
+                  onClick={() => void handlePickerImport()}
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-4 py-2 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
                 >
-                  <Download className="h-4 w-4 shrink-0" />
-                  导出 WorldLoom 基准底图
+                  <Upload className="h-4 w-4 shrink-0" />
+                  选择本地文件
                 </button>
               </div>
 

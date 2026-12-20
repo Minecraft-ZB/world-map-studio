@@ -78,8 +78,8 @@ import {
 
 export interface RuntimeMountOptions extends MountWorldMapOptions {
   /**
-   * Optional cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas').
-   * Resolution priority: `options.stylePreset` > compatible `baseMap.geometry` themeId > theme default.
+   * Optional cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas' | 'tracing-overlay').
+   * Resolution priority: `options.stylePreset` > compatible `baseMap.geometry` stylePreset/themeId > theme default.
    */
   stylePreset?: ThemeId;
 }
@@ -1399,6 +1399,12 @@ export function mountWorldMap(
     if (destroyed || rafId !== null) return;
     rafId = scheduleRaf(tickLoop);
   };
+
+  renderer.setOnBackdropLoaded(() => {
+    if (!destroyed) {
+      requestAnimationTick();
+    }
+  });
 
   /* ------------------------------------------------------------------------ */
   /* Viewport & World Switching Helpers                                       */

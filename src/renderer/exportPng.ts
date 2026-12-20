@@ -17,9 +17,12 @@ import {
   type ThemeTokens,
   type TransientOverlayPin,
   type ViewportTransform,
+  type ZLayer,
+  type ZLayerKind,
 } from '../schema';
 import { getThemeTokens } from '../themes';
-import { renderSceneToContext } from './canvasRenderer';
+import { hasRenderableBackdrop, type CanvasBackdropSource } from './backdropRenderer';
+import { renderSceneToContext, type CanvasOnionSkinOptions } from './canvasRenderer';
 import {
   drawCompassRose,
   drawExportLegend,
@@ -113,6 +116,13 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   });
 }
 
+export interface ExportPngExtras {
+  backdropSource?: CanvasBackdropSource | null;
+  activeZLayerKind?: ZLayerKind;
+  activeZLayer?: ZLayer | null;
+  onionSkin?: CanvasOnionSkinOptions | null;
+}
+
 /**
  * Exports a clean, publication-ready high-resolution PNG offscreen without
  * any editor selection boxes or UI controls.
@@ -123,6 +133,7 @@ export async function exportToPng(
   theme: ThemeTokens,
   options: ExportPngOptions = {},
   overlays: readonly TransientOverlayPin[] = [],
+  extras: ExportPngExtras = {},
 ): Promise<ExportPngResult> {
   const activeTheme =
     options.themeId && options.themeId !== theme.id
@@ -169,8 +180,17 @@ export async function exportToPng(
 
   // Fill outer backdrop cleanly (if viewport extends past logical bounds)
   ctx.setTransform(effectiveScale, 0, 0, effectiveScale, 0, 0);
+  const isBackdropTracing =
+    activeTheme.id === 'tracing-overlay' && hasRenderableBackdrop(extras.backdropSource);
   if (background === 'theme') {
-    ctx.fillStyle = activeTheme.ocean.deep;
+    ctx.fillStyle =
+      extras.activeZLayerKind === 'bathymetry'
+        ? '#071130'
+        : extras.activeZLayerKind === 'subterranean'
+          ? '#141219'
+          : isBackdropTracing
+            ? activeTheme.ui.surface
+            : activeTheme.ocean.deep;
     ctx.fillRect(0, 0, baseW, baseH);
   } else if (background !== 'transparent') {
     ctx.fillStyle = background;
@@ -184,8 +204,13 @@ export async function exportToPng(
     overlays: options.includeOverlays ? overlays : [],
     scaleConfig: doc.coordinateSystem.scale,
     background,
+    devicePixelRatio: effectiveScale,
     renderInteractiveOnCanvas: true,
     drawScreenDecorations: false,
+    backdropSource: extras.backdropSource ?? null,
+    activeZLayerKind: extras.activeZLayerKind,
+    activeZLayer: extras.activeZLayer ?? null,
+    onionSkin: extras.onionSkin ?? null,
     // Strictly omit editor selection / hover chrome from exported PNGs
     selectedEntityId: null,
     highlightedEntityIds: undefined,

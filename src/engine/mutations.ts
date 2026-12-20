@@ -41,12 +41,30 @@ import {
 import {
   buildRenderScene,
   getOrBuildHydrologyStage,
+  getOrBuildMesh,
   getPathfindingTerrainForDocument,
   syncMaterializedRealmsToDocument,
 } from './generator';
 import { clamp, clamp01, dist, pointInPolygon } from './geometry';
-import { findTerrainPath } from './pathfinding';
+import { createSimplex2D, fbm2D, type SimplexNoise2D } from './noise';
+import { buildAirLaneArc, findTerrainPath } from './pathfinding';
+import { createPrng } from './prng';
 import { darkenHexColor, deepClone } from './utils';
+
+const jaggedNoiseCache = new Map<string, SimplexNoise2D>();
+
+function getJaggedBrushNoise(seed: string): SimplexNoise2D {
+  let noise = jaggedNoiseCache.get(seed);
+  if (!noise) {
+    if (jaggedNoiseCache.size >= 8) {
+      const oldest = jaggedNoiseCache.keys().next().value;
+      if (oldest !== undefined) jaggedNoiseCache.delete(oldest);
+    }
+    noise = createSimplex2D(createPrng(seed).fork('jagged-brush'));
+    jaggedNoiseCache.set(seed, noise);
+  }
+  return noise;
+}
 
 function nextUniqueId(prefix: string, existing: Iterable<string>): string {
   const used = new Set<string>(existing);
@@ -62,6 +80,7 @@ function defaultImportanceForKind(kind: SettlementKind): number {
     case 'capital':
       return 5;
     case 'city':
+    case 'airport':
       return 4;
     case 'port':
     case 'fortress':
@@ -181,12 +200,17 @@ function executeSingleMutation(
 
   switch (mutation.type) {
     case 'terrain:modify': {
-      const hydro = getOrBuildHydrologyStage(doc);
-      const { mesh } = hydro;
+      const mesh = getOrBuildMesh(
+        doc.coordinateSystem.width,
+        doc.coordinateSystem.height,
+        doc.generator.params.cellCount,
+        doc.generator.seed,
+      );
       const n = mesh.cellCount;
 
       const targetWeights = new Map<number, number>();
       const falloff = mutation.falloff ?? 'smooth';
+      const jagged = clamp01(mutation.jagged ?? 0);
 
       if (mutation.cellIds) {
         for (const cid of mutation.cellIds) {
@@ -203,20 +227,90 @@ function executeSingleMutation(
         if (centerCell >= 0) {
           targetWeights.set(centerCell, 1);
         }
-        const rSq = radius * radius;
-        for (let i = 0; i < n; i++) {
-          const dx = mesh.points[i * 2] - cx;
-          const dy = mesh.points[i * 2 + 1] - cy;
-          const d2 = dx * dx + dy * dy;
-          if (d2 <= rSq) {
+
+        if (jagged > 0) {
+          // Deterministic fractal coastline brush: perturbs boundary radius with
+          // multi-octave noise to sculpt organic peninsulas, coves, and islets.
+          const brushNoise = getJaggedBrushNoise(doc.generator.seed);
+          const maxRadius = radius * (1 + jagged * 0.58);
+          const maxRSq = maxRadius * maxRadius;
+          const macroInv = 1 / Math.max(8, radius * 0.65);
+          const fineInv = 1 / Math.max(5, radius * 0.28);
+          const phase = ((Math.round(cx * 3) * 73856093) ^ (Math.round(cy * 3) * 19349663)) * 1e-9;
+
+          for (let i = 0; i < n; i++) {
+            const x = mesh.points[i * 2];
+            const y = mesh.points[i * 2 + 1];
+            const dx = x - cx;
+            const dy = y - cy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > maxRSq) continue;
+
             const d = Math.sqrt(d2);
-            const w =
-              falloff === 'flat'
-                ? 1
-                : 0.5 * (1 + Math.cos(Math.PI * clamp01(d / radius)));
-            const prev = targetWeights.get(i) ?? 0;
-            if (w > prev) {
-              targetWeights.set(i, w);
+            const theta = Math.atan2(dy, dx);
+            const nMacro = fbm2D(brushNoise, x * macroInv, y * macroInv, { octaves: 3 });
+            const nFine = fbm2D(
+              brushNoise,
+              x * fineInv + 17.3,
+              y * fineInv - 9.1,
+              { octaves: 2 },
+            );
+            const angularWarp =
+              Math.sin(theta * 3 + phase) * 0.25 +
+              Math.cos(theta * 5 - phase * 1.7) * 0.15;
+            const radialNoise = clamp(
+              nMacro * 0.58 + nFine * 0.27 + angularWarp * 0.35,
+              -1,
+              1,
+            );
+            const effectiveRadius = clamp(
+              radius * (1 + jagged * 0.52 * radialNoise),
+              radius * 0.32,
+              maxRadius,
+            );
+
+            // Allow sparse offshore skerries/islets in the outer jagged fringe
+            const isIsletSpur =
+              d > effectiveRadius &&
+              d <= radius * (1 + jagged * 0.48) &&
+              jagged >= 0.35 &&
+              nFine > 0.44 &&
+              nMacro > 0.1;
+
+            if (d <= effectiveRadius || isIsletSpur) {
+              const t = isIsletSpur
+                ? clamp01((d - effectiveRadius) / Math.max(1, radius * 0.35))
+                : clamp01(d / Math.max(1, effectiveRadius));
+              const baseW =
+                falloff === 'flat'
+                  ? isIsletSpur
+                    ? 0.65
+                    : 1
+                  : 0.5 * (1 + Math.cos(Math.PI * t));
+              const reliefMod = clamp(1 + jagged * 0.16 * nFine, 0.2, 1.15);
+              const w = clamp01(baseW * (isIsletSpur ? 0.55 : reliefMod));
+              const prev = targetWeights.get(i) ?? 0;
+              if (w > prev) {
+                targetWeights.set(i, w);
+              }
+            }
+          }
+        } else {
+          const rSq = radius * radius;
+          for (let i = 0; i < n; i++) {
+            const dx = mesh.points[i * 2] - cx;
+            const dy = mesh.points[i * 2 + 1] - cy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 <= rSq) {
+              const d = Math.sqrt(d2);
+              const w =
+                falloff === 'flat'
+                  ? 1
+                  : 0.5 * (1 + Math.cos(Math.PI * clamp01(d / radius)));
+              const prev = targetWeights.get(i) ?? 0;
+              if (w > prev) {
+                targetWeights.set(i, w);
+              }
             }
           }
         }
@@ -383,7 +477,7 @@ function executeSingleMutation(
           if (route.fromId !== existing.id && route.toId !== existing.id) {
             return route;
           }
-          const nextWaypoints = route.waypoints.map((p): Vec2 => [p[0], p[1]]);
+          let nextWaypoints = route.waypoints.map((p): Vec2 => [p[0], p[1]]);
           if (route.fromId === existing.id && nextWaypoints.length > 0) {
             nextWaypoints[0] = [updated.position[0], updated.position[1]];
           }
@@ -392,6 +486,16 @@ function executeSingleMutation(
               updated.position[0],
               updated.position[1],
             ];
+          }
+          if (route.kind === 'air_lane' && nextWaypoints.length >= 2) {
+            nextWaypoints = buildAirLaneArc(
+              nextWaypoints[0],
+              nextWaypoints[nextWaypoints.length - 1],
+              {
+                width: doc.coordinateSystem.width,
+                height: doc.coordinateSystem.height,
+              },
+            );
           }
           routeTouched = true;
           affectedEntityIds.add(route.id);
@@ -1069,9 +1173,19 @@ export function applyMutation(
   const timestamp = new Date().toISOString();
   nextDoc.meta.updatedAt = timestamp;
 
+  const skipHydrology =
+    mutation.type === 'terrain:modify'
+      ? mutation.skipHydrology === true
+      : mutation.type === 'world:batch'
+        ? mutation.mutations.some((m) => m.type === 'terrain:modify') &&
+          mutation.mutations.every(
+            (m) => m.type !== 'terrain:modify' || m.skipHydrology === true,
+          )
+        : false;
+
   // Rebuild RenderScene once at the end and sync materialized realm polygons back to document
-  const scene = buildRenderScene(nextDoc);
-  if (ctx.needsRealmMaterialize) {
+  const scene = buildRenderScene(nextDoc, { skipHydrology });
+  if (ctx.needsRealmMaterialize && !skipHydrology) {
     syncMaterializedRealmsToDocument(nextDoc, scene);
   }
 

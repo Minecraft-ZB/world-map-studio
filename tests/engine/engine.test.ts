@@ -164,7 +164,7 @@ describe('Deterministic Generation, Domain Separation & Topology Invariants', ()
     expect(validated.ok).toBe(true);
   });
 
-  it('supports all 4 continent templates cleanly and passes strict Zod & GeoJSON validation', () => {
+  it('supports all 5 continent templates cleanly (blank-ocean empty, 4 landmasses populated) and passes strict Zod & GeoJSON validation', () => {
     for (const template of ALL_CONTINENT_TEMPLATES) {
       const doc = generateDocument(`template-${template}`, {
         template,
@@ -175,15 +175,26 @@ describe('Deterministic Generation, Domain Separation & Topology Invariants', ()
       expect(validated.ok).toBe(true);
 
       const scene = buildRenderScene(doc);
-      expect(scene.landmasses.length).toBeGreaterThan(0);
-      expect(scene.realms.length).toBeGreaterThan(0);
+      if (template === 'blank-ocean') {
+        expect(scene.landmasses).toHaveLength(0);
+        expect(scene.realms).toHaveLength(0);
+        expect(scene.settlements).toHaveLength(0);
+        expect(doc.layers.settlements).toHaveLength(0);
+      } else {
+        expect(scene.landmasses.length).toBeGreaterThan(0);
+        expect(scene.realms.length).toBeGreaterThan(0);
+      }
 
       const geojson = exportToGeoJSON(doc, {
         layers: ['realms', 'regions', 'routes', 'settlements', 'terrain'],
         landmassPolygons: scene.landmasses.map((lm) => [lm.points]),
       });
       expect(geojson.type).toBe('FeatureCollection');
-      expect(geojson.features.length).toBeGreaterThan(0);
+      if (template === 'blank-ocean') {
+        expect(geojson.features).toHaveLength(0);
+      } else {
+        expect(geojson.features.length).toBeGreaterThan(0);
+      }
     }
   });
 

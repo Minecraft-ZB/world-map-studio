@@ -44,8 +44,12 @@ import {
   pointInPolygonWithHoles,
 } from '../engine/geometry';
 import {
+  buildAirLaneGeometry,
   computeRouteScaleComp,
   computeScaleBarMetrics,
+  drawAirLaneStroke,
+  drawBackdropToContext,
+  drawBoundaryAnchors,
   drawCompassRose,
   drawFeatureSymbols,
   drawMapFrameAndVignette,
@@ -72,6 +76,7 @@ import {
 } from '../renderer';
 import {
   ALL_SETTLEMENT_KINDS,
+  type BackdropImageConfig,
   type BBox,
   type LayerVisibility,
   type RenderScene,
@@ -120,7 +125,7 @@ export interface RuntimeRenderOptions {
   evaluated: EvaluatedWorldState;
   viewport: ViewportTransform;
   themeMode: RuntimeThemeMode;
-  /** Optional explicit cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas'). */
+  /** Optional explicit cartographic style preset ('parchment-fantasy' | 'dark-tactical' | 'modern-atlas' | 'tracing-overlay'). */
   stylePreset?: ThemeId;
   layerVisibility: WorldMapLayerMask;
   bindings?: MapBindingTable;
@@ -161,12 +166,134 @@ interface CachedWorldGeometry {
   regionBBoxes: Map<string, [number, number, number, number]>;
 }
 
+export interface RuntimeBackdropImageSlot {
+  url?: string;
+  hash?: string;
+  width: number;
+  height: number;
+  opacity?: number;
+  brightness?: number;
+  bounds?: BBox;
+}
+
+export interface RuntimeBathymetrySlot {
+  enabled?: boolean;
+  maxDepthMeters?: number;
+}
+
+export interface RuntimeIncrementalGeometrySlots {
+  backdropImage?: RuntimeBackdropImageSlot;
+  bathymetry?: RuntimeBathymetrySlot;
+  stylePreset?: ThemeId;
+}
+
+const SAFE_BACKDROP_URL_REGEX =
+  /^(?:data:image\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+|blob:[^\s]+|https?:\/\/[^\s]+|\/(?!\/)[^\s]*|\.\.?\/[^\s]*)$/i;
+
+/**
+ * Validates that a runtime backdrop URL is a safe image source (blocks `javascript:`, `data:text/html`, etc.).
+ */
+export function isSafeRuntimeBackdropUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 25_000_000) return false;
+  if (/^\s*(?:javascript|vbscript|data:text\/html)/i.test(trimmed)) return false;
+  return SAFE_BACKDROP_URL_REGEX.test(trimmed);
+}
+
+/**
+ * Safely reads optional incremental slots (`backdropImage`, `bathymetry`, `stylePreset`)
+ * from `BaseMapDocument.geometry` without touching `src/bridge/**`.
+ */
+export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrementalGeometrySlots {
+  if (!geometry || typeof geometry !== 'object' || Array.isArray(geometry)) {
+    return {};
+  }
+  const rec = geometry as Record<string, unknown>;
+  const slots: RuntimeIncrementalGeometrySlots = {};
+
+  if (typeof rec.stylePreset === 'string' && rec.stylePreset in THEMES) {
+    slots.stylePreset = rec.stylePreset as ThemeId;
+  }
+
+  const rawBathy = rec.bathymetry;
+  if (rawBathy && typeof rawBathy === 'object' && !Array.isArray(rawBathy)) {
+    const bRec = rawBathy as Record<string, unknown>;
+    slots.bathymetry = {
+      enabled: typeof bRec.enabled === 'boolean' ? bRec.enabled : true,
+      maxDepthMeters:
+        typeof bRec.maxDepthMeters === 'number' && Number.isFinite(bRec.maxDepthMeters)
+          ? bRec.maxDepthMeters
+          : undefined,
+    };
+  }
+
+  const rawBackdrop = rec.backdropImage;
+  if (rawBackdrop && typeof rawBackdrop === 'object' && !Array.isArray(rawBackdrop)) {
+    const imgRec = rawBackdrop as Record<string, unknown>;
+    const w = typeof imgRec.width === 'number' && imgRec.width > 0 ? imgRec.width : 0;
+    const h = typeof imgRec.height === 'number' && imgRec.height > 0 ? imgRec.height : 0;
+    const safeUrl = isSafeRuntimeBackdropUrl(imgRec.url) ? imgRec.url.trim() : undefined;
+    const rawBounds = imgRec.bounds;
+    const bounds: BBox | undefined =
+      Array.isArray(rawBounds) &&
+      rawBounds.length === 4 &&
+      rawBounds.every((n) => typeof n === 'number' && Number.isFinite(n)) &&
+      rawBounds[2] > rawBounds[0] &&
+      rawBounds[3] > rawBounds[1]
+        ? [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]]
+        : undefined;
+    if (safeUrl || (w > 0 && h > 0)) {
+      slots.backdropImage = {
+        url: safeUrl,
+        hash: typeof imgRec.hash === 'string' ? imgRec.hash : undefined,
+        width: w || 1600,
+        height: h || 1000,
+        opacity:
+          typeof imgRec.opacity === 'number' && Number.isFinite(imgRec.opacity)
+            ? clamp(imgRec.opacity, 0, 1)
+            : 1,
+        brightness:
+          typeof imgRec.brightness === 'number' && Number.isFinite(imgRec.brightness)
+            ? clamp(imgRec.brightness, 0.2, 1.8)
+            : 1,
+        bounds,
+      };
+    }
+  } else if (isWmsBaseMapGeometry(geometry)) {
+    // Fallback: inspect embedded MapDocumentV1.view.backdrop if previewUrl / inline asset dataUrl exists
+    const docBackdrop = geometry.document?.view?.backdrop;
+    if (docBackdrop) {
+      const asset = geometry.document.assets?.[docBackdrop.assetId];
+      const candidateUrl = isSafeRuntimeBackdropUrl(docBackdrop.previewUrl)
+        ? docBackdrop.previewUrl.trim()
+        : isSafeRuntimeBackdropUrl(asset?.dataUrl)
+          ? asset.dataUrl.trim()
+          : undefined;
+      if (candidateUrl) {
+        slots.backdropImage = {
+          url: candidateUrl,
+          hash: docBackdrop.hash,
+          width: docBackdrop.width || 1600,
+          height: docBackdrop.height || 1000,
+          opacity: clamp(docBackdrop.opacity ?? 1, 0, 1),
+          brightness: clamp(docBackdrop.brightness ?? 1, 0.2, 1.8),
+          bounds: docBackdrop.bounds,
+        };
+      }
+    }
+  }
+
+  return slots;
+}
+
 /**
  * Resolves the effective cartographic theme tokens for the runtime renderer.
  * Priority:
- *   1. Explicit `stylePreset` (if valid `ThemeId`)
- *   2. Embedded `baseMap.geometry.document.view.themeId` when present AND compatible with `themeMode`
- *   3. Default fallback: `'dark' -> 'dark-tactical'`, `'light' -> 'parchment-fantasy'`
+ *   1. Explicit `stylePreset` (if valid `ThemeId`, including `'tracing-overlay'`)
+ *   2. Incremental `baseMap.geometry.stylePreset` when compatible with `themeMode`
+ *   3. Embedded `baseMap.geometry.document.view.themeId` when present AND compatible with `themeMode`
+ *   4. Default fallback: `'dark' -> 'dark-tactical'`, `'light' -> 'parchment-fantasy'`
  */
 export function resolveRuntimeThemeTokens(
   themeMode: RuntimeThemeMode,
@@ -175,6 +302,15 @@ export function resolveRuntimeThemeTokens(
 ): ThemeTokens {
   if (stylePreset && stylePreset in THEMES) {
     return THEMES[stylePreset];
+  }
+  if (baseMap) {
+    const slots = extractRuntimeGeometrySlots(baseMap.geometry);
+    if (slots.stylePreset && slots.stylePreset in THEMES) {
+      const candidate = THEMES[slots.stylePreset];
+      if (candidate.isDark === (themeMode === 'dark')) {
+        return candidate;
+      }
+    }
   }
   if (baseMap && isWmsBaseMapGeometry(baseMap.geometry)) {
     const embeddedThemeId = baseMap.geometry.document?.view?.themeId;
@@ -542,7 +678,8 @@ function drawTerritoriesLayer(
   const clipToLand =
     pass === 'fills' &&
     worldGeom.renderScene !== null &&
-    worldGeom.renderScene.landmasses.length > 0;
+    worldGeom.renderScene.landmasses.length > 0 &&
+    theme.id !== 'tracing-overlay';
 
   ctx.save();
   if (clipToLand && worldGeom.renderScene) {
@@ -1209,30 +1346,7 @@ function drawTerrainMutationOp(
 /* -------------------------------------------------------------------------- */
 
 function liftAirLaneCurve(points: readonly [number, number][]): [number, number][] {
-  if (points.length < 2) return points.map((p) => [p[0], p[1]]);
-  const out: [number, number][] = [];
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const a = points[i];
-    const b = points[i + 1];
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const len = Math.hypot(dx, dy);
-    const lift = Math.min(72, Math.max(16, len * 0.18));
-    const mx = (a[0] + b[0]) * 0.5;
-    const my = (a[1] + b[1]) * 0.5 - lift;
-    const steps = 12;
-    for (let s = 0; s < steps; s += 1) {
-      const t = s / steps;
-      const omt = 1 - t;
-      out.push([
-        omt * omt * a[0] + 2 * omt * t * mx + t * t * b[0],
-        omt * omt * a[1] + 2 * omt * t * my + t * t * b[1],
-      ]);
-    }
-  }
-  const last = points[points.length - 1];
-  out.push([last[0], last[1]]);
-  return out;
+  return buildAirLaneGeometry(points).airArc;
 }
 
 function drawDisruptedCrossMarks(
@@ -1350,36 +1464,11 @@ function drawRouteSegmentByKind(
     }
 
     case 'air_lane': {
-      const color = isDestroyed || isDamaged ? warnColor : theme.isDark ? '#7dd3fc' : '#0284c7';
-      // Subtle ground projection shadow
-      ctx.strokeStyle = theme.isDark ? 'rgba(56, 189, 248, 0.16)' : 'rgba(2, 132, 199, 0.16)';
-      ctx.lineWidth = 1.4 * scaleComp;
-      ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
-      tracePolyline(ctx, rawPoints);
-      ctx.stroke();
-
-      // Elevated arched air corridor
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2 * scaleComp;
-      ctx.setLineDash([12 * scaleComp, 5 * scaleComp]);
-      tracePolyline(ctx, pts);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Directional flight chevrons
-      const chevrons = sampleRouteAlongArc(pts, 64 * scaleComp, 32 * scaleComp);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.6 * scaleComp;
-      for (const c of chevrons) {
-        const sz = 4.5 * scaleComp;
-        const backX = c.point[0] - Math.cos(c.angle) * sz;
-        const backY = c.point[1] - Math.sin(c.angle) * sz;
-        ctx.beginPath();
-        ctx.moveTo(backX + c.normal[0] * sz * 0.7, backY + c.normal[1] * sz * 0.7);
-        ctx.lineTo(c.point[0], c.point[1]);
-        ctx.lineTo(backX - c.normal[0] * sz * 0.7, backY - c.normal[1] * sz * 0.7);
-        ctx.stroke();
-      }
+      // Reuse Studio's unified high-altitude parabolic flight arc + ground shadow + mid-flight airplane silhouette
+      const studioStatus = isDestroyed || isDamaged ? 'disrupted' : 'active';
+      drawAirLaneStroke(ctx, rawPoints, studioStatus, theme, scaleComp, {
+        drawDisruptedMarks: false,
+      });
       break;
     }
 
@@ -1737,8 +1826,8 @@ function isRuntimePlaceVisibleAtLod(
   if (lodTier === 'region') {
     return kind !== 'village' && kind !== 'ruin';
   }
-  // world tier: capitals (or major cities if the map defines no capitals)
-  return kind === 'capital' || (!hasCapitals && kind === 'city');
+  // world tier: capitals, airports (or major cities if the map defines no capitals)
+  return kind === 'capital' || kind === 'airport' || (!hasCapitals && kind === 'city');
 }
 
 function isRuntimePinVisibleAtLod(
@@ -1781,7 +1870,14 @@ function drawPlacesLayer(
 
     const [x, y] = place.coord;
     const kind = normalizeRuntimeSettlementKind(place.kind);
-    const r = (kind === 'capital' ? 7.5 : kind === 'city' || kind === 'fortress' || kind === 'port' ? 5.6 : 4.2) * scaleComp;
+    const r =
+      (kind === 'capital'
+        ? 7.5
+        : kind === 'city' || kind === 'fortress' || kind === 'port' || kind === 'airport'
+          ? 5.8
+          : kind === 'village'
+            ? 2.8
+            : 4.5) * scaleComp;
 
     ctx.save();
     if (isBoosted) {
@@ -2118,7 +2214,8 @@ function drawRuntimeLabels(
 
       const kind = normalizeRuntimeSettlementKind(p.kind);
       const isCap = kind === 'capital';
-      const isCity = kind === 'city' || kind === 'fortress' || kind === 'port';
+      const isCity =
+        kind === 'city' || kind === 'fortress' || kind === 'port' || kind === 'airport';
       candidates.push({
         id: `rt_plc_${p.placeId}`,
         entityId: p.placeId,
@@ -2211,6 +2308,11 @@ interface RuntimeDetailCache {
   pixelScale: number;
 }
 
+interface RuntimeBackdropCacheEntry {
+  status: 'loading' | 'ready' | 'error';
+  image: HTMLImageElement | null;
+}
+
 export class RuntimeMapRenderer {
   private baseCacheCanvas: HTMLCanvasElement | null = null;
   private baseCacheKey = '';
@@ -2219,6 +2321,62 @@ export class RuntimeMapRenderer {
   private frameCount = 0;
   private worldGeomCache = new WeakMap<BaseMapDocument, CachedWorldGeometry>();
   private grainTiles = new Map<string, HTMLCanvasElement | null>();
+  private backdropImageCache = new Map<string, RuntimeBackdropCacheEntry>();
+  private onBackdropLoaded: (() => void) | null = null;
+
+  public setOnBackdropLoaded(cb: (() => void) | null): void {
+    this.onBackdropLoaded = cb;
+  }
+
+  private resolveRuntimeBackdropImage(url: string | undefined): HTMLImageElement | null {
+    if (!url || !isSafeRuntimeBackdropUrl(url) || typeof Image === 'undefined') {
+      return null;
+    }
+    const existing = this.backdropImageCache.get(url);
+    if (existing) {
+      return existing.status === 'ready' ? existing.image : null;
+    }
+
+    const entry: RuntimeBackdropCacheEntry = { status: 'loading', image: null };
+    this.backdropImageCache.set(url, entry);
+
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      entry.status = 'ready';
+      entry.image = img;
+      // Bust Layer 0 cache cleanly once the backdrop image finishes decoding
+      this.baseCacheKey = '';
+      this.detailBaseCache = null;
+      this.onBackdropLoaded?.();
+    };
+    img.onerror = () => {
+      entry.status = 'error';
+      entry.image = null;
+    };
+    img.src = url;
+    if (img.complete && img.naturalWidth > 0) {
+      entry.status = 'ready';
+      entry.image = img;
+      return img;
+    }
+    return null;
+  }
+
+  private toBackdropConfig(slot: RuntimeBackdropImageSlot): BackdropImageConfig {
+    return {
+      assetId: slot.hash ?? 'runtime-backdrop',
+      hash: slot.hash ?? 'runtime-backdrop',
+      mimeType: 'image/webp',
+      width: slot.width,
+      height: slot.height,
+      byteSize: 0,
+      opacity: slot.opacity ?? 1,
+      brightness: slot.brightness ?? 1,
+      bounds: slot.bounds,
+      previewUrl: slot.url,
+    };
+  }
 
   public getStats(): RuntimeRendererStats {
     return {
@@ -2287,6 +2445,8 @@ export class RuntimeMapRenderer {
     theme: ThemeTokens,
     mask: WorldMapLayerMask,
     dpr: number,
+    slots: RuntimeIncrementalGeometrySlots,
+    loadedBackdrop: HTMLImageElement | null,
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
@@ -2301,7 +2461,12 @@ export class RuntimeMapRenderer {
     const geomRev = worldGeom.renderScene
       ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
       : 'synth';
-    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}`;
+    const backdropKey =
+      loadedBackdrop && slots.backdropImage
+        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
+        : 'none';
+    const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
+    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}|${backdropKey}|${bathyKey}`;
 
     if (this.baseCacheCanvas && this.baseCacheKey === key) {
       return this.baseCacheCanvas;
@@ -2320,24 +2485,59 @@ export class RuntimeMapRenderer {
     ctx.setTransform(bucket, 0, 0, bucket, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if (worldGeom.renderScene) {
-      renderGeographyBaseToContext(
+    const isBackdropTracing =
+      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+
+    if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+      ctx.fillStyle = theme.ui.surface;
+      ctx.fillRect(0, 0, w, h);
+      drawBackdropToContext(
         ctx,
-        worldGeom.renderScene,
-        theme,
-        this.buildStaticLayerVis(mask),
-        'theme',
-        this.getGrainTile(theme),
+        w,
+        h,
+        {
+          config: this.toBackdropConfig(slots.backdropImage),
+          overviewImage: loadedBackdrop,
+        },
+        { tx: 0, ty: 0, scale: 1, viewportWidth: w, viewportHeight: h },
+        bucket,
       );
     } else {
-      renderSyntheticBaseMapToContext(
-        ctx,
-        baseMap,
-        worldGeom.regionPolygons,
-        theme,
-        mask,
-        this.getGrainTile(theme),
-      );
+      if (worldGeom.renderScene) {
+        renderGeographyBaseToContext(
+          ctx,
+          worldGeom.renderScene,
+          theme,
+          this.buildStaticLayerVis(mask),
+          'theme',
+          this.getGrainTile(theme),
+          undefined,
+          'surface',
+        );
+      } else {
+        renderSyntheticBaseMapToContext(
+          ctx,
+          baseMap,
+          worldGeom.regionPolygons,
+          theme,
+          mask,
+          this.getGrainTile(theme),
+        );
+      }
+
+      if (loadedBackdrop && slots.backdropImage) {
+        drawBackdropToContext(
+          ctx,
+          w,
+          h,
+          {
+            config: this.toBackdropConfig(slots.backdropImage),
+            overviewImage: loadedBackdrop,
+          },
+          { tx: 0, ty: 0, scale: 1, viewportWidth: w, viewportHeight: h },
+          bucket,
+        );
+      }
     }
 
     this.baseCacheCanvas = canvas;
@@ -2359,6 +2559,8 @@ export class RuntimeMapRenderer {
     mask: WorldMapLayerMask,
     viewport: ViewportTransform,
     dpr: number,
+    slots: RuntimeIncrementalGeometrySlots,
+    loadedBackdrop: HTMLImageElement | null,
   ): RuntimeDetailCache | null {
     if (typeof document === 'undefined') return null;
 
@@ -2367,7 +2569,12 @@ export class RuntimeMapRenderer {
     const geomRev = worldGeom.renderScene
       ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
       : 'synth';
-    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}`;
+    const backdropKey =
+      loadedBackdrop && slots.backdropImage
+        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
+        : 'none';
+    const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
+    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${backdropKey}|${bathyKey}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailBaseCache && this.detailBaseCache.key === baseKey) {
@@ -2416,25 +2623,58 @@ export class RuntimeMapRenderer {
     ctx.clearRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
 
     const tileBounds: BBox = [tileMinX, tileMinY, tileMaxX, tileMaxY];
-    if (worldGeom.renderScene) {
-      renderGeographyBaseToContext(
+    const isBackdropTracing =
+      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+
+    if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+      ctx.fillStyle = theme.ui.surface;
+      ctx.fillRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
+      drawBackdropToContext(
         ctx,
-        worldGeom.renderScene,
-        theme,
-        this.buildStaticLayerVis(mask),
-        'theme',
-        this.getGrainTile(theme),
-        tileBounds,
+        baseMap.bounds.width,
+        baseMap.bounds.height,
+        {
+          config: this.toBackdropConfig(slots.backdropImage),
+          overviewImage: loadedBackdrop,
+        },
+        viewport,
+        dpr,
       );
     } else {
-      renderSyntheticBaseMapToContext(
-        ctx,
-        baseMap,
-        worldGeom.regionPolygons,
-        theme,
-        mask,
-        this.getGrainTile(theme),
-      );
+      if (worldGeom.renderScene) {
+        renderGeographyBaseToContext(
+          ctx,
+          worldGeom.renderScene,
+          theme,
+          this.buildStaticLayerVis(mask),
+          'theme',
+          this.getGrainTile(theme),
+          tileBounds,
+          'surface',
+        );
+      } else {
+        renderSyntheticBaseMapToContext(
+          ctx,
+          baseMap,
+          worldGeom.regionPolygons,
+          theme,
+          mask,
+          this.getGrainTile(theme),
+        );
+      }
+      if (loadedBackdrop && slots.backdropImage) {
+        drawBackdropToContext(
+          ctx,
+          baseMap.bounds.width,
+          baseMap.bounds.height,
+          {
+            config: this.toBackdropConfig(slots.backdropImage),
+            overviewImage: loadedBackdrop,
+          },
+          viewport,
+          dpr,
+        );
+      }
     }
 
     const entry: RuntimeDetailCache = {
@@ -2618,8 +2858,13 @@ export class RuntimeMapRenderer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, vw, vh);
 
-    // Seamless outer ocean backdrop
-    ctx.fillStyle = theme.ocean.deep;
+    const slots = baseMap ? extractRuntimeGeometrySlots(baseMap.geometry) : {};
+    const loadedBackdrop = this.resolveRuntimeBackdropImage(slots.backdropImage?.url);
+    const isBackdropTracing =
+      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+
+    // Seamless outer backdrop
+    ctx.fillStyle = isBackdropTracing ? theme.ui.surface : theme.ocean.deep;
     ctx.fillRect(0, 0, vw, vh);
 
     if (!baseMap) return;
@@ -2663,12 +2908,26 @@ export class RuntimeMapRenderer {
         layerVisibility,
         viewport,
         dpr,
+        slots,
+        loadedBackdrop,
       );
       if (detail) {
         const [minX, minY, maxX, maxY] = detail.worldBounds;
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(detail.canvas, minX, minY, maxX - minX, maxY - minY);
+      } else if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+        drawBackdropToContext(
+          ctx,
+          baseMap.bounds.width,
+          baseMap.bounds.height,
+          {
+            config: this.toBackdropConfig(slots.backdropImage),
+            overviewImage: loadedBackdrop,
+          },
+          viewport,
+          dpr,
+        );
       } else if (worldGeom.renderScene) {
         renderGeographyBaseToContext(
           ctx,
@@ -2697,11 +2956,25 @@ export class RuntimeMapRenderer {
         theme,
         layerVisibility,
         dpr,
+        slots,
+        loadedBackdrop,
       );
       if (cachedBase) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(cachedBase, 0, 0, baseMap.bounds.width, baseMap.bounds.height);
+      } else if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+        drawBackdropToContext(
+          ctx,
+          baseMap.bounds.width,
+          baseMap.bounds.height,
+          {
+            config: this.toBackdropConfig(slots.backdropImage),
+            overviewImage: loadedBackdrop,
+          },
+          viewport,
+          dpr,
+        );
       } else if (worldGeom.renderScene) {
         renderGeographyBaseToContext(
           ctx,
@@ -2740,6 +3013,7 @@ export class RuntimeMapRenderer {
     }
 
     // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & LOD terrain symbols
+    // Skips procedural coastlines & terrain symbols in tracing-overlay artwork mode
     if (worldGeom.renderScene && layerVisibility.terrain) {
       renderWaterAndCoastlinesToContext(
         ctx,
@@ -2747,8 +3021,9 @@ export class RuntimeMapRenderer {
         theme,
         this.buildStaticLayerVis(layerVisibility),
         isHighZoom ? scaleComp : 1,
+        { drawCoastlines: !isBackdropTracing },
       );
-      if (worldGeom.renderScene.featureSymbols.length > 0) {
+      if (!isBackdropTracing && worldGeom.renderScene.featureSymbols.length > 0) {
         drawFeatureSymbols(ctx, worldGeom.renderScene.featureSymbols, theme, {
           lodTier,
           visibleWorldBounds: visibleBounds,
@@ -2880,6 +3155,18 @@ export class RuntimeMapRenderer {
       });
     }
 
+    // Child map four-edge external junction anchor signposts (if materialized child map)
+    if (worldGeom.renderScene?.boundaryAnchors && worldGeom.renderScene.boundaryAnchors.length > 0) {
+      drawBoundaryAnchors(
+        ctx,
+        worldGeom.renderScene.boundaryAnchors,
+        baseMap.bounds.width,
+        baseMap.bounds.height,
+        theme,
+        viewport.scale,
+      );
+    }
+
     // Cartographic labels (CJK/Latin width estimation + 4-quadrant avoidance + faction/region priority)
     if (layerVisibility.labels) {
       drawRuntimeLabels(
@@ -2948,6 +3235,8 @@ export class RuntimeMapRenderer {
       }
     }
     this.grainTiles.clear();
+    this.backdropImageCache.clear();
+    this.onBackdropLoaded = null;
   }
 }
 

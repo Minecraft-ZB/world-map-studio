@@ -1,12 +1,12 @@
 /**
- * World Map Studio — Terrain-Weighted A* Pathfinding for Roads, Railways & Sea Lanes
+ * World Map Studio — Terrain-Weighted A* Pathfinding for Roads, Railways, Sea Lanes & Air Lanes
  *
  * Pure TypeScript, operates directly on MeshData + per-cell topography arrays.
  */
 
 import type { MeshData } from '../schema/engine-contract';
 import type { BiomeId, RouteKind, Vec2 } from '../schema/types';
-import { chaikinSmoothOpen, dist } from './geometry';
+import { chaikinSmoothOpen, clamp, dist } from './geometry';
 import { MinHeap } from './heap';
 
 export interface PathfindingTerrain {
@@ -38,6 +38,10 @@ function edgeCost(
   const toShallow = isShallow[toCell] === 1;
   const slope = Math.abs(elevation[toCell] - elevation[fromCell]);
   const biome = biomes[toCell];
+
+  if (kind === 'air_lane') {
+    return d;
+  }
 
   if (kind === 'sea_lane') {
     if (toLand) {
@@ -180,7 +184,68 @@ function decimateWaypoints(points: readonly Vec2[], minDist: number): Vec2[] {
 }
 
 /**
+ * Builds a graceful great-circle / gentle arched flight polyline connecting `fromPos` to `toPos`.
+ * Ignores terrain and ocean barriers and produces smooth intermediate waypoints suitable
+ * for rendering both elevated flight arcs and ground shadow projections.
+ */
+export function buildAirLaneArc(
+  fromPos: Vec2,
+  toPos: Vec2,
+  bounds?: { width: number; height: number },
+): Vec2[] {
+  const dx = toPos[0] - fromPos[0];
+  const dy = toPos[1] - fromPos[1];
+  const distance = Math.hypot(dx, dy);
+  if (distance < 1e-3) {
+    return [
+      [fromPos[0], fromPos[1]],
+      [toPos[0], toPos[1]],
+    ];
+  }
+
+  // Perpendicular unit vector pointing gently northward/upward by default
+  let nx = -dy / distance;
+  let ny = dx / distance;
+  if (ny > 0.05 || (Math.abs(ny) <= 0.05 && nx < 0)) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const maxSpan = bounds ? Math.min(bounds.width, bounds.height) : distance;
+  const arcLift = Math.min(distance * 0.16, Math.max(24, maxSpan * 0.18));
+
+  // Flip arc downward if midpoint would hug the top edge of the canvas
+  if (bounds) {
+    const midY = (fromPos[1] + toPos[1]) * 0.5 + ny * arcLift;
+    if (midY < bounds.height * 0.08) {
+      nx = -nx;
+      ny = -ny;
+    }
+  }
+
+  const steps = clamp(Math.round(distance / 32), 6, 24);
+  const points: Vec2[] = new Array(steps + 1);
+  points[0] = [fromPos[0], fromPos[1]];
+  points[steps] = [toPos[0], toPos[1]];
+
+  for (let k = 1; k < steps; k++) {
+    const t = k / steps;
+    const lift = Math.sin(Math.PI * t) * arcLift;
+    let px = fromPos[0] + dx * t + nx * lift;
+    let py = fromPos[1] + dy * t + ny * lift;
+    if (bounds) {
+      px = clamp(px, 0, bounds.width);
+      py = clamp(py, 0, bounds.height);
+    }
+    points[k] = [Math.round(px * 100) / 100, Math.round(py * 100) / 100];
+  }
+
+  return points;
+}
+
+/**
  * Finds a terrain-aware smoothed polyline connecting `fromPos` to `toPos`.
+ * For `'air_lane'`, returns a smooth high-altitude great-circle arc directly over all terrain.
  * Always returns at least 2 valid finite waypoints starting at `fromPos` and ending at `toPos`.
  */
 export function findTerrainPath(
@@ -192,6 +257,13 @@ export function findTerrainPath(
 ): Vec2[] | null {
   const { mesh } = terrain;
   const allowFallback = options?.allowFallback !== false;
+
+  if (kind === 'air_lane') {
+    return buildAirLaneArc(fromPos, toPos, {
+      width: mesh.width,
+      height: mesh.height,
+    });
+  }
 
   const startCell = mesh.findCell(fromPos[0], fromPos[1]);
   const goalCell = mesh.findCell(toPos[0], toPos[1]);

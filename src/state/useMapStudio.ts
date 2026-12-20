@@ -17,28 +17,48 @@ import {
   LocalFileStorageAdapter,
   StorageAdapterError,
   WORLDMAP_FILE_EXTENSION,
+  createLightweightSyncBundle,
+  createTileImageCache,
+  downloadTextFile,
+  estimateExportSizes,
+  exportWorldMapZip,
+  importWorldMapFile,
+  ingestBackdropImage,
+  sanitizeDownloadFilename,
+  triggerWorldMapFileOpen,
   type ImportFileLike,
+  type ImportableWorldMapFile,
+  type TileImageCache,
+  type WorldMapImportResult,
 } from '../adapters';
 import {
+  baseMapToMapDocument,
   describeLocationAtTick,
   makeRealmRegionId,
   makeZoneRegionId,
   mapDocumentToBaseMap,
   mapDocumentToSnapshotAtTick,
+  validateBaseMapDocument,
+  type BaseMapDocument,
   type WorldMapLocationQuery,
 } from '../bridge';
 import {
   REALM_COLOR_PALETTE,
   applyMutation,
   buildRenderScene,
+  createAtlasManifest,
   createSnapshot,
   createUndoManager,
   deepClone,
   deleteSnapshot,
+  exportAtlasNodesToBaseMaps,
   findEntityBounds,
   generateDocument,
   getEntityCounts,
+  getNodeBreadcrumb,
   hasUnsavedChangesComparedToActiveSnapshot,
+  listMaterializedNodes,
+  materializeChildNode,
   switchSnapshot,
   updateSnapshot,
   type UndoRedoManager,
@@ -61,33 +81,52 @@ import {
   zoomAtPoint,
 } from '../renderer';
 import {
+  ATLAS_MANIFEST_FORMAT,
   CURRENT_SCHEMA_VERSION,
   WMS_PROTOCOL_VERSION,
+  createDefaultBuildingZLayers,
+  createDefaultWorldZLayers,
   exportToGeoJSON,
   serializeDocument,
+  validateAtlasManifest,
+  validateDocument,
+  type AnnotationEntity,
   type AppMode,
   type ApplyMutationOptions,
+  type AtlasManifest,
+  type BackdropImageConfig,
   type CreateSnapshotInput,
+  type EraPresetId,
   type ExportGeoJsonOptions,
   type ExportPngOptions,
   type ExportSvgOptions,
   type GeneratorParams,
   type HitTestResult,
+  type ImageTilePyramidMeta,
   type LayerId,
   type LayerVisibility,
   type MapDocumentV1,
+  type MapNodeParentAnchorRef,
+  type MapNodeStub,
+  type MapScaleKind,
   type MapSummary,
   type MutationResult,
+  type OnionSkinConfig,
   type RenderScene,
+  type RouteEntity,
+  type SettlementEntity,
   type ThemeId,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
   type ViewportTransform,
   type WorldMutation,
+  type ZLayer,
+  type ZLayerKind,
 } from '../schema';
 import { DEFAULT_THEME_ID, getThemeTokens } from '../themes';
 import type {
+  BackdropImportState,
   EntitySelection,
   ImportExportTab,
   LeftPanelTab,
@@ -235,10 +274,90 @@ function resolveEntityObject(
   }
 }
 
+function ensureDocZLayers(doc: MapDocumentV1): ZLayer[] {
+  if (doc.zLayers && doc.zLayers.length > 0) {
+    return doc.zLayers;
+  }
+  return doc.scaleKind === 'manor' || doc.scaleKind === 'interior'
+    ? createDefaultBuildingZLayers()
+    : createDefaultWorldZLayers();
+}
+
+function resolveActiveZLayer(doc: MapDocumentV1): ZLayer {
+  const layers = ensureDocZLayers(doc);
+  const targetId = doc.view.activeZLayerId ?? 'surface';
+  return (
+    layers.find((l) => l.id === targetId) ??
+    layers.find((l) => l.enabled) ??
+    layers[0]
+  );
+}
+
+function resolveActiveBackdrop(
+  doc: MapDocumentV1,
+  activeLayer: ZLayer,
+): BackdropImageConfig | null {
+  if (activeLayer.id !== 'surface' && activeLayer.backdrop) {
+    return activeLayer.backdrop;
+  }
+  return activeLayer.id === 'surface' ? (doc.view.backdrop ?? null) : (activeLayer.backdrop ?? null);
+}
+
+async function decodeBlobToCanvasSource(
+  blob: Blob,
+): Promise<ImageBitmap | HTMLImageElement | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(blob);
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+  if (typeof Image === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return null;
+  }
+  return new Promise<HTMLImageElement | null>((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
+async function decodeUrlToCanvasSource(url: string): Promise<HTMLImageElement | null> {
+  if (typeof Image === 'undefined') return null;
+  return new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function closeCanvasSource(source: CanvasImageSource | null): void {
+  if (!source || typeof source !== 'object') return;
+  const maybeClose = (source as { close?: () => void }).close;
+  if (typeof maybeClose === 'function') {
+    try {
+      maybeClose.call(source);
+    } catch {
+      // Ignore already-closed bitmap
+    }
+  }
+}
+
 function createInitialStudioBundle(): {
   config: StudioRuntimeConfig;
   document: MapDocumentV1;
   scene: RenderScene;
+  atlasManifest: AtlasManifest;
 } {
   const launch = parseUrlLaunchOptions(
     typeof window !== 'undefined' ? window.location.search : '',
@@ -272,6 +391,8 @@ function createInitialStudioBundle(): {
     }
   }
 
+  const atlasManifest = createAtlasManifest(doc);
+
   const config: StudioRuntimeConfig = {
     mode: launch.mode,
     controls: launch.controls,
@@ -282,7 +403,7 @@ function createInitialStudioBundle(): {
     explicitSeedProvided: Boolean(launch.seed),
   };
 
-  return { config, document: doc, scene };
+  return { config, document: doc, scene, atlasManifest };
 }
 
 export interface UseMapStudioReturn {
@@ -292,6 +413,76 @@ export interface UseMapStudioReturn {
   theme: ThemeTokens;
   revision: number;
   hasManualEdits: boolean;
+
+  // Infinite Atlas Tree & Lazy Drill-down
+  atlasManifest: AtlasManifest;
+  activeNodeId: string;
+  atlasBreadcrumb: MapNodeStub[];
+  materializedNodes: MapNodeStub[];
+  nodesById: Record<string, MapDocumentV1>;
+  getChildNodeForEntity: (
+    entityId: string,
+    layer?: MapNodeParentAnchorRef['layer'],
+  ) => MapNodeStub | null;
+  createAndEnterChildNode: (
+    anchorRef: MapNodeParentAnchorRef,
+    options?: {
+      title?: string;
+      scaleKind?: MapScaleKind;
+      generatorId?: string;
+      backdropFile?: File;
+    },
+  ) => Promise<void>;
+  enterChildNode: (nodeId: string) => void;
+  navigateToAtlasNode: (nodeId: string) => void;
+  navigateToParentNode: () => void;
+
+  // Era Preset
+  eraPreset: EraPresetId;
+  setEraPreset: (preset: EraPresetId) => void;
+
+  // Ultra-HD Backdrop Image Ingestion & Controls
+  activeBackdrop: BackdropImageConfig | null;
+  backdropImportState: BackdropImportState;
+  backdropOverviewImage: CanvasImageSource | null;
+  backdropVersion: number;
+  resolveBackdropTileImage: (hash: string) => CanvasImageSource | null;
+  importBackdropImage: (
+    file: File,
+    options?: { autoSwitchTracing?: boolean },
+  ) => Promise<void>;
+  updateBackdropConfig: (
+    patch: Partial<
+      Pick<
+        BackdropImageConfig,
+        'opacity' | 'brightness' | 'calibratedUnitsPerLogicalUnit'
+      >
+    >,
+  ) => void;
+  removeBackdropImage: () => void;
+  switchToTracingOverlay: () => void;
+
+  // Vertical Z-Layers & Onion Skin
+  zLayers: ZLayer[];
+  activeZLayerId: string;
+  activeZLayer: ZLayer;
+  enableZLayer: (kind: ZLayerKind, label?: string) => void;
+  setActiveZLayer: (layerId: string) => void;
+  onionSkin: OnionSkinConfig;
+  toggleOnionSkin: () => void;
+  setOnionSkinOpacity: (opacity: number) => void;
+  upsertActiveZLayerAnnotation: (
+    annotation: Omit<AnnotationEntity, 'id'> & { id?: string },
+  ) => string | null;
+  removeActiveZLayerAnnotation: (id: string) => void;
+  upsertActiveZLayerSettlement: (
+    settlement: Omit<SettlementEntity, 'id'> & { id?: string },
+  ) => string | null;
+  removeActiveZLayerSettlement: (id: string) => void;
+  upsertActiveZLayerRoute: (
+    route: Omit<RouteEntity, 'id'> & { id?: string },
+  ) => string | null;
+  removeActiveZLayerRoute: (id: string) => void;
 
   // Mode & layout
   mode: AppMode;
@@ -332,9 +523,18 @@ export interface UseMapStudioReturn {
   deleteSavedDraft: (id: string) => Promise<void>;
   exportProjectFile: () => Promise<void>;
   exportBaseMapFile: () => void;
+  exportZipArchive: () => Promise<void>;
+  exportLightweightSyncBundle: (selectedNodeIds?: string[]) => Promise<void>;
+  exportLightweightWorldLoomBundle: (selectedNodeIds?: string[]) => Promise<void>;
+  estimateAtlasExportSizes: (selectedNodeIds?: string[]) => Promise<{
+    zipBytes: number;
+    lightweightJsonBytes: number;
+    nodeCount: number;
+    assetCount: number;
+  }>;
   importProjectFileViaPicker: () => Promise<{ ok: boolean; error?: string; warnings?: string[] }>;
   importProjectFileBlob: (
-    file: ImportFileLike,
+    file: ImportFileLike | ImportableWorldMapFile,
   ) => Promise<{ ok: boolean; error?: string; warnings?: string[] }>;
   generateLocationBriefing: (query: {
     layer: 'settlements' | 'realms' | 'regions';
@@ -449,6 +649,26 @@ export function useMapStudio(): UseMapStudioReturn {
   const [revision, setRevision] = useState<number>(1);
   const [mode, setModeState] = useState<AppMode>(initialBundle.config.mode);
 
+  // Infinite Atlas Tree state (root node initially active)
+  const [atlasManifest, setAtlasManifest] = useState<AtlasManifest>(
+    initialBundle.atlasManifest,
+  );
+  const [nodesById, setNodesById] = useState<Record<string, MapDocumentV1>>(() => ({
+    [initialBundle.atlasManifest.rootNodeId]: initialBundle.document,
+  }));
+  const [activeNodeId, setActiveNodeId] = useState<string>(
+    initialBundle.atlasManifest.rootNodeId,
+  );
+
+  // Ultra-HD Backdrop Image Ingestion & GPU Drawable state
+  const [backdropImportState, setBackdropImportState] = useState<BackdropImportState>({
+    stage: 'idle',
+    percent: 0,
+  });
+  const [backdropOverviewImage, setBackdropOverviewImage] =
+    useState<CanvasImageSource | null>(null);
+  const [backdropVersion, setBackdropVersion] = useState<number>(0);
+
   // Desktop director's desk: both drawers closed by default so map canvas >= 85%
   const [generateDrawerOpen, setGenerateDrawerOpen] = useState<boolean>(false);
   const [layersSearchOpen, setLayersSearchOpen] = useState<boolean>(false);
@@ -490,6 +710,8 @@ export function useMapStudio(): UseMapStudioReturn {
     terrainBrushMode: 'raise',
     terrainBrushBiome: 'temperate_forest',
     terrainBrushRadius: 56,
+    terrainBrushJagged: true,
+    terrainBrushJaggedStrength: 0.65,
     realmBrushTargetId: initialBundle.document.layers.realms[0]?.id ?? null,
     realmBrushRadius: 56,
     touchDrawLocked: true,
@@ -524,9 +746,30 @@ export function useMapStudio(): UseMapStudioReturn {
   const highlightColorsRef = useRef<Map<string, string>>(new Map());
   const modeRef = useRef<AppMode>(initialBundle.config.mode);
 
-  const undoManagerRef = useRef<UndoRedoManager>(
-    createUndoManager(initialBundle.document, 50),
+  const atlasManifestRef = useRef<AtlasManifest>(initialBundle.atlasManifest);
+  const nodesByIdRef = useRef<Record<string, MapDocumentV1>>({
+    [initialBundle.atlasManifest.rootNodeId]: initialBundle.document,
+  });
+  const activeNodeIdRef = useRef<string>(initialBundle.atlasManifest.rootNodeId);
+  const undoManagersByNodeRef = useRef<Map<string, UndoRedoManager>>(
+    new Map([
+      [
+        initialBundle.atlasManifest.rootNodeId,
+        createUndoManager(initialBundle.document, 50),
+      ],
+    ]),
   );
+  const undoManagerRef = useRef<UndoRedoManager>(
+    undoManagersByNodeRef.current.get(initialBundle.atlasManifest.rootNodeId)!,
+  );
+
+  // Backdrop overview & 512px tile LRU cache (GPU memory bounded)
+  const backdropOverviewRef = useRef<CanvasImageSource | null>(null);
+  const backdropHydrateSeqRef = useRef<number>(0);
+  const tileCacheRef = useRef<TileImageCache>(createTileImageCache(64));
+  const pendingTileHashesRef = useRef<Set<string>>(new Set());
+  const backdropRepaintRafRef = useRef<number | null>(null);
+
   const idbRef = useRef<IndexedDbStorageAdapter | null>(null);
   const localFileRef = useRef<LocalFileStorageAdapter | null>(null);
   const bridgeRef = useRef<HostBridge | null>(null);
@@ -542,6 +785,7 @@ export function useMapStudio(): UseMapStudioReturn {
   // Brush stroke batching refs
   const brushStrokeActiveRef = useRef<boolean>(false);
   const brushStrokeDirtyRef = useRef<boolean>(false);
+  const brushStrokeSkippedHydrologyRef = useRef<boolean>(false);
   const brushStrokeLastMutationRef = useRef<WorldMutation | null>(null);
   const brushStrokeSummaryRef = useRef<string>('');
 
@@ -562,6 +806,32 @@ export function useMapStudio(): UseMapStudioReturn {
   const theme = useMemo(
     () => getThemeTokens(document.view.themeId),
     [document.view.themeId],
+  );
+
+  const zLayers = useMemo(() => ensureDocZLayers(document), [document]);
+  const activeZLayer = useMemo(() => resolveActiveZLayer(document), [document]);
+  const activeZLayerId = activeZLayer.id;
+  const activeBackdrop = useMemo(
+    () => resolveActiveBackdrop(document, activeZLayer),
+    [activeZLayer, document],
+  );
+  const eraPreset: EraPresetId = document.view.eraPreset ?? 'fantasy';
+  const onionSkin = useMemo<OnionSkinConfig>(
+    () => ({
+      enabled: document.view.onionSkin?.enabled ?? false,
+      targetZLayerId: document.view.onionSkin?.targetZLayerId ?? 'surface',
+      opacity: document.view.onionSkin?.opacity ?? 0.25,
+    }),
+    [document.view.onionSkin],
+  );
+
+  const atlasBreadcrumb = useMemo(
+    () => getNodeBreadcrumb(atlasManifest, activeNodeId),
+    [activeNodeId, atlasManifest],
+  );
+  const materializedNodes = useMemo(
+    () => listMaterializedNodes(atlasManifest),
+    [atlasManifest],
   );
 
   const allOverlays = useMemo(
@@ -603,8 +873,48 @@ export function useMapStudio(): UseMapStudioReturn {
     setCanRedo(undoManagerRef.current.canRedo());
   }, []);
 
+  const syncActiveDocIntoAtlas = useCallback((docToSync: MapDocumentV1) => {
+    const curNodeId = activeNodeIdRef.current;
+    const nextNodes: Record<string, MapDocumentV1> = {
+      ...nodesByIdRef.current,
+      [curNodeId]: docToSync,
+    };
+    nodesByIdRef.current = nextNodes;
+    setNodesById(nextNodes);
+
+    const curManifest = atlasManifestRef.current;
+    const curStub = curManifest.nodes[curNodeId];
+    if (curStub) {
+      const nextZIds = docToSync.zLayers?.map((z) => z.id) ?? curStub.zLayerIds;
+      const titleChanged = curStub.title !== docToSync.meta.title;
+      const rootTitleChanged =
+        curNodeId === curManifest.rootNodeId && curManifest.title !== docToSync.meta.title;
+      if (titleChanged || rootTitleChanged || nextZIds !== curStub.zLayerIds) {
+        const now = docToSync.meta.updatedAt || new Date().toISOString();
+        const nextManifest: AtlasManifest = {
+          ...curManifest,
+          title: rootTitleChanged ? docToSync.meta.title : curManifest.title,
+          updatedAt: now,
+          nodes: {
+            ...curManifest.nodes,
+            [curNodeId]: {
+              ...curStub,
+              title: docToSync.meta.title,
+              zLayerIds: nextZIds,
+              updatedAt: now,
+            },
+          },
+        };
+        atlasManifestRef.current = nextManifest;
+        setAtlasManifest(nextManifest);
+      }
+    }
+  }, []);
+
   const scheduleAutoSave = useCallback(
     (docToSave: MapDocumentV1) => {
+      syncActiveDocIntoAtlas(docToSave);
+
       // Strictly never overwrite user's personal drafts in embed or viewer mode
       if (modeRef.current !== 'editor' || configRef.current.mode === 'embed') {
         return;
@@ -615,8 +925,17 @@ export function useMapStudio(): UseMapStudioReturn {
       setSaveState('saving');
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
-        void getIdbAdapter()
-          .save(docToSave)
+        const adapter = getIdbAdapter();
+        const allNodes = {
+          ...nodesByIdRef.current,
+          [activeNodeIdRef.current]: docToSave,
+        };
+        const hasMultiNode = Object.keys(allNodes).length > 1;
+        const savePromise = hasMultiNode
+          ? adapter.saveAtlas(atlasManifestRef.current, allNodes)
+          : adapter.save(docToSave);
+
+        void savePromise
           .then(() => {
             setSaveState('saved');
           })
@@ -625,7 +944,108 @@ export function useMapStudio(): UseMapStudioReturn {
           });
       }, 650);
     },
-    [getIdbAdapter],
+    [getIdbAdapter, syncActiveDocIntoAtlas],
+  );
+
+  const scheduleBackdropRepaint = useCallback(() => {
+    if (backdropRepaintRafRef.current !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      backdropRepaintRafRef.current = requestAnimationFrame(() => {
+        backdropRepaintRafRef.current = null;
+        setBackdropVersion((v) => v + 1);
+      });
+    } else {
+      setBackdropVersion((v) => v + 1);
+    }
+  }, []);
+
+  const setBackdropOverviewSafely = useCallback(
+    (nextSource: CanvasImageSource | null) => {
+      const prev = backdropOverviewRef.current;
+      if (prev && prev !== nextSource) {
+        closeCanvasSource(prev);
+      }
+      backdropOverviewRef.current = nextSource;
+      setBackdropOverviewImage(nextSource);
+      setBackdropVersion((v) => v + 1);
+    },
+    [],
+  );
+
+  const hydrateBackdropForDoc = useCallback(
+    (targetDoc: MapDocumentV1) => {
+      const seq = ++backdropHydrateSeqRef.current;
+      const layer = resolveActiveZLayer(targetDoc);
+      const bd = resolveActiveBackdrop(targetDoc, layer);
+
+      if (!bd) {
+        setBackdropOverviewSafely(null);
+        return;
+      }
+
+      void (async () => {
+        const adapter = getIdbAdapter();
+        const ovHash = bd.tilePyramid?.overviewHash;
+        let blob: Blob | null = null;
+        if (ovHash) {
+          blob = await adapter.getBlob(ovHash);
+        }
+        if (!blob && bd.hash) {
+          blob = await adapter.getBlob(bd.hash);
+        }
+
+        let drawable: CanvasImageSource | null = null;
+        if (blob) {
+          drawable = await decodeBlobToCanvasSource(blob);
+        } else if (bd.previewUrl) {
+          drawable = await decodeUrlToCanvasSource(bd.previewUrl);
+        } else {
+          const matchingAsset = Object.values(targetDoc.assets ?? {}).find(
+            (a) => a.id === bd.assetId || (bd.hash && a.hash === bd.hash),
+          );
+          if (matchingAsset?.dataUrl) {
+            drawable = await decodeUrlToCanvasSource(matchingAsset.dataUrl);
+          }
+        }
+
+        if (seq !== backdropHydrateSeqRef.current) {
+          closeCanvasSource(drawable);
+          return;
+        }
+        setBackdropOverviewSafely(drawable);
+      })();
+    },
+    [getIdbAdapter, setBackdropOverviewSafely],
+  );
+
+  const resolveBackdropTileImage = useCallback(
+    (hash: string): CanvasImageSource | null => {
+      if (!hash) return null;
+      const cached = tileCacheRef.current.get(hash);
+      if (cached) {
+        return cached as CanvasImageSource;
+      }
+      if (!pendingTileHashesRef.current.has(hash)) {
+        pendingTileHashesRef.current.add(hash);
+        void getIdbAdapter()
+          .getBlob(hash)
+          .then((blob) => (blob ? decodeBlobToCanvasSource(blob) : null))
+          .then((drawable) => {
+            if (drawable) {
+              tileCacheRef.current.set(hash, drawable);
+              scheduleBackdropRepaint();
+            }
+          })
+          .catch(() => {
+            // Gracefully stay on overview fallback when a tile cannot decode
+          })
+          .finally(() => {
+            pendingTileHashesRef.current.delete(hash);
+          });
+      }
+      return null;
+    },
+    [getIdbAdapter, scheduleBackdropRepaint],
   );
 
   const cancelViewportAnimation = useCallback(() => {
@@ -934,6 +1354,7 @@ export function useMapStudio(): UseMapStudioReturn {
     setTimelinePlaying(false);
     brushStrokeActiveRef.current = true;
     brushStrokeDirtyRef.current = false;
+    brushStrokeSkippedHydrologyRef.current = false;
     brushStrokeLastMutationRef.current = null;
     brushStrokeSummaryRef.current = '';
   }, []);
@@ -948,6 +1369,9 @@ export function useMapStudio(): UseMapStudioReturn {
     docRef.current = result.document;
     sceneRef.current = result.scene;
     brushStrokeDirtyRef.current = true;
+    if (mutation.type === 'terrain:modify' && mutation.skipHydrology) {
+      brushStrokeSkippedHydrologyRef.current = true;
+    }
     brushStrokeLastMutationRef.current = mutation;
     brushStrokeSummaryRef.current = summary;
     setDocument(result.document);
@@ -960,18 +1384,31 @@ export function useMapStudio(): UseMapStudioReturn {
 
     if (!brushStrokeDirtyRef.current) return;
     brushStrokeDirtyRef.current = false;
+    const neededHydrologyCommit = brushStrokeSkippedHydrologyRef.current;
+    brushStrokeSkippedHydrologyRef.current = false;
 
     const finalDoc = deepClone(docRef.current);
     const lastMut = brushStrokeLastMutationRef.current;
     if (lastMut) {
+      const cleanedMut = deepClone(lastMut);
+      if (cleanedMut.type === 'terrain:modify' && 'skipHydrology' in cleanedMut) {
+        delete cleanedMut.skipHydrology;
+      }
       finalDoc.timeline.eventLog.push({
         id: `evt_brush_${Date.now().toString(36)}`,
         timestamp: new Date().toISOString(),
         snapshotId: finalDoc.timeline.activeSnapshotId,
         actor: 'user',
         summary: brushStrokeSummaryRef.current || '画笔地形/势力绘制',
-        mutation: deepClone(lastMut),
+        mutation: cleanedMut,
       });
+    }
+
+    // Recompute full hydrology & rivers exactly once on pointer release
+    if (neededHydrologyCommit) {
+      const fullScene = buildRenderScene(finalDoc, { skipHydrology: false });
+      sceneRef.current = fullScene;
+      setScene(fullScene);
     }
 
     docRef.current = finalDoc;
@@ -1006,9 +1443,10 @@ export function useMapStudio(): UseMapStudioReturn {
     setRevision(revisionRef.current);
     syncUndoFlags();
     syncRealmBrushDefault(prevDoc);
+    hydrateBackdropForDoc(prevDoc);
     scheduleAutoSave(prevDoc);
     showToast('已撤销上一步编辑', 'info');
-  }, [scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
+  }, [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
 
   const redo = useCallback(() => {
     setTimelinePlaying(false);
@@ -1023,9 +1461,10 @@ export function useMapStudio(): UseMapStudioReturn {
     setRevision(revisionRef.current);
     syncUndoFlags();
     syncRealmBrushDefault(nextDoc);
+    hydrateBackdropForDoc(nextDoc);
     scheduleAutoSave(nextDoc);
     showToast('已重做编辑', 'info');
-  }, [scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
+  }, [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
 
   const setTheme = useCallback(
     (themeId: ThemeId) => {
@@ -1042,6 +1481,896 @@ export function useMapStudio(): UseMapStudioReturn {
       scheduleAutoSave(nextDoc);
     },
     [scheduleAutoSave],
+  );
+
+  const setEraPreset = useCallback(
+    (preset: EraPresetId) => {
+      hasUserActedRef.current = true;
+      const nextDoc: MapDocumentV1 = {
+        ...docRef.current,
+        view: {
+          ...docRef.current.view,
+          eraPreset: preset,
+        },
+      };
+      docRef.current = nextDoc;
+      setDocument(nextDoc);
+      scheduleAutoSave(nextDoc);
+    },
+    [scheduleAutoSave],
+  );
+
+  const switchToTracingOverlay = useCallback(() => {
+    setTheme('tracing-overlay');
+    showToast('已切换至「透明描图」风格，原图细节将忠实透出', 'success');
+  }, [setTheme, showToast]);
+
+  const importBackdropImage = useCallback(
+    async (file: File, options?: { autoSwitchTracing?: boolean }) => {
+      hasUserActedRef.current = true;
+      const targetNodeId = activeNodeIdRef.current;
+      const targetZLayerId = resolveActiveZLayer(docRef.current).id;
+      setBackdropImportState({
+        stage: 'reading',
+        percent: 5,
+        fileName: file.name,
+      });
+
+      try {
+        const adapter = getIdbAdapter();
+        const result = await ingestBackdropImage(file, adapter, {
+          filename: file.name,
+          onProgress: (stage, percent) => {
+            setBackdropImportState((prev) => ({
+              ...prev,
+              stage,
+              percent,
+              fileName: file.name,
+            }));
+          },
+        });
+
+        // Strip ephemeral blob URL before writing metadata to document
+        const cleanBackdrop: BackdropImageConfig = {
+          ...result.backdrop,
+          previewUrl: undefined,
+        };
+        const cleanAssetRecord = { ...result.assetRecord };
+        delete cleanAssetRecord.dataUrl;
+
+        const baseDoc = deepClone(
+          nodesByIdRef.current[targetNodeId] ?? docRef.current,
+        );
+        baseDoc.assets = {
+          ...baseDoc.assets,
+          [cleanAssetRecord.id]: cleanAssetRecord,
+        };
+
+        if (targetZLayerId === 'surface') {
+          baseDoc.view = {
+            ...baseDoc.view,
+            backdrop: cleanBackdrop,
+            ...(options?.autoSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
+          };
+        } else {
+          const layers = ensureDocZLayers(baseDoc).map((l) =>
+            l.id === targetZLayerId ? { ...l, backdrop: cleanBackdrop } : l,
+          );
+          baseDoc.zLayers = layers;
+          if (options?.autoSwitchTracing) {
+            baseDoc.view = { ...baseDoc.view, themeId: 'tracing-overlay' };
+          }
+        }
+        baseDoc.meta.updatedAt = new Date().toISOString();
+
+        // Immediately decode <=2048px overview so user sees the image in <1s
+        const overviewDrawable = await decodeBlobToCanvasSource(result.overviewBlob);
+        if (activeNodeIdRef.current === targetNodeId) {
+          docRef.current = baseDoc;
+          revisionRef.current += 1;
+          undoManagerRef.current.push(baseDoc);
+          syncUndoFlags();
+          setDocument(baseDoc);
+          setRevision(revisionRef.current);
+          setBackdropOverviewSafely(overviewDrawable);
+          scheduleAutoSave(baseDoc);
+        } else {
+          closeCanvasSource(overviewDrawable);
+          const nextNodes = { ...nodesByIdRef.current, [targetNodeId]: baseDoc };
+          nodesByIdRef.current = nextNodes;
+          setNodesById(nextNodes);
+        }
+
+        showToast(
+          `底图「${file.name}」概览已就绪，后台正在静默切 512px 高清瓦片`,
+          'success',
+        );
+
+        // Background silent 512px tile pyramid completion (never blocks main thread)
+        void result.tilingPromise
+          .then((pyramid) => {
+            const latestDoc = deepClone(
+              nodesByIdRef.current[targetNodeId] ?? docRef.current,
+            );
+            if (latestDoc.assets[cleanAssetRecord.id]) {
+              latestDoc.assets[cleanAssetRecord.id] = {
+                ...latestDoc.assets[cleanAssetRecord.id],
+                tilePyramid: pyramid,
+              };
+            }
+            if (targetZLayerId === 'surface' && latestDoc.view.backdrop?.hash === cleanBackdrop.hash) {
+              latestDoc.view = {
+                ...latestDoc.view,
+                backdrop: {
+                  ...latestDoc.view.backdrop,
+                  tilePyramid: pyramid,
+                },
+              };
+            } else if (targetZLayerId !== 'surface' && latestDoc.zLayers) {
+              latestDoc.zLayers = latestDoc.zLayers.map((l) =>
+                l.id === targetZLayerId && l.backdrop?.hash === cleanBackdrop.hash
+                  ? { ...l, backdrop: { ...l.backdrop, tilePyramid: pyramid } }
+                  : l,
+              );
+            }
+
+            if (activeNodeIdRef.current === targetNodeId) {
+              docRef.current = latestDoc;
+              setDocument(latestDoc);
+              setBackdropVersion((v) => v + 1);
+              scheduleAutoSave(latestDoc);
+            } else {
+              const nextNodes = { ...nodesByIdRef.current, [targetNodeId]: latestDoc };
+              nodesByIdRef.current = nextNodes;
+              setNodesById(nextNodes);
+            }
+            setBackdropImportState({
+              stage: 'done',
+              percent: 100,
+              fileName: file.name,
+            });
+          })
+          .catch((err) => {
+            setBackdropImportState({
+              stage: 'error',
+              percent: 0,
+              fileName: file.name,
+              error: err instanceof Error ? err.message : '后台切片失败（仍可使用概览图）',
+            });
+          });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '导入底图图片失败';
+        setBackdropImportState({
+          stage: 'error',
+          percent: 0,
+          fileName: file.name,
+          error: msg,
+        });
+        showToast(msg, 'error');
+      }
+    },
+    [
+      getIdbAdapter,
+      scheduleAutoSave,
+      setBackdropOverviewSafely,
+      showToast,
+      syncUndoFlags,
+    ],
+  );
+
+  const updateBackdropConfig = useCallback(
+    (
+      patch: Partial<
+        Pick<
+          BackdropImageConfig,
+          'opacity' | 'brightness' | 'calibratedUnitsPerLogicalUnit'
+        >
+      >,
+    ) => {
+      hasUserActedRef.current = true;
+      const curDoc = docRef.current;
+      const curLayer = resolveActiveZLayer(curDoc);
+      const curBackdrop = resolveActiveBackdrop(curDoc, curLayer);
+      if (!curBackdrop) return;
+
+      const updatedBackdrop: BackdropImageConfig = {
+        ...curBackdrop,
+        ...patch,
+      };
+
+      const nextDoc: MapDocumentV1 = {
+        ...curDoc,
+        coordinateSystem:
+          patch.calibratedUnitsPerLogicalUnit !== undefined &&
+          Number.isFinite(patch.calibratedUnitsPerLogicalUnit) &&
+          patch.calibratedUnitsPerLogicalUnit > 0
+            ? {
+                ...curDoc.coordinateSystem,
+                scale: {
+                  ...curDoc.coordinateSystem.scale,
+                  unitsPerLogicalUnit: patch.calibratedUnitsPerLogicalUnit,
+                },
+              }
+            : curDoc.coordinateSystem,
+        view:
+          curLayer.id === 'surface'
+            ? { ...curDoc.view, backdrop: updatedBackdrop }
+            : curDoc.view,
+        zLayers:
+          curLayer.id !== 'surface'
+            ? ensureDocZLayers(curDoc).map((l) =>
+                l.id === curLayer.id ? { ...l, backdrop: updatedBackdrop } : l,
+              )
+            : curDoc.zLayers,
+      };
+
+      docRef.current = nextDoc;
+      setDocument(nextDoc);
+      setBackdropVersion((v) => v + 1);
+      scheduleAutoSave(nextDoc);
+    },
+    [scheduleAutoSave],
+  );
+
+  const removeBackdropImage = useCallback(() => {
+    hasUserActedRef.current = true;
+    const curDoc = docRef.current;
+    const curLayer = resolveActiveZLayer(curDoc);
+    const nextDoc: MapDocumentV1 = {
+      ...curDoc,
+      view:
+        curLayer.id === 'surface'
+          ? { ...curDoc.view, backdrop: null }
+          : curDoc.view,
+      zLayers:
+        curLayer.id !== 'surface'
+          ? ensureDocZLayers(curDoc).map((l) =>
+              l.id === curLayer.id ? { ...l, backdrop: undefined } : l,
+            )
+          : curDoc.zLayers,
+    };
+
+    docRef.current = nextDoc;
+    revisionRef.current += 1;
+    undoManagerRef.current.push(nextDoc);
+    syncUndoFlags();
+    setDocument(nextDoc);
+    setRevision(revisionRef.current);
+    setBackdropOverviewSafely(null);
+    setBackdropImportState({ stage: 'idle', percent: 0 });
+    scheduleAutoSave(nextDoc);
+    showToast('已移除当前底图图片', 'info');
+  }, [scheduleAutoSave, setBackdropOverviewSafely, showToast, syncUndoFlags]);
+
+  /* ---- Vertical Z-Layers & Onion Skin ---- */
+
+  const enableZLayer = useCallback(
+    (kind: ZLayerKind, label?: string) => {
+      hasUserActedRef.current = true;
+      const nextDoc = deepClone(docRef.current);
+      const layers = ensureDocZLayers(nextDoc);
+      let targetLayer: ZLayer | undefined;
+
+      if (kind === 'floor') {
+        const floorLabel = label?.trim() || `${layers.length + 1}F`;
+        const isBasement = /^B\d+/i.test(floorLabel);
+        const minZ = layers.reduce((m, l) => Math.min(m, l.zIndex), 0);
+        const maxZ = layers.reduce((m, l) => Math.max(m, l.zIndex), 0);
+        const zIndex = isBasement ? minZ - 1 : maxZ + 1;
+        const id = `floor-${floorLabel.toLowerCase().replace(/[^a-z0-9]/g, '')}-${Date.now().toString(36).slice(-3)}`;
+        targetLayer = {
+          id,
+          kind: 'floor',
+          zIndex,
+          label: floorLabel,
+          enabled: true,
+          annotations: [],
+          settlements: [],
+          routes: [],
+        };
+        layers.push(targetLayer);
+      } else {
+        targetLayer = layers.find((l) => l.kind === kind);
+        if (targetLayer) {
+          targetLayer.enabled = true;
+        } else {
+          const defaultMeta: Record<
+            Exclude<ZLayerKind, 'floor'>,
+            { id: string; zIndex: number; label: string }
+          > = {
+            sky: { id: 'sky', zIndex: 1, label: '空岛层' },
+            surface: { id: 'surface', zIndex: 0, label: '地表' },
+            bathymetry: { id: 'bathymetry', zIndex: -1, label: '海深/海床' },
+            subterranean: { id: 'subterranean', zIndex: -2, label: '地下层' },
+          };
+          const meta = defaultMeta[kind];
+          targetLayer = {
+            id: meta.id,
+            kind,
+            zIndex: meta.zIndex,
+            label: label?.trim() || meta.label,
+            enabled: true,
+            annotations: [],
+            settlements: [],
+            routes: [],
+          };
+          layers.push(targetLayer);
+        }
+      }
+
+      nextDoc.zLayers = layers;
+      nextDoc.view = {
+        ...nextDoc.view,
+        activeZLayerId: targetLayer.id,
+      };
+      nextDoc.meta.updatedAt = new Date().toISOString();
+
+      const nextScene = buildRenderScene(nextDoc);
+      docRef.current = nextDoc;
+      sceneRef.current = nextScene;
+      revisionRef.current += 1;
+      undoManagerRef.current.push(nextDoc);
+      syncUndoFlags();
+      setDocument(nextDoc);
+      setScene(nextScene);
+      setRevision(revisionRef.current);
+      setSelection(null);
+      setRouteDraft(null);
+      hydrateBackdropForDoc(nextDoc);
+      scheduleAutoSave(nextDoc);
+      showToast(`已开启并切换至「${targetLayer.label}」层`, 'success');
+    },
+    [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncUndoFlags],
+  );
+
+  const setActiveZLayer = useCallback(
+    (layerId: string) => {
+      const curDoc = docRef.current;
+      const layers = ensureDocZLayers(curDoc);
+      const target = layers.find((l) => l.id === layerId);
+      if (!target) return;
+      if ((curDoc.view.activeZLayerId ?? 'surface') === layerId) return;
+
+      hasUserActedRef.current = true;
+      const nextDoc: MapDocumentV1 = {
+        ...curDoc,
+        zLayers: layers.map((l) => (l.id === layerId ? { ...l, enabled: true } : l)),
+        view: {
+          ...curDoc.view,
+          activeZLayerId: layerId,
+        },
+      };
+      const nextScene = buildRenderScene(nextDoc);
+      docRef.current = nextDoc;
+      sceneRef.current = nextScene;
+      setDocument(nextDoc);
+      setScene(nextScene);
+      setSelection(null);
+      setRouteDraft(null);
+      hydrateBackdropForDoc(nextDoc);
+      scheduleAutoSave(nextDoc);
+    },
+    [hydrateBackdropForDoc, scheduleAutoSave],
+  );
+
+  const toggleOnionSkin = useCallback(() => {
+    hasUserActedRef.current = true;
+    const cur = docRef.current.view.onionSkin;
+    const nextOnion: OnionSkinConfig = {
+      enabled: !(cur?.enabled ?? false),
+      targetZLayerId: cur?.targetZLayerId ?? 'surface',
+      opacity: Math.max(0, Math.min(0.6, cur?.opacity ?? 0.25)),
+    };
+    const nextDoc: MapDocumentV1 = {
+      ...docRef.current,
+      view: {
+        ...docRef.current.view,
+        onionSkin: nextOnion,
+      },
+    };
+    docRef.current = nextDoc;
+    setDocument(nextDoc);
+    scheduleAutoSave(nextDoc);
+  }, [scheduleAutoSave]);
+
+  const setOnionSkinOpacity = useCallback(
+    (opacity: number) => {
+      hasUserActedRef.current = true;
+      const clamped = Math.max(0, Math.min(0.6, Number.isFinite(opacity) ? opacity : 0.25));
+      const cur = docRef.current.view.onionSkin;
+      const nextOnion: OnionSkinConfig = {
+        enabled: cur?.enabled ?? true,
+        targetZLayerId: cur?.targetZLayerId ?? 'surface',
+        opacity: clamped,
+      };
+      const nextDoc: MapDocumentV1 = {
+        ...docRef.current,
+        view: {
+          ...docRef.current.view,
+          onionSkin: nextOnion,
+        },
+      };
+      docRef.current = nextDoc;
+      setDocument(nextDoc);
+      scheduleAutoSave(nextDoc);
+    },
+    [scheduleAutoSave],
+  );
+
+  const mutateActiveZLayer = useCallback(
+    (updater: (layer: ZLayer) => void) => {
+      hasUserActedRef.current = true;
+      const nextDoc = deepClone(docRef.current);
+      const layers = ensureDocZLayers(nextDoc);
+      const activeId = nextDoc.view.activeZLayerId ?? 'surface';
+      const target = layers.find((l) => l.id === activeId);
+      if (!target) return;
+      updater(target);
+      nextDoc.zLayers = layers;
+      nextDoc.meta.updatedAt = new Date().toISOString();
+
+      docRef.current = nextDoc;
+      revisionRef.current += 1;
+      undoManagerRef.current.push(nextDoc);
+      syncUndoFlags();
+      setDocument(nextDoc);
+      setRevision(revisionRef.current);
+      scheduleAutoSave(nextDoc);
+    },
+    [scheduleAutoSave, syncUndoFlags],
+  );
+
+  const upsertActiveZLayerAnnotation = useCallback(
+    (annotation: Omit<AnnotationEntity, 'id'> & { id?: string }): string | null => {
+      const id =
+        annotation.id?.trim() || `zann_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      mutateActiveZLayer((layer) => {
+        const list = layer.annotations ? [...layer.annotations] : [];
+        const full: AnnotationEntity = { ...annotation, id };
+        const idx = list.findIndex((a) => a.id === id);
+        if (idx >= 0) list[idx] = full;
+        else list.push(full);
+        layer.annotations = list;
+      });
+      return id;
+    },
+    [mutateActiveZLayer],
+  );
+
+  const removeActiveZLayerAnnotation = useCallback(
+    (id: string) => {
+      mutateActiveZLayer((layer) => {
+        layer.annotations = (layer.annotations ?? []).filter((a) => a.id !== id);
+      });
+    },
+    [mutateActiveZLayer],
+  );
+
+  const upsertActiveZLayerSettlement = useCallback(
+    (settlement: Omit<SettlementEntity, 'id'> & { id?: string }): string | null => {
+      const id =
+        settlement.id?.trim() || `zstl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      mutateActiveZLayer((layer) => {
+        const list = layer.settlements ? [...layer.settlements] : [];
+        const full: SettlementEntity = { ...settlement, id };
+        const idx = list.findIndex((s) => s.id === id);
+        if (idx >= 0) list[idx] = full;
+        else list.push(full);
+        layer.settlements = list;
+      });
+      return id;
+    },
+    [mutateActiveZLayer],
+  );
+
+  const removeActiveZLayerSettlement = useCallback(
+    (id: string) => {
+      mutateActiveZLayer((layer) => {
+        layer.settlements = (layer.settlements ?? []).filter((s) => s.id !== id);
+      });
+    },
+    [mutateActiveZLayer],
+  );
+
+  const upsertActiveZLayerRoute = useCallback(
+    (route: Omit<RouteEntity, 'id'> & { id?: string }): string | null => {
+      const id =
+        route.id?.trim() || `zrte_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      mutateActiveZLayer((layer) => {
+        const list = layer.routes ? [...layer.routes] : [];
+        const full: RouteEntity = { ...route, id };
+        const idx = list.findIndex((r) => r.id === id);
+        if (idx >= 0) list[idx] = full;
+        else list.push(full);
+        layer.routes = list;
+      });
+      return id;
+    },
+    [mutateActiveZLayer],
+  );
+
+  const removeActiveZLayerRoute = useCallback(
+    (id: string) => {
+      mutateActiveZLayer((layer) => {
+        layer.routes = (layer.routes ?? []).filter((r) => r.id !== id);
+      });
+    },
+    [mutateActiveZLayer],
+  );
+
+  /* ---- Infinite Lazy Atlas Tree Navigation & Drill-Down ---- */
+
+  const resetAtlasToSingleDoc = useCallback(
+    (nextDoc: MapDocumentV1) => {
+      const nextManifest = createAtlasManifest(nextDoc);
+      const nextNodes = { [nextManifest.rootNodeId]: nextDoc };
+      atlasManifestRef.current = nextManifest;
+      nodesByIdRef.current = nextNodes;
+      activeNodeIdRef.current = nextManifest.rootNodeId;
+      const freshUndo = createUndoManager(nextDoc, 50);
+      undoManagersByNodeRef.current = new Map([[nextManifest.rootNodeId, freshUndo]]);
+      undoManagerRef.current = freshUndo;
+      setAtlasManifest(nextManifest);
+      setNodesById(nextNodes);
+      setActiveNodeId(nextManifest.rootNodeId);
+      setBackdropImportState({ stage: 'idle', percent: 0 });
+      hydrateBackdropForDoc(nextDoc);
+    },
+    [hydrateBackdropForDoc],
+  );
+
+  const replaceAtlasState = useCallback(
+    (
+      nextManifest: AtlasManifest,
+      nextNodes: Record<string, MapDocumentV1>,
+      targetNodeId?: string,
+      reason: 'generate' | 'import' | 'timeline' = 'import',
+    ) => {
+      const resolvedId =
+        (targetNodeId && nextNodes[targetNodeId] ? targetNodeId : undefined) ??
+        (nextNodes[nextManifest.activeNodeId] ? nextManifest.activeNodeId : undefined) ??
+        (nextNodes[nextManifest.rootNodeId] ? nextManifest.rootNodeId : undefined) ??
+        Object.keys(nextNodes)[0];
+      const activeDoc = resolvedId ? nextNodes[resolvedId] : undefined;
+      if (!activeDoc || !resolvedId) return;
+
+      const normalizedManifest: AtlasManifest = {
+        ...nextManifest,
+        activeNodeId: resolvedId,
+      };
+      atlasManifestRef.current = normalizedManifest;
+      nodesByIdRef.current = { ...nextNodes };
+      activeNodeIdRef.current = resolvedId;
+
+      const map = new Map<string, UndoRedoManager>();
+      for (const [nid, ndoc] of Object.entries(nextNodes)) {
+        map.set(nid, createUndoManager(ndoc, 50));
+      }
+      undoManagersByNodeRef.current = map;
+      undoManagerRef.current = map.get(resolvedId)!;
+
+      setAtlasManifest(normalizedManifest);
+      setNodesById({ ...nextNodes });
+      setActiveNodeId(resolvedId);
+      setBackdropImportState({ stage: 'idle', percent: 0 });
+
+      const nextScene = buildRenderScene(activeDoc);
+      replaceDocumentState(activeDoc, nextScene, reason, {
+        resetUndo: true,
+        fitViewport: true,
+      });
+      hydrateBackdropForDoc(activeDoc);
+    },
+    [hydrateBackdropForDoc, replaceDocumentState],
+  );
+
+  const getChildNodeForEntity = useCallback(
+    (
+      entityId: string,
+      layer: MapNodeParentAnchorRef['layer'] = 'settlements',
+    ): MapNodeStub | null => {
+      const curNodeId = activeNodeId;
+      for (const node of Object.values(atlasManifest.nodes)) {
+        if (
+          node.status === 'materialized' &&
+          node.parentNodeId === curNodeId &&
+          node.parentAnchorRef?.layer === layer &&
+          node.parentAnchorRef?.entityId === entityId
+        ) {
+          return node;
+        }
+      }
+      return null;
+    },
+    [activeNodeId, atlasManifest.nodes],
+  );
+
+  const navigateToAtlasNode = useCallback(
+    (nodeId: string) => {
+      if (nodeId === activeNodeIdRef.current) return;
+      const targetDoc = nodesByIdRef.current[nodeId];
+      if (!targetDoc) {
+        showToast('目标地图节点尚未展开或不存在', 'warning');
+        return;
+      }
+
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+
+      // Persist current node's latest edits + viewport before switching
+      const savedCurrentDoc: MapDocumentV1 = {
+        ...docRef.current,
+        view: {
+          ...docRef.current.view,
+          viewport: viewportTransformToState(viewportRef.current),
+        },
+      };
+      const updatedNodes: Record<string, MapDocumentV1> = {
+        ...nodesByIdRef.current,
+        [activeNodeIdRef.current]: savedCurrentDoc,
+      };
+      nodesByIdRef.current = updatedNodes;
+
+      const updatedManifest: AtlasManifest = {
+        ...atlasManifestRef.current,
+        activeNodeId: nodeId,
+        updatedAt: new Date().toISOString(),
+      };
+      atlasManifestRef.current = updatedManifest;
+      activeNodeIdRef.current = nodeId;
+
+      let nodeUndo = undoManagersByNodeRef.current.get(nodeId);
+      if (!nodeUndo) {
+        nodeUndo = createUndoManager(targetDoc, 50);
+        undoManagersByNodeRef.current.set(nodeId, nodeUndo);
+      }
+      undoManagerRef.current = nodeUndo;
+
+      const nextScene = buildRenderScene(targetDoc);
+      docRef.current = targetDoc;
+      sceneRef.current = nextScene;
+      revisionRef.current += 1;
+
+      setAtlasManifest(updatedManifest);
+      setNodesById(updatedNodes);
+      setActiveNodeId(nodeId);
+      setDocument(targetDoc);
+      setScene(nextScene);
+      setRevision(revisionRef.current);
+      setSelection(null);
+      setRouteDraft(null);
+      setBackdropImportState({ stage: 'idle', percent: 0 });
+      syncUndoFlags();
+      syncRealmBrushDefault(targetDoc);
+
+      // Reset viewport cleanly to fit target node
+      const vp = viewportRef.current;
+      const fitted = fitSceneToViewport(
+        nextScene.width,
+        nextScene.height,
+        vp.viewportWidth,
+        vp.viewportHeight,
+        24,
+      );
+      animateViewportTo(fitted, true);
+      hydrateBackdropForDoc(targetDoc);
+      scheduleAutoSave(targetDoc);
+    },
+    [
+      animateViewportTo,
+      hydrateBackdropForDoc,
+      scheduleAutoSave,
+      showToast,
+      syncRealmBrushDefault,
+      syncUndoFlags,
+    ],
+  );
+
+  const enterChildNode = useCallback(
+    (nodeId: string) => {
+      navigateToAtlasNode(nodeId);
+    },
+    [navigateToAtlasNode],
+  );
+
+  const navigateToParentNode = useCallback(() => {
+    const curStub = atlasManifestRef.current.nodes[activeNodeIdRef.current];
+    if (curStub?.parentNodeId) {
+      navigateToAtlasNode(curStub.parentNodeId);
+    }
+  }, [navigateToAtlasNode]);
+
+  const createAndEnterChildNode = useCallback(
+    async (
+      anchorRef: MapNodeParentAnchorRef,
+      options?: {
+        title?: string;
+        scaleKind?: MapScaleKind;
+        generatorId?: string;
+        backdropFile?: File;
+      },
+    ) => {
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+
+      const parentNodeId = activeNodeIdRef.current;
+      const parentDoc: MapDocumentV1 = {
+        ...docRef.current,
+        view: {
+          ...docRef.current.view,
+          viewport: viewportTransformToState(viewportRef.current),
+        },
+      };
+      const parentScene = sceneRef.current;
+
+      try {
+        let ingestedOverview: CanvasImageSource | null = null;
+        let ingestedAssetRecord: MapDocumentV1['assets'][string] | null = null;
+        let ingestedBackdrop: BackdropImageConfig | null = null;
+        let tilingPromise: Promise<ImageTilePyramidMeta> | null = null;
+
+        if (options?.backdropFile) {
+          setBackdropImportState({
+            stage: 'reading',
+            percent: 5,
+            fileName: options.backdropFile.name,
+          });
+          const res = await ingestBackdropImage(options.backdropFile, getIdbAdapter(), {
+            filename: options.backdropFile.name,
+            onProgress: (stage, percent) => {
+              setBackdropImportState({
+                stage,
+                percent,
+                fileName: options.backdropFile?.name,
+              });
+            },
+          });
+          ingestedBackdrop = { ...res.backdrop, previewUrl: undefined };
+          ingestedAssetRecord = { ...res.assetRecord };
+          delete ingestedAssetRecord.dataUrl;
+          ingestedOverview = await decodeBlobToCanvasSource(res.overviewBlob);
+          tilingPromise = res.tilingPromise;
+        }
+
+        const materialized = materializeChildNode(
+          atlasManifestRef.current,
+          parentDoc,
+          parentScene,
+          {
+            parentNodeId,
+            anchorRef,
+            title: options?.title,
+            scaleKind: options?.scaleKind,
+            generatorId:
+              options?.generatorId ??
+              (ingestedBackdrop ? 'image-backdrop' : 'child-skeleton'),
+          },
+          {
+            generatorId:
+              options?.generatorId ??
+              (ingestedBackdrop ? 'image-backdrop' : 'child-skeleton'),
+            title: options?.title,
+            scaleKind: options?.scaleKind,
+            themeId: ingestedBackdrop ? 'tracing-overlay' : parentDoc.view.themeId,
+            backdrop: ingestedBackdrop,
+            activate: true,
+          },
+        );
+
+        const childDoc = deepClone(materialized.document);
+        if (ingestedAssetRecord) {
+          childDoc.assets = {
+            ...childDoc.assets,
+            [ingestedAssetRecord.id]: ingestedAssetRecord,
+          };
+        }
+
+        const childId = materialized.node.nodeId;
+        const nextNodes: Record<string, MapDocumentV1> = {
+          ...nodesByIdRef.current,
+          [parentNodeId]: parentDoc,
+          [childId]: childDoc,
+        };
+        atlasManifestRef.current = materialized.manifest;
+        nodesByIdRef.current = nextNodes;
+        activeNodeIdRef.current = childId;
+
+        const childUndo = createUndoManager(childDoc, 50);
+        undoManagersByNodeRef.current.set(childId, childUndo);
+        undoManagerRef.current = childUndo;
+
+        const childScene = buildRenderScene(childDoc);
+        docRef.current = childDoc;
+        sceneRef.current = childScene;
+        revisionRef.current += 1;
+
+        setAtlasManifest(materialized.manifest);
+        setNodesById(nextNodes);
+        setActiveNodeId(childId);
+        setDocument(childDoc);
+        setScene(childScene);
+        setRevision(revisionRef.current);
+        setSelection(null);
+        setRouteDraft(null);
+        syncUndoFlags();
+        syncRealmBrushDefault(childDoc);
+
+        if (ingestedOverview) {
+          setBackdropOverviewSafely(ingestedOverview);
+        } else {
+          setBackdropOverviewSafely(null);
+        }
+
+        const vp = viewportRef.current;
+        const fitted = fitSceneToViewport(
+          childScene.width,
+          childScene.height,
+          vp.viewportWidth,
+          vp.viewportHeight,
+          24,
+        );
+        animateViewportTo(fitted, true);
+        scheduleAutoSave(childDoc);
+
+        const anchorHint =
+          materialized.boundaryAnchors.length > 0
+            ? `（已承接 ${materialized.boundaryAnchors.length} 处外部路口）`
+            : '';
+        showToast(`已进入「${materialized.node.title}」${anchorHint}`, 'success');
+
+        if (tilingPromise && ingestedBackdrop && ingestedAssetRecord) {
+          const assetId = ingestedAssetRecord.id;
+          const backdropHash = ingestedBackdrop.hash;
+          void tilingPromise
+            .then((pyramid) => {
+              const latestChild = deepClone(
+                nodesByIdRef.current[childId] ?? docRef.current,
+              );
+              if (latestChild.assets[assetId]) {
+                latestChild.assets[assetId] = {
+                  ...latestChild.assets[assetId],
+                  tilePyramid: pyramid,
+                };
+              }
+              if (latestChild.view.backdrop?.hash === backdropHash) {
+                latestChild.view = {
+                  ...latestChild.view,
+                  backdrop: {
+                    ...latestChild.view.backdrop,
+                    tilePyramid: pyramid,
+                  },
+                };
+              }
+              if (activeNodeIdRef.current === childId) {
+                docRef.current = latestChild;
+                setDocument(latestChild);
+                setBackdropVersion((v) => v + 1);
+                scheduleAutoSave(latestChild);
+              } else {
+                const updatedMap = { ...nodesByIdRef.current, [childId]: latestChild };
+                nodesByIdRef.current = updatedMap;
+                setNodesById(updatedMap);
+              }
+              setBackdropImportState({ stage: 'done', percent: 100 });
+            })
+            .catch(() => {
+              setBackdropImportState({ stage: 'idle', percent: 0 });
+            });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '创建内部详图失败';
+        showToast(msg, 'error');
+      }
+    },
+    [
+      animateViewportTo,
+      getIdbAdapter,
+      scheduleAutoSave,
+      setBackdropOverviewSafely,
+      showToast,
+      syncRealmBrushDefault,
+      syncUndoFlags,
+    ],
   );
 
   const toggleLayerVisibility = useCallback(
@@ -1371,11 +2700,13 @@ export function useMapStudio(): UseMapStudioReturn {
         themeId: docRef.current.view.themeId,
       });
       nextDoc.view.layerVisibility = { ...docRef.current.view.layerVisibility };
+      nextDoc.view.eraPreset = docRef.current.view.eraPreset ?? 'fantasy';
       const nextScene = buildRenderScene(nextDoc);
       highlightsRef.current = new Set();
       highlightColorsRef.current = new Map();
       setHighlightedEntityIds(new Set());
       setHighlightColors(new Map());
+      resetAtlasToSingleDoc(nextDoc);
       replaceDocumentState(nextDoc, nextScene, 'generate', {
         resetUndo: true,
         fitViewport: true,
@@ -1383,9 +2714,19 @@ export function useMapStudio(): UseMapStudioReturn {
       if (options?.closeDrawerOnSuccess) {
         setGenerateDrawerOpen(false);
       }
-      showToast(`已生成新世界「${nextDoc.meta.title}」`, 'success');
+      if (params.template === 'blank-ocean') {
+        setActiveToolState('terrain');
+        setToolSettings((prev) => ({
+          ...prev,
+          terrainBrushMode: 'raise',
+          terrainBrushJagged: true,
+        }));
+        showToast('已生成空白海洋画布，直接涂抹即可造陆', 'success');
+      } else {
+        showToast(`已生成新世界「${nextDoc.meta.title}」`, 'success');
+      }
     },
-    [replaceDocumentState, showToast],
+    [replaceDocumentState, resetAtlasToSingleDoc, showToast],
   );
 
   const requestRegenerate = useCallback(
@@ -1529,8 +2870,26 @@ export function useMapStudio(): UseMapStudioReturn {
     async (id: string) => {
       try {
         hasUserActedRef.current = true;
-        const { document: loaded } = await getIdbAdapter().load(id);
+        const adapter = getIdbAdapter();
+        const loadedAtlas = await adapter.loadAtlas(id);
+        if (loadedAtlas && Object.keys(loadedAtlas.nodes).length > 0) {
+          replaceAtlasState(
+            loadedAtlas.manifest,
+            loadedAtlas.nodes,
+            loadedAtlas.manifest.activeNodeId,
+            'import',
+          );
+          setImportExportOpen(false);
+          showToast(
+            `已载入图谱草稿「${loadedAtlas.manifest.title}」（共 ${Object.keys(loadedAtlas.nodes).length} 张）`,
+            'success',
+          );
+          return;
+        }
+
+        const { document: loaded } = await adapter.load(id);
         const rebuilt = buildRenderScene(loaded);
+        resetAtlasToSingleDoc(loaded);
         replaceDocumentState(loaded, rebuilt, 'import', {
           resetUndo: true,
           fitViewport: true,
@@ -1542,7 +2901,13 @@ export function useMapStudio(): UseMapStudioReturn {
         showToast(msg, 'error');
       }
     },
-    [getIdbAdapter, replaceDocumentState, showToast],
+    [
+      getIdbAdapter,
+      replaceAtlasState,
+      replaceDocumentState,
+      resetAtlasToSingleDoc,
+      showToast,
+    ],
   );
 
   const deleteSavedDraft = useCallback(
@@ -1557,6 +2922,27 @@ export function useMapStudio(): UseMapStudioReturn {
     },
     [getIdbAdapter, refreshSavedDrafts, showToast],
   );
+
+  const buildCurrentAtlasSnapshot = useCallback((): {
+    manifest: AtlasManifest;
+    nodes: Record<string, MapDocumentV1>;
+  } => {
+    const activeDocWithVp: MapDocumentV1 = {
+      ...docRef.current,
+      view: {
+        ...docRef.current.view,
+        viewport: viewportTransformToState(viewportRef.current),
+      },
+    };
+    const allNodes: Record<string, MapDocumentV1> = {
+      ...nodesByIdRef.current,
+      [activeNodeIdRef.current]: activeDocWithVp,
+    };
+    return {
+      manifest: atlasManifestRef.current,
+      nodes: allNodes,
+    };
+  }, []);
 
   const exportProjectFile = useCallback(async () => {
     try {
@@ -1589,6 +2975,135 @@ export function useMapStudio(): UseMapStudioReturn {
       showToast(err instanceof Error ? err.message : '导出 WorldLoom 基准底图失败', 'error');
     }
   }, [getLocalFileAdapter, showToast]);
+
+  const exportZipArchive = useCallback(async () => {
+    try {
+      const { manifest, nodes } = buildCurrentAtlasSnapshot();
+      const res = await exportWorldMapZip({
+        manifest,
+        nodes,
+        blobStore: getIdbAdapter(),
+        triggerDownload: true,
+      });
+      showToast(
+        `已导出完整工程包 ${res.filename}（${res.nodeCount} 张地图，${res.assetCount} 项无损原图）`,
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导出 .worldmap.zip 失败', 'error');
+    }
+  }, [buildCurrentAtlasSnapshot, getIdbAdapter, showToast]);
+
+  const exportLightweightSyncBundle = useCallback(
+    async (selectedNodeIds?: string[]) => {
+      try {
+        const { manifest, nodes } = buildCurrentAtlasSnapshot();
+        const bundle = await createLightweightSyncBundle(
+          manifest,
+          nodes,
+          getIdbAdapter(),
+          { selectedNodeIds },
+        );
+        const nodeIds = Object.keys(bundle.nodes);
+        const stem = `${manifest.title || docRef.current.meta.title || 'world-map'}-sync`;
+        const filename = sanitizeDownloadFilename(stem, WORLDMAP_FILE_EXTENSION);
+
+        if (nodeIds.length === 1) {
+          const singleDoc = bundle.nodes[nodeIds[0]];
+          downloadTextFile(
+            serializeDocument(singleDoc, { canonical: true }),
+            filename,
+            'application/json;charset=utf-8',
+          );
+        } else {
+          downloadTextFile(bundle.jsonText, filename, 'application/json;charset=utf-8');
+        }
+
+        showToast(
+          bundle.warnings.length > 0
+            ? `已导出轻量同步包（${nodeIds.length} 张地图，含 ${bundle.warnings.length} 条压缩提示）`
+            : `已导出轻量同步包 ${filename}（${nodeIds.length} 张地图）`,
+          bundle.warnings.length > 0 ? 'warning' : 'success',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '导出轻量同步包失败', 'error');
+      }
+    },
+    [buildCurrentAtlasSnapshot, getIdbAdapter, showToast],
+  );
+
+  const exportLightweightWorldLoomBundle = useCallback(
+    async (selectedNodeIds?: string[]) => {
+      try {
+        const { manifest, nodes } = buildCurrentAtlasSnapshot();
+        const bundle = await createLightweightSyncBundle(
+          manifest,
+          nodes,
+          getIdbAdapter(),
+          { selectedNodeIds },
+        );
+        const targetIds = Object.keys(bundle.nodes);
+        const baseMaps = exportAtlasNodesToBaseMaps(
+          bundle.manifest,
+          bundle.nodes,
+          targetIds,
+        );
+        if (baseMaps.length === 0) {
+          showToast('没有可导出的已展开地图节点', 'warning');
+          return;
+        }
+
+        const stem =
+          baseMaps.length > 1
+            ? `${manifest.title || 'world-map'}-worldloom-bundle`
+            : `${docRef.current.meta.title || 'world-map'}-basemap`;
+        const filename = sanitizeDownloadFilename(stem, WORLDMAP_FILE_EXTENSION);
+        const jsonText =
+          baseMaps.length === 1
+            ? JSON.stringify(baseMaps[0], null, 2)
+            : JSON.stringify(baseMaps, null, 2);
+
+        downloadTextFile(jsonText, filename, 'application/json;charset=utf-8');
+        showToast(
+          baseMaps.length > 1
+            ? `已导出 WorldLoom 多节点基准底图组（共 ${baseMaps.length} 张，自动压缩底图）`
+            : '已导出轻量 WorldLoom 基准底图 (BaseMapDocument)',
+          'success',
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : '导出 WorldLoom 基准底图失败',
+          'error',
+        );
+      }
+    },
+    [buildCurrentAtlasSnapshot, getIdbAdapter, showToast],
+  );
+
+  const estimateAtlasExportSizes = useCallback(
+    async (selectedNodeIds?: string[]) => {
+      try {
+        const { manifest, nodes } = buildCurrentAtlasSnapshot();
+        const est = await estimateExportSizes(manifest, nodes, getIdbAdapter(), {
+          selectedNodeIds,
+        });
+        return {
+          zipBytes: est.zipArchiveBytes,
+          lightweightJsonBytes: est.lightweightJsonBytes,
+          nodeCount: est.nodeCount,
+          assetCount: est.assetCount,
+        };
+      } catch {
+        return {
+          zipBytes: 0,
+          lightweightJsonBytes: 0,
+          nodeCount: Object.keys(nodesByIdRef.current).length,
+          assetCount: 0,
+        };
+      }
+    },
+    [buildCurrentAtlasSnapshot, getIdbAdapter],
+  );
 
   const generateLocationBriefing = useCallback(
     (query: {
@@ -1668,19 +3183,36 @@ export function useMapStudio(): UseMapStudioReturn {
     [],
   );
 
-  const importProjectFileViaPicker = useCallback(async () => {
-    try {
-      const res = await getLocalFileAdapter().openFromFile();
+  const applyUnifiedImportResult = useCallback(
+    (res: WorldMapImportResult): { ok: boolean; error?: string; warnings?: string[] } => {
+      if (!res.ok) {
+        return { ok: false, error: res.message };
+      }
+
       hasUserActedRef.current = true;
+      const warnings = res.warnings.map((w) => w.message);
+
+      if (res.format === 'worldmap-zip') {
+        replaceAtlasState(res.manifest, res.nodes, res.manifest.activeNodeId, 'import');
+        const nodeCount = Object.keys(res.nodes).length;
+        const assetCount = res.assets.size;
+        const successText = `已无损导入工程包「${res.manifest.title}」（${nodeCount} 张地图，${assetCount} 项二进制资产）`;
+        showToast(
+          warnings.length > 0 ? `${successText}（含 ${warnings.length} 条兼容提示）` : successText,
+          warnings.length > 0 ? 'warning' : 'success',
+        );
+        return { ok: true, warnings };
+      }
+
       const rebuilt = buildRenderScene(res.document);
+      resetAtlasToSingleDoc(res.document);
       replaceDocumentState(res.document, rebuilt, 'import', {
         resetUndo: true,
         fitViewport: true,
       });
-      const warnings = res.warnings.map((w) => w.message);
       const baseTitle = res.document.meta.title;
       const successText =
-        res.sourceFormat === 'base-map'
+        res.format === 'base-map'
           ? res.hasEmbeddedStudioGeometry
             ? `已从 WorldLoom 基准底图无损导入「${baseTitle}」`
             : `已导入外部 WorldLoom 基准底图「${baseTitle}」（已自动合成可编辑地形）`
@@ -1690,45 +3222,188 @@ export function useMapStudio(): UseMapStudioReturn {
         warnings.length > 0 ? 'warning' : 'success',
       );
       return { ok: true, warnings };
-    } catch (err) {
-      if (err instanceof StorageAdapterError && err.code === 'FILE_CANCELLED') {
-        return { ok: false };
+    },
+    [replaceAtlasState, replaceDocumentState, resetAtlasToSingleDoc, showToast],
+  );
+
+  const tryParseMultiNodeJsonFallback = useCallback(
+    async (
+      file: ImportFileLike | ImportableWorldMapFile,
+    ): Promise<{ ok: boolean; error?: string; warnings?: string[] } | null> => {
+      try {
+        const lowerName = ('name' in file && typeof file.name === 'string' ? file.name : '').toLowerCase();
+        if (lowerName.endsWith('.zip') || lowerName.endsWith('.worldmap.zip')) {
+          return null;
+        }
+        const text = await file.text();
+        const raw: unknown = JSON.parse(text);
+
+        // 1. Lightweight multi-node Atlas sync bundle (`format: 'world-map-studio/atlas'`)
+        if (
+          raw !== null &&
+          typeof raw === 'object' &&
+          !Array.isArray(raw) &&
+          (raw as Record<string, unknown>).format === ATLAS_MANIFEST_FORMAT
+        ) {
+          const rec = raw as Record<string, unknown>;
+          const mCheck = validateAtlasManifest(rec.manifest);
+          if (!mCheck.ok) {
+            return { ok: false, error: mCheck.errors[0]?.message ?? '图谱清单校验失败' };
+          }
+          const rawNodes = rec.nodes as Record<string, unknown> | undefined;
+          if (!rawNodes || typeof rawNodes !== 'object') {
+            return { ok: false, error: '轻量图谱包缺少 nodes 节点数据' };
+          }
+          const validatedNodes: Record<string, MapDocumentV1> = {};
+          const warnings: string[] = [];
+          for (const [nid, ndoc] of Object.entries(rawNodes)) {
+            const dCheck = validateDocument(ndoc);
+            if (!dCheck.ok) {
+              return {
+                ok: false,
+                error: `节点「${nid}」校验失败：${dCheck.errors[0]?.message ?? '格式无效'}`,
+              };
+            }
+            validatedNodes[nid] = dCheck.document;
+            warnings.push(...dCheck.warnings.map((w) => w.message));
+          }
+          hasUserActedRef.current = true;
+          replaceAtlasState(mCheck.manifest, validatedNodes, mCheck.manifest.activeNodeId, 'import');
+          showToast(
+            `已导入轻量图谱同步包「${mCheck.manifest.title}」（共 ${Object.keys(validatedNodes).length} 张）`,
+            warnings.length > 0 ? 'warning' : 'success',
+          );
+          return { ok: true, warnings };
+        }
+
+        // 2. Multi-node WorldLoom `BaseMapDocument[]` array bundle
+        if (Array.isArray(raw) && raw.length > 0) {
+          const baseDocs: BaseMapDocument[] = [];
+          const warnings: string[] = [];
+          for (const item of raw) {
+            const bmCheck = validateBaseMapDocument(item);
+            if (!bmCheck.ok) {
+              return {
+                ok: false,
+                error: `基准底图组校验失败：${bmCheck.errors[0]?.message ?? '格式无效'}`,
+              };
+            }
+            baseDocs.push(bmCheck.value);
+            warnings.push(...bmCheck.warnings.map((w) => w.message));
+          }
+          const docs = baseDocs.map((bm) => baseMapToMapDocument(bm));
+          const rootDoc = docs[0];
+          const manifest = createAtlasManifest(rootDoc, {
+            worldKey: baseDocs[0].worldKey ?? 'main',
+          });
+          const nodeMap: Record<string, MapDocumentV1> = {
+            [manifest.rootNodeId]: rootDoc,
+          };
+          for (let i = 1; i < docs.length; i++) {
+            const nid = `node_${i}`;
+            nodeMap[nid] = docs[i];
+            manifest.nodes[nid] = {
+              nodeId: nid,
+              worldKey: baseDocs[i].worldKey ?? `main::${nid}`,
+              title: docs[i].meta.title,
+              parentNodeId: manifest.rootNodeId,
+              scaleKind: docs[i].scaleKind ?? 'settlement',
+              metersPerUnit: docs[i].coordinateSystem.scale.unitsPerLogicalUnit * 1000,
+              seed: docs[i].generator.seed,
+              generatorId: 'child-skeleton',
+              status: 'materialized',
+            };
+          }
+          hasUserActedRef.current = true;
+          replaceAtlasState(manifest, nodeMap, manifest.rootNodeId, 'import');
+          showToast(
+            `已导入 WorldLoom 基准底图组（共 ${docs.length} 张）`,
+            warnings.length > 0 ? 'warning' : 'success',
+          );
+          return { ok: true, warnings };
+        }
+
+        return null;
+      } catch {
+        return null;
       }
-      const message = err instanceof Error ? err.message : '导入地图文件失败';
-      return { ok: false, error: message };
-    }
-  }, [getLocalFileAdapter, replaceDocumentState, showToast]);
+    },
+    [replaceAtlasState, showToast],
+  );
 
   const importProjectFileBlob = useCallback(
-    async (file: ImportFileLike) => {
+    async (file: ImportFileLike | ImportableWorldMapFile) => {
       try {
-        const res = await getLocalFileAdapter().importFileBlob(file);
-        hasUserActedRef.current = true;
-        const rebuilt = buildRenderScene(res.document);
-        replaceDocumentState(res.document, rebuilt, 'import', {
-          resetUndo: true,
-          fitViewport: true,
-        });
-        const warnings = res.warnings.map((w) => w.message);
-        const baseTitle = res.document.meta.title;
-        const successText =
-          res.sourceFormat === 'base-map'
-            ? res.hasEmbeddedStudioGeometry
-              ? `已从 WorldLoom 基准底图无损导入「${baseTitle}」`
-              : `已导入外部 WorldLoom 基准底图「${baseTitle}」（已自动合成可编辑地形）`
-            : `已成功导入「${baseTitle}」`;
-        showToast(
-          warnings.length > 0 ? `${successText}（含 ${warnings.length} 条兼容提示）` : successText,
-          warnings.length > 0 ? 'warning' : 'success',
-        );
-        return { ok: true, warnings };
+        const res = await importWorldMapFile(file, { blobStore: getIdbAdapter() });
+        if (res.ok) {
+          return applyUnifiedImportResult(res);
+        }
+        const multiRes = await tryParseMultiNodeJsonFallback(file);
+        if (multiRes) {
+          return multiRes;
+        }
+        return { ok: false, error: res.message };
       } catch (err) {
         const message = err instanceof Error ? err.message : '导入地图文件失败';
         return { ok: false, error: message };
       }
     },
-    [getLocalFileAdapter, replaceDocumentState, showToast],
+    [applyUnifiedImportResult, getIdbAdapter, tryParseMultiNodeJsonFallback],
   );
+
+  const importProjectFileViaPicker = useCallback(async () => {
+    if (typeof window === 'undefined' || typeof window.document === 'undefined') {
+      try {
+        const res = await triggerWorldMapFileOpen({ blobStore: getIdbAdapter() });
+        return applyUnifiedImportResult(res);
+      } catch (err) {
+        if (err instanceof StorageAdapterError && err.code === 'FILE_CANCELLED') {
+          return { ok: false };
+        }
+        const message = err instanceof Error ? err.message : '导入地图文件失败';
+        return { ok: false, error: message };
+      }
+    }
+
+    return new Promise<{ ok: boolean; error?: string; warnings?: string[] }>((resolve) => {
+      const input = window.document.createElement('input');
+      input.type = 'file';
+      input.accept =
+        '.worldmap.zip,.worldmap.json,.wms.json,.json,application/zip,application/json';
+      input.style.display = 'none';
+      window.document.body.appendChild(input);
+
+      let settled = false;
+      const cleanup = () => {
+        input.removeEventListener('change', onChange);
+        input.removeEventListener('cancel', onCancel);
+        if (input.parentNode) {
+          input.parentNode.removeChild(input);
+        }
+      };
+      const onCancel = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ ok: false });
+      };
+      const onChange = () => {
+        if (settled) return;
+        settled = true;
+        const picked = input.files?.[0];
+        cleanup();
+        if (!picked) {
+          resolve({ ok: false });
+          return;
+        }
+        void importProjectFileBlob(picked).then(resolve);
+      };
+
+      input.addEventListener('change', onChange);
+      input.addEventListener('cancel', onCancel);
+      input.click();
+    });
+  }, [applyUnifiedImportResult, getIdbAdapter, importProjectFileBlob]);
 
   const notifyMapClick = useCallback(
     (
@@ -1807,11 +3482,28 @@ export function useMapStudio(): UseMapStudioReturn {
         if (cancelled || hasUserActedRef.current || items.length === 0) {
           return;
         }
-        const loaded = await adapter.load(items[0].id);
+        const loadedAtlas = await adapter.loadAtlas(items[0].id);
+        let nextDoc: MapDocumentV1;
+        let hydratedManifest: AtlasManifest | null = null;
+        let hydratedNodes: Record<string, MapDocumentV1> | null = null;
+        let hydratedActiveNodeId = 'root';
+
+        if (loadedAtlas && Object.keys(loadedAtlas.nodes).length > 0) {
+          hydratedManifest = loadedAtlas.manifest;
+          hydratedNodes = loadedAtlas.nodes;
+          hydratedActiveNodeId = loadedAtlas.nodes[loadedAtlas.manifest.activeNodeId]
+            ? loadedAtlas.manifest.activeNodeId
+            : loadedAtlas.manifest.rootNodeId;
+          nextDoc =
+            loadedAtlas.nodes[hydratedActiveNodeId] ??
+            Object.values(loadedAtlas.nodes)[0];
+        } else {
+          const loaded = await adapter.load(items[0].id);
+          nextDoc = loaded.document;
+        }
         if (cancelled || hasUserActedRef.current) {
           return;
         }
-        let nextDoc = loaded.document;
         const launch = parseUrlLaunchOptions(window.location.search);
         if (launch.theme) {
           nextDoc = { ...nextDoc, view: { ...nextDoc.view, themeId: launch.theme } };
@@ -1839,6 +3531,21 @@ export function useMapStudio(): UseMapStudioReturn {
           rebuilt = sw.scene;
         }
 
+        if (hydratedManifest && hydratedNodes) {
+          const nextNodesMap = { ...hydratedNodes, [hydratedActiveNodeId]: nextDoc };
+          atlasManifestRef.current = {
+            ...hydratedManifest,
+            activeNodeId: hydratedActiveNodeId,
+          };
+          nodesByIdRef.current = nextNodesMap;
+          activeNodeIdRef.current = hydratedActiveNodeId;
+          setAtlasManifest(atlasManifestRef.current);
+          setNodesById(nextNodesMap);
+          setActiveNodeId(hydratedActiveNodeId);
+        } else {
+          resetAtlasToSingleDoc(nextDoc);
+        }
+
         docRef.current = nextDoc;
         sceneRef.current = rebuilt;
         undoManagerRef.current.reset(nextDoc);
@@ -1846,6 +3553,7 @@ export function useMapStudio(): UseMapStudioReturn {
         setScene(rebuilt);
         syncUndoFlags();
         syncRealmBrushDefault(nextDoc);
+        hydrateBackdropForDoc(nextDoc);
         setSaveState('saved');
 
         const vp = viewportRef.current;
@@ -1869,7 +3577,14 @@ export function useMapStudio(): UseMapStudioReturn {
     return () => {
       cancelled = true;
     };
-  }, [commitViewport, getIdbAdapter, syncRealmBrushDefault, syncUndoFlags]);
+  }, [
+    commitViewport,
+    getIdbAdapter,
+    hydrateBackdropForDoc,
+    resetAtlasToSingleDoc,
+    syncRealmBrushDefault,
+    syncUndoFlags,
+  ]);
 
   // Wire complete 16-command `createHostBridge` for cross-web iframe embedding
   useEffect(() => {
@@ -2311,6 +4026,24 @@ export function useMapStudio(): UseMapStudioReturn {
         return;
       }
 
+      // Backspace (outside editable inputs & modals): return to parent atlas node
+      if (
+        e.key === 'Backspace' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !importExportOpen &&
+        !pendingRegenerate &&
+        !pendingSnapshotSwitch
+      ) {
+        const curStub = atlasManifestRef.current.nodes[activeNodeIdRef.current];
+        if (curStub?.parentNodeId) {
+          e.preventDefault();
+          navigateToParentNode();
+          return;
+        }
+      }
+
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       // Single-key tool shortcuts in editor mode
@@ -2351,6 +4084,7 @@ export function useMapStudio(): UseMapStudioReturn {
     generateDrawerOpen,
     importExportOpen,
     layersSearchOpen,
+    navigateToParentNode,
     openLayersSearch,
     pendingRegenerate,
     pendingSnapshotSwitch,
@@ -2362,12 +4096,23 @@ export function useMapStudio(): UseMapStudioReturn {
     undo,
   ]);
 
-  // Clean up timers & animation frames on unmount
+  // Clean up timers, animation frames & GPU bitmap caches on unmount
   useEffect(() => {
+    const cache = tileCacheRef.current;
     return () => {
       cancelViewportAnimation();
       if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+      if (
+        backdropRepaintRafRef.current !== null &&
+        typeof cancelAnimationFrame === 'function'
+      ) {
+        cancelAnimationFrame(backdropRepaintRafRef.current);
+        backdropRepaintRafRef.current = null;
+      }
+      closeCanvasSource(backdropOverviewRef.current);
+      backdropOverviewRef.current = null;
+      cache.clear();
     };
   }, [cancelViewportAnimation]);
 
@@ -2387,6 +4132,41 @@ export function useMapStudio(): UseMapStudioReturn {
     theme,
     revision,
     hasManualEdits,
+    atlasManifest,
+    activeNodeId,
+    atlasBreadcrumb,
+    materializedNodes,
+    nodesById,
+    getChildNodeForEntity,
+    createAndEnterChildNode,
+    enterChildNode,
+    navigateToAtlasNode,
+    navigateToParentNode,
+    eraPreset,
+    setEraPreset,
+    activeBackdrop,
+    backdropImportState,
+    backdropOverviewImage,
+    backdropVersion,
+    resolveBackdropTileImage,
+    importBackdropImage,
+    updateBackdropConfig,
+    removeBackdropImage,
+    switchToTracingOverlay,
+    zLayers,
+    activeZLayerId,
+    activeZLayer,
+    enableZLayer,
+    setActiveZLayer,
+    onionSkin,
+    toggleOnionSkin,
+    setOnionSkinOpacity,
+    upsertActiveZLayerAnnotation,
+    removeActiveZLayerAnnotation,
+    upsertActiveZLayerSettlement,
+    removeActiveZLayerSettlement,
+    upsertActiveZLayerRoute,
+    removeActiveZLayerRoute,
     mode,
     isEmbed,
     isReadOnly,
@@ -2418,6 +4198,10 @@ export function useMapStudio(): UseMapStudioReturn {
     deleteSavedDraft,
     exportProjectFile,
     exportBaseMapFile,
+    exportZipArchive,
+    exportLightweightSyncBundle,
+    exportLightweightWorldLoomBundle,
+    estimateAtlasExportSizes,
     importProjectFileViaPicker,
     importProjectFileBlob,
     generateLocationBriefing,

@@ -30,16 +30,20 @@ import {
 import { getThemeTokens } from '../themes';
 import {
   extractContourSegments,
+  getBathymetryZonePalette,
+  resolveCellBathymetryZone,
   resolveLabelColor,
   resolveLabelFontFamily,
 } from './canvasRenderer';
 import {
+  buildAirLaneGeometry,
   offsetPolyline,
   sampleRouteAlongArc,
   smoothRoutePolyline,
 } from './drawRoutes';
 import {
   buildStarPolygon,
+  formatBoundaryAnchorText,
   getSettlementRadius,
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
@@ -250,13 +254,45 @@ function buildRiverSvg(
   return `<g id="river-${sanitizeId(river.id)}" data-river-id="${escapeXml(river.id)}">${segs.join('')}</g>`;
 }
 
+function buildAirplanePathSvg(
+  cx: number,
+  cy: number,
+  angleDeg: number,
+  size: number,
+  fill: string,
+  halo: string,
+  fmt: (n: number) => string,
+): string {
+  const s = Math.max(3.6, size);
+  const d =
+    `M${fmt(s * 1.05)},0` +
+    `L${fmt(s * 0.34)},${fmt(s * 0.16)}` +
+    `L${fmt(-s * 0.24)},${fmt(s * 0.92)}` +
+    `L${fmt(-s * 0.44)},${fmt(s * 0.86)}` +
+    `L${fmt(-s * 0.14)},${fmt(s * 0.16)}` +
+    `L${fmt(-s * 0.66)},${fmt(s * 0.12)}` +
+    `L${fmt(-s * 0.94)},${fmt(s * 0.42)}` +
+    `L${fmt(-s * 1.06)},${fmt(s * 0.36)}` +
+    `L${fmt(-s * 0.88)},0` +
+    `L${fmt(-s * 1.06)},${fmt(-s * 0.36)}` +
+    `L${fmt(-s * 0.94)},${fmt(-s * 0.42)}` +
+    `L${fmt(-s * 0.66)},${fmt(-s * 0.12)}` +
+    `L${fmt(-s * 0.14)},${fmt(-s * 0.16)}` +
+    `L${fmt(-s * 0.44)},${fmt(-s * 0.86)}` +
+    `L${fmt(-s * 0.24)},${fmt(-s * 0.92)}` +
+    `L${fmt(s * 0.34)},${fmt(-s * 0.16)}Z`;
+  return `<path d="${d}" transform="translate(${fmt(cx)},${fmt(cy)}) rotate(${fmt(angleDeg)})" fill="${fill}" stroke="${halo}" stroke-width="${fmt(Math.max(1.5, s * 0.36))}" stroke-linejoin="round" paint-order="stroke"/>`;
+}
+
 function buildRouteSvg(
   route: RouteEntity,
   theme: ThemeTokens,
   fmt: (n: number) => string,
 ): string {
   if (!route.waypoints || route.waypoints.length < 2) return '';
-  const smoothed = smoothRoutePolyline(route.waypoints, 4);
+  const airGeom =
+    route.kind === 'air_lane' ? buildAirLaneGeometry(route.waypoints) : null;
+  const smoothed = airGeom ? airGeom.airArc : smoothRoutePolyline(route.waypoints, 4);
   const centerPath = polylineToPath(smoothed, fmt);
   const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
 
@@ -347,6 +383,49 @@ function buildRouteSvg(
     parts.push(
       `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.82" stroke-width="${fmt(theme.routes.seaLaneWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
+  } else if (route.kind === 'air_lane' && airGeom) {
+    const color = sanitizeColor(
+      isDisrupted
+        ? theme.routes.disruptedColor
+        : isBuilding
+          ? theme.routes.buildingColor
+          : theme.isDark
+            ? '#38bdf8'
+            : theme.id === 'parchment-fantasy'
+              ? '#0e7490'
+              : '#0284c7',
+      '#0284c7',
+    );
+    const shadowColor = theme.isDark
+      ? 'rgba(56, 189, 248, 0.22)'
+      : 'rgba(15, 23, 42, 0.18)';
+    const shadowD = polylineToPath(airGeom.groundShadow, fmt);
+    if (shadowD) {
+      parts.push(
+        `<path d="${shadowD}" fill="none" stroke="${shadowColor}" stroke-width="1.35" stroke-dasharray="4 6" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    const dash = isDisrupted ? '6 8' : isBuilding ? '5 6' : '10 4.8';
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="${theme.id === 'tracing-overlay' ? '0.72' : '0.48'}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.94" stroke-width="1.95" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+    if (airGeom.midpoint && airGeom.totalLength >= 36) {
+      const deg = (airGeom.midpoint.angle * 180) / Math.PI;
+      parts.push(
+        buildAirplanePathSvg(
+          airGeom.midpoint.point[0],
+          airGeom.midpoint.point[1],
+          deg,
+          6.2,
+          color,
+          halo,
+          fmt,
+        ),
+      );
+    }
   } else {
     // road
     const color = sanitizeColor(
@@ -405,7 +484,8 @@ function buildSettlementSvg(
         ? theme.settlements.capitalFill
         : settlement.kind === 'city' ||
             settlement.kind === 'fortress' ||
-            settlement.kind === 'port'
+            settlement.kind === 'port' ||
+            settlement.kind === 'airport'
           ? theme.settlements.cityFill
           : theme.settlements.townFill,
     '#efe3c8',
@@ -417,7 +497,8 @@ function buildSettlementSvg(
         ? theme.settlements.capitalStroke
         : settlement.kind === 'city' ||
             settlement.kind === 'fortress' ||
-            settlement.kind === 'port'
+            settlement.kind === 'port' ||
+            settlement.kind === 'airport'
           ? theme.settlements.cityStroke
           : theme.settlements.townStroke,
     '#3a2211',
@@ -425,7 +506,7 @@ function buildSettlementSvg(
 
   const parts: string[] = [];
   parts.push(
-    `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r + 2.2)}" fill="${halo}" fill-opacity="0.72"/>`,
+    `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r + (settlement.kind === 'village' ? 1.5 : 2.2))}" fill="${halo}" fill-opacity="${settlement.kind === 'village' ? '0.58' : '0.72'}"/>`,
   );
 
   if (settlement.kind === 'capital') {
@@ -450,6 +531,21 @@ function buildSettlementSvg(
     parts.push(
       `<path d="${anchor}" fill="none" stroke="${stroke}" stroke-width="1.25" stroke-linecap="round"/>`,
     );
+  } else if (settlement.kind === 'airport') {
+    const aviationAccent = isRuined
+      ? sanitizeColor(theme.settlements.ruinedColor, '#64748b')
+      : theme.isDark
+        ? '#38bdf8'
+        : '#0284c7';
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 1.06)}" fill="${fill}" stroke="${aviationAccent}" stroke-width="1.5"/>`,
+    );
+    parts.push(
+      `<line x1="${fmt(x - r * 0.6)}" y1="${fmt(y + r * 0.6)}" x2="${fmt(x + r * 0.6)}" y2="${fmt(y - r * 0.6)}" stroke="${aviationAccent}" stroke-opacity="0.35" stroke-width="0.9" stroke-linecap="round"/>`,
+    );
+    parts.push(
+      buildAirplanePathSvg(x, y, -45, r * 0.68, stroke, fill, fmt),
+    );
   } else if (settlement.kind === 'city') {
     parts.push(
       `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.55"/>`,
@@ -462,10 +558,20 @@ function buildSettlementSvg(
     parts.push(
       `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="1.35" stroke-linejoin="round"/>`,
     );
-  } else {
+  } else if (settlement.kind === 'village') {
     parts.push(
-      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.3"/>`,
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${halo}" fill-opacity="0.92" stroke="${stroke}" stroke-opacity="0.86" stroke-width="1.05"/>`,
     );
+  } else {
+    // town / ruin fallback
+    parts.push(
+      `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r)}" fill="${fill}" stroke="${stroke}" stroke-width="1.35"/>`,
+    );
+    if (settlement.kind === 'town') {
+      parts.push(
+        `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 0.26)}" fill="${stroke}" fill-opacity="0.65"/>`,
+      );
+    }
   }
 
   // Living World status badges
@@ -715,21 +821,84 @@ export function exportToSvg(
     );
   }
 
+  const hasBackdropMeta = Boolean(doc.view.backdrop && doc.view.backdrop.assetId);
+  const isBackdropTracingSvg = activeTheme.id === 'tracing-overlay' && hasBackdropMeta;
+
   /* ---------------------------------------------------------------------- */
   /* 1. layer-background                                                    */
   /* ---------------------------------------------------------------------- */
   const bgParts: string[] = [];
-  if (background === 'theme') {
-    bgParts.push(
-      `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="url(#wms-ocean-grad)"/>`,
-    );
-  } else if (background !== 'transparent') {
-    bgParts.push(
-      `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, activeTheme.ocean.mid)}"/>`,
-    );
+  if (isBackdropTracingSvg) {
+    // Tracing-overlay with external artwork backdrop: emit clean vector paper/transparent
+    // canvas + safe metadata attributes (zero <image> elements!)
+    if (background === 'theme') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(activeTheme.ui.surface, '#f8f7f4')}" fill-opacity="0.35"/>`,
+      );
+    } else if (background !== 'transparent') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, activeTheme.ui.surface)}"/>`,
+      );
+    }
+  } else {
+    if (background === 'theme') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="url(#wms-ocean-grad)"/>`,
+      );
+    } else if (background !== 'transparent') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, activeTheme.ocean.mid)}"/>`,
+      );
+    }
+
+    // Subtle 5-tier ocean bathymetry bands + delicate isobath contour paths
+    if (background !== 'transparent' && (visibility.water || visibility.terrain)) {
+      const bathyPalette = getBathymetryZonePalette(activeTheme, 'surface');
+      const byZone = new Map<string, string[]>();
+      for (const cell of scene.cells) {
+        if (cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+        const d = polygonRingToPath(cell.polygon, fmt);
+        if (!d) continue;
+        const zone = resolveCellBathymetryZone(cell, scene.seaLevel);
+        const list = byZone.get(zone);
+        if (list) list.push(d);
+        else byZone.set(zone, [d]);
+      }
+      if (byZone.size > 0) {
+        const bathyOpacity = activeTheme.id === 'tracing-overlay' ? '0.55' : '0.74';
+        const zoneOrder = ['trench', 'basin', 'slope', 'shelf', 'shoal'] as const;
+        for (const z of zoneOrder) {
+          const paths = byZone.get(z);
+          if (!paths || paths.length === 0) continue;
+          const zFill = sanitizeColor(bathyPalette[z], activeTheme.ocean.mid);
+          bgParts.push(
+            `<path data-bathymetry-zone="${z}" d="${paths.join('')}" fill="${zFill}" fill-opacity="${bathyOpacity}" stroke="${zFill}" stroke-opacity="${bathyOpacity}" stroke-width="0.65"/>`,
+          );
+        }
+      }
+
+      if (scene.bathymetry?.contourSegments && scene.bathymetry.contourSegments.length > 0) {
+        let isoD = '';
+        for (const level of scene.bathymetry.contourSegments) {
+          for (const [a, b] of level.segments) {
+            isoD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+          }
+        }
+        if (isoD) {
+          const isoStroke = activeTheme.isDark
+            ? 'rgba(56, 189, 248, 0.22)'
+            : activeTheme.id === 'tracing-overlay'
+              ? 'rgba(100, 116, 139, 0.16)'
+              : 'rgba(52, 86, 108, 0.22)';
+          bgParts.push(
+            `<path id="ocean-bathymetry-contours" d="${isoD}" fill="none" stroke="${isoStroke}" stroke-width="0.75" stroke-linecap="round"/>`,
+          );
+        }
+      }
+    }
   }
 
-  if (visibility.grid || (activeTheme.id === 'dark-tactical' && background === 'theme')) {
+  if (visibility.grid || (!isBackdropTracingSvg && activeTheme.id === 'dark-tactical' && background === 'theme')) {
     const subtle = !visibility.grid;
     const step = Math.max(80, Math.round(width / 16));
     let gridD = '';
@@ -746,7 +915,7 @@ export function exportToSvg(
     }
   }
 
-  if ((visibility.water || visibility.terrain) && scene.shallowWaterPolygons.length > 0) {
+  if (!isBackdropTracingSvg && (visibility.water || visibility.terrain) && scene.shallowWaterPolygons.length > 0) {
     const shelfD = scene.shallowWaterPolygons
       .map((poly) => polygonRingToPath(poly, fmt))
       .filter(Boolean)
@@ -760,7 +929,7 @@ export function exportToSvg(
 
   // Multi-ring coastal ripples outside landmasses
   const rippleCount = Math.max(0, Math.min(5, activeTheme.ocean.coastRippleCount));
-  if ((visibility.water || visibility.terrain) && rippleCount > 0 && landmassCombinedD) {
+  if (!isBackdropTracingSvg && (visibility.water || visibility.terrain) && rippleCount > 0 && landmassCombinedD) {
     const rippleColor = sanitizeColor(activeTheme.ocean.coastRipple, '#6b858f');
     const shallowColor = sanitizeColor(activeTheme.ocean.shallow, '#cfe0df');
     for (let i = rippleCount; i >= 1; i -= 1) {
@@ -777,8 +946,8 @@ export function exportToSvg(
     }
   }
 
-  // Landmass base silhouette (visible when terrain or biomes are enabled)
-  if ((visibility.terrain || visibility.biomes) && landmassCombinedD) {
+  // Landmass base silhouette (visible when terrain or biomes are enabled and not backdrop-tracing)
+  if (!isBackdropTracingSvg && (visibility.terrain || visibility.biomes) && landmassCombinedD) {
     bgParts.push(
       `<path d="${landmassCombinedD}" fill="${sanitizeColor(activeTheme.land.base, '#efe3c8')}"/>`,
     );
@@ -788,7 +957,7 @@ export function exportToSvg(
   /* 2. layer-biomes (clipped cleanly to landmasses)                        */
   /* ---------------------------------------------------------------------- */
   const biomeParts: string[] = [];
-  if (visibility.biomes && scene.cells.length > 0) {
+  if (!isBackdropTracingSvg && visibility.biomes && scene.cells.length > 0) {
     // Group cells by biome color to keep SVG clean, compact, and editor-friendly
     const byBiome = new Map<string, string[]>();
     for (const cell of scene.cells) {
@@ -814,7 +983,7 @@ export function exportToSvg(
   /* 3. layer-terrain (elevation contours + hand-drawn terrain symbols)     */
   /* ---------------------------------------------------------------------- */
   const terrainParts: string[] = [];
-  if (visibility.terrain) {
+  if (!isBackdropTracingSvg && visibility.terrain) {
     const contourSegs = extractContourSegments(scene);
     if (contourSegs.length > 0 && activeTheme.land.contourLine) {
       let contourD = '';
@@ -875,7 +1044,7 @@ export function exportToSvg(
 
       if (polyD) {
         rPieces.push(
-          `<path d="${polyD}" fill="${fill}" fill-opacity="${fmt(activeTheme.realms.fillOpacity)}" fill-rule="evenodd"${landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
+          `<path d="${polyD}" fill="${fill}" fill-opacity="${fmt(activeTheme.realms.fillOpacity)}" fill-rule="evenodd"${!isBackdropTracingSvg && landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
         );
       }
 
@@ -888,7 +1057,7 @@ export function exportToSvg(
           : polyD;
 
       if (borderD) {
-        if (activeTheme.id === 'modern-atlas') {
+        if (activeTheme.id === 'modern-atlas' || activeTheme.id === 'tracing-overlay') {
           rPieces.push(
             `<path d="${borderD}" fill="none" stroke="${fill}" stroke-opacity="${fmt(activeTheme.realms.innerGlowOpacity ?? 0.36)}" stroke-width="${fmt(activeTheme.realms.innerBorderWidth ?? 6)}" stroke-linecap="round" stroke-linejoin="round"/>`,
           );
@@ -927,7 +1096,7 @@ export function exportToSvg(
       if (rSvg) waterParts.push(rSvg);
     }
   }
-  if ((visibility.terrain || visibility.biomes || visibility.water) && landmassCombinedD) {
+  if (!isBackdropTracingSvg && (visibility.terrain || visibility.biomes || visibility.water) && landmassCombinedD) {
     if (activeTheme.id === 'dark-tactical' || activeTheme.land.coastGlow) {
       const glow = sanitizeColor(
         activeTheme.land.coastGlow ?? activeTheme.land.coastlineStroke,
@@ -948,7 +1117,7 @@ export function exportToSvg(
   const routeParts: string[] = [];
   if (visibility.routes && scene.routes.length > 0) {
     const orderWeight = (k: RouteEntity['kind']): number =>
-      k === 'sea_lane' ? 0 : k === 'road' ? 1 : 2;
+      k === 'sea_lane' ? 0 : k === 'road' ? 1 : k === 'railway' ? 2 : 3;
     const sortedRoutes = [...scene.routes].sort(
       (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
     );
@@ -1148,6 +1317,59 @@ export function exportToSvg(
     decorationParts.push(`<g id="decoration-legend">${legendParts.join('')}</g>`);
   }
 
+  // Child map four-edge external junction anchor signposts (shapes in decorations, text in layer-labels)
+  if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
+    const pillBg = activeTheme.isDark ? '#0d1522' : '#fdf9f0';
+    const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#0f172a');
+    const anchorShapes: string[] = [];
+    for (const anchor of scene.boundaryAnchors) {
+      const label = formatBoundaryAnchorText(anchor);
+      const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
+      const pillH = 22;
+      const edgeInset = 18;
+      const rawX = Number.isFinite(anchor.position[0]) ? anchor.position[0] : anchor.edgeOffset * width;
+      const rawY = Number.isFinite(anchor.position[1]) ? anchor.position[1] : anchor.edgeOffset * height;
+
+      let cx = rawX;
+      let cy = rawY;
+      if (anchor.edge === 'north') {
+        cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
+        cy = edgeInset + pillH * 0.5;
+      } else if (anchor.edge === 'south') {
+        cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
+        cy = height - edgeInset - pillH * 0.5;
+      } else if (anchor.edge === 'west') {
+        cx = edgeInset + pillW * 0.5;
+        cy = Math.max(pillH * 0.5 + 14, Math.min(height - pillH * 0.5 - 14, rawY));
+      } else {
+        cx = width - edgeInset - pillW * 0.5;
+        cy = Math.max(pillH * 0.5 + 14, Math.min(height - pillH * 0.5 - 14, rawY));
+      }
+
+      const stroke = sanitizeColor(
+        anchor.kind === 'air_lane'
+          ? '#0284c7'
+          : anchor.kind === 'sea_lane'
+            ? activeTheme.routes.seaLaneColor
+            : anchor.kind === 'railway'
+              ? activeTheme.routes.railwayColor
+              : anchor.kind === 'river'
+                ? activeTheme.water.riverStroke
+                : activeTheme.routes.roadColor,
+        '#475569',
+      );
+      anchorShapes.push(
+        `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.25"/>`,
+      );
+      decorationTextParts.push(
+        `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
+      );
+    }
+    if (anchorShapes.length > 0) {
+      decorationParts.push(`<g id="decoration-boundary-anchors">${anchorShapes.join('')}</g>`);
+    }
+  }
+
   /* ---------------------------------------------------------------------- */
   /* 10. layer-labels (ALL typography consolidated cleanly at topmost layer)*/
   /* ---------------------------------------------------------------------- */
@@ -1204,10 +1426,13 @@ export function exportToSvg(
     : `<g id="layer-biomes"${visibility.biomes ? '' : ' display="none"'}>`;
 
   const titleText = escapeXml(doc.meta.title || 'World Map Studio');
+  const backdropAttrs = doc.view.backdrop
+    ? ` data-backdrop-asset="${escapeXml(doc.view.backdrop.assetId)}" data-backdrop-size="${fmt(doc.view.backdrop.width)}x${fmt(doc.view.backdrop.height)}"`
+    : '';
 
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}" role="img" aria-label="${titleText}" data-theme="${escapeXml(activeTheme.id)}" data-seed="${escapeXml(scene.seed)}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}" role="img" aria-label="${titleText}" data-theme="${escapeXml(activeTheme.id)}" data-seed="${escapeXml(scene.seed)}"${backdropAttrs}>`,
     `  <title>${titleText}</title>`,
     `  <defs>${defsParts.join('')}</defs>`,
     `  <g id="layer-background">${bgParts.join('')}</g>`,

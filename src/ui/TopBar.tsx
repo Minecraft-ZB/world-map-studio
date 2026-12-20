@@ -34,6 +34,7 @@ interface TopBarProps {
 export function TopBar({ studio }: TopBarProps) {
   const {
     document: doc,
+    atlasBreadcrumb,
     mode,
     isReadOnly,
     generateDrawerOpen,
@@ -52,6 +53,8 @@ export function TopBar({ studio }: TopBarProps) {
     showToast,
     saveState,
   } = studio;
+
+  const isDrilledIn = atlasBreadcrumb.length > 1;
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(doc.meta.title);
@@ -135,8 +138,8 @@ export function TopBar({ studio }: TopBarProps) {
 
   return (
     <header className="pointer-events-none fixed inset-x-0 top-2 z-30 flex items-start justify-between gap-1.5 px-2 sm:top-3 sm:gap-2 sm:px-3 md:px-4">
-      {/* Left Floating Capsule: Map Title + Seed + On-Demand Generate Drawer + Quick Random */}
-      <div className="wms-glass pointer-events-auto flex min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 py-1 sm:gap-1.5 sm:px-2 sm:py-1.5 md:flex-none md:max-w-[490px] lg:max-w-[580px]">
+      {/* Left Floating Capsule: Map Title + Seed + On-Demand Generate/Backdrop Drawer + Quick Random */}
+      <div className="wms-glass pointer-events-auto flex min-w-0 flex-1 items-center gap-1 rounded-full px-1.5 py-1 sm:gap-1.5 sm:px-2 sm:py-1.5 md:flex-none md:max-w-[440px] lg:max-w-[500px]">
         <div className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--wms-accent-soft)] text-[var(--wms-accent)] min-[380px]:flex">
           <Compass className="h-4 w-4" />
         </div>
@@ -164,6 +167,7 @@ export function TopBar({ studio }: TopBarProps) {
               type="button"
               disabled={isReadOnly}
               onClick={() => !isReadOnly && setEditingTitle(true)}
+              aria-label={isReadOnly ? doc.meta.title : `修改地图名称：${doc.meta.title}`}
               title={isReadOnly ? doc.meta.title : '点击修改地图名称'}
               className="group flex max-w-full items-center gap-1 truncate rounded-md px-1 py-0.5 text-left text-[13px] font-semibold text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:cursor-default disabled:hover:bg-transparent sm:gap-1.5 sm:text-[14px]"
             >
@@ -175,18 +179,20 @@ export function TopBar({ studio }: TopBarProps) {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleCopySeed}
-          aria-label={`复制世界种子 ${doc.generator.seed}`}
-          title={`点击复制世界种子：${doc.generator.seed}`}
-          className="hidden shrink-0 items-center gap-1 rounded-full border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 font-mono text-[12px] text-[var(--wms-text-muted)] transition-colors hover:text-[var(--wms-text)] lg:inline-flex"
-        >
-          <span className="max-w-[140px] truncate xl:max-w-[190px]">
-            {doc.generator.seed}
-          </span>
-          <Copy className="h-3 w-3 shrink-0 opacity-70" />
-        </button>
+        {!isDrilledIn && (
+          <button
+            type="button"
+            onClick={handleCopySeed}
+            aria-label={`复制世界种子 ${doc.generator.seed}`}
+            title={`点击复制世界种子：${doc.generator.seed}`}
+            className="hidden shrink-0 items-center gap-1 rounded-full border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 font-mono text-[12px] text-[var(--wms-text-muted)] transition-colors hover:text-[var(--wms-text)] lg:inline-flex"
+          >
+            <span className="max-w-[120px] truncate xl:max-w-[150px]">
+              {doc.generator.seed}
+            </span>
+            <Copy className="h-3 w-3 shrink-0 opacity-70" />
+          </button>
+        )}
 
         {!isReadOnly && (
           <>
@@ -194,16 +200,16 @@ export function TopBar({ studio }: TopBarProps) {
               type="button"
               onClick={handleToggleGenerateDrawer}
               aria-expanded={generateDrawerOpen}
-              aria-label="打开新建与重塑底图抽屉"
-              title="新建或按参数重塑世界底图"
-              className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium transition-all sm:px-3 sm:text-[13px] ${
+              aria-label="打开新建与底图抽屉"
+              title="导入图片底图或生成/手捏新世界"
+              className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 text-[12px] font-medium transition-colors duration-150 sm:px-3 sm:text-[13px] ${
                 generateDrawerOpen
                   ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
                   : 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)] hover:opacity-90'
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">新建 / 重塑底图</span>
+              <span className="hidden sm:inline">新建 / 底图</span>
             </button>
 
             <button
@@ -252,7 +258,7 @@ export function TopBar({ studio }: TopBarProps) {
 
         <div className="mx-0.5 hidden h-4 w-px bg-[var(--wms-border)] sm:block" />
 
-        {/* 3 Theme quick switch */}
+        {/* 4 Theme quick switch (Parchment / Atlas / Tactical / Tracing Overlay) */}
         <div
           className="hidden items-center gap-0.5 rounded-full bg-[var(--wms-surface-hover)] p-0.5 xl:flex"
           role="group"
@@ -260,23 +266,28 @@ export function TopBar({ studio }: TopBarProps) {
         >
           {THEME_LIST.map((t) => {
             const active = doc.view.themeId === t.id;
+            const isTracing = t.id === 'tracing-overlay';
             return (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTheme(t.id)}
-                title={t.name}
-                aria-label={`切换至${t.name}`}
+                title={t.description || t.name}
+                aria-label={`切换至${THEME_SHORT_LABELS[t.id] ?? t.name}主题`}
                 aria-pressed={active}
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[12px] transition-colors duration-150 ${
                   active
                     ? 'bg-[var(--wms-surface-elevated)] font-semibold text-[var(--wms-text)] shadow-xs'
                     : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
                 }`}
               >
                 <span
-                  className="h-2.5 w-2.5 rounded-full border border-black/20"
-                  style={{ background: t.land.base }}
+                  className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/25"
+                  style={{
+                    background: isTracing
+                      ? 'conic-gradient(#cbd5e1 90deg, #ffffff 90deg 180deg, #cbd5e1 180deg 270deg, #ffffff 270deg)'
+                      : t.land.base,
+                  }}
                 />
                 {THEME_SHORT_LABELS[t.id] ?? t.name}
               </button>
@@ -292,12 +303,14 @@ export function TopBar({ studio }: TopBarProps) {
         >
           {THEME_LIST.map((t) => {
             const active = doc.view.themeId === t.id;
+            const isTracing = t.id === 'tracing-overlay';
             return (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTheme(t.id)}
-                aria-label={`切换至${t.name}`}
+                aria-label={`切换至${THEME_SHORT_LABELS[t.id] ?? t.name}主题`}
+                aria-pressed={active}
                 title={t.name}
                 className={`h-5 w-5 shrink-0 rounded-full border-2 transition-transform sm:h-6 sm:w-6 ${
                   active
@@ -305,7 +318,9 @@ export function TopBar({ studio }: TopBarProps) {
                     : 'border-[var(--wms-border)]'
                 }`}
                 style={{
-                  background: `linear-gradient(135deg, ${t.ocean.mid} 50%, ${t.land.base} 50%)`,
+                  background: isTracing
+                    ? 'conic-gradient(#cbd5e1 90deg, #ffffff 90deg 180deg, #cbd5e1 180deg 270deg, #ffffff 270deg)'
+                    : `linear-gradient(135deg, ${t.ocean.mid} 50%, ${t.land.base} 50%)`,
                 }}
               />
             );

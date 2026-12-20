@@ -7,6 +7,16 @@
 
 import { z } from 'zod';
 import {
+  ALL_BOUNDARY_ANCHOR_EDGES,
+  ALL_BOUNDARY_ANCHOR_KINDS,
+  ALL_ERA_PRESET_IDS,
+  ALL_MAP_SCALE_KINDS,
+  ALL_VERTICAL_PORTAL_KINDS,
+  ALL_Z_LAYER_KINDS,
+  ATLAS_MANIFEST_FORMAT,
+  type AtlasManifest,
+} from './atlas';
+import {
   ALL_ANNOTATION_KINDS,
   ALL_BIOME_IDS,
   ALL_CONTINENT_TEMPLATES,
@@ -42,10 +52,12 @@ import {
 /* -------------------------------------------------------------------------- */
 
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const MAX_DOCUMENT_JSON_BYTES = 20 * 1024 * 1024; // 20 MB DoS guard
+export const MAX_DOCUMENT_JSON_BYTES = 20 * 1024 * 1024; // 20 MB DoS guard for light-shell JSON
 const SAFE_DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 const SAFE_HTTP_OR_RELATIVE_URL_REGEX = /^(https?:\/\/|\/|\.\.?\/)/i;
-const DANGEROUS_SCHEME_REGEX = /^\s*(javascript|vbscript|data:text\/html|data:application\/)/i;
+const SAFE_BLOB_PREVIEW_URL_REGEX = /^blob:(?:https?:\/\/|null\/|nodedata:)[^\s<>"']+$/i;
+const DANGEROUS_SCHEME_REGEX =
+  /^\s*(javascript|vbscript|data:text\/html|data:application\/|data:image\/svg\+xml)/i;
 
 export interface SanitizeResult<T = unknown> {
   value: T;
@@ -101,11 +113,58 @@ export function sanitizeUnsafeObject<T = unknown>(input: T): SanitizeResult<T> {
   };
 }
 
-function isSafeAssetUrl(url: string): boolean {
+export function isSafeAssetUrl(url: string): boolean {
   if (DANGEROUS_SCHEME_REGEX.test(url)) {
     return false;
   }
   return SAFE_DATA_IMAGE_URL_REGEX.test(url) || SAFE_HTTP_OR_RELATIVE_URL_REGEX.test(url);
+}
+
+function isSafePreviewUrl(url: string): boolean {
+  if (DANGEROUS_SCHEME_REGEX.test(url)) {
+    return false;
+  }
+  return isSafeAssetUrl(url) || SAFE_BLOB_PREVIEW_URL_REGEX.test(url);
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function measureInlineDataUrlBytes(rawDoc: Record<string, unknown>): number {
+  let total = 0;
+  const assets = rawDoc.assets;
+  if (isPlainRecord(assets)) {
+    for (const record of Object.values(assets)) {
+      if (isPlainRecord(record) && typeof record.dataUrl === 'string') {
+        total += record.dataUrl.length;
+      }
+    }
+  }
+  const view = rawDoc.view;
+  if (
+    isPlainRecord(view) &&
+    isPlainRecord(view.backdrop) &&
+    typeof view.backdrop.previewUrl === 'string' &&
+    view.backdrop.previewUrl.startsWith('data:')
+  ) {
+    total += view.backdrop.previewUrl.length;
+  }
+  return total;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -166,6 +225,12 @@ const realmTypeSchema = z.enum(ALL_REALM_TYPES);
 const regionKindSchema = z.enum(ALL_REGION_KINDS);
 const annotationKindSchema = z.enum(ALL_ANNOTATION_KINDS);
 const overlayPinKindSchema = z.enum(ALL_OVERLAY_PIN_KINDS);
+const zLayerKindSchema = z.enum(ALL_Z_LAYER_KINDS);
+const mapScaleKindSchema = z.enum(ALL_MAP_SCALE_KINDS);
+const eraPresetIdSchema = z.enum(ALL_ERA_PRESET_IDS);
+const verticalPortalKindSchema = z.enum(ALL_VERTICAL_PORTAL_KINDS);
+const boundaryAnchorEdgeSchema = z.enum(ALL_BOUNDARY_ANCHOR_EDGES);
+const boundaryAnchorKindSchema = z.enum(ALL_BOUNDARY_ANCHOR_KINDS);
 
 const hexColorSchema = z
   .string()
@@ -213,7 +278,7 @@ const coordinateSystemSchema = z
 const generatorParamsSchema = z
   .object({
     template: continentTemplateSchema.default('single-continent'),
-    cellCount: z.number().int().min(100).max(50_000).default(4500),
+    cellCount: z.number().int().min(16).max(50_000).default(4500),
     seaLevel: finiteNumber.min(0).max(1),
     roughness: finiteNumber.min(0).max(1),
     moisture: finiteNumber.min(0).max(1).default(0.55),
@@ -384,6 +449,50 @@ const layerVisibilitySchema = z
   })
   .passthrough();
 
+const imageTilePyramidLevelSchema = z.object({
+  level: z.number().int().nonnegative(),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  cols: z.number().int().positive(),
+  rows: z.number().int().positive(),
+  tiles: z.record(z.string(), z.string().min(1)),
+});
+
+const imageTilePyramidMetaSchema = z.object({
+  tileSize: z.number().int().min(64).max(4096),
+  maxZoomLevel: z.number().int().nonnegative(),
+  overviewHash: z.string().min(1).optional(),
+  overviewWidth: z.number().int().positive().optional(),
+  overviewHeight: z.number().int().positive().optional(),
+  levels: z.array(imageTilePyramidLevelSchema),
+});
+
+const backdropImageConfigSchema = z
+  .object({
+    assetId: z.string().min(1),
+    hash: z.string().min(1),
+    mimeType: z.string().min(1),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    byteSize: z.number().int().nonnegative(),
+    opacity: finiteNumber.min(0).max(1),
+    brightness: finiteNumber.min(0).max(3),
+    bounds: bboxSchema.optional(),
+    calibratedUnitsPerLogicalUnit: finiteNumber.positive().optional(),
+    tilePyramid: imageTilePyramidMetaSchema.optional(),
+    previewUrl: z
+      .string()
+      .refine(isSafePreviewUrl, '底图预览链接包含不安全的协议头或不受支持的 URL 类型')
+      .optional(),
+  })
+  .passthrough();
+
+const onionSkinConfigSchema = z.object({
+  enabled: z.boolean(),
+  targetZLayerId: z.string().min(1).optional(),
+  opacity: finiteNumber.min(0).max(1),
+});
+
 const viewStateSchema = z
   .object({
     themeId: themeIdSchema,
@@ -392,22 +501,114 @@ const viewStateSchema = z
       center: vec2Schema,
       zoom: finiteNumber.positive().max(64),
     }),
+    activeZLayerId: z.string().min(1).optional(),
+    onionSkin: onionSkinConfigSchema.optional(),
+    backdrop: backdropImageConfigSchema.nullable().optional(),
+    eraPreset: eraPresetIdSchema.optional(),
   })
   .passthrough();
 
-const assetRecordSchema = z.object({
-  id: z.string().min(1),
-  mimeType: z.string().min(1),
-  filename: z.string().optional(),
-  purpose: z.enum(['icon', 'overlay', 'thumbnail']),
-  width: z.number().int().positive().optional(),
-  height: z.number().int().positive().optional(),
-  hash: z.string().optional(),
-  dataUrl: z
-    .string()
-    .refine(isSafeAssetUrl, '资产链接包含不安全的协议头或不受支持的 data URL 类型')
-    .optional(),
+const assetRecordSchema = z
+  .object({
+    id: z.string().min(1),
+    mimeType: z.string().min(1),
+    filename: z.string().optional(),
+    purpose: z.enum(['icon', 'overlay', 'thumbnail', 'backdrop', 'tile']),
+    width: z.number().int().positive().optional(),
+    height: z.number().int().positive().optional(),
+    byteSize: z.number().int().nonnegative().optional(),
+    hash: z.string().min(1).optional(),
+    tilePyramid: imageTilePyramidMetaSchema.optional(),
+    /** Optional inline data URL; binary-pool assets omit dataUrl and reference by hash. */
+    dataUrl: z
+      .string()
+      .refine(isSafeAssetUrl, '资产链接包含不安全的协议头或不受支持的 data URL 类型')
+      .optional(),
+  })
+  .passthrough();
+
+const zLayerSchema = z
+  .object({
+    id: z.string().min(1),
+    kind: zLayerKindSchema,
+    zIndex: finiteNumber,
+    label: z.string().min(1).max(120),
+    enabled: z.boolean(),
+    annotations: z.array(annotationEntitySchema).optional(),
+    settlements: z.array(settlementEntitySchema).optional(),
+    routes: z.array(routeEntitySchema).optional(),
+    backdrop: backdropImageConfigSchema.optional(),
+    extensions: extensionMapSchema.optional(),
+  })
+  .passthrough();
+
+const verticalPortalSchema = z
+  .object({
+    id: z.string().min(1),
+    label: z.string().min(1).max(120),
+    fromZLayerId: z.string().min(1),
+    toZLayerId: z.string().min(1),
+    position: vec2Schema,
+    kind: verticalPortalKindSchema,
+    extensions: extensionMapSchema.optional(),
+  })
+  .passthrough();
+
+const boundaryAnchorSchema = z
+  .object({
+    id: z.string().min(1),
+    edge: boundaryAnchorEdgeSchema,
+    edgeOffset: finiteNumber.min(0).max(1),
+    position: vec2Schema,
+    angleRad: finiteNumber,
+    kind: boundaryAnchorKindSchema,
+    label: z.string().min(1).max(200),
+    targetName: z.string().max(200).optional(),
+    parentRouteId: z.string().min(1).optional(),
+    parentEntityId: z.string().min(1).optional(),
+  })
+  .passthrough();
+
+const mapNodeParentAnchorRefSchema = z.object({
+  entityId: z.string().min(1),
+  layer: z.enum(['settlements', 'regions', 'realms', 'annotations']),
+  position: vec2Schema,
 });
+
+const mapNodeStubSchema = z
+  .object({
+    nodeId: z.string().min(1),
+    worldKey: z.string().min(1),
+    title: z.string().min(1).max(200),
+    parentNodeId: z.string().min(1).nullable(),
+    parentAnchorRef: mapNodeParentAnchorRefSchema.optional(),
+    scaleKind: mapScaleKindSchema,
+    metersPerUnit: finiteNumber.positive(),
+    seed: z.string().min(1).max(256),
+    generatorId: z.string().min(1).max(128),
+    status: z.enum(['stub', 'materialized']),
+    boundaryAnchors: z.array(boundaryAnchorSchema).optional(),
+    zLayerIds: z.array(z.string().min(1)).optional(),
+    createdAt: z.string().min(1).optional(),
+    updatedAt: z.string().min(1).optional(),
+    extensions: extensionMapSchema.optional(),
+  })
+  .passthrough();
+
+const atlasManifestSchema = z
+  .object({
+    format: z.literal(ATLAS_MANIFEST_FORMAT),
+    schemaVersion: z.string().min(1),
+    atlasId: z.string().min(1),
+    title: z.string().min(1).max(200),
+    rootNodeId: z.string().min(1),
+    activeNodeId: z.string().min(1),
+    nodes: z.record(z.string().min(1), mapNodeStubSchema),
+    createdAt: z.string().min(1),
+    updatedAt: z.string().min(1),
+    extensions: extensionMapSchema.optional(),
+  })
+  .passthrough();
 
 /* ---- Living World Mutation Schemas ---- */
 
@@ -422,6 +623,8 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     elevation: finiteNumber.min(0).max(1).optional(),
     biome: biomeIdSchema.optional(),
     falloff: z.enum(['smooth', 'flat']).optional(),
+    jagged: finiteNumber.min(0).max(1).optional(),
+    skipHydrology: z.boolean().optional(),
     reason: z.string().optional(),
   }),
   z.object({
@@ -630,6 +833,9 @@ const mapDocumentV1Schema = z
     layers: mapLayersSchema,
     timeline: worldTimelineSchema.optional(),
     assets: z.record(z.string(), assetRecordSchema).default({}),
+    zLayers: z.array(zLayerSchema).optional(),
+    verticalPortals: z.array(verticalPortalSchema).optional(),
+    scaleKind: mapScaleKindSchema.optional(),
     extensionsUsed: z.array(extensionNamespaceKeySchema).default([]),
     extensions: extensionMapSchema.default({}),
   })
@@ -656,6 +862,10 @@ export type MutationValidationResult =
 
 export type OverlayPinValidationResult =
   | { ok: true; pin: TransientOverlayPin; warnings: ValidationIssue[] }
+  | { ok: false; errors: ValidationIssue[]; warnings: ValidationIssue[] };
+
+export type AtlasManifestValidationResult =
+  | { ok: true; manifest: AtlasManifest; warnings: ValidationIssue[] }
   | { ok: false; errors: ValidationIssue[]; warnings: ValidationIssue[] };
 
 function formatZodIssues(error: z.ZodError): ValidationIssue[] {
@@ -860,6 +1070,22 @@ export function validateDocument(input: unknown): DocumentValidationResult {
     });
   }
 
+  if (measureInlineDataUrlBytes(raw) > MAX_DOCUMENT_JSON_BYTES) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'assets',
+          code: 'PAYLOAD_TOO_LARGE',
+          severity: 'error',
+          message:
+            '轻壳文档内联资源体积超过 20MB 安全上限；超清底图请使用二进制资产池与 .worldmap.zip 归档存储。',
+        },
+      ],
+    };
+  }
+
   const { migrated, warnings: migrationWarnings } = migrateDocument(raw);
   warnings.push(...migrationWarnings);
 
@@ -908,7 +1134,7 @@ export function parseDocumentJson(rawText: string): DocumentValidationResult {
     };
   }
 
-  if (rawText.length > MAX_DOCUMENT_JSON_BYTES) {
+  if (rawText.length > MAX_DOCUMENT_JSON_BYTES || utf8ByteLength(rawText) > MAX_DOCUMENT_JSON_BYTES) {
     return {
       ok: false,
       warnings: [],
@@ -917,7 +1143,8 @@ export function parseDocumentJson(rawText: string): DocumentValidationResult {
           path: '$',
           code: 'PAYLOAD_TOO_LARGE',
           severity: 'error',
-          message: '地图文件体积超过 20MB 安全上限，已拒绝导入。',
+          message:
+            '轻壳 JSON 地图文件体积超过 20MB 安全上限，已拒绝导入；含超清原图的大工程请使用 .worldmap.zip 归档。',
         },
       ],
     };
@@ -1007,6 +1234,234 @@ export function validateOverlayPin(input: unknown): OverlayPinValidationResult {
   };
 }
 
+/**
+ * Lightweight validator & prototype-pollution sanitizer for `AtlasManifest`.
+ */
+export function validateAtlasManifest(rawInput: unknown): AtlasManifestValidationResult {
+  const warnings: ValidationIssue[] = [];
+  const sanitized = sanitizeUnsafeObject(rawInput);
+  if (sanitized.strippedPaths.length > 0) {
+    warnings.push({
+      path: sanitized.strippedPaths.join(', '),
+      code: 'PROTOTYPE_POLLUTION_STRIPPED',
+      severity: 'warning',
+      message: `检测到并已剥离图谱清单中的潜在原型链污染键（${sanitized.strippedPaths.join(', ')}）。`,
+    });
+  }
+
+  const raw = sanitized.value;
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: '$',
+          code: 'INVALID_ROOT',
+          severity: 'error',
+          message: '图谱清单（manifest.json）根节点必须是一个 JSON 对象。',
+        },
+      ],
+    };
+  }
+
+  if (raw.format !== ATLAS_MANIFEST_FORMAT) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'format',
+          code: 'INVALID_FORMAT',
+          severity: 'error',
+          message: `不是有效的图谱清单：期望 format 为 "${ATLAS_MANIFEST_FORMAT}"。`,
+        },
+      ],
+    };
+  }
+
+  if (typeof raw.schemaVersion !== 'string') {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'schemaVersion',
+          code: 'MISSING_SCHEMA_VERSION',
+          severity: 'error',
+          message: '图谱清单缺少合法的 schemaVersion 版本字段。',
+        },
+      ],
+    };
+  }
+
+  const semver = parseSemVer(raw.schemaVersion);
+  if (!semver) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'schemaVersion',
+          code: 'INVALID_SCHEMA_VERSION',
+          severity: 'error',
+          message: `图谱清单 schemaVersion "${raw.schemaVersion}" 不是合法的 SemVer 版本号。`,
+        },
+      ],
+    };
+  }
+
+  if (semver.major !== SUPPORTED_SCHEMA_MAJOR) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'schemaVersion',
+          code: 'UNSUPPORTED_MAJOR_VERSION',
+          severity: 'error',
+          message: `图谱清单主版本 ${raw.schemaVersion} 与当前支持的 ${SUPPORTED_SCHEMA_MAJOR}.x 不兼容，已拒绝加载。`,
+        },
+      ],
+    };
+  }
+
+  if (semver.minor > SUPPORTED_SCHEMA_MINOR) {
+    warnings.push({
+      path: 'schemaVersion',
+      code: 'NEWER_MINOR_VERSION',
+      severity: 'warning',
+      message: `图谱清单版本 ${raw.schemaVersion} 高于当前 ${CURRENT_SCHEMA_VERSION}，已以兼容模式读取。`,
+    });
+  }
+
+  const parsed = atlasManifestSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      warnings,
+      errors: formatZodIssues(parsed.error),
+    };
+  }
+
+  const data = parsed.data;
+  if (!Object.prototype.hasOwnProperty.call(data.nodes, data.rootNodeId)) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: 'rootNodeId',
+          code: 'MISSING_ROOT_NODE',
+          severity: 'error',
+          message: `图谱清单的根节点 "${data.rootNodeId}" 未在 nodes 映射中找到。`,
+        },
+      ],
+    };
+  }
+
+  let activeNodeId = data.activeNodeId;
+  if (!Object.prototype.hasOwnProperty.call(data.nodes, activeNodeId)) {
+    warnings.push({
+      path: 'activeNodeId',
+      code: 'ACTIVE_NODE_FALLBACK',
+      severity: 'warning',
+      message: `活跃节点 "${activeNodeId}" 不存在，已自动回退至根节点 "${data.rootNodeId}"。`,
+    });
+    activeNodeId = data.rootNodeId;
+  }
+
+  for (const [key, stub] of Object.entries(data.nodes)) {
+    if (stub.nodeId !== key) {
+      warnings.push({
+        path: `nodes.${key}.nodeId`,
+        code: 'NODE_KEY_MISMATCH',
+        severity: 'warning',
+        message: `节点键名 "${key}" 与 nodeId "${stub.nodeId}" 不一致。`,
+      });
+    }
+    if (
+      stub.parentNodeId !== null &&
+      !Object.prototype.hasOwnProperty.call(data.nodes, stub.parentNodeId)
+    ) {
+      warnings.push({
+        path: `nodes.${key}.parentNodeId`,
+        code: 'DANGLING_PARENT_NODE',
+        severity: 'warning',
+        message: `节点 "${key}" 引用了不存在的父节点 "${stub.parentNodeId}"。`,
+      });
+    }
+  }
+
+  const manifest: AtlasManifest = {
+    ...(data as Omit<AtlasManifest, 'schemaVersion' | 'activeNodeId'>),
+    schemaVersion: data.schemaVersion as AtlasManifest['schemaVersion'],
+    activeNodeId,
+  };
+
+  return {
+    ok: true,
+    manifest,
+    warnings,
+  };
+}
+
+/**
+ * Parses raw JSON text into a validated `AtlasManifest` without throwing.
+ */
+export function parseAtlasManifestJson(rawText: string): AtlasManifestValidationResult {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    return {
+      ok: false,
+      warnings: [],
+      errors: [
+        {
+          path: '$',
+          code: 'EMPTY_INPUT',
+          severity: 'error',
+          message: '图谱清单内容为空。',
+        },
+      ],
+    };
+  }
+
+  if (rawText.length > MAX_DOCUMENT_JSON_BYTES || utf8ByteLength(rawText) > MAX_DOCUMENT_JSON_BYTES) {
+    return {
+      ok: false,
+      warnings: [],
+      errors: [
+        {
+          path: '$',
+          code: 'PAYLOAD_TOO_LARGE',
+          severity: 'error',
+          message: '图谱清单体积超过 20MB 安全上限，已拒绝解析。',
+        },
+      ],
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      warnings: [],
+      errors: [
+        {
+          path: '$',
+          code: 'INVALID_JSON',
+          severity: 'error',
+          message: `图谱清单 JSON 语法损坏（${detail}）。`,
+        },
+      ],
+    };
+  }
+
+  return validateAtlasManifest(parsedJson);
+}
+
 /* -------------------------------------------------------------------------- */
 /* 5. Canonicalization, Serialization & Empty Document Factory                */
 /* -------------------------------------------------------------------------- */
@@ -1051,6 +1506,17 @@ function canonicalizeLayers(layers: MapDocumentV1['layers']): MapDocumentV1['lay
 export function canonicalizeDocument(doc: MapDocumentV1): MapDocumentV1 {
   const cloned = deepCloneJson(doc);
   cloned.layers = canonicalizeLayers(cloned.layers);
+  if (Array.isArray(cloned.zLayers)) {
+    cloned.zLayers = cloned.zLayers.map((zLayer) => ({
+      ...zLayer,
+      ...(zLayer.annotations ? { annotations: sortById(zLayer.annotations) } : {}),
+      ...(zLayer.settlements ? { settlements: sortById(zLayer.settlements) } : {}),
+      ...(zLayer.routes ? { routes: sortById(zLayer.routes) } : {}),
+    }));
+  }
+  if (Array.isArray(cloned.verticalPortals)) {
+    cloned.verticalPortals = sortById(cloned.verticalPortals);
+  }
   cloned.extensionsUsed = Array.from(new Set(cloned.extensionsUsed)).sort((a, b) =>
     a.localeCompare(b),
   );
