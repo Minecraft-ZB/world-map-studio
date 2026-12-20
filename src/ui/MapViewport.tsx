@@ -1,0 +1,1363 @@
+/**
+ * World Map Studio — Dual-Layer Canvas 2D + Synchronized Lightweight SVG Viewport
+ *
+ * Guarantees exact 1:1 ViewportTransform alignment between the offscreen-cached
+ * Canvas 2D cartographic base and the <300-node interactive SVG overlay layer.
+ * Supports desktop wheel/drag/Space-pan/settlement-drag/brush-painting and
+ * mobile single-finger pan + two-finger pinch-to-zoom via unified Pointer Events.
+ */
+
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { Maximize2, Minus, Plus } from 'lucide-react';
+import { hitTest } from '../engine';
+import {
+  MapCanvasRenderer,
+  buildInteractiveOverlayModel,
+  buildStarPolygon,
+  panViewport,
+  screenToWorld,
+  worldToScreen,
+  zoomAtPoint,
+  type OverlayAnnotationNode,
+  type OverlayPinNode,
+  type OverlaySettlementNode,
+} from '../renderer';
+import type { Vec2, ViewportTransform } from '../schema';
+import type { UseMapStudioReturn } from '../state';
+import { ROUTE_KIND_LABELS, SETTLEMENT_KIND_LABELS } from './labelsZh';
+
+interface MapViewportProps {
+  studio: UseMapStudioReturn;
+}
+
+interface DragSettlementState {
+  id: string;
+  startScreen: Vec2;
+  worldPos: Vec2;
+  active: boolean;
+}
+
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 6;
+const DRAG_THRESHOLD_PX = 5;
+const BRUSH_THROTTLE_MS = 80;
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function pointsToSvgAttr(points: readonly Vec2[]): string {
+  return points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+}
+
+function renderSettlementGlyph(node: OverlaySettlementNode, screenPos: Vec2) {
+  const [x, y] = screenPos;
+  const r = node.radius;
+  const isRuined = node.status === 'ruined';
+
+  return (
+    <g
+      key={node.id}
+      data-entity-id={node.entityId}
+      data-layer="settlements"
+      opacity={isRuined ? 0.74 : 1}
+      className="cursor-pointer"
+    >
+      <circle cx={x} cy={y} r={r + 2.4} fill={node.haloColor} fillOpacity={0.74} />
+      {node.kind === 'capital' ? (
+        <>
+          <circle
+            cx={x}
+            cy={y}
+            r={r * 1.14}
+            fill={node.haloColor}
+            stroke={node.stroke}
+            strokeWidth={1.6}
+          />
+          <polygon
+            points={pointsToSvgAttr(buildStarPolygon(x, y, r * 0.94, r * 0.42, 5))}
+            fill={node.fill}
+            stroke={node.stroke}
+            strokeWidth={1.1}
+            strokeLinejoin="round"
+          />
+        </>
+      ) : node.kind === 'fortress' ? (
+        <path
+          d={`M${x - r * 0.85},${y - r * 0.85}L${x + r * 0.85},${y - r * 0.85}L${x + r * 0.85},${y + r * 0.15}Q${x},${y + r * 1.15} ${x - r * 0.85},${y + r * 0.15}Z`}
+          fill={node.fill}
+          stroke={node.stroke}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+        />
+      ) : node.kind === 'port' ? (
+        <>
+          <circle
+            cx={x}
+            cy={y}
+            r={r}
+            fill={node.fill}
+            stroke={node.stroke}
+            strokeWidth={1.35}
+          />
+          <path
+            d={`M${x},${y - r * 0.55}L${x},${y + r * 0.52}M${x - r * 0.42},${y - r * 0.18}L${x + r * 0.42},${y - r * 0.18}M${x - r * 0.5},${y + r * 0.18}Q${x},${y + r * 0.72} ${x + r * 0.5},${y + r * 0.18}`}
+            fill="none"
+            stroke={node.stroke}
+            strokeWidth={1.25}
+            strokeLinecap="round"
+          />
+        </>
+      ) : node.kind === 'city' ? (
+        <>
+          <circle
+            cx={x}
+            cy={y}
+            r={r}
+            fill={node.fill}
+            stroke={node.stroke}
+            strokeWidth={1.55}
+          />
+          <circle cx={x} cy={y} r={r * 0.42} fill={node.stroke} />
+        </>
+      ) : node.kind === 'landmark' ? (
+        <polygon
+          points={`${x},${y - r} ${x + r * 0.82},${y} ${x},${y + r} ${x - r * 0.82},${y}`}
+          fill={node.fill}
+          stroke={node.stroke}
+          strokeWidth={1.35}
+          strokeLinejoin="round"
+        />
+      ) : (
+        <circle
+          cx={x}
+          cy={y}
+          r={r}
+          fill={node.fill}
+          stroke={node.stroke}
+          strokeWidth={1.3}
+        />
+      )}
+
+      {/* Living World status badge */}
+      {node.statusBadge === 'building' && node.statusColor && (
+        <circle
+          cx={x}
+          cy={y}
+          r={r + 3.8}
+          fill="none"
+          stroke={node.statusColor}
+          strokeWidth={1.65}
+          strokeDasharray="3.2 2.4"
+        />
+      )}
+      {node.statusBadge === 'damaged' && node.statusColor && (
+        <polygon
+          points={`${x + r * 0.95},${y - r * 0.95 - 4.2} ${x + r * 0.95 + 4.2},${y - r * 0.95 + 3.4} ${x + r * 0.95 - 4.2},${y - r * 0.95 + 3.4}`}
+          fill={node.statusColor}
+          stroke={node.haloColor}
+          strokeWidth={1.1}
+          strokeLinejoin="round"
+        />
+      )}
+      {node.statusBadge === 'ruined' && node.statusColor && (
+        <path
+          d={`M${x - r * 0.72},${y - r * 0.72}L${x + r * 0.72},${y + r * 0.72}M${x + r * 0.72},${y - r * 0.72}L${x - r * 0.72},${y + r * 0.72}`}
+          fill="none"
+          stroke={node.statusColor}
+          strokeWidth={1.7}
+          strokeLinecap="round"
+        />
+      )}
+
+      <title>{node.name}</title>
+    </g>
+  );
+}
+
+function renderAnnotationGlyph(ann: OverlayAnnotationNode, haloColor: string) {
+  const [x, y] = ann.screenPosition;
+  const r = 6.2;
+
+  if (ann.badgeKind === 'area' && ann.screenPolygon && ann.screenPolygon.length >= 3) {
+    return (
+      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
+        <polygon
+          points={pointsToSvgAttr(ann.screenPolygon)}
+          fill={ann.color}
+          fillOpacity={0.16}
+          stroke={ann.color}
+          strokeWidth={1.6}
+          strokeDasharray="5 4"
+        />
+        <title>{ann.text}</title>
+      </g>
+    );
+  }
+
+  if (ann.badgeKind === 'label') {
+    return null;
+  }
+
+  if (ann.badgeKind === 'warning') {
+    return (
+      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
+        <polygon
+          points={`${x},${y - r * 1.2} ${x + r * 1.15},${y + r * 0.95} ${x - r * 1.15},${y + r * 0.95}`}
+          fill={ann.color}
+          stroke={haloColor}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+        />
+        <line
+          x1={x}
+          y1={y - r * 0.45}
+          x2={x}
+          y2={y + r * 0.25}
+          stroke="#ffffff"
+          strokeWidth={1.6}
+          strokeLinecap="round"
+        />
+        <circle cx={x} cy={y + r * 0.58} r={1} fill="#ffffff" />
+        <title>{ann.text}</title>
+      </g>
+    );
+  }
+
+  if (ann.badgeKind === 'battle') {
+    const s = r * 0.72;
+    return (
+      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
+        <circle cx={x} cy={y} r={r * 1.22} fill={haloColor} fillOpacity={0.9} />
+        <circle
+          cx={x}
+          cy={y}
+          r={r * 1.05}
+          fill={ann.color}
+          fillOpacity={0.18}
+          stroke={ann.color}
+          strokeWidth={1.3}
+        />
+        <path
+          d={`M${x - s},${y - s}L${x + s},${y + s}M${x + s},${y - s}L${x - s},${y + s}`}
+          stroke={ann.color}
+          strokeWidth={1.85}
+          strokeLinecap="round"
+        />
+        <title>{ann.text}</title>
+      </g>
+    );
+  }
+
+  // Default teardrop pin / note
+  return (
+    <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
+      <path
+        d={`M${x},${y + r * 0.65}L${x - r * 0.75},${y - r * 0.45}A${r * 0.78},${r * 0.78} 0 1,1 ${x + r * 0.75},${y - r * 0.45}Z`}
+        fill={ann.color}
+        stroke={haloColor}
+        strokeWidth={1.45}
+        strokeLinejoin="round"
+      />
+      <circle cx={x} cy={y - r * 0.55} r={r * 0.28} fill="#ffffff" fillOpacity={0.92} />
+      <title>{ann.text}</title>
+    </g>
+  );
+}
+
+function renderOverlayPin(pin: OverlayPinNode, fontSans: string) {
+  const [x, y] = pin.screenPosition;
+  const r = 8.5;
+
+  return (
+    <g key={`pin_${pin.namespace}_${pin.id}`} data-entity-id={pin.id} data-layer="overlays">
+      {/* Pulse beacon ring */}
+      {pin.pulse && (
+        <circle
+          cx={x}
+          cy={y}
+          r={r + 4}
+          fill="none"
+          stroke={pin.color}
+          strokeWidth={2}
+          className="wms-pulse-ring"
+        />
+      )}
+
+      {/* Optional heading wedge for armies/expeditions */}
+      {pin.heading !== undefined && Number.isFinite(pin.heading) && (
+        <g transform={`translate(${x}, ${y}) rotate(${pin.heading})`}>
+          <polygon
+            points={`${r + 7},0 ${r + 1},-4 ${r + 1},4`}
+            fill={pin.color}
+            stroke={pin.haloColor}
+            strokeWidth={1}
+            strokeLinejoin="round"
+          />
+        </g>
+      )}
+
+      {/* Outer glow */}
+      <circle cx={x} cy={y} r={r + 3.2} fill={pin.color} fillOpacity={0.22} />
+
+      {/* Main token disc */}
+      <circle
+        cx={x}
+        cy={y}
+        r={r}
+        fill={pin.color}
+        stroke={pin.haloColor}
+        strokeWidth={2}
+      />
+
+      {/* Inner semantic glyph */}
+      {pin.glyphKind === 'party' ? (
+        <polygon
+          points={pointsToSvgAttr(buildStarPolygon(x, y, 4.8, 2.2, 4))}
+          fill="#ffffff"
+        />
+      ) : pin.glyphKind === 'army' ? (
+        <path
+          d={`M${x - 3.6},${y - 3.4}L${x + 3.6},${y - 3.4}L${x + 3.6},${y + 0.6}Q${x},${y + 4.8} ${x - 3.6},${y + 0.6}Z`}
+          fill="#ffffff"
+        />
+      ) : pin.glyphKind === 'quest' ? (
+        <path
+          d={`M${x},${y - 4}L${x},${y + 1.2}M${x},${y + 3.6}L${x},${y + 3.8}`}
+          stroke="#ffffff"
+          strokeWidth={2}
+          strokeLinecap="round"
+        />
+      ) : (
+        <circle cx={x} cy={y} r={2.8} fill="#ffffff" />
+      )}
+
+      {/* Crisp label beneath dynamic pin */}
+      <text
+        x={x}
+        y={y + r + 13}
+        textAnchor="middle"
+        dominantBaseline="central"
+        fontFamily={fontSans}
+        fontSize={12.5}
+        fontWeight={600}
+        fill={pin.color}
+        stroke={pin.haloColor}
+        strokeWidth={3.6}
+        strokeLinejoin="round"
+        paintOrder="stroke"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        {pin.label}
+      </text>
+
+      <title>{pin.tooltip ? `${pin.label} — ${pin.tooltip}` : pin.label}</title>
+    </g>
+  );
+}
+
+export function MapViewport({ studio }: MapViewportProps) {
+  const {
+    document: doc,
+    scene,
+    theme,
+    viewport,
+    mode,
+    isEmbed,
+    controls,
+    activeTool,
+    toolSettings,
+    routeDraft,
+    setRouteDraft,
+    selection,
+    setSelection,
+    hoveredEntityId,
+    setHoveredEntityId,
+    highlightedEntityIds,
+    highlightColors,
+    allOverlays,
+    setViewportDirect,
+    handleViewportResize,
+    zoomByFactor,
+    fitToScreen,
+    runMutation,
+    beginBrushStroke,
+    applyBrushStep,
+    endBrushStroke,
+    notifyMapClick,
+    showToast,
+  } = studio;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendererRef = useRef<MapCanvasRenderer | null>(null);
+
+  const [spacePressed, setSpacePressed] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [pointerScreen, setPointerScreen] = useState<Vec2 | null>(null);
+  const [dragSettlement, setDragSettlement] = useState<DragSettlementState | null>(null);
+
+  // Refs for low-latency pointer handling without re-subscribing listeners
+  const viewportRef = useRef<ViewportTransform>(viewport);
+  viewportRef.current = viewport;
+
+  const activePointersRef = useRef<Map<number, Vec2>>(new Map());
+  const panStateRef = useRef<{
+    pointerId: number;
+    lastScreen: Vec2;
+    startScreen: Vec2;
+    moved: boolean;
+    button: number;
+  } | null>(null);
+  const pinchStateRef = useRef<{
+    lastDist: number;
+    lastMid: Vec2;
+  } | null>(null);
+  const brushActivePointerRef = useRef<number | null>(null);
+  const lastBrushTimeRef = useRef<number>(0);
+  const lastBrushWorldRef = useRef<Vec2 | null>(null);
+  const dragSettleRef = useRef<DragSettlementState | null>(null);
+  dragSettleRef.current = dragSettlement;
+
+  // Initialize Canvas renderer once
+  useEffect(() => {
+    const renderer = new MapCanvasRenderer();
+    rendererRef.current = renderer;
+    return () => {
+      renderer.dispose();
+      rendererRef.current = null;
+    };
+  }, []);
+
+  // Measure container size via ResizeObserver
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        handleViewportResize(Math.round(rect.width), Math.round(rect.height));
+      }
+    };
+
+    measure();
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [handleViewportResize]);
+
+  // Spacebar temporary hand pan
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setSpacePressed(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpacePressed(false);
+      }
+    };
+    const onBlur = () => setSpacePressed(false);
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  // Non-passive wheel listener for cursor-centered zooming (0.35x .. 6x)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const localPoint: Vec2 = [e.clientX - rect.left, e.clientY - rect.top];
+      const delta = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaY;
+      const factor = Math.exp(-delta * 0.00145);
+      const next = zoomAtPoint(viewportRef.current, localPoint, factor, MIN_ZOOM, MAX_ZOOM);
+      setViewportDirect(next);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [setViewportDirect]);
+
+  // Synchronous Canvas 2D frame paint matched strictly to React's SVG overlay viewport
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const renderer = rendererRef.current;
+    if (!canvas || !renderer) return;
+    if (viewport.viewportWidth <= 0 || viewport.viewportHeight <= 0) return;
+
+    renderer.render(canvas, scene, theme, {
+      visibility: doc.view.layerVisibility,
+      viewport,
+      selectedEntityId: selection?.entityId ?? null,
+      highlightedEntityIds,
+      highlightColors,
+      overlays: allOverlays,
+      scaleConfig: doc.coordinateSystem.scale,
+      renderInteractiveOnCanvas: false,
+      drawScreenDecorations: true,
+      decorationLayout: 'bottom-left',
+      showFrame: false,
+    });
+  }, [
+    allOverlays,
+    doc.coordinateSystem.scale,
+    doc.view.layerVisibility,
+    highlightColors,
+    highlightedEntityIds,
+    scene,
+    selection?.entityId,
+    theme,
+    viewport,
+  ]);
+
+  // Compute lightweight (<300 nodes) SVG overlay model sharing the exact same ViewportTransform
+  const overlayModel = useMemo(
+    () =>
+      buildInteractiveOverlayModel(scene, theme, doc.view.layerVisibility, viewport, {
+        selectedEntityId: selection?.entityId ?? null,
+        hoveredEntityId,
+        highlightedEntityIds,
+        highlightColors,
+        overlays: allOverlays,
+        scaleConfig: doc.coordinateSystem.scale,
+      }),
+    [
+      allOverlays,
+      doc.coordinateSystem.scale,
+      doc.view.layerVisibility,
+      highlightColors,
+      highlightedEntityIds,
+      hoveredEntityId,
+      scene,
+      selection?.entityId,
+      theme,
+      viewport,
+    ],
+  );
+
+  const getLocalScreenPoint = useCallback((clientX: number, clientY: number): Vec2 => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return [clientX, clientY];
+    return [clientX - rect.left, clientY - rect.top];
+  }, []);
+
+  const applyBrushAtWorld = useCallback(
+    (worldPt: Vec2, force = false) => {
+      const now = performance.now();
+      const radius =
+        activeTool === 'terrain'
+          ? toolSettings.terrainBrushRadius
+          : toolSettings.realmBrushRadius;
+
+      if (!force) {
+        const dt = now - lastBrushTimeRef.current;
+        const prevPt = lastBrushWorldRef.current;
+        const distMoved = prevPt
+          ? Math.hypot(worldPt[0] - prevPt[0], worldPt[1] - prevPt[1])
+          : Infinity;
+        if (dt < BRUSH_THROTTLE_MS && distMoved < radius * 0.35) {
+          return;
+        }
+      }
+
+      lastBrushTimeRef.current = now;
+      lastBrushWorldRef.current = worldPt;
+
+      if (activeTool === 'terrain') {
+        if (toolSettings.terrainBrushMode === 'set_biome') {
+          applyBrushStep(
+            {
+              type: 'terrain:modify',
+              mode: 'set_biome',
+              center: worldPt,
+              radius,
+              biome: toolSettings.terrainBrushBiome,
+              falloff: 'flat',
+            },
+            '绘制生物群系',
+          );
+        } else {
+          applyBrushStep(
+            {
+              type: 'terrain:modify',
+              mode: toolSettings.terrainBrushMode,
+              center: worldPt,
+              radius,
+              delta: 0.14,
+              falloff: 'smooth',
+            },
+            toolSettings.terrainBrushMode === 'raise' ? '笔刷抬升地形' : '笔刷沉降地形',
+          );
+        }
+      } else if (activeTool === 'realm') {
+        const targetRealm = toolSettings.realmBrushTargetId
+          ? doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId)
+          : null;
+        applyBrushStep(
+          {
+            type: 'territory:transfer',
+            targetRealmId: targetRealm ? targetRealm.id : null,
+            center: worldPt,
+            radius,
+            updateSettlements: true,
+          },
+          targetRealm ? `扩划「${targetRealm.name}」疆域` : '清除势力疆域为无主之地',
+        );
+      }
+    },
+    [activeTool, applyBrushStep, doc.layers.realms, toolSettings],
+  );
+
+  const handleEditorToolClick = useCallback(
+    (
+      worldPt: Vec2,
+      screenPt: Vec2,
+      modifiers: { shift: boolean; ctrl: boolean; alt: boolean; meta: boolean },
+    ) => {
+      const clampedWorld: Vec2 = [
+        Math.round(clamp(worldPt[0], 10, scene.width - 10) * 10) / 10,
+        Math.round(clamp(worldPt[1], 10, scene.height - 10) * 10) / 10,
+      ];
+      const worldTolerance = Math.max(10, 15 / Math.max(0.35, viewportRef.current.scale));
+
+      if (mode !== 'editor' || activeTool === 'select') {
+        const hit = hitTest(scene, worldPt, worldTolerance, allOverlays);
+        notifyMapClick(hit, screenPt, modifiers);
+        return;
+      }
+
+      if (activeTool === 'settlement') {
+        const kind = toolSettings.settlementKind;
+        const kindLabel = SETTLEMENT_KIND_LABELS[kind];
+        const nextNum = doc.layers.settlements.length + 1;
+        const res = runMutation(
+          {
+            type: 'settlement:create',
+            settlement: {
+              name: `新${kindLabel} ${nextNum}`,
+              kind,
+              status: 'thriving',
+              position: clampedWorld,
+              source: 'manual',
+            },
+          },
+          { actor: 'user' },
+        );
+        const createdId = res.affectedEntityIds[0];
+        if (createdId) {
+          setSelection({ layer: 'settlements', entityId: createdId });
+        }
+        showToast(`已新建${kindLabel}，可在右侧面板修改名称与属性`, 'success');
+        return;
+      }
+
+      if (activeTool === 'route') {
+        const hit = hitTest(scene, worldPt, worldTolerance * 1.25, []);
+        const snappedSettlement =
+          hit.kind === 'settlement' && hit.entityId
+            ? doc.layers.settlements.find((s) => s.id === hit.entityId)
+            : undefined;
+
+        const targetPoint: Vec2 = snappedSettlement
+          ? [snappedSettlement.position[0], snappedSettlement.position[1]]
+          : clampedWorld;
+        const targetId = snappedSettlement?.id ?? null;
+        const targetLabel = snappedSettlement?.name ?? '自定义点位';
+
+        if (!routeDraft) {
+          setRouteDraft({
+            fromId: targetId,
+            fromPoint: targetPoint,
+            fromLabel: targetLabel,
+          });
+          showToast(
+            `已选起点「${targetLabel}」，请点击终点城镇或画布完成${ROUTE_KIND_LABELS[toolSettings.routeKind]}修筑`,
+            'info',
+          );
+          return;
+        }
+
+        if (targetId && routeDraft.fromId && targetId === routeDraft.fromId) {
+          showToast('终点与起点相同，请选择另一座城镇或画布位置', 'warning');
+          return;
+        }
+
+        const kind = toolSettings.routeKind;
+        const kindLabel = ROUTE_KIND_LABELS[kind];
+        const routeName =
+          routeDraft.fromId && targetId
+            ? `${routeDraft.fromLabel}—${targetLabel}${kindLabel}`
+            : `新${kindLabel} ${doc.layers.routes.length + 1}`;
+
+        const res = runMutation(
+          {
+            type: 'route:create',
+            route: {
+              name: routeName,
+              kind,
+              status: 'active',
+              fromId: routeDraft.fromId,
+              toId: targetId,
+              autoPath: Boolean(routeDraft.fromId && targetId),
+              waypoints:
+                routeDraft.fromId && targetId
+                  ? undefined
+                  : [routeDraft.fromPoint, targetPoint],
+              source: 'manual',
+            },
+          },
+          { actor: 'user' },
+        );
+
+        setRouteDraft(null);
+        const createdId = res.affectedEntityIds[0];
+        if (createdId) {
+          setSelection({ layer: 'routes', entityId: createdId });
+        }
+        showToast(`已修筑「${routeName}」`, 'success');
+        return;
+      }
+
+      if (activeTool === 'annotation') {
+        const preset = toolSettings.annotationPreset;
+        const styleMap = {
+          pin: {
+            kind: 'pin' as const,
+            text: '新地图标注',
+            style: { color: theme.overlays.questColor },
+          },
+          warning: {
+            kind: 'pin' as const,
+            text: '危险警示点',
+            style: { color: theme.overlays.alertColor, badge: '警示', icon: 'warning' },
+          },
+          battle: {
+            kind: 'pin' as const,
+            text: '战役发生地',
+            style: { color: theme.overlays.armyColor, badge: '战地', icon: 'battle' },
+          },
+          label: {
+            kind: 'label' as const,
+            text: '新地理标注',
+            style: { color: theme.typography.settlementColor, fontSize: 13 },
+          },
+        }[preset];
+
+        const res = runMutation(
+          {
+            type: 'annotation:upsert',
+            annotation: {
+              kind: styleMap.kind,
+              text: styleMap.text,
+              position: clampedWorld,
+              style: styleMap.style,
+              source: 'manual',
+            },
+          },
+          { actor: 'user' },
+        );
+        const createdId = res.affectedEntityIds[0];
+        if (createdId) {
+          setSelection({ layer: 'annotations', entityId: createdId });
+        }
+        showToast('已添加地图标注，可在右侧面板修改文字', 'success');
+      }
+    },
+    [
+      activeTool,
+      allOverlays,
+      doc.layers.routes.length,
+      doc.layers.settlements,
+      mode,
+      notifyMapClick,
+      routeDraft,
+      runMutation,
+      scene,
+      setRouteDraft,
+      setSelection,
+      showToast,
+      theme.overlays.alertColor,
+      theme.overlays.armyColor,
+      theme.overlays.questColor,
+      theme.typography.settlementColor,
+      toolSettings,
+    ],
+  );
+
+  const onPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button === 2) return;
+      const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
+      setPointerScreen(screenPt);
+
+      activePointersRef.current.set(e.pointerId, screenPt);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+
+      // Two-finger pinch-to-zoom initialization
+      if (activePointersRef.current.size === 2) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+        const mid: Vec2 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
+        pinchStateRef.current = { lastDist: Math.max(1, dist), lastMid: mid };
+        panStateRef.current = null;
+        if (brushActivePointerRef.current !== null) {
+          brushActivePointerRef.current = null;
+          endBrushStroke();
+        }
+        setDragSettlement(null);
+        return;
+      }
+
+      const worldPt = screenToWorld(screenPt, viewportRef.current);
+      const isForcePan = e.button === 1 || spacePressed;
+      const isBrushTool =
+        mode === 'editor' && (activeTool === 'terrain' || activeTool === 'realm');
+      const canBrushWithPointer =
+        isBrushTool &&
+        !isForcePan &&
+        e.button === 0 &&
+        (e.pointerType !== 'touch' || toolSettings.touchDrawLocked);
+
+      if (canBrushWithPointer) {
+        brushActivePointerRef.current = e.pointerId;
+        lastBrushTimeRef.current = 0;
+        lastBrushWorldRef.current = null;
+        beginBrushStroke();
+        applyBrushAtWorld(worldPt, true);
+        return;
+      }
+
+      // Settlement direct drag in editor select mode (mouse / pen / touch)
+      if (mode === 'editor' && activeTool === 'select' && !isForcePan && e.button === 0) {
+        const tol = Math.max(11, 15 / Math.max(0.35, viewportRef.current.scale));
+        const hit = hitTest(scene, worldPt, tol, allOverlays);
+        if (hit.kind === 'settlement' && hit.entityId) {
+          const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
+          if (stl) {
+            setDragSettlement({
+              id: stl.id,
+              startScreen: screenPt,
+              worldPos: [stl.position[0], stl.position[1]],
+              active: false,
+            });
+            panStateRef.current = {
+              pointerId: e.pointerId,
+              lastScreen: screenPt,
+              startScreen: screenPt,
+              moved: false,
+              button: e.button,
+            };
+            return;
+          }
+        }
+      }
+
+      // Default: track pan (or click on release if movement < DRAG_THRESHOLD_PX)
+      panStateRef.current = {
+        pointerId: e.pointerId,
+        lastScreen: screenPt,
+        startScreen: screenPt,
+        moved: false,
+        button: e.button,
+      };
+      if (isForcePan) {
+        setIsPanning(true);
+      }
+    },
+    [
+      activeTool,
+      allOverlays,
+      applyBrushAtWorld,
+      beginBrushStroke,
+      doc.layers.settlements,
+      endBrushStroke,
+      getLocalScreenPoint,
+      mode,
+      scene,
+      spacePressed,
+      toolSettings.touchDrawLocked,
+    ],
+  );
+
+  const onPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
+      setPointerScreen(screenPt);
+
+      if (activePointersRef.current.has(e.pointerId)) {
+        activePointersRef.current.set(e.pointerId, screenPt);
+      }
+
+      // Handle 2-finger pinch zoom & pan
+      if (activePointersRef.current.size === 2 && pinchStateRef.current) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.max(1, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
+        const mid: Vec2 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
+
+        const prev = pinchStateRef.current;
+        const dx = mid[0] - prev.lastMid[0];
+        const dy = mid[1] - prev.lastMid[1];
+        const ratio = dist / prev.lastDist;
+
+        let nextVp = panViewport(viewportRef.current, dx, dy);
+        nextVp = zoomAtPoint(nextVp, mid, ratio, MIN_ZOOM, MAX_ZOOM);
+        setViewportDirect(nextVp);
+
+        pinchStateRef.current = { lastDist: dist, lastMid: mid };
+        return;
+      }
+
+      // Active brush dragging
+      if (brushActivePointerRef.current === e.pointerId) {
+        const worldPt = screenToWorld(screenPt, viewportRef.current);
+        applyBrushAtWorld(worldPt, false);
+        return;
+      }
+
+      // Active settlement dragging
+      const curDrag = dragSettleRef.current;
+      if (curDrag && panStateRef.current?.pointerId === e.pointerId) {
+        const totalDist = Math.hypot(
+          screenPt[0] - curDrag.startScreen[0],
+          screenPt[1] - curDrag.startScreen[1],
+        );
+        if (curDrag.active || totalDist > DRAG_THRESHOLD_PX) {
+          const wp = screenToWorld(screenPt, viewportRef.current);
+          const clamped: Vec2 = [
+            Math.round(clamp(wp[0], 10, scene.width - 10) * 10) / 10,
+            Math.round(clamp(wp[1], 10, scene.height - 10) * 10) / 10,
+          ];
+          setDragSettlement({
+            ...curDrag,
+            active: true,
+            worldPos: clamped,
+          });
+          panStateRef.current.moved = true;
+        }
+        return;
+      }
+
+      // Map panning
+      const pan = panStateRef.current;
+      if (pan && pan.pointerId === e.pointerId) {
+        const dx = screenPt[0] - pan.lastScreen[0];
+        const dy = screenPt[1] - pan.lastScreen[1];
+        const totalDist = Math.hypot(
+          screenPt[0] - pan.startScreen[0],
+          screenPt[1] - pan.startScreen[1],
+        );
+        const allowPan =
+          pan.button === 1 ||
+          spacePressed ||
+          mode !== 'editor' ||
+          activeTool === 'select' ||
+          ((activeTool === 'terrain' || activeTool === 'realm') &&
+            e.pointerType === 'touch' &&
+            !toolSettings.touchDrawLocked);
+
+        if (allowPan && (pan.moved || totalDist > DRAG_THRESHOLD_PX)) {
+          pan.moved = true;
+          pan.lastScreen = screenPt;
+          setIsPanning(true);
+          setViewportDirect(panViewport(viewportRef.current, dx, dy));
+        }
+        return;
+      }
+
+      // Lightweight hover detection for pointer feedback (mouse only)
+      if (e.pointerType === 'mouse') {
+        const worldPt = screenToWorld(screenPt, viewportRef.current);
+        const tol = Math.max(10, 14 / Math.max(0.35, viewportRef.current.scale));
+        const hit = hitTest(scene, worldPt, tol, allOverlays);
+        const nextHover =
+          hit.kind === 'overlay' ||
+          hit.kind === 'settlement' ||
+          hit.kind === 'annotation' ||
+          hit.kind === 'route'
+            ? (hit.entityId ?? null)
+            : null;
+        if (nextHover !== hoveredEntityId) {
+          setHoveredEntityId(nextHover);
+        }
+      }
+    },
+    [
+      activeTool,
+      allOverlays,
+      applyBrushAtWorld,
+      getLocalScreenPoint,
+      hoveredEntityId,
+      mode,
+      scene,
+      setHoveredEntityId,
+      setViewportDirect,
+      spacePressed,
+      toolSettings.touchDrawLocked,
+    ],
+  );
+
+  const finishPointer = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+      const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
+      activePointersRef.current.delete(e.pointerId);
+
+      if (activePointersRef.current.size < 2) {
+        pinchStateRef.current = null;
+      }
+
+      if (brushActivePointerRef.current === e.pointerId) {
+        brushActivePointerRef.current = null;
+        endBrushStroke();
+        return;
+      }
+
+      const curDrag = dragSettleRef.current;
+      const pan = panStateRef.current;
+
+      if (curDrag && pan?.pointerId === e.pointerId) {
+        setDragSettlement(null);
+        panStateRef.current = null;
+        setIsPanning(false);
+
+        if (curDrag.active && !cancelled) {
+          runMutation(
+            {
+              type: 'settlement:update',
+              id: curDrag.id,
+              patch: { position: curDrag.worldPos },
+            },
+            { actor: 'user', summary: '移动聚落位置' },
+          );
+          setSelection({ layer: 'settlements', entityId: curDrag.id });
+          return;
+        }
+
+        if (!cancelled) {
+          const worldPt = screenToWorld(screenPt, viewportRef.current);
+          handleEditorToolClick(worldPt, screenPt, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        }
+        return;
+      }
+
+      if (pan && pan.pointerId === e.pointerId) {
+        const wasMoved = pan.moved;
+        const btn = pan.button;
+        panStateRef.current = null;
+        setIsPanning(false);
+
+        if (!wasMoved && !cancelled && btn === 0 && !spacePressed) {
+          const worldPt = screenToWorld(screenPt, viewportRef.current);
+          handleEditorToolClick(worldPt, screenPt, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        }
+      }
+    },
+    [
+      endBrushStroke,
+      getLocalScreenPoint,
+      handleEditorToolClick,
+      runMutation,
+      setSelection,
+      spacePressed,
+    ],
+  );
+
+  const cursorClass = useMemo(() => {
+    if (isPanning || spacePressed) return isPanning ? 'cursor-grabbing' : 'cursor-grab';
+    if (dragSettlement?.active) return 'cursor-move';
+    if (mode !== 'editor') return hoveredEntityId ? 'cursor-pointer' : 'cursor-grab';
+    if (activeTool === 'terrain' || activeTool === 'realm') return 'cursor-crosshair';
+    if (activeTool === 'settlement' || activeTool === 'route' || activeTool === 'annotation') {
+      return 'cursor-crosshair';
+    }
+    return hoveredEntityId ? 'cursor-pointer' : 'cursor-grab';
+  }, [activeTool, dragSettlement?.active, hoveredEntityId, isPanning, mode, spacePressed]);
+
+  const showBrushPreview =
+    mode === 'editor' &&
+    (activeTool === 'terrain' || activeTool === 'realm') &&
+    pointerScreen !== null &&
+    !spacePressed &&
+    !isPanning;
+
+  const brushScreenRadius =
+    (activeTool === 'terrain'
+      ? toolSettings.terrainBrushRadius
+      : toolSettings.realmBrushRadius) * viewport.scale;
+
+  const routeDraftScreenStart = routeDraft
+    ? worldToScreen(routeDraft.fromPoint, viewport)
+    : null;
+
+  const showZoomControls = !(isEmbed && controls === 'none');
+  const zoomPercent = Math.round(viewport.scale * 100);
+
+  return (
+    <div
+      ref={containerRef}
+      className={`relative h-full w-full overflow-hidden select-none touch-none ${cursorClass}`}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(e) => finishPointer(e, false)}
+      onPointerCancel={(e) => finishPointer(e, true)}
+      onPointerLeave={() => {
+        setPointerScreen(null);
+        setHoveredEntityId(null);
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {/* Layer 1: High-DPR Offscreen-Cached Canvas 2D */}
+      <canvas
+        ref={canvasRef}
+        className="block h-full w-full"
+        aria-label="交互式架空世界地图画布"
+      />
+
+      {/* Layer 2: Synchronized Lightweight Interactive SVG Overlay (<300 nodes) */}
+      <svg
+        width={viewport.viewportWidth}
+        height={viewport.viewportHeight}
+        viewBox={`0 0 ${viewport.viewportWidth} ${viewport.viewportHeight}`}
+        className="pointer-events-none absolute inset-0 h-full w-full"
+        aria-hidden="true"
+      >
+        {/* 2.1 Selection & Highlight Pulse Rings */}
+        <g id="wms-ov-highlights">
+          {overlayModel.highlights.map((hl) => (
+            <g key={hl.id}>
+              {hl.pulse && (
+                <circle
+                  cx={hl.screenPosition[0]}
+                  cy={hl.screenPosition[1]}
+                  r={hl.radius + 3}
+                  fill="none"
+                  stroke={hl.color}
+                  strokeWidth={2}
+                  className="wms-pulse-ring"
+                />
+              )}
+              <circle
+                cx={hl.screenPosition[0]}
+                cy={hl.screenPosition[1]}
+                r={hl.radius}
+                fill={hl.color}
+                fillOpacity={hl.kind === 'selected' ? 0.14 : 0.08}
+                stroke={hl.color}
+                strokeWidth={hl.kind === 'selected' ? 2.2 : 1.7}
+                strokeDasharray={hl.kind === 'hovered' ? '4 3' : undefined}
+              />
+            </g>
+          ))}
+        </g>
+
+        {/* 2.2 Dynamic Overlay Trajectories (rendered beneath pins & settlements) */}
+        <g id="wms-ov-paths">
+          {overlayModel.overlays.map((pin) =>
+            pin.screenPath && pin.screenPath.length >= 2 ? (
+              <polyline
+                key={`path_${pin.namespace}_${pin.id}`}
+                points={pointsToSvgAttr(pin.screenPath)}
+                fill="none"
+                stroke={pin.color}
+                strokeWidth={2.4}
+                strokeOpacity={0.82}
+                strokeDasharray="6 5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="wms-dash-flow"
+              />
+            ) : null,
+          )}
+        </g>
+
+        {/* 2.3 Custom Annotations */}
+        <g id="wms-ov-annotations">
+          {overlayModel.annotations.map((ann) =>
+            renderAnnotationGlyph(ann, theme.typography.haloColor),
+          )}
+        </g>
+
+        {/* 2.4 Settlements (with live position override when user drags a settlement) */}
+        <g id="wms-ov-settlements">
+          {overlayModel.settlements.map((node) => {
+            const screenPos =
+              dragSettlement?.active && dragSettlement.id === node.entityId
+                ? worldToScreen(dragSettlement.worldPos, viewport)
+                : node.screenPosition;
+            return renderSettlementGlyph(node, screenPos);
+          })}
+        </g>
+
+        {/* 2.5 Active Route Creation Preview */}
+        {routeDraftScreenStart && pointerScreen && (
+          <g id="wms-ov-route-draft">
+            <line
+              x1={routeDraftScreenStart[0]}
+              y1={routeDraftScreenStart[1]}
+              x2={pointerScreen[0]}
+              y2={pointerScreen[1]}
+              stroke={theme.ui.accent}
+              strokeWidth={2.4}
+              strokeDasharray="7 5"
+              strokeLinecap="round"
+            />
+            <circle
+              cx={routeDraftScreenStart[0]}
+              cy={routeDraftScreenStart[1]}
+              r={6.5}
+              fill={theme.ui.accent}
+              stroke={theme.typography.haloColor}
+              strokeWidth={2}
+            />
+          </g>
+        )}
+
+        {/* 2.6 Terrain / Realm Brush Preview Ring */}
+        {showBrushPreview && pointerScreen && (
+          <g id="wms-ov-brush-preview">
+            <circle
+              cx={pointerScreen[0]}
+              cy={pointerScreen[1]}
+              r={Math.max(8, brushScreenRadius)}
+              fill={
+                activeTool === 'realm' && toolSettings.realmBrushTargetId
+                  ? (doc.layers.realms.find((r) => r.id === toolSettings.realmBrushTargetId)
+                      ?.color ?? theme.ui.accent)
+                  : theme.ui.accent
+              }
+              fillOpacity={0.14}
+              stroke={theme.ui.accent}
+              strokeWidth={1.6}
+              strokeDasharray="5 4"
+            />
+          </g>
+        )}
+
+        {/* 2.7 Collision-Avoided Cartographic Labels */}
+        <g id="wms-ov-labels">
+          {overlayModel.labels.map((lbl) => (
+            <text
+              key={lbl.id}
+              x={lbl.screenPosition[0]}
+              y={lbl.screenPosition[1]}
+              textAnchor="middle"
+              dominantBaseline="central"
+              fontFamily={lbl.fontFamily}
+              fontSize={lbl.fontSize}
+              fontWeight={lbl.fontWeight}
+              fontStyle={lbl.italic ? 'italic' : 'normal'}
+              letterSpacing={lbl.letterSpacing > 0.2 ? lbl.letterSpacing : undefined}
+              fill={lbl.fill}
+              fillOpacity={lbl.opacity}
+              stroke={lbl.haloColor}
+              strokeWidth={lbl.haloWidth}
+              strokeLinejoin="round"
+              paintOrder="stroke"
+              style={{ userSelect: 'none' }}
+            >
+              {lbl.text}
+            </text>
+          ))}
+        </g>
+
+        {/* 2.8 Living World Dynamic Overlay Pins */}
+        <g id="wms-ov-pins">
+          {overlayModel.overlays.map((pin) =>
+            renderOverlayPin(pin, theme.typography.sansFamily),
+          )}
+        </g>
+      </svg>
+
+      {/* Bottom-Right Minimal Zoom / Reset Capsule */}
+      {showZoomControls && (
+        <div
+          className={`wms-glass pointer-events-auto absolute right-4 z-20 flex items-center gap-0.5 rounded-full p-1 ${
+            isEmbed ? 'bottom-4' : 'bottom-20 md:bottom-4'
+          }`}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => zoomByFactor(0.8)}
+            aria-label="缩小地图"
+            title="缩小地图"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Minus className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => fitToScreen(true)}
+            aria-label="重置缩放并适配全图 (0)"
+            title="点击适配全图 (快捷键 0)"
+            className="min-w-[52px] rounded-full px-2 py-1 text-center font-mono text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            {zoomPercent}%
+          </button>
+          <button
+            type="button"
+            onClick={() => zoomByFactor(1.25)}
+            aria-label="放大地图"
+            title="放大地图"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+          <div className="mx-0.5 h-4 w-px bg-[var(--wms-border)]" />
+          <button
+            type="button"
+            onClick={() => fitToScreen(true)}
+            aria-label="适配全图视野 (0)"
+            title="适配全图视野 (0)"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

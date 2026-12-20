@@ -17,5 +17,35 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: true,
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        'embed-host-demo': path.resolve(__dirname, 'examples/embed-host-demo.html'),
+      },
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('react') || id.includes('scheduler')) {
+              return 'vendor-react';
+            }
+            if (id.includes('zod') || id.includes('delaunator') || id.includes('lucide-react')) {
+              return 'vendor-libs';
+            }
+            return 'vendor';
+          }
+          if (
+            id.includes('/src/schema/') ||
+            id.includes('/src/engine/') ||
+            id.includes('/src/renderer/') ||
+            id.includes('/src/themes/') ||
+            id.includes('/src/integration/') ||
+            id.includes('/src/adapters/')
+          ) {
+            return 'wms-core';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

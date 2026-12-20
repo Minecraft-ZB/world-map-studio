@@ -2,13 +2,27 @@
 
 :root {
   color-scheme: light;
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    "PingFang SC",
-    "Microsoft YaHei",
+  --wms-surface: rgba(247, 239, 224, 0.88);
+  --wms-surface-solid: #f7efe0;
+  --wms-surface-elevated: rgba(253, 249, 240, 0.94);
+  --wms-surface-hover: rgba(140, 74, 39, 0.09);
+  --wms-border: rgba(182, 152, 110, 0.45);
+  --wms-border-strong: rgba(140, 74, 39, 0.38);
+  --wms-text: #2d2014;
+  --wms-text-muted: #6b553e;
+  --wms-accent: #8c4a27;
+  --wms-accent-soft: rgba(140, 74, 39, 0.14);
+  --wms-accent-text: #fdf9f0;
+  --wms-danger: #b93829;
+  --wms-danger-soft: rgba(185, 56, 41, 0.12);
+  --wms-shadow: 0 12px 32px -12px rgba(45, 32, 20, 0.22), 0 2px 8px -2px rgba(45, 32, 20, 0.1);
+  --wms-font-sans:
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI',
     sans-serif;
+  --wms-font-serif:
+    'Palatino Linotype', 'Songti SC', 'STSong', 'Noto Serif SC', Georgia, serif;
+  --wms-font-mono:
+    'Cascadia Mono', ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
 }
 
 html,
@@ -19,4 +33,122 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
+  font-family: var(--wms-font-sans);
+  font-size: 14px;
+  color: var(--wms-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Theme-harmonized frosted glass shell surfaces */
+.wms-glass {
+  background: var(--wms-surface);
+  border: 1px solid var(--wms-border);
+  box-shadow: var(--wms-shadow);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}
+
+.wms-glass-elevated {
+  background: var(--wms-surface-elevated);
+  border: 1px solid var(--wms-border);
+  box-shadow: var(--wms-shadow);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+}
+
+/* Custom subtle scrollbars for drawers and modals */
+.wms-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--wms-border-strong) transparent;
+}
+
+.wms-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.wms-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.wms-scroll::-webkit-scrollbar-thumb {
+  background: var(--wms-border-strong);
+  border-radius: 999px;
+}
+
+/* Clean cartographic range inputs */
+.wms-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--wms-border);
+  outline: none;
+  cursor: pointer;
+}
+
+.wms-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--wms-accent);
+  border: 2px solid var(--wms-surface-solid);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 0.12s ease;
+}
+
+.wms-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+.wms-range::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--wms-accent);
+  border: 2px solid var(--wms-surface-solid);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+/* Living World SVG pulse animations */
+@keyframes wmsPulseRing {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.78;
+  }
+  70% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+}
+
+.wms-pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: wmsPulseRing 2.1s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+}
+
+@keyframes wmsDashFlow {
+  to {
+    stroke-dashoffset: -22;
+  }
+}
+
+.wms-dash-flow {
+  animation: wmsDashFlow 1.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wms-pulse-ring,
+  .wms-dash-flow {
+    animation: none;
+  }
 }

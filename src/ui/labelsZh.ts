@@ -1,0 +1,135 @@
+/**
+ * World Map Studio — Clean Chinese Cartographic Domain Labels
+ */
+
+import type {
+  AnnotationKind,
+  BiomeId,
+  ContinentTemplate,
+  LayerId,
+  OverlayPinKind,
+  RealmType,
+  RegionKind,
+  RouteKind,
+  RouteStatus,
+  SettlementKind,
+  SettlementStatus,
+} from '../schema';
+
+export const CONTINENT_TEMPLATE_LABELS: Record<
+  ContinentTemplate,
+  { name: string; desc: string }
+> = {
+  'single-continent': { name: '单块大陆', desc: '宏伟主陆与周边岛屿' },
+  archipelago: { name: '群岛海洋', desc: '星罗棋布的海岛航路' },
+  shattered: { name: '破碎群陆', desc: '裂谷海峡分割的多块大陆' },
+  'inland-sea': { name: '内海盆地', desc: '环抱地中海式内陆海湾' },
+};
+
+export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
+  { id: 'terrain', label: '地形地貌' },
+  { id: 'biomes', label: '生态色带' },
+  { id: 'water', label: '水域河流' },
+  { id: 'realms', label: '政区疆域' },
+  { id: 'routes', label: '道路与铁路' },
+  { id: 'settlements', label: '城镇聚落' },
+  { id: 'labels', label: '地名标签' },
+  { id: 'annotations', label: '自定义标注' },
+  { id: 'grid', label: '经纬网格' },
+  { id: 'decorations', label: '罗盘与比例尺' },
+];
+
+export const SETTLEMENT_KIND_LABELS: Record<SettlementKind, string> = {
+  capital: '首都',
+  city: '城市',
+  town: '城镇',
+  village: '村庄',
+  fortress: '要塞',
+  port: '港口',
+  ruin: '遗迹',
+  landmark: '地标',
+};
+
+export const SETTLEMENT_STATUS_LABELS: Record<SettlementStatus, string> = {
+  thriving: '繁荣',
+  building: '建设中',
+  damaged: '战损',
+  ruined: '废墟',
+};
+
+export const ROUTE_KIND_LABELS: Record<RouteKind, string> = {
+  railway: '铁路',
+  road: '公路',
+  sea_lane: '航线',
+};
+
+export const ROUTE_STATUS_LABELS: Record<RouteStatus, string> = {
+  active: '通车',
+  building: '修建中',
+  disrupted: '中断',
+};
+
+export const REALM_TYPE_LABELS: Record<RealmType, string> = {
+  empire: '帝国',
+  kingdom: '王国',
+  republic: '共和国',
+  federation: '联邦',
+  city_state: '城邦',
+  guild: '商会 / 行会',
+  order: '骑士团 / 教团',
+  tribal: '部族联盟',
+  unclaimed: '无主之地',
+};
+
+export const REGION_KIND_LABELS: Record<RegionKind, string> = {
+  mountain_range: '山脉',
+  forest: '林海',
+  desert: '荒漠',
+  sea: '海域',
+  plains: '平原',
+  swamp: '沼泽',
+  tundra: '冻原',
+  island_chain: '群岛',
+  region: '地理大区',
+};
+
+export const ANNOTATION_KIND_LABELS: Record<AnnotationKind, string> = {
+  pin: '图钉标注',
+  label: '纯文字标签',
+  note: '便签说明',
+  area: '范围区域',
+};
+
+export const OVERLAY_PIN_KIND_LABELS: Record<OverlayPinKind, string> = {
+  party: '主角 / 探险小队',
+  army: '军团 / 部队',
+  quest: '任务目标',
+  marker: '临时标记',
+  alert: '突发事件 / 警报',
+  custom: '自定义棋子',
+};
+
+export const PAINTABLE_BIOMES: Array<{ id: BiomeId; label: string }> = [
+  { id: 'grassland', label: '温带草原' },
+  { id: 'temperate_forest', label: '温带森林' },
+  { id: 'tropical_forest', label: '热带雨林' },
+  { id: 'taiga', label: '北方针叶林' },
+  { id: 'desert', label: '干燥沙漠' },
+  { id: 'savanna', label: '稀树草原' },
+  { id: 'wetland', label: '湿地沼泽' },
+  { id: 'tundra', label: '高寒冻原' },
+  { id: 'snow', label: '终年积雪' },
+  { id: 'mountain', label: '高山岩地' },
+];
+
+export const GRID_DENSITY_PRESETS = [
+  { label: '低', count: 2500, hint: '2500 单元 · 极速' },
+  { label: '中', count: 4500, hint: '4500 单元 · 均衡' },
+  { label: '高', count: 8000, hint: '8000 单元 · 精细' },
+] as const;
+
+export const THEME_SHORT_LABELS: Record<string, string> = {
+  'parchment-fantasy': '羊皮纸',
+  'modern-atlas': '地图册',
+  'dark-tactical': '深色战术',
+};

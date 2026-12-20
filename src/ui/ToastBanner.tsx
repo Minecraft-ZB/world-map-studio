@@ -1,0 +1,50 @@
+/**
+ * World Map Studio — Lightweight Toast Notification Pill (`ToastBanner.tsx`)
+ */
+
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import type { StudioToast } from '../state';
+
+interface ToastBannerProps {
+  toast: StudioToast | null;
+  onDismiss: () => void;
+}
+
+export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
+  if (!toast) return null;
+
+  const Icon =
+    toast.tone === 'success'
+      ? CheckCircle2
+      : toast.tone === 'error' || toast.tone === 'warning'
+        ? AlertCircle
+        : Info;
+
+  const iconClass =
+    toast.tone === 'error'
+      ? 'text-[var(--wms-danger)]'
+      : toast.tone === 'success'
+        ? 'text-[var(--wms-accent)]'
+        : 'text-[var(--wms-accent)]';
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none fixed inset-x-0 top-[68px] z-40 flex justify-center px-4"
+    >
+      <div className="wms-glass-elevated pointer-events-auto flex max-w-md items-center gap-2 rounded-full py-2 pl-3.5 pr-2 text-[13px] text-[var(--wms-text)]">
+        <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />
+        <span className="leading-snug">{toast.message}</span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="关闭提示"
+          className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}

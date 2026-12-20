@@ -1,0 +1,147 @@
+/**
+ * World Map Studio — Mobile Three-State Bottom Sheet (`MobileSheet.tsx`)
+ *
+ * Shown strictly below 768px (`md:hidden`) in editor/viewer modes.
+ * Supports three ergonomic states: collapsed / half / full, with >= 44px touch targets
+ * hosting Generator, Layers, Timeline Snapshots, and Entity Inspector.
+ */
+
+import { useEffect, useState } from 'react';
+import { ChevronUp, History, Layers, SlidersHorizontal, Sparkles } from 'lucide-react';
+import type { UseMapStudioReturn } from '../state';
+import { InspectorContent } from './InspectorDrawer';
+import { GenerateTabContent, LayersTabContent } from './LeftPanel';
+import { TimelinePopoverContent } from './TopBar';
+
+interface MobileSheetProps {
+  studio: UseMapStudioReturn;
+}
+
+type SheetSnap = 'collapsed' | 'half' | 'full';
+type MobileTab = 'generate' | 'layers' | 'timeline' | 'inspector';
+
+export function MobileSheet({ studio }: MobileSheetProps) {
+  const { selection, panelsHidden } = studio;
+  const [snap, setSnap] = useState<SheetSnap>('collapsed');
+  const [tab, setTab] = useState<MobileTab>('generate');
+
+  // Auto-open inspector half-sheet when user taps a map entity on mobile
+  useEffect(() => {
+    if (selection) {
+      setTab('inspector');
+      setSnap((prev) => (prev === 'collapsed' ? 'half' : prev));
+    }
+  }, [selection]);
+
+  if (panelsHidden) {
+    return null;
+  }
+
+  const cycleSnap = () => {
+    setSnap((prev) =>
+      prev === 'collapsed' ? 'half' : prev === 'half' ? 'full' : 'collapsed',
+    );
+  };
+
+  const selectTab = (next: MobileTab) => {
+    if (tab === next && snap !== 'collapsed') {
+      setSnap('collapsed');
+      return;
+    }
+    setTab(next);
+    if (snap === 'collapsed') {
+      setSnap('half');
+    }
+  };
+
+  const heightClass =
+    snap === 'collapsed'
+      ? 'h-[62px]'
+      : snap === 'half'
+        ? 'h-[52vh]'
+        : 'h-[82vh]';
+
+  return (
+    <section
+      aria-label="移动端控制抽屉"
+      className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex flex-col rounded-t-2xl transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
+    >
+      {/* Drag / Snap Handle Bar */}
+      <div className="flex shrink-0 flex-col border-b border-[var(--wms-border)]">
+        <button
+          type="button"
+          onClick={cycleSnap}
+          aria-label={
+            snap === 'collapsed'
+              ? '展开底部面板'
+              : snap === 'half'
+                ? '全屏展开底部面板'
+                : '收起底部面板'
+          }
+          className="flex h-5 w-full items-center justify-center"
+        >
+          <span className="h-1 w-10 rounded-full bg-[var(--wms-border-strong)]" />
+        </button>
+
+        {/* 4 Touch-Friendly Tabs (>= 44px height) */}
+        <div className="grid grid-cols-4 px-2 pb-1.5">
+          {(
+            [
+              { id: 'generate', label: '生成', icon: Sparkles },
+              { id: 'layers', label: '图层', icon: Layers },
+              { id: 'timeline', label: '快照', icon: History },
+              { id: 'inspector', label: '属性', icon: SlidersHorizontal },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = snap !== 'collapsed' && tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectTab(item.id)}
+                className={`flex min-h-[44px] items-center justify-center gap-1 rounded-xl px-1 text-[13px] font-medium transition-colors ${
+                  active
+                    ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+                    : 'text-[var(--wms-text-muted)]'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Expandable Body */}
+      {snap !== 'collapsed' && (
+        <div className="wms-scroll relative flex-1 overflow-y-auto p-4">
+          <div className="mb-2 flex justify-end">
+            <button
+              type="button"
+              onClick={cycleSnap}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] text-[var(--wms-text-muted)]"
+            >
+              <ChevronUp
+                className={`h-4 w-4 transition-transform ${
+                  snap === 'full' ? 'rotate-180' : ''
+                }`}
+              />
+              {snap === 'full' ? '收起' : '展开更多'}
+            </button>
+          </div>
+          {tab === 'generate' && <GenerateTabContent studio={studio} />}
+          {tab === 'layers' && <LayersTabContent studio={studio} />}
+          {tab === 'timeline' && (
+            <TimelinePopoverContent
+              studio={studio}
+              onClose={() => setSnap('collapsed')}
+            />
+          )}
+          {tab === 'inspector' && <InspectorContent studio={studio} />}
+        </div>
+      )}
+    </section>
+  );
+}
