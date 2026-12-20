@@ -292,7 +292,7 @@ export function TopBar({ studio }: TopBarProps) {
   return (
     <header className="pointer-events-none fixed inset-x-0 top-3 z-30 flex items-start justify-between gap-2 px-3 md:px-4">
       {/* Left Floating Capsule: Panel toggle + Map Title + Seed + Random */}
-      <div className="wms-glass pointer-events-auto flex min-w-0 max-w-[60vw] items-center gap-1.5 rounded-full px-2 py-1.5 md:max-w-[400px]">
+      <div className="wms-glass pointer-events-auto flex min-w-0 max-w-[62vw] items-center gap-1.5 rounded-full px-2 py-1.5 md:max-w-[440px] lg:max-w-[520px] xl:max-w-[600px]">
         <button
           type="button"
           onClick={() => setLeftPanelOpen(!leftPanelOpen)}
@@ -352,7 +352,7 @@ export function TopBar({ studio }: TopBarProps) {
           title={`点击复制世界种子：${doc.generator.seed}`}
           className="hidden shrink-0 items-center gap-1 rounded-full border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 font-mono text-[13px] text-[var(--wms-text-muted)] transition-colors hover:text-[var(--wms-text)] lg:inline-flex"
         >
-          <span className="max-w-[110px] truncate">{doc.generator.seed}</span>
+          <span className="max-w-[160px] truncate xl:max-w-[220px]">{doc.generator.seed}</span>
           <Copy className="h-3 w-3 shrink-0 opacity-70" />
         </button>
 

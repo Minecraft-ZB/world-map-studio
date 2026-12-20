@@ -39,6 +39,13 @@ import {
 } from './labels';
 import { computeScaleBarMetrics, getVisibleWorldBounds } from './viewport';
 
+export interface CanvasSafeInsets {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
 export interface CanvasRenderOptions {
   visibility?: Partial<LayerVisibility>;
   viewport: ViewportTransform;
@@ -61,6 +68,8 @@ export interface CanvasRenderOptions {
   drawScreenDecorations?: boolean;
   /** Placement of compass & scale bar ('bottom-left' avoids bottom-right zoom capsule). */
   decorationLayout?: 'bottom-left' | 'corners';
+  /** Optional UI chrome safe insets (CSS px) to keep live screen decorations clear of floating panels. */
+  safeInsets?: CanvasSafeInsets;
   /** Show cartographic frame border on live viewport. */
   showFrame?: boolean;
 }
@@ -172,16 +181,59 @@ function drawOceanBackground(
     return;
   }
 
-  // Bathymetric radial ocean gradient
+  // Elliptical bathymetric ocean gradient converging smoothly to exact `ocean.deep`
+  // before the scene perimeter so zoomed-out viewports blend with zero rectangular seam.
+  ctx.fillStyle = theme.ocean.deep;
+  ctx.fillRect(0, 0, scene.width, scene.height);
+
+  ctx.save();
   const cx = scene.width * 0.5;
-  const cy = scene.height * 0.48;
-  const r = Math.hypot(scene.width, scene.height) * 0.62;
-  const grad = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+  const cy = scene.height * 0.49;
+  const rx = Math.max(1, scene.width * 0.52);
+  const ry = Math.max(1, scene.height * 0.52);
+  ctx.translate(cx, cy);
+  ctx.scale(rx, ry);
+
+  const grad = ctx.createRadialGradient(0, 0, 0.06, 0, 0, 0.96);
   grad.addColorStop(0, theme.ocean.shallow);
-  grad.addColorStop(0.42, theme.ocean.mid);
+  grad.addColorStop(0.46, theme.ocean.mid);
+  grad.addColorStop(0.92, theme.ocean.deep);
   grad.addColorStop(1, theme.ocean.deep);
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, scene.width, scene.height);
+  ctx.fillRect(-1.1, -1.1, 2.2, 2.2);
+  ctx.restore();
+}
+
+function drawExtendedCoordinateGrid(
+  ctx: CanvasRenderingContext2D,
+  scene: RenderScene,
+  theme: ThemeTokens,
+  viewport: ViewportTransform,
+  subtle = false,
+): void {
+  const step = Math.max(80, Math.round(scene.width / 16));
+  const [minX, minY, maxX, maxY] = getVisibleWorldBounds(viewport);
+  const startX = Math.floor(minX / step) * step;
+  const endX = Math.ceil(maxX / step) * step;
+  const startY = Math.floor(minY / step) * step;
+  const endY = Math.ceil(maxY / step) * step;
+
+  ctx.save();
+  ctx.strokeStyle = theme.ocean.gridLine;
+  ctx.globalAlpha = subtle ? 0.45 : 1;
+  ctx.lineWidth = subtle ? 0.7 : 0.85;
+
+  ctx.beginPath();
+  for (let x = startX; x <= endX; x += step) {
+    ctx.moveTo(x, startY);
+    ctx.lineTo(x, endY);
+  }
+  for (let y = startY; y <= endY; y += step) {
+    ctx.moveTo(startX, y);
+    ctx.lineTo(endX, y);
+  }
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawCoordinateGrid(
@@ -569,6 +621,11 @@ export function resolveLabelColor(
   label: PositionedLabel,
   theme: ThemeTokens,
 ): string {
+  // Engine-generated realm label colors are darkened for light parchment/atlas maps;
+  // on dark themes always use the crisp luminous theme realm color paired with dark halo.
+  if (theme.isDark && label.style === 'realm') {
+    return theme.typography.realmColor;
+  }
   if (label.color) return label.color;
   switch (label.style) {
     case 'realm':
@@ -832,6 +889,20 @@ export class MapCanvasRenderer {
     ctx.translate(options.viewport.tx, options.viewport.ty);
     ctx.scale(options.viewport.scale, options.viewport.scale);
 
+    // Extend world-aligned ocean grid seamlessly past scene bounds when zoomed out
+    if (
+      background === 'theme' &&
+      (visibility.grid || theme.id === 'dark-tactical')
+    ) {
+      drawExtendedCoordinateGrid(
+        ctx,
+        scene,
+        theme,
+        options.viewport,
+        !visibility.grid,
+      );
+    }
+
     if (cachedBase) {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
@@ -915,33 +986,44 @@ export class MapCanvasRenderer {
         frame: options.showFrame ?? false,
       });
 
+      const safeLeft = Math.max(0, options.safeInsets?.left ?? 0);
+      const safeRight = Math.max(0, options.safeInsets?.right ?? 0);
+      const safeBottom = Math.max(0, options.safeInsets?.bottom ?? 0);
+
       const scaleCfg = options.scaleConfig ?? DEFAULT_SCALE_CONFIG;
+      const availWidth = Math.max(160, vw - safeLeft - safeRight);
       const metrics = computeScaleBarMetrics(
         options.viewport.scale,
         scaleCfg.unitsPerLogicalUnit,
         scaleCfg.units,
-        Math.min(148, vw * 0.24),
+        Math.min(148, availWidth * 0.24),
       );
 
       const layout = options.decorationLayout ?? 'bottom-left';
       if (layout === 'corners') {
-        drawScaleBar(ctx, 28, vh - 30, metrics, theme);
-        drawCompassRose(ctx, vw - 58, vh - 58, 30, theme);
-      } else {
-        // Keep bottom-right clear for UI zoom capsule; pair compass + scale bar neatly at bottom-left
-        const compact = vw < 640;
-        const compassR = compact ? 20 : 25;
+        drawScaleBar(ctx, 28 + safeLeft, vh - 30 - safeBottom, metrics, theme);
         drawCompassRose(
           ctx,
-          20 + compassR + 8,
-          vh - 20 - compassR - 6,
-          compassR,
+          vw - 58 - safeRight,
+          vh - 58 - safeBottom,
+          30,
           theme,
         );
+      } else {
+        // Keep bottom-right clear for UI zoom capsule; pair compass + scale bar neatly at bottom-left
+        // Offset by safeInsets so desktop sidebars and mobile bottom controls never occlude them.
+        const compact = vw < 640;
+        const compassR = compact ? 18 : 24;
+        const leftMargin = safeLeft + (compact ? 14 : 20);
+        const bottomEdge = vh - safeBottom;
+        const compassCx = leftMargin + compassR * 1.32 + 4;
+        const compassCy = bottomEdge - 16 - compassR * 1.32;
+
+        drawCompassRose(ctx, compassCx, compassCy, compassR, theme);
         drawScaleBar(
           ctx,
-          20 + compassR * 2 + 28,
-          vh - 30,
+          compassCx + compassR * 1.42 + 16,
+          bottomEdge - 28,
           metrics,
           theme,
         );

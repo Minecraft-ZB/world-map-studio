@@ -1052,6 +1052,10 @@ describe('Storage & Asset Adapters', () => {
   it('LocalFileStorageAdapter & helpers safely validate filenames, file metadata, and JSON round-trips', async () => {
     expect(sanitizeDownloadFilename('铁冠大陆: 第一章 / 终版?')).toBe('铁冠大陆_-第一章-_-终版_.wms.json');
     expect(sanitizeDownloadFilename('atlas.wms.json')).toBe('atlas.wms.json');
+    expect(sanitizeDownloadFilename('绯岩古陆-2x', '.png')).toBe('绯岩古陆-2x.png');
+    expect(sanitizeDownloadFilename('绯岩古陆', '.geojson')).toBe('绯岩古陆.geojson');
+    expect(sanitizeDownloadFilename(' ..绯岩\u0000古陆... ', '.svg')).toBe('绯岩古陆.svg');
+    expect(sanitizeDownloadFilename('   ...', '.png')).toBe('world-map.png');
 
     expect(validateImportFileMeta({ name: 'world.wms.json', size: 1200 }).ok).toBe(true);
     expect(validateImportFileMeta({ name: 'backup.JSON', size: 1200 }).ok).toBe(true);

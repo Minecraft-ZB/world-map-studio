@@ -56,14 +56,23 @@ export type MapFileParseResult =
 
 /**
  * Sanitizes an arbitrary map title into a cross-platform-safe filename ending with `extension`.
+ * Preserves Chinese and other valid Unicode characters while stripping OS-illegal path
+ * characters (`<>:"/\|?*`), ASCII control characters (`0x00-0x1F`, `0x7F`), and leading/trailing dots.
  */
 export function sanitizeDownloadFilename(baseName: string, extension = '.wms.json'): string {
   const normalizedExt = extension.startsWith('.') ? extension : `.${extension}`;
-  const stripped = baseName
+  const withoutControls = Array.from(baseName)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('');
+
+  const stripped = withoutControls
     .trim()
     .replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, '-')
-    .replace(/^\.+/, '')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
     .slice(0, 96);
 
   const safeStem = stripped || 'world-map';

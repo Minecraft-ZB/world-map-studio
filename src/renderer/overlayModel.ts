@@ -589,7 +589,7 @@ export function buildInteractiveOverlayModel(
         haloWidth: theme.typography.haloWidth,
         italic: Boolean(lbl.italic || lbl.style === 'water'),
         uppercase: Boolean(lbl.uppercase),
-        opacity: lbl.style === 'realm' ? 0.88 : 0.96,
+        opacity: lbl.style === 'realm' ? (theme.isDark ? 0.96 : 0.88) : 0.96,
         selected,
         highlighted,
       });

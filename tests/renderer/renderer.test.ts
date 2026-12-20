@@ -24,6 +24,7 @@ import {
   buildInteractiveOverlayModel,
   clampExportDimensions,
   computeScaleBarMetrics,
+  drawScaleBar,
   escapeXml,
   estimateTextWidth,
   exportToPng,
@@ -33,6 +34,7 @@ import {
   getVisibleWorldBounds,
   layoutVisibleLabels,
   offsetPolyline,
+  resolveLabelColor,
   sampleRouteAlongArc,
   screenToWorld,
   smoothRoutePolyline,
@@ -617,6 +619,38 @@ describe('Viewport Math & Scale Bar Precision', () => {
     expect(scaleBar.distance).toBeGreaterThan(0);
     expect(scaleBar.pixelWidth).toBeLessThanOrEqual(141);
     expect(scaleBar.label).toContain('km');
+
+    // Verify drawScaleBar omits the midpoint label when bar width is tight (e.g. 75% zoom -> 75px)
+    const drawnTexts: string[] = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      fill() {},
+      stroke() {},
+      fillRect() {},
+      strokeRect() {},
+      strokeText() {},
+      fillText(text: string) {
+        drawnTexts.push(text);
+      },
+      measureText(text: string) {
+        return { width: text.length * 6.5 };
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    const tightMetrics = computeScaleBarMetrics(0.75, 2.5, 'km', 148);
+    drawScaleBar(mockCtx, 80, 400, tightMetrics, getThemeTokens('dark-tactical'));
+    expect(drawnTexts).toEqual(['0', tightMetrics.label]);
+
+    // Wide bar (>120px with ample gaps) keeps all 3 ticks cleanly separated
+    drawnTexts.length = 0;
+    const wideMetrics = computeScaleBarMetrics(1.4, 2.5, 'km', 148);
+    drawScaleBar(mockCtx, 80, 400, wideMetrics, getThemeTokens('parchment-fantasy'));
+    expect(drawnTexts).toHaveLength(3);
+    expect(drawnTexts[0]).toBe('0');
+    expect(drawnTexts[2]).toBe(wideMetrics.label);
   });
 });
 
@@ -670,6 +704,30 @@ describe('Label Collision Avoidance & Route Geometry', () => {
     expect(estimateTextWidth('铁冠王都', 14)).toBeGreaterThan(
       estimateTextWidth('iiii', 14),
     );
+
+    // Dark themes override darkened light-mode realm label fills with luminous theme.typography.realmColor
+    const darkTheme = getThemeTokens('dark-tactical');
+    const lightTheme = getThemeTokens('parchment-fantasy');
+    const [realmPositioned] = layoutVisibleLabels(
+      [
+        {
+          id: 'lbl_dark_realm',
+          entityId: 'rlm_1',
+          layer: 'realms',
+          text: '幽谷共和国',
+          position: [500, 400],
+          priority: 10,
+          fontSize: 20,
+          style: 'realm',
+          color: '#4e221b',
+        },
+      ],
+      1.0,
+      10,
+    );
+    expect(realmPositioned).toBeDefined();
+    expect(resolveLabelColor(realmPositioned, darkTheme)).toBe(darkTheme.typography.realmColor);
+    expect(resolveLabelColor(realmPositioned, lightTheme)).toBe('#4e221b');
   });
 
   it('smooths routes, preserves endpoints, offsets parallel rails, and samples sleepers evenly', () => {

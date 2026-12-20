@@ -654,7 +654,7 @@ function buildLabelTextSvg(
     spacing > 0.2 ? ` letter-spacing="${fmt(spacing)}"` : '';
   const text = label.uppercase ? label.text.toUpperCase() : label.text;
 
-  return `<text id="label-${sanitizeId(label.id)}" data-entity-id="${escapeXml(label.entityId)}" data-label-style="${escapeXml(label.style)}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(family)}" font-size="${fmt(label.computedFontSize)}" font-weight="${weight}"${italic}${spacingAttr} fill="${fill}" fill-opacity="${label.style === 'realm' ? '0.88' : '0.96'}" stroke="${halo}" stroke-width="${fmt(theme.typography.haloWidth)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(text)}</text>`;
+  return `<text id="label-${sanitizeId(label.id)}" data-entity-id="${escapeXml(label.entityId)}" data-label-style="${escapeXml(label.style)}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(family)}" font-size="${fmt(label.computedFontSize)}" font-weight="${weight}"${italic}${spacingAttr} fill="${fill}" fill-opacity="${label.style === 'realm' ? (theme.isDark ? '0.96' : '0.88') : '0.96'}" stroke="${halo}" stroke-width="${fmt(theme.typography.haloWidth)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(text)}</text>`;
 }
 
 /**
@@ -968,13 +968,23 @@ export function exportToSvg(
       activeTheme.id === 'dark-tactical'
         ? activeTheme.typography.monoFamily
         : activeTheme.typography.sansFamily;
-    const fill = sanitizeColor(activeTheme.decorations.scaleBarFill, '#4a311d');
+    const fill = sanitizeColor(
+      activeTheme.isDark ? '#e0f2fe' : activeTheme.decorations.scaleBarFill,
+      '#4a311d',
+    );
     const halfText = Number.isInteger(metrics.halfDistance)
       ? String(metrics.halfDistance)
       : metrics.halfDistance.toFixed(1);
+    const showHalf = metrics.pixelWidth >= 120;
     decorationTextParts.push(
       `<text x="${fmt(sx)}" y="${fmt(sy - 5)}" text-anchor="start" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">0</text>`,
-      `<text x="${fmt(sx + metrics.pixelWidth * 0.5)}" y="${fmt(sy - 5)}" text-anchor="middle" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">${escapeXml(halfText)}</text>`,
+    );
+    if (showHalf) {
+      decorationTextParts.push(
+        `<text x="${fmt(sx + metrics.pixelWidth * 0.5)}" y="${fmt(sy - 5)}" text-anchor="middle" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">${escapeXml(halfText)}</text>`,
+      );
+    }
+    decorationTextParts.push(
       `<text x="${fmt(sx + metrics.pixelWidth + 8)}" y="${fmt(sy - 5)}" text-anchor="end" font-family="${escapeXml(fontFamily)}" font-size="10.5" font-weight="600" fill="${fill}">${escapeXml(metrics.label)}</text>`,
     );
   }

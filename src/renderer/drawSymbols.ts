@@ -924,13 +924,20 @@ export function drawCompassRose(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Subtle translucent backing disc
+  // Translucent backing disc for crisp legibility over any terrain or dark ocean
   ctx.beginPath();
-  ctx.arc(0, 0, r * 1.06, 0, Math.PI * 2);
+  ctx.arc(0, 0, r * 1.08, 0, Math.PI * 2);
   ctx.fillStyle = theme.isDark
-    ? 'rgba(7, 14, 24, 0.55)'
-    : 'rgba(255, 250, 240, 0.48)';
+    ? 'rgba(6, 13, 24, 0.78)'
+    : 'rgba(255, 250, 240, 0.56)';
   ctx.fill();
+  if (theme.isDark) {
+    ctx.strokeStyle = theme.decorations.compassSecondary;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
 
   // Outer degree ring
   ctx.beginPath();
@@ -1054,17 +1061,52 @@ export function drawScaleBar(
   const segW = w / segCount;
 
   ctx.save();
-  // Translucent card backdrop
+
+  // Measure tick labels upfront so adjacent labels NEVER collide (e.g. "125250 km")
+  const fontFamily =
+    theme.id === 'dark-tactical'
+      ? theme.typography.monoFamily
+      : theme.typography.sansFamily;
+  ctx.font = `600 10.5px ${fontFamily}`;
+
+  const zeroText = '0';
+  const halfText = Number.isInteger(metrics.halfDistance)
+    ? String(metrics.halfDistance)
+    : metrics.halfDistance.toFixed(1);
+  const endText = metrics.label;
+
+  const zeroW = ctx.measureText(zeroText).width;
+  const halfW = ctx.measureText(halfText).width;
+  const endW = ctx.measureText(endText).width;
+
+  const minGap = 12;
+  const endAnchorRight = Math.max(x + w + 6, x + zeroW + minGap + endW);
+  const zeroRight = x + zeroW;
+  const halfCenter = x + w * 0.5;
+  const halfLeft = halfCenter - halfW * 0.5;
+  const halfRight = halfCenter + halfW * 0.5;
+  const endLeft = endAnchorRight - endW;
+
+  const showHalfLabel =
+    w >= 120 &&
+    halfLeft - zeroRight >= minGap &&
+    endLeft - halfRight >= minGap;
+
+  // Translucent card backdrop sized to comfortably frame bar + labels
+  const boxX = x - 10;
+  const boxRight = Math.max(x + w + 16, endAnchorRight + 10);
+  const boxW = boxRight - boxX;
+
   ctx.fillStyle = theme.isDark
-    ? 'rgba(7, 14, 24, 0.68)'
-    : 'rgba(255, 251, 242, 0.72)';
+    ? 'rgba(6, 13, 24, 0.84)'
+    : 'rgba(255, 251, 242, 0.78)';
   ctx.strokeStyle = theme.decorations.scaleBarStroke;
-  ctx.globalAlpha = 0.86;
-  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = theme.isDark ? 0.94 : 0.88;
+  ctx.lineWidth = theme.isDark ? 1 : 0.85;
   ctx.beginPath();
-  ctx.rect(x - 10, y - 20, w + 26, 34);
+  ctx.rect(boxX, y - 20, boxW, 34);
   ctx.fill();
-  ctx.globalAlpha = 0.32;
+  ctx.globalAlpha = theme.isDark ? 0.55 : 0.34;
   ctx.stroke();
   ctx.globalAlpha = 1;
 
@@ -1078,26 +1120,27 @@ export function drawScaleBar(
   ctx.lineWidth = 1.1;
   ctx.strokeRect(x, y, w, h);
 
-  // Tick labels
-  const fontFamily =
-    theme.id === 'dark-tactical'
-      ? theme.typography.monoFamily
-      : theme.typography.sansFamily;
-  ctx.font = `600 10.5px ${fontFamily}`;
-  ctx.fillStyle = theme.decorations.scaleBarFill;
+  // Tick labels with subtle halo in dark themes for crisp contrast
+  const labelColor = theme.isDark ? '#e0f2fe' : theme.decorations.scaleBarFill;
   ctx.textBaseline = 'bottom';
+  ctx.fillStyle = labelColor;
+  ctx.strokeStyle = theme.typography.haloColor;
+  ctx.lineWidth = 2.4;
+  ctx.lineJoin = 'round';
 
-  ctx.textAlign = 'left';
-  ctx.fillText('0', x, y - 4);
+  const paintLabel = (text: string, lx: number, align: CanvasTextAlign): void => {
+    ctx.textAlign = align;
+    if (theme.isDark) {
+      ctx.strokeText(text, lx, y - 4);
+    }
+    ctx.fillText(text, lx, y - 4);
+  };
 
-  ctx.textAlign = 'center';
-  const halfText = Number.isInteger(metrics.halfDistance)
-    ? String(metrics.halfDistance)
-    : metrics.halfDistance.toFixed(1);
-  ctx.fillText(halfText, x + w * 0.5, y - 4);
-
-  ctx.textAlign = 'right';
-  ctx.fillText(metrics.label, x + w + 8, y - 4);
+  paintLabel(zeroText, x, 'left');
+  if (showHalfLabel) {
+    paintLabel(halfText, halfCenter, 'center');
+  }
+  paintLabel(endText, endAnchorRight, 'right');
 
   ctx.restore();
 }

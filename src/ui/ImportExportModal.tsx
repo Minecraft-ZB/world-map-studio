@@ -199,8 +199,9 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
         },
         allOverlays,
       );
+      const baseTitle = doc.meta.title.trim() || 'world-map';
       const filename = sanitizeDownloadFilename(
-        `${doc.meta.title}-${pngScale}x`,
+        `${baseTitle}-${pngScale}x`,
         '.png',
       );
       downloadBlob(result.blob, filename);
@@ -235,7 +236,10 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
         },
         allOverlays,
       );
-      const filename = sanitizeDownloadFilename(doc.meta.title, '.svg');
+      const filename = sanitizeDownloadFilename(
+        doc.meta.title.trim() || 'world-map',
+        '.svg',
+      );
       downloadTextFile(svg, filename, 'image/svg+xml;charset=utf-8');
       showToast('已导出 10 层真矢量 SVG', 'success');
     } catch (err) {
@@ -258,7 +262,10 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
           : undefined,
       };
       const fc = exportToGeoJSON(doc, opts);
-      const filename = sanitizeDownloadFilename(doc.meta.title, '.geojson');
+      const filename = sanitizeDownloadFilename(
+        doc.meta.title.trim() || 'world-map',
+        '.geojson',
+      );
       downloadTextFile(
         JSON.stringify(fc, null, 2),
         filename,

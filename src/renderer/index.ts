@@ -66,6 +66,7 @@ export {
   renderSceneToContext,
   resolveLabelColor,
   resolveLabelFontFamily,
+  type CanvasSafeInsets,
   type CanvasRenderOptions,
 } from './canvasRenderer';
 

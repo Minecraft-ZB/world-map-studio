@@ -44,15 +44,16 @@ interface ToolDockProps {
 const CORE_TOOLS: Array<{
   id: StudioTool;
   label: string;
+  shortLabel: string;
   shortcut: string;
   icon: typeof MousePointer2;
 }> = [
-  { id: 'select', label: '选择与平移', shortcut: 'V', icon: MousePointer2 },
-  { id: 'settlement', label: '新增地点', shortcut: 'P', icon: MapPinPlus },
-  { id: 'route', label: '修筑路网', shortcut: 'L', icon: Route },
-  { id: 'annotation', label: '添加标注', shortcut: 'T', icon: StickyNote },
-  { id: 'terrain', label: '地形画笔', shortcut: 'B', icon: Mountain },
-  { id: 'realm', label: '势力画笔', shortcut: 'R', icon: Paintbrush },
+  { id: 'select', label: '选择与平移', shortLabel: '选择', shortcut: 'V', icon: MousePointer2 },
+  { id: 'settlement', label: '新增地点', shortLabel: '地点', shortcut: 'P', icon: MapPinPlus },
+  { id: 'route', label: '修筑路网', shortLabel: '路网', shortcut: 'L', icon: Route },
+  { id: 'annotation', label: '添加标注', shortLabel: '标注', shortcut: 'T', icon: StickyNote },
+  { id: 'terrain', label: '地形画笔', shortLabel: '地形', shortcut: 'B', icon: Mountain },
+  { id: 'realm', label: '势力画笔', shortLabel: '势力', shortcut: 'R', icon: Paintbrush },
 ];
 
 const ANNOTATION_PRESETS: Array<{ id: AnnotationPresetKind; label: string }> = [
@@ -67,7 +68,9 @@ export function ToolDock({ studio }: ToolDockProps) {
     document: doc,
     scene,
     isReadOnly,
+    leftPanelOpen,
     panelsHidden,
+    selection,
     activeTool,
     setActiveTool,
     toolSettings,
@@ -113,21 +116,34 @@ export function ToolDock({ studio }: ToolDockProps) {
     }
   };
 
+  const dockHorizontalBounds =
+    leftPanelOpen && selection
+      ? 'inset-x-0 md:left-[304px] md:right-[304px]'
+      : leftPanelOpen
+        ? 'inset-x-0 md:left-[304px] md:right-0'
+        : selection
+          ? 'inset-x-0 md:left-0 md:right-[304px]'
+          : 'inset-x-0';
+
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-[74px] z-20 flex flex-col items-center gap-2 px-3 md:bottom-4">
+    <div
+      className={`pointer-events-none fixed bottom-[74px] z-20 flex flex-col items-center gap-2 px-3 md:bottom-4 ${dockHorizontalBounds}`}
+    >
       {/* Contextual Sub-Bar (visible only for non-select active tools) */}
       {activeTool !== 'select' && (
-        <div className="wms-glass-elevated pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-2xl px-3 py-2 text-[13px] text-[var(--wms-text)]">
+        <div className="wms-glass-elevated pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 rounded-2xl px-4 py-2 text-[13px] text-[var(--wms-text)]">
           {activeTool === 'settlement' && (
             <>
-              <span className="text-[var(--wms-text-muted)]">聚落类型</span>
+              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
+                聚落类型
+              </span>
               <div className="flex flex-wrap items-center gap-1">
                 {ALL_SETTLEMENT_KINDS.map((kind: SettlementKind) => (
                   <button
                     key={kind}
                     type="button"
                     onClick={() => updateToolSettings({ settlementKind: kind })}
-                    className={`rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
                       toolSettings.settlementKind === kind
                         ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
                         : 'hover:bg-[var(--wms-surface-hover)]'
@@ -142,14 +158,16 @@ export function ToolDock({ studio }: ToolDockProps) {
 
           {activeTool === 'route' && (
             <>
-              <span className="text-[var(--wms-text-muted)]">线路类型</span>
+              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
+                线路类型
+              </span>
               <div className="flex items-center gap-1">
                 {ALL_ROUTE_KINDS.map((kind: RouteKind) => (
                   <button
                     key={kind}
                     type="button"
                     onClick={() => updateToolSettings({ routeKind: kind })}
-                    className={`rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
                       toolSettings.routeKind === kind
                         ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
                         : 'hover:bg-[var(--wms-surface-hover)]'
@@ -159,7 +177,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                   </button>
                 ))}
               </div>
-              <span className="hidden text-[var(--wms-text-muted)] sm:inline">
+              <span className="hidden whitespace-nowrap text-[var(--wms-text-muted)] sm:inline">
                 {routeDraft
                   ? `已选起点「${routeDraft.fromLabel}」，点击终点完成修筑`
                   : '依次点击起止城镇或画布'}
@@ -168,7 +186,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                 <button
                   type="button"
                   onClick={() => setRouteDraft(null)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[13px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
                 >
                   <X className="h-3.5 w-3.5" />
                   取消
@@ -179,14 +197,16 @@ export function ToolDock({ studio }: ToolDockProps) {
 
           {activeTool === 'annotation' && (
             <>
-              <span className="text-[var(--wms-text-muted)]">标注样式</span>
+              <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
+                标注样式
+              </span>
               <div className="flex items-center gap-1">
                 {ANNOTATION_PRESETS.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
                     onClick={() => updateToolSettings({ annotationPreset: preset.id })}
-                    className={`rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
                       toolSettings.annotationPreset === preset.id
                         ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
                         : 'hover:bg-[var(--wms-surface-hover)]'
@@ -213,7 +233,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                     key={m.id}
                     type="button"
                     onClick={() => updateToolSettings({ terrainBrushMode: m.id })}
-                    className={`rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-[13px] transition-colors ${
                       toolSettings.terrainBrushMode === m.id
                         ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
                         : 'hover:bg-[var(--wms-surface-hover)]'
@@ -231,7 +251,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                   onChange={(e) =>
                     updateToolSettings({ terrainBrushBiome: e.target.value as BiomeId })
                   }
-                  className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[13px] text-[var(--wms-text)] outline-none"
+                  className="shrink-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[13px] text-[var(--wms-text)] outline-none"
                 >
                   {PAINTABLE_BIOMES.map((b) => (
                     <option key={b.id} value={b.id}>
@@ -241,8 +261,10 @@ export function ToolDock({ studio }: ToolDockProps) {
                 </select>
               )}
 
-              <div className="flex items-center gap-2 pl-1">
-                <span className="text-[var(--wms-text-muted)]">笔刷</span>
+              <div className="flex shrink-0 items-center gap-2 pl-1 pr-0.5">
+                <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
+                  笔刷
+                </span>
                 <input
                   type="range"
                   aria-label="地形画笔半径"
@@ -253,9 +275,9 @@ export function ToolDock({ studio }: ToolDockProps) {
                   onChange={(e) =>
                     updateToolSettings({ terrainBrushRadius: Number(e.target.value) })
                   }
-                  className="wms-range w-24"
+                  className="wms-range w-24 shrink-0"
                 />
-                <span className="w-8 font-mono text-[13px] text-[var(--wms-text-muted)]">
+                <span className="min-w-[28px] shrink-0 whitespace-nowrap text-right font-mono text-[13px] text-[var(--wms-text-muted)]">
                   {toolSettings.terrainBrushRadius}
                 </span>
               </div>
@@ -266,7 +288,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                 onClick={() =>
                   updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
                 }
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[13px] md:hidden ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[13px] md:hidden ${
                   toolSettings.touchDrawLocked
                     ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
                     : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
@@ -288,14 +310,14 @@ export function ToolDock({ studio }: ToolDockProps) {
                       key={realm.id}
                       type="button"
                       onClick={() => updateToolSettings({ realmBrushTargetId: realm.id })}
-                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[13px] transition-colors ${
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[13px] transition-colors ${
                         selected
                           ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
                           : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
                       }`}
                     >
                       <span
-                        className="h-2.5 w-2.5 rounded-full"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
                         style={{ backgroundColor: realm.color }}
                       />
                       <span className="max-w-[96px] truncate">{realm.name}</span>
@@ -305,7 +327,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                 <button
                   type="button"
                   onClick={() => updateToolSettings({ realmBrushTargetId: null })}
-                  className={`shrink-0 rounded-lg border px-2.5 py-1 text-[13px] transition-colors ${
+                  className={`shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[13px] transition-colors ${
                     toolSettings.realmBrushTargetId === null
                       ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
                       : 'border-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
@@ -318,14 +340,16 @@ export function ToolDock({ studio }: ToolDockProps) {
               <button
                 type="button"
                 onClick={handleCreateNewRealm}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[13px] font-medium hover:bg-[var(--wms-surface-hover)]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 新建势力
               </button>
 
-              <div className="flex items-center gap-2 pl-1">
-                <span className="text-[var(--wms-text-muted)]">笔刷</span>
+              <div className="flex shrink-0 items-center gap-2 pl-1 pr-0.5">
+                <span className="shrink-0 whitespace-nowrap text-[var(--wms-text-muted)]">
+                  笔刷
+                </span>
                 <input
                   type="range"
                   aria-label="势力画笔半径"
@@ -336,8 +360,11 @@ export function ToolDock({ studio }: ToolDockProps) {
                   onChange={(e) =>
                     updateToolSettings({ realmBrushRadius: Number(e.target.value) })
                   }
-                  className="wms-range w-24"
+                  className="wms-range w-24 shrink-0"
                 />
+                <span className="min-w-[28px] shrink-0 whitespace-nowrap text-right font-mono text-[13px] text-[var(--wms-text-muted)]">
+                  {toolSettings.realmBrushRadius}
+                </span>
               </div>
 
               <button
@@ -345,7 +372,7 @@ export function ToolDock({ studio }: ToolDockProps) {
                 onClick={() =>
                   updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
                 }
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[13px] md:hidden ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[13px] md:hidden ${
                   toolSettings.touchDrawLocked
                     ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
                     : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
@@ -375,14 +402,14 @@ export function ToolDock({ studio }: ToolDockProps) {
               aria-label={`${tool.label} (${tool.shortcut})`}
               aria-pressed={active}
               title={`${tool.label} (快捷键 ${tool.shortcut})`}
-              className={`flex h-10 min-w-[40px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-[13px] font-medium transition-all ${
+              className={`flex h-10 min-w-[40px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 text-[13px] font-medium transition-all ${
                 active
                   ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
                   : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              <span className="hidden lg:inline">{tool.label}</span>
+              <span className="hidden lg:inline">{tool.shortLabel}</span>
             </button>
           );
         })}

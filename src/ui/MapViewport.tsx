@@ -373,6 +373,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     mode,
     isEmbed,
     controls,
+    leftPanelOpen,
+    panelsHidden,
     activeTool,
     toolSettings,
     routeDraft,
@@ -508,6 +510,29 @@ export function MapViewport({ studio }: MapViewportProps) {
     return () => el.removeEventListener('wheel', onWheel);
   }, [setViewportDirect]);
 
+  // Compute UI-aware safe insets so compass rose & scale bar stay 100% unobstructed
+  const canvasSafeInsets = useMemo(() => {
+    if (isEmbed || panelsHidden) {
+      return { left: 0, bottom: 0, right: 0, top: 0 };
+    }
+    const vw = viewport.viewportWidth;
+    if (vw < 768) {
+      // Mobile: clear collapsed MobileSheet (62px) + editor ToolDock (+ contextual sub-bar)
+      const mobileBottom =
+        mode === 'editor' ? (activeTool === 'select' ? 140 : 204) : 76;
+      return { left: 0, bottom: mobileBottom, right: 0, top: 0 };
+    }
+    // Desktop: offset past floating 288px LeftPanel (16px + 288px + 8px gap = 312px)
+    const desktopLeft = leftPanelOpen ? 312 : 0;
+    const desktopRight = selection ? 312 : 0;
+    // Lift slightly above ToolDock only when both panels are open or viewport is narrow
+    const desktopBottom =
+      mode === 'editor' && leftPanelOpen && (selection !== null || vw < 1260)
+        ? 76
+        : 0;
+    return { left: desktopLeft, bottom: desktopBottom, right: desktopRight, top: 0 };
+  }, [activeTool, isEmbed, leftPanelOpen, mode, panelsHidden, selection, viewport.viewportWidth]);
+
   // Synchronous Canvas 2D frame paint matched strictly to React's SVG overlay viewport
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -526,10 +551,12 @@ export function MapViewport({ studio }: MapViewportProps) {
       renderInteractiveOnCanvas: false,
       drawScreenDecorations: true,
       decorationLayout: 'bottom-left',
+      safeInsets: canvasSafeInsets,
       showFrame: false,
     });
   }, [
     allOverlays,
+    canvasSafeInsets,
     doc.coordinateSystem.scale,
     doc.view.layerVisibility,
     highlightColors,
@@ -1311,11 +1338,13 @@ export function MapViewport({ studio }: MapViewportProps) {
         </g>
       </svg>
 
-      {/* Bottom-Right Minimal Zoom / Reset Capsule */}
+      {/* Minimal Zoom / Reset Capsule: top-right on mobile (<768px) to avoid ToolDock/MobileSheet overlap; bottom-right on desktop & embed */}
       {showZoomControls && (
         <div
-          className={`wms-glass pointer-events-auto absolute right-4 z-20 flex items-center gap-0.5 rounded-full p-1 ${
-            isEmbed ? 'bottom-4' : 'bottom-20 md:bottom-4'
+          className={`wms-glass pointer-events-auto absolute z-20 flex items-center gap-0.5 rounded-full p-1 ${
+            isEmbed || panelsHidden
+              ? 'bottom-4 right-4'
+              : 'top-[68px] right-3 md:top-auto md:bottom-4 md:right-4'
           }`}
           onPointerDown={(e) => e.stopPropagation()}
         >
