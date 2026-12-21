@@ -23,6 +23,7 @@ import {
 import { getThemeTokens } from '../themes';
 import { hasRenderableBackdrop, type CanvasBackdropSource } from './backdropRenderer';
 import { renderSceneToContext, type CanvasOnionSkinOptions } from './canvasRenderer';
+import { getStreetLayoutPalette } from './drawStreetLayout';
 import {
   drawCompassRose,
   drawExportLegend,
@@ -190,7 +191,9 @@ export async function exportToPng(
           ? '#141219'
           : isBackdropTracing
             ? activeTheme.ui.surface
-            : activeTheme.ocean.deep;
+            : scene.streetLayout
+              ? getStreetLayoutPalette(activeTheme, scene.streetLayout).ground
+              : activeTheme.ocean.deep;
     ctx.fillRect(0, 0, baseW, baseH);
   } else if (background !== 'transparent') {
     ctx.fillStyle = background;

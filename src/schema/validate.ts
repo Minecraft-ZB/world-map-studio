@@ -21,6 +21,7 @@ import {
   ALL_BIOME_IDS,
   ALL_CONTINENT_TEMPLATES,
   ALL_LAYER_IDS,
+  ALL_MAP_SCALE_UNITS,
   ALL_OVERLAY_PIN_KINDS,
   ALL_REALM_TYPES,
   ALL_REGION_KINDS,
@@ -215,6 +216,7 @@ const extensionMapSchema = z.record(
 
 const entitySourceSchema = z.enum(['generated', 'edited', 'manual']);
 const themeIdSchema = z.enum(ALL_THEME_IDS);
+const mapScaleUnitSchema = z.enum(ALL_MAP_SCALE_UNITS);
 const continentTemplateSchema = z.enum(ALL_CONTINENT_TEMPLATES);
 const biomeIdSchema = z.enum(ALL_BIOME_IDS);
 const settlementKindSchema = z.enum(ALL_SETTLEMENT_KINDS);
@@ -256,7 +258,7 @@ const coordinateSystemSchema = z
     height: finiteNumber.positive().max(100_000),
     origin: z.literal('top-left'),
     scale: z.object({
-      units: z.enum(['km', 'mi', 'leagues']),
+      units: mapScaleUnitSchema,
       unitsPerLogicalUnit: finiteNumber.positive(),
     }),
     geoProjection: z.object({
@@ -367,6 +369,25 @@ const realmEntitySchema = z
   })
   .passthrough();
 
+const provinceRingSchema = z.array(vec2Schema).min(3);
+const provinceMultiPolygonSchema = z.array(z.array(provinceRingSchema).min(1));
+
+const provinceEntitySchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    realmId: z.string().nullable(),
+    color: hexColorSchema.optional(),
+    polygons: provinceMultiPolygonSchema,
+    labelAnchor: vec2Schema,
+    capitalId: z.string().nullable().optional(),
+    notes: z.string().optional(),
+    source: entitySourceSchema.optional(),
+    locked: z.boolean().optional(),
+    extensions: extensionMapSchema.optional(),
+  })
+  .passthrough();
+
 const settlementEntitySchema = z
   .object({
     id: z.string().min(1),
@@ -429,6 +450,7 @@ const annotationEntitySchema = z
 const mapLayersSchema = z.object({
   regions: z.array(regionEntitySchema).default([]),
   realms: z.array(realmEntitySchema).default([]),
+  provinces: z.array(provinceEntitySchema).optional(),
   settlements: z.array(settlementEntitySchema).default([]),
   routes: z.array(routeEntitySchema).default([]),
   annotations: z.array(annotationEntitySchema).default([]),
@@ -440,6 +462,7 @@ const layerVisibilitySchema = z
     biomes: z.boolean().default(true),
     water: z.boolean().default(true),
     realms: z.boolean().default(true),
+    provinces: z.boolean().default(true),
     routes: z.boolean().default(true),
     settlements: z.boolean().default(true),
     labels: z.boolean().default(true),
@@ -734,6 +757,46 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     polygonIndex: z.number().int().nonnegative().optional(),
   }),
   z.object({
+    type: z.literal('province:create'),
+    province: z.object({
+      id: z.string().min(1).optional(),
+      name: z.string().min(1),
+      realmId: z.string().nullable().optional(),
+      color: hexColorSchema.optional(),
+      polygons: provinceMultiPolygonSchema.optional(),
+      labelAnchor: vec2Schema.optional(),
+      capitalId: z.string().nullable().optional(),
+      notes: z.string().optional(),
+      source: entitySourceSchema.optional(),
+      locked: z.boolean().optional(),
+      extensions: extensionMapSchema.optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('province:update'),
+    id: z.string().min(1),
+    patch: provinceEntitySchema.omit({ id: true }).partial(),
+  }),
+  z.object({
+    type: z.literal('province:remove'),
+    id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('province:addPolygon'),
+    provinceId: z.string().min(1),
+    ring: z.array(vec2Schema).min(3),
+    holes: z.array(z.array(vec2Schema).min(3)).optional(),
+    mode: z.enum(['append', 'replace']).optional(),
+    smoothPasses: z.number().int().min(0).max(6).optional(),
+    subtractOthers: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('province:transferRealm'),
+    id: z.string().min(1),
+    targetRealmId: z.string().min(1).nullable(),
+    syncRealmGeometry: z.boolean().optional(),
+  }),
+  z.object({
     type: z.literal('territory:transfer'),
     targetRealmId: z.string().min(1).nullable(),
     fromRealmId: z.string().min(1).optional(),
@@ -764,6 +827,20 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('annotation:remove'),
     id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('scale:update'),
+    units: mapScaleUnitSchema.optional(),
+    unitsPerLogicalUnit: finiteNumber.positive().optional(),
+    totalWidth: finiteNumber.positive().optional(),
+    twoPointCalibration: z
+      .object({
+        pointA: vec2Schema,
+        pointB: vec2Schema,
+        realDistance: finiteNumber.positive(),
+        units: mapScaleUnitSchema.optional(),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal('meta:update'),
@@ -1510,6 +1587,7 @@ function canonicalizeLayers(layers: MapDocumentV1['layers']): MapDocumentV1['lay
   return {
     regions: sortById(layers.regions),
     realms: sortById(layers.realms),
+    ...(layers.provinces !== undefined ? { provinces: sortById(layers.provinces) } : {}),
     settlements: sortById(layers.settlements),
     routes: sortById(layers.routes),
     annotations: sortById(layers.annotations),

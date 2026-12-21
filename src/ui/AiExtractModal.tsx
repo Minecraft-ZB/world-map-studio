@@ -856,9 +856,9 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
 
   const hdPlanBadge = activeBackdrop
     ? chunks.length > 1
-      ? `1 宏观 + ${chunks.length} 块 1:1 无损分块（${chunks[0].cols}×${chunks[0].rows}）`
-      : `1 宏观 + 1 块 1:1 原图精读（${activeBackdrop.width}×${activeBackdrop.height} px）`
-    : '导入底图后自动规划 1 宏观 + N 块 1:1 无损分块';
+      ? `1 宏观 + ${chunks.length} 块 1:1 无损分块（${chunks[0].cols}×${chunks[0].rows}）+ 1 轮全图道路补全追踪`
+      : `1 宏观 + 1 块 1:1 原图精读（${activeBackdrop.width}×${activeBackdrop.height} px）+ 1 轮全图道路补全追踪`
+    : '导入底图后自动规划 1 宏观 + N 块 1:1 无损分块 + 1 轮全图道路补全追踪';
 
   const progress = aiAutoState.progress;
   const totalSteps = Math.max(1, progress?.totalSteps ?? 1);
@@ -907,7 +907,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                 ✨ AI 全自动识图
               </h2>
               <p className="m-0 truncate text-[11.5px] text-[var(--wms-text-muted)]">
-                点两下自动提取国家版图、城镇与路网，一块块实时画到地图上（支持 Ctrl+Z 一键还原）
+                点两下自动提取国家版图、二级行省、城镇与弯曲路网，一块块实时画到地图上（支持 Ctrl+Z 一键还原）
               </p>
             </div>
           </div>
@@ -979,13 +979,25 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                 )}
 
                 {/* Counters Row */}
-                <div className="grid grid-cols-3 gap-2 text-center text-[12px]">
+                <div className="grid grid-cols-2 gap-2 text-center text-[12px] sm:grid-cols-4">
                   <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5">
                     <div className="text-[11px] text-[var(--wms-text-muted)]">国家势力</div>
                     <div className="mt-0.5 font-mono text-[14px] font-semibold text-[var(--wms-text)]">
                       {aiAutoState.running
                         ? Math.max(progress?.discoveredRealms ?? 0, doc.layers.realms.length)
                         : (aiAutoState.summary?.discoveredRealms ?? doc.layers.realms.length)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5">
+                    <div className="text-[11px] text-[var(--wms-text-muted)]">二级行省</div>
+                    <div className="mt-0.5 font-mono text-[14px] font-semibold text-[var(--wms-text)]">
+                      {aiAutoState.running
+                        ? Math.max(
+                            progress?.discoveredProvinces ?? 0,
+                            (doc.layers.provinces ?? []).length,
+                          )
+                        : (aiAutoState.summary?.discoveredProvinces ??
+                            (doc.layers.provinces ?? []).length)}
                     </div>
                   </div>
                   <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5">
@@ -1041,13 +1053,20 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                         className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg px-2 py-1 odd:bg-[var(--wms-surface)]/70"
                       >
                         <span className="font-medium text-[var(--wms-text)]">
-                          {log.isMacro ? '🌐 ' : '🧩 '}
+                          {log.isRoadPass ? '🛣️ ' : log.isMacro ? '🌐 ' : '🧩 '}
                           {log.chunkLabel}
                         </span>
                         <span className="font-mono text-[11px] text-[var(--wms-text-muted)]">
                           +{log.realmsAdded} 势力
-                          {log.realmsUpdated > 0 ? ` / ${log.realmsUpdated} 融合` : ''} · +
-                          {log.settlementsAdded} 城镇 · +{log.routesAdded} 路线
+                          {log.realmsUpdated > 0 ? ` / ${log.realmsUpdated} 融合` : ''}
+                          {(log.provincesAdded ?? 0) > 0 || (log.provincesUpdated ?? 0) > 0
+                            ? ` · +${log.provincesAdded ?? 0} 行省${
+                                (log.provincesUpdated ?? 0) > 0
+                                  ? ` / ${log.provincesUpdated} 融合`
+                                  : ''
+                              }`
+                            : ''}{' '}
+                          · +{log.settlementsAdded} 城镇 · +{log.routesAdded} 路线
                         </span>
                       </div>
                     ))}
@@ -1660,15 +1679,15 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                       icon: Zap,
                       title: '极速宏观模式',
                       badge: '推荐先看效果 · 1 次请求约 10 秒',
-                      desc: '一次直读整张坐标尺总图，迅速勾勒国家大版图、核心大城与主干路网。',
+                      desc: '一次直读整张坐标尺总图，迅速勾勒国家大版图、二级行省、核心大城与弯曲主干路网。',
                       planText: '规划：1 次宏观全图识图（适合快速预览效果）',
                     },
                     {
                       id: 'hd-chunks' as AiAutoExtractionMode,
                       icon: ScanSearch,
                       title: '高清全细节模式',
-                      badge: '原图 1:1 无损全分块并发精读',
-                      desc: '先画整体大版图，再把超清原图 1:1 无损切块并发精读，绝不压糊小字和偏远城镇。',
+                      badge: '原图 1:1 无损全分块 + 全图补路追踪',
+                      desc: '先画整体版图与行省，再 1:1 无损切块精读小城，最后自动追加 1 轮全图道路补全追踪，还原跨分块弯曲公路与航线。',
                       planText: `规划：${hdPlanBadge}`,
                     },
                   ]
@@ -2318,8 +2337,11 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                               <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-accent)]">
                                 <CheckCircle2 className="h-4 w-4" />
                                 解析成功：{parseResult.stats.realmCount} 个势力（
-                                {parseResult.stats.polygonCount} 个边界） ·{' '}
-                                {parseResult.stats.settlementCount} 座城镇 ·{' '}
+                                {parseResult.stats.polygonCount} 个边界）
+                                {parseResult.stats.provinceCount > 0
+                                  ? ` · ${parseResult.stats.provinceCount} 个行省`
+                                  : ''}{' '}
+                                · {parseResult.stats.settlementCount} 座城镇 ·{' '}
                                 {parseResult.stats.routeCount} 条路线
                               </span>
                               <span className="text-[11.5px] text-[var(--wms-text-muted)]">
@@ -2327,7 +2349,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                               </span>
                             </div>
 
-                            <div className="grid grid-cols-3 gap-2 text-center text-[12px]">
+                            <div className="grid grid-cols-2 gap-2 text-center text-[12px] sm:grid-cols-4">
                               <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2">
                                 <div className="text-[11px] text-[var(--wms-text-muted)]">
                                   势力疆域
@@ -2335,6 +2357,15 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                                 <div className="mt-0.5 font-semibold">
                                   +{mergePreview.stats.realmsCreated} 新增 /{' '}
                                   {mergePreview.stats.realmsUpdated} 合并
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2">
+                                <div className="text-[11px] text-[var(--wms-text-muted)]">
+                                  二级行省
+                                </div>
+                                <div className="mt-0.5 font-semibold">
+                                  +{mergePreview.stats.provincesCreated} 新增 /{' '}
+                                  {mergePreview.stats.provincesUpdated} 合并
                                 </div>
                               </div>
                               <div className="rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2">

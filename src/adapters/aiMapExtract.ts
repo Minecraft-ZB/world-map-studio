@@ -92,6 +92,17 @@ export interface AiExtractedRealm {
   summary?: string;
 }
 
+export interface AiExtractedProvince {
+  name: string;
+  realmName?: string;
+  color?: string;
+  /** Primary boundary polygon in global logical world coordinates. */
+  polygon?: Vec2[];
+  /** Optional multi-polygon rings in global logical world coordinates. */
+  polygons?: Vec2[][];
+  summary?: string;
+}
+
 export interface AiExtractedSettlement {
   name: string;
   kind?: SettlementKind;
@@ -113,8 +124,16 @@ export interface AiExtractedRoute {
 
 export interface AiMapExtractPayload {
   realms: AiExtractedRealm[];
+  provinces?: AiExtractedProvince[];
   settlements: AiExtractedSettlement[];
   routes: AiExtractedRoute[];
+}
+
+export interface AiRoadPassSettlementSummary {
+  name: string;
+  kind?: SettlementKind;
+  position: Vec2;
+  realmName?: string;
 }
 
 export interface AiGridChunkSpec {
@@ -132,6 +151,7 @@ export interface AiGridChunkSpec {
 
 export interface AiExtractParseStats {
   realmCount: number;
+  provinceCount: number;
   settlementCount: number;
   routeCount: number;
   polygonCount: number;
@@ -155,6 +175,9 @@ export interface AiExtractMergeStats {
   realmsCreated: number;
   realmsUpdated: number;
   realmPolygonsAdded: number;
+  provincesCreated: number;
+  provincesUpdated: number;
+  provincePolygonsAdded: number;
   settlementsCreated: number;
   settlementsUpdated: number;
   settlementsSkippedLocked: number;
@@ -1153,7 +1176,7 @@ export function buildAiExtractionPrompt(
   }
 
   const lines: string[] = [
-    '你是一位精通架空世界制图与 OCR 识图的地图数字化专家。请仔细识别我发送的带坐标尺地图参考图，提取其中清晰的势力疆域、城镇地标与交通路线，并严格按照下方 JSON 格式返回结果。',
+    '你是一位精通架空世界制图与 OCR 识图的地图数字化专家。请仔细识别我发送的带坐标尺地图参考图，提取其中清晰的势力疆域、二级行省/州郡边界、城镇地标与真实弯曲的交通路线，并严格按照下方 JSON 格式返回结果。',
     '',
     '【坐标系与读数要求】',
     ...scopeLines,
@@ -1167,6 +1190,15 @@ export function buildAiExtractionPrompt(
     '      "type": "empire | kingdom | republic | federation | city_state | guild | order | tribal",',
     '      "color": "#C85A53",',
     '      "polygon": [[120, 180], [260, 165], [310, 290], [150, 310]],',
+    '      "summary": "简短说明（可选）"',
+    '    }',
+    '  ],',
+    '  "provinces": [',
+    '    {',
+    '      "name": "二级行省/州郡/行政区名称",',
+    '      "realmName": "所属国家名称（可选，需与 realms.name 对应）",',
+    '      "color": "#D47A72",',
+    '      "polygon": [[140, 190], [240, 180], [250, 260], [155, 275]],',
     '      "summary": "简短说明（可选）"',
     '    }',
     '  ],',
@@ -1186,17 +1218,19 @@ export function buildAiExtractionPrompt(
     '      "kind": "road | railway | sea_lane | air_lane",',
     '      "fromName": "起点城镇名（可选）",',
     '      "toName": "终点城镇名（可选）",',
-    '      "waypoints": [[215, 240], [270, 255], [340, 280]]',
+    '      "waypoints": [[215, 240], [248, 232], [282, 248], [312, 270], [340, 280]]',
     '    }',
     '  ]',
     '}',
     '```',
     '',
     '【提取规范】',
-    '1. 仅提取图中确实可见的地名、疆域和路线，不要凭空编造图外地点。',
+    '1. 仅提取图中确实可见的地名、疆域、行省和路线，不要凭空编造图外地点。',
     '2. `realms` 的多边形请沿实际国界顺时针或逆时针采样（单个区块 8~28 个关键拐点即可；若同一势力含多个独立岛屿/飞地，可使用 `"polygons": [[[x,y],...], [[x,y],...]]`）。',
-    '3. `settlements.position` 请对准地图上的城点圆点/星标中心（而非文字偏移处），保留整数或 1 位小数。',
-    '4. 若局部图中没有路线或完整疆域，可将对应数组留空 `[]`。',
+    '3. 若图中画出了清晰的二级行省、州郡、领地或行政分区边界，请提取到 `provinces` 中，沿省界采样 6~24 个拐点，并准确标注所属国家 `realmName`（与 `realms.name` 一致）；若图中无二级分区可将 `provinces` 留空 `[]`。',
+    '4. `settlements.position` 请对准地图上的城点圆点/星标中心（而非文字偏移处），保留整数或 1 位小数。',
+    '5. `routes` 的 `waypoints` 请务必沿原图真实可见的曲线轨迹采样 **3 ~ 8 个弯曲途经点**（含起点、沿途关键转弯点与终点），贴合山谷/海岸/河岸走向，千万不要偷懒只给起终点 2 个点拉成僵硬直线！',
+    '6. 若局部图中没有路线、行省或完整疆域，可将对应数组留空 `[]`。',
   ];
 
   if (hints) {
@@ -1209,6 +1243,89 @@ export function buildAiExtractionPrompt(
 
   if (extraInstructions) {
     lines.push('', '【当前批次补充上下文】', extraInstructions);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Builds a dedicated Chinese prompt for the post-chunk global road-completion pass.
+ * Supplies the aggregated full-map settlement catalog (exact names + `[x, y]` coordinates)
+ * alongside the macro ruled reference image so the vision AI specifically traces cross-chunk
+ * inter-city roads, railways, sea lanes, and air lanes with 3~8 curved `waypoints`.
+ */
+export function buildAiRoadCompletionPrompt(
+  worldBounds: BBox,
+  settlements: readonly AiRoadPassSettlementSummary[],
+  options?: {
+    existingRoutePairs?: readonly string[];
+    worldbookHints?: string;
+  },
+): string {
+  const [gx0, gy0, gx1, gy1] = normalizeBBox(worldBounds);
+  const hints = options?.worldbookHints?.trim();
+
+  const cappedSettlements = settlements.slice(0, 160);
+  const settlementLines = cappedSettlements.map((s) => {
+    const x = Math.round(s.position[0] * 10) / 10;
+    const y = Math.round(s.position[1] * 10) / 10;
+    const metaParts: string[] = [];
+    if (s.kind) metaParts.push(s.kind);
+    if (s.realmName?.trim()) metaParts.push(s.realmName.trim());
+    const meta = metaParts.length > 0 ? `（${metaParts.join(' · ')}）` : '';
+    return `- ${s.name.trim()}: [${x}, ${y}]${meta}`;
+  });
+
+  const existingPairs = (options?.existingRoutePairs ?? []).slice(0, 80);
+
+  const lines: string[] = [
+    '你是一位精通地图路网追踪的制图专家。当前正在执行【全图道路补全追踪】专项轮次。',
+    '请结合整张带坐标尺的宏观全图，以及下方已精准定位的【全图完整城镇坐标清单】，专门识别并补全跨分块遗漏的邻城公路、铁路、海运航线与空路，并沿原图真实线路弯曲轨迹采样 3 ~ 8 个途经点。',
+    '',
+    '【坐标系与读数要求】',
+    `- 整张大世界全局逻辑坐标范围：X 为 [${Math.round(gx0)}, ${Math.round(gx1)}]（自西向东递增），Y 为 [${Math.round(gy0)}, ${Math.round(gy1)}]（自北向南递增）。`,
+    '- 请直接参照图片四边外框印刷的【全局坐标刻度数字】与下方城镇坐标读数，所有 waypoints 均须落在全局坐标区间内。',
+    '',
+    `【全图完整城镇清单（共 ${cappedSettlements.length} 座，请严格复用以下名称作为 fromName / toName）】`,
+    ...settlementLines,
+  ];
+
+  if (existingPairs.length > 0) {
+    lines.push(
+      '',
+      `【已识别路线城对（无需重复输出，重点补全其余遗漏线路，共 ${existingPairs.length} 条）】`,
+      existingPairs.join('、'),
+    );
+  }
+
+  lines.push(
+    '',
+    '【严格输出格式（仅输出一个 ```json 代码块，禁止注释和尾逗号；本轮专注补全 routes，其余数组留空）】',
+    '```json',
+    '{',
+    '  "realms": [],',
+    '  "provinces": [],',
+    '  "settlements": [],',
+    '  "routes": [',
+    '    {',
+    '      "name": "路段名称（可选）",',
+    '      "kind": "road | railway | sea_lane | air_lane",',
+    '      "fromName": "起点城镇名（须与上方清单完全一致）",',
+    '      "toName": "终点城镇名（须与上方清单完全一致）",',
+    '      "waypoints": [[215, 240], [250, 228], [295, 245], [335, 272], [380, 285]]',
+    '    }',
+    '  ]',
+    '}',
+    '```',
+    '',
+    '【补路追踪规范】',
+    '1. 重点补齐跨越多个高清分块、在单块中被截断的邻城公路、铁道干线与港口海运航线。',
+    '2. 每条路线务必沿原图真实可见的曲线/海岸/山谷采样 **3 ~ 8 个弯曲 `waypoints` 途经点**（首尾分别贴合 `fromName`、`toName` 的城镇坐标，中间记录真实转弯点），切勿只给两点直线！',
+    '3. 只输出图中真实可见或明确连通的路线；若图上所有可见道路均已识别，可返回 `"routes": []`。',
+  );
+
+  if (hints) {
+    lines.push('', '【参考世界书地名】', hints);
   }
 
   return lines.join('\n');
@@ -1431,6 +1548,7 @@ function extractJsonCandidates(rawText: string): string[] {
     const score = (s: string) =>
       (s.includes('"settlements"') ? 2 : 0) +
       (s.includes('"realms"') ? 2 : 0) +
+      (s.includes('"provinces"') ? 2 : 0) +
       (s.includes('"routes"') ? 1 : 0);
     return score(b) - score(a);
   });
@@ -1616,10 +1734,12 @@ export function parseAiMapExtractResponse(
 
   const safeObj = sanitizeJsonValue(parsedRaw) as Record<string, unknown>;
   const rawRealms = Array.isArray(safeObj.realms) ? safeObj.realms : [];
+  const rawProvinces = Array.isArray(safeObj.provinces) ? safeObj.provinces : [];
   const rawSettlements = Array.isArray(safeObj.settlements) ? safeObj.settlements : [];
   const rawRoutes = Array.isArray(safeObj.routes) ? safeObj.routes : [];
 
   const realms: AiExtractedRealm[] = [];
+  const provinces: AiExtractedProvince[] = [];
   const settlements: AiExtractedSettlement[] = [];
   const routes: AiExtractedRoute[] = [];
 
@@ -1693,6 +1813,88 @@ export function parseAiMapExtractResponse(
       realmItem.summary = rec.summary.trim();
     }
     realms.push(realmItem);
+  }
+
+  // 1.5 Parse secondary administrative provinces
+  for (let i = 0; i < rawProvinces.length; i += 1) {
+    const entry = rawProvinces[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!name) {
+      droppedCount += 1;
+      warnings.push(`第 ${i + 1} 条行省缺少 name 名称，已忽略。`);
+      continue;
+    }
+
+    const collectedRings: Vec2[][] = [];
+    const singleCandidate = rec.polygon ?? rec.ring;
+    if (Array.isArray(singleCandidate)) {
+      const parsedRing = parsePointRing(singleCandidate, bounds);
+      if (parsedRing.clampedAny) clampedPointsCount += 1;
+      if (parsedRing.wildAny) wildCoordCount += 1;
+      if (parsedRing.ring) {
+        collectedRings.push(parsedRing.ring);
+      } else {
+        warnings.push(`行省「${name}」的 polygon 顶点数不足 3 个或坐标越界，已跳过该轮廓。`);
+      }
+    }
+
+    const multiCandidate = rec.polygons ?? rec.coordinates;
+    if (Array.isArray(multiCandidate)) {
+      for (const polyItem of multiCandidate) {
+        const maybeRing =
+          Array.isArray(polyItem) &&
+          polyItem.length > 0 &&
+          Array.isArray(polyItem[0]) &&
+          Array.isArray((polyItem[0] as unknown[])[0])
+            ? polyItem[0]
+            : polyItem;
+        const parsedRing = parsePointRing(maybeRing, bounds);
+        if (parsedRing.clampedAny) clampedPointsCount += 1;
+        if (parsedRing.wildAny) wildCoordCount += 1;
+        if (parsedRing.ring) {
+          collectedRings.push(parsedRing.ring);
+        }
+      }
+    }
+
+    polygonCount += collectedRings.length;
+    const provItem: AiExtractedProvince = {
+      name,
+    };
+    const realmNameRaw =
+      typeof rec.realmName === 'string'
+        ? rec.realmName
+        : typeof rec.realm === 'string'
+          ? rec.realm
+          : typeof rec.parentRealm === 'string'
+            ? rec.parentRealm
+            : '';
+    if (realmNameRaw.trim()) {
+      provItem.realmName = realmNameRaw.trim();
+    }
+    const color = normalizeHexColor(rec.color);
+    if (color) provItem.color = color;
+    if (collectedRings.length === 1) {
+      provItem.polygon = collectedRings[0];
+    } else if (collectedRings.length > 1) {
+      provItem.polygon = collectedRings[0];
+      provItem.polygons = collectedRings;
+    }
+    const summaryRaw =
+      typeof rec.summary === 'string'
+        ? rec.summary
+        : typeof rec.notes === 'string'
+          ? rec.notes
+          : '';
+    if (summaryRaw.trim()) {
+      provItem.summary = summaryRaw.trim();
+    }
+    provinces.push(provItem);
   }
 
   // 2. Parse settlements
@@ -1796,7 +1998,13 @@ export function parseAiMapExtractResponse(
         continue;
       }
       if (checked.clamped) clampedPointsCount += 1;
-      waypoints.push(checked.point);
+      const prevWp = waypoints[waypoints.length - 1];
+      if (
+        !prevWp ||
+        Math.hypot(checked.point[0] - prevWp[0], checked.point[1] - prevWp[1]) > 0.5
+      ) {
+        waypoints.push(checked.point);
+      }
     }
 
     if (waypoints.length < 2 && !(fromName && toName)) {
@@ -1829,21 +2037,27 @@ export function parseAiMapExtractResponse(
     warnings.push(`有 ${clampedPointsCount} 处边缘坐标略微超出边界，已自动微调贴边。`);
   }
 
-  if (realms.length === 0 && settlements.length === 0 && routes.length === 0) {
+  if (
+    realms.length === 0 &&
+    provinces.length === 0 &&
+    settlements.length === 0 &&
+    routes.length === 0
+  ) {
     return {
       ok: false,
       error:
-        'JSON 结构可解析，但未提取到任何有效的势力、城镇或路线。请检查字段名是否为 realms / settlements / routes 及坐标是否处于全局范围内。',
+        'JSON 结构可解析，但未提取到任何有效的势力、行省、城镇或路线。请检查字段名是否为 realms / provinces / settlements / routes 及坐标是否处于全局范围内。',
       warnings,
     };
   }
 
   return {
     ok: true,
-    payload: { realms, settlements, routes },
+    payload: { realms, provinces, settlements, routes },
     warnings,
     stats: {
       realmCount: realms.length,
+      provinceCount: provinces.length,
       settlementCount: settlements.length,
       routeCount: routes.length,
       polygonCount,
@@ -1939,6 +2153,9 @@ export function planAiExtractMergeMutations(
     realmsCreated: 0,
     realmsUpdated: 0,
     realmPolygonsAdded: 0,
+    provincesCreated: 0,
+    provincesUpdated: 0,
+    provincePolygonsAdded: 0,
     settlementsCreated: 0,
     settlementsUpdated: 0,
     settlementsSkippedLocked: 0,
@@ -1948,7 +2165,9 @@ export function planAiExtractMergeMutations(
     routesSkippedInvalid: 0,
   };
 
+  const existingProvinces = doc.layers.provinces ?? [];
   const usedRealmIds = new Set<string>(doc.layers.realms.map((r) => r.id));
+  const usedProvinceIds = new Set<string>(existingProvinces.map((p) => p.id));
   const usedSettlementIds = new Set<string>(doc.layers.settlements.map((s) => s.id));
   const usedRouteIds = new Set<string>(doc.layers.routes.map((r) => r.id));
 
@@ -2073,6 +2292,146 @@ export function planAiExtractMergeMutations(
       name: cleanName,
       locked: false,
       hasSummary: Boolean(extracted.summary?.trim()),
+      fromExisting: false,
+    });
+  }
+
+  /* ---- Phase 1.5: Secondary Administrative Provinces (Dedup + Realm Link + Boolean Fusion) ---- */
+  interface WorkingProvince {
+    id: string;
+    name: string;
+    realmId: string | null;
+    locked: boolean;
+    hasNotes: boolean;
+    fromExisting: boolean;
+  }
+
+  const provinceByNameKey = new Map<string, WorkingProvince>();
+  for (const p of existingProvinces) {
+    provinceByNameKey.set(normalizeNameKey(p.name), {
+      id: p.id,
+      name: p.name,
+      realmId: p.realmId ?? null,
+      locked: Boolean(p.locked),
+      hasNotes: Boolean(p.notes?.trim()),
+      fromExisting: true,
+    });
+  }
+
+  const updatedProvinceIds = new Set<string>();
+  const resolveRealmIdAtPoint = (pt: Vec2): string | null => {
+    const plannedHit = plannedRealmRings.find((item) => pointInRing(pt, item.ring));
+    if (plannedHit) return plannedHit.realmId;
+    for (const renderedRealm of scene.realms) {
+      for (const poly of renderedRealm.polygons) {
+        if (poly[0] && pointInRing(pt, poly[0])) {
+          return renderedRealm.id;
+        }
+      }
+    }
+    return null;
+  };
+
+  for (const extracted of payload.provinces ?? []) {
+    const cleanName = extracted.name.trim();
+    if (!cleanName) continue;
+    const key = normalizeNameKey(cleanName);
+
+    const rings: Vec2[][] = [];
+    if (Array.isArray(extracted.polygons) && extracted.polygons.length > 0) {
+      for (const poly of extracted.polygons) {
+        if (Array.isArray(poly) && poly.length >= 3) {
+          rings.push(poly.map((p): Vec2 => [p[0], p[1]]));
+        }
+      }
+    } else if (Array.isArray(extracted.polygon) && extracted.polygon.length >= 3) {
+      rings.push(extracted.polygon.map((p): Vec2 => [p[0], p[1]]));
+    }
+
+    const namedRealm = extracted.realmName
+      ? realmByNameKey.get(normalizeNameKey(extracted.realmName))
+      : undefined;
+    const anchor =
+      rings.length > 0 ? computeRingCentroid(rings[0], fallbackCenter) : fallbackCenter;
+    const resolvedRealmId =
+      namedRealm?.id ?? (rings.length > 0 ? resolveRealmIdAtPoint(anchor) : null);
+
+    const existing = provinceByNameKey.get(key);
+    if (existing) {
+      if (existing.locked) {
+        warnings.push(`行省「${existing.name}」已锁定，保留原边界与信息未覆盖。`);
+        continue;
+      }
+      let touched = false;
+      const patch: Record<string, unknown> = {};
+      if (extracted.summary?.trim() && !existing.hasNotes) {
+        patch.notes = extracted.summary.trim();
+        existing.hasNotes = true;
+      }
+      if (!existing.realmId && resolvedRealmId) {
+        patch.realmId = resolvedRealmId;
+        existing.realmId = resolvedRealmId;
+      }
+      if (Object.keys(patch).length > 0) {
+        mutations.push({
+          type: 'province:update',
+          id: existing.id,
+          patch,
+        });
+        touched = true;
+      }
+      for (const ring of rings) {
+        mutations.push({
+          type: 'province:addPolygon',
+          provinceId: existing.id,
+          ring,
+          mode: 'append',
+          smoothPasses: 0,
+          subtractOthers: true,
+        });
+        stats.provincePolygonsAdded += 1;
+        touched = true;
+      }
+      if (touched && existing.fromExisting && !updatedProvinceIds.has(existing.id)) {
+        updatedProvinceIds.add(existing.id);
+        stats.provincesUpdated += 1;
+      }
+      continue;
+    }
+
+    const newProvId = allocateNextId('prov', usedProvinceIds);
+    mutations.push({
+      type: 'province:create',
+      province: {
+        id: newProvId,
+        name: cleanName,
+        realmId: resolvedRealmId,
+        color: extracted.color,
+        labelAnchor: anchor,
+        notes: extracted.summary?.trim() || undefined,
+        source: 'manual',
+      },
+    });
+    stats.provincesCreated += 1;
+
+    for (const ring of rings) {
+      mutations.push({
+        type: 'province:addPolygon',
+        provinceId: newProvId,
+        ring,
+        mode: 'append',
+        smoothPasses: 0,
+        subtractOthers: true,
+      });
+      stats.provincePolygonsAdded += 1;
+    }
+
+    provinceByNameKey.set(key, {
+      id: newProvId,
+      name: cleanName,
+      realmId: resolvedRealmId,
+      locked: false,
+      hasNotes: Boolean(extracted.summary?.trim()),
       fromExisting: false,
     });
   }
@@ -2257,25 +2616,56 @@ export function planAiExtractMergeMutations(
     let waypoints: Vec2[] | undefined;
     if (extracted.waypoints && extracted.waypoints.length >= 2) {
       waypoints = extracted.waypoints.map((p): Vec2 => [p[0], p[1]]);
-      // Snap route ends to matched settlement coordinates when reasonably close
-      if (
-        fromSettle &&
-        Math.hypot(
+      const snapThreshold = Math.max(48, proximityThreshold * 2);
+
+      // Re-orient waypoints if AI traced them in reverse order relative to fromName -> toName
+      if (fromSettle && toSettle) {
+        const directScore =
+          Math.hypot(
+            waypoints[0][0] - fromSettle.position[0],
+            waypoints[0][1] - fromSettle.position[1],
+          ) +
+          Math.hypot(
+            waypoints[waypoints.length - 1][0] - toSettle.position[0],
+            waypoints[waypoints.length - 1][1] - toSettle.position[1],
+          );
+        const reverseScore =
+          Math.hypot(
+            waypoints[0][0] - toSettle.position[0],
+            waypoints[0][1] - toSettle.position[1],
+          ) +
+          Math.hypot(
+            waypoints[waypoints.length - 1][0] - fromSettle.position[0],
+            waypoints[waypoints.length - 1][1] - fromSettle.position[1],
+          );
+        if (reverseScore + 20 < directScore) {
+          waypoints.reverse();
+        }
+      }
+
+      // Snap endpoints cleanly to matched settlements while preserving ALL interior curved waypoints
+      if (fromSettle) {
+        const startDist = Math.hypot(
           waypoints[0][0] - fromSettle.position[0],
           waypoints[0][1] - fromSettle.position[1],
-        ) <= Math.max(48, proximityThreshold * 2)
-      ) {
-        waypoints[0] = [fromSettle.position[0], fromSettle.position[1]];
+        );
+        if (startDist <= snapThreshold) {
+          waypoints[0] = [fromSettle.position[0], fromSettle.position[1]];
+        } else {
+          waypoints.unshift([fromSettle.position[0], fromSettle.position[1]]);
+        }
       }
-      const lastIdx = waypoints.length - 1;
-      if (
-        toSettle &&
-        Math.hypot(
+      if (toSettle) {
+        const lastIdx = waypoints.length - 1;
+        const endDist = Math.hypot(
           waypoints[lastIdx][0] - toSettle.position[0],
           waypoints[lastIdx][1] - toSettle.position[1],
-        ) <= Math.max(48, proximityThreshold * 2)
-      ) {
-        waypoints[lastIdx] = [toSettle.position[0], toSettle.position[1]];
+        );
+        if (endDist <= snapThreshold) {
+          waypoints[lastIdx] = [toSettle.position[0], toSettle.position[1]];
+        } else {
+          waypoints.push([toSettle.position[0], toSettle.position[1]]);
+        }
       }
     } else if (fromSettle && toSettle) {
       waypoints = [
@@ -2341,6 +2731,8 @@ export function planAiExtractMergeMutations(
   const summaryParts: string[] = [];
   if (stats.realmsCreated > 0) summaryParts.push(`新增 ${stats.realmsCreated} 个势力`);
   if (stats.realmsUpdated > 0) summaryParts.push(`合并 ${stats.realmsUpdated} 个势力`);
+  if (stats.provincesCreated > 0) summaryParts.push(`新增 ${stats.provincesCreated} 个行省`);
+  if (stats.provincesUpdated > 0) summaryParts.push(`合并 ${stats.provincesUpdated} 个行省`);
   if (stats.settlementsCreated > 0) summaryParts.push(`新增 ${stats.settlementsCreated} 座聚落`);
   if (stats.settlementsUpdated > 0) summaryParts.push(`补全 ${stats.settlementsUpdated} 座聚落`);
   if (stats.routesCreated > 0) summaryParts.push(`新增 ${stats.routesCreated} 条路线`);

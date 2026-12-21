@@ -28,6 +28,7 @@ import {
   type ExtensionMap,
   type LayerId,
   type MapDocumentV1,
+  type ProvinceEntity,
   type RealmEntity,
   type RegionEntity,
   type RouteEntity,
@@ -57,10 +58,13 @@ import {
   clamp,
   clamp01,
   closeRing,
+  computeScaleFromTotalWidth,
+  computeScaleFromTwoPoints,
   dist,
   pointInPolygon,
   pointInPolygonWithHoles,
   polygonArea,
+  scaleUnitToMeters,
   signedPolygonArea,
   stripClosingDuplicate,
 } from './geometry';
@@ -278,6 +282,18 @@ function summarizeMutation(mutation: WorldMutation): string {
       return mutation.polygonIndex !== undefined
         ? `移除势力 ${mutation.realmId} 自定义多边形 #${mutation.polygonIndex + 1}`
         : `清空势力 ${mutation.realmId} 自定义疆域`;
+    case 'province:create':
+      return `新建行省「${mutation.province.name}」`;
+    case 'province:update':
+      return `更新行省 ${mutation.id}`;
+    case 'province:remove':
+      return `移除行省 ${mutation.id}`;
+    case 'province:addPolygon':
+      return `绘制行省疆域 ${mutation.provinceId}`;
+    case 'province:transferRealm':
+      return mutation.targetRealmId
+        ? `将行省 ${mutation.id} 划转至势力 ${mutation.targetRealmId}`
+        : `将行省 ${mutation.id} 划转为无主行省`;
     case 'territory:transfer':
       return mutation.targetRealmId
         ? `领土划转至势力 ${mutation.targetRealmId}`
@@ -290,6 +306,21 @@ function summarizeMutation(mutation: WorldMutation): string {
       return `更新地图标注「${mutation.annotation.text || mutation.annotation.kind}」`;
     case 'annotation:remove':
       return `移除地图标注 ${mutation.id}`;
+    case 'scale:update': {
+      if (mutation.twoPointCalibration) {
+        const u = mutation.twoPointCalibration.units ?? mutation.units ?? '';
+        return `两点定尺校准比例尺（实距 ${mutation.twoPointCalibration.realDistance}${u ? ` ${u}` : ''}）`;
+      }
+      if (mutation.totalWidth !== undefined) {
+        const u = mutation.units ?? '';
+        return `设定地图总宽 ${mutation.totalWidth}${u ? ` ${u}` : ''}`;
+      }
+      if (mutation.unitsPerLogicalUnit !== undefined) {
+        const u = mutation.units ?? '';
+        return `更新比例尺（1 格 = ${mutation.unitsPerLogicalUnit}${u ? ` ${u}` : ''}）`;
+      }
+      return mutation.units ? `切换比例尺单位为 ${mutation.units}` : '更新比例尺';
+    }
     case 'meta:update':
       return '更新地图元信息';
     case 'world:batch':
@@ -655,12 +686,19 @@ function executeSingleMutation(
       changedLayers.add('settlements');
       changedLayers.add('labels');
 
-      // Clear capital reference on any realm pointing to removed settlement
+      // Clear capital reference on any realm or province pointing to removed settlement
       for (const realm of doc.layers.realms) {
         if (realm.capitalId === mutation.id) {
           realm.capitalId = null;
           affectedEntityIds.add(realm.id);
           changedLayers.add('realms');
+        }
+      }
+      for (const prov of doc.layers.provinces ?? []) {
+        if (prov.capitalId === mutation.id) {
+          prov.capitalId = null;
+          affectedEntityIds.add(prov.id);
+          changedLayers.add('provinces');
         }
       }
 
@@ -1037,6 +1075,15 @@ function executeSingleMutation(
       targetRealm.source =
         targetRealm.source === 'generated' ? 'edited' : targetRealm.source;
 
+      // Reassign provinces owned by sourceRealmId to targetRealmId
+      for (const prov of doc.layers.provinces ?? []) {
+        if (prov.realmId === mutation.sourceRealmId) {
+          prov.realmId = mutation.targetRealmId;
+          affectedEntityIds.add(prov.id);
+          changedLayers.add('provinces');
+        }
+      }
+
       // Remove source realm
       doc.layers.realms = doc.layers.realms.filter(
         (r) => r.id !== mutation.sourceRealmId,
@@ -1125,6 +1172,14 @@ function executeSingleMutation(
             settle.importance = Math.min(settle.importance, 4);
           }
           affectedEntityIds.add(settle.id);
+        }
+      }
+
+      for (const prov of doc.layers.provinces ?? []) {
+        if (prov.realmId === mutation.id) {
+          prov.realmId = reassignTo;
+          affectedEntityIds.add(prov.id);
+          changedLayers.add('provinces');
         }
       }
 
@@ -1296,6 +1351,387 @@ function executeSingleMutation(
       changedLayers.add('realms');
       changedLayers.add('labels');
       ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'province:create': {
+      if (!doc.layers.provinces) {
+        doc.layers.provinces = [];
+      }
+      const input = mutation.province;
+      const id =
+        input.id && input.id.trim().length > 0
+          ? input.id.trim()
+          : nextUniqueId(
+              'prov',
+              doc.layers.provinces.map((p) => p.id),
+            );
+      const normalizedPolys = normalizeMultiPolygonWinding(input.polygons ?? []);
+      const defaultCenter: Vec2 = [
+        doc.coordinateSystem.width * 0.5,
+        doc.coordinateSystem.height * 0.5,
+      ];
+      const labelAnchor: Vec2 = input.labelAnchor
+        ? [input.labelAnchor[0], input.labelAnchor[1]]
+        : normalizedPolys.length > 0
+          ? findMultiPolygonInteriorAnchor(normalizedPolys, defaultCenter)
+          : defaultCenter;
+
+      const entity: ProvinceEntity = {
+        id,
+        name: input.name,
+        realmId: input.realmId ?? null,
+        polygons: normalizedPolys,
+        labelAnchor,
+        source: input.source ?? 'manual',
+      };
+      if (input.color !== undefined) entity.color = input.color;
+      if (input.capitalId !== undefined) entity.capitalId = input.capitalId;
+      if (input.notes !== undefined) entity.notes = input.notes;
+      if (input.locked !== undefined) entity.locked = input.locked;
+      if (input.extensions !== undefined) {
+        entity.extensions = deepClone(input.extensions);
+        registerExtensionsUsed(doc, entity.extensions);
+      }
+
+      const existingIdx = doc.layers.provinces.findIndex((p) => p.id === id);
+      if (existingIdx >= 0) {
+        doc.layers.provinces[existingIdx] = entity;
+      } else {
+        doc.layers.provinces.push(entity);
+      }
+
+      affectedEntityIds.add(id);
+      changedLayers.add('provinces');
+      changedLayers.add('labels');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'province:update': {
+      const provinces = doc.layers.provinces;
+      if (!provinces) return;
+      const idx = provinces.findIndex((p) => p.id === mutation.id);
+      if (idx < 0) return;
+
+      const existing = provinces[idx];
+      const patch = mutation.patch;
+      const mergedExt = mergeExtensions(existing.extensions, patch.extensions);
+      if (mergedExt) {
+        registerExtensionsUsed(doc, mergedExt);
+      }
+
+      const nextPolys =
+        patch.polygons !== undefined
+          ? normalizeMultiPolygonWinding(patch.polygons)
+          : deepClone(existing.polygons);
+
+      let nextAnchor: Vec2 = patch.labelAnchor
+        ? [patch.labelAnchor[0], patch.labelAnchor[1]]
+        : [existing.labelAnchor[0], existing.labelAnchor[1]];
+      if (
+        patch.polygons !== undefined &&
+        patch.labelAnchor === undefined &&
+        !(patch.locked ?? existing.locked) &&
+        nextPolys.length > 0
+      ) {
+        nextAnchor = findMultiPolygonInteriorAnchor(nextPolys, nextAnchor);
+      }
+
+      const updated: ProvinceEntity = {
+        ...existing,
+        ...deepClone(patch),
+        id: existing.id,
+        polygons: nextPolys,
+        labelAnchor: nextAnchor,
+        source:
+          patch.source ??
+          (existing.source === 'generated' ? 'edited' : existing.source ?? 'edited'),
+      };
+      if (mergedExt) {
+        updated.extensions = mergedExt;
+      }
+
+      provinces[idx] = updated;
+      affectedEntityIds.add(existing.id);
+      changedLayers.add('provinces');
+      changedLayers.add('labels');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'province:remove': {
+      const provinces = doc.layers.provinces;
+      if (!provinces) return;
+      const idx = provinces.findIndex((p) => p.id === mutation.id);
+      if (idx < 0) return;
+
+      provinces.splice(idx, 1);
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('provinces');
+      changedLayers.add('labels');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'province:addPolygon': {
+      const provinces = doc.layers.provinces;
+      if (!provinces) return;
+      const province = provinces.find((p) => p.id === mutation.provinceId);
+      if (!province) return;
+
+      const smoothPasses = mutation.smoothPasses ?? 0;
+      const width = doc.coordinateSystem.width;
+      const height = doc.coordinateSystem.height;
+
+      const outerRing = normalizeCustomPolygonRing(
+        mutation.ring,
+        smoothPasses,
+        width,
+        height,
+        false,
+      );
+      if (!outerRing) return;
+
+      const normalizedHoles: Vec2[][] = [];
+      if (mutation.holes && mutation.holes.length > 0) {
+        for (const rawHole of mutation.holes) {
+          const holeRing = normalizeCustomPolygonRing(
+            rawHole,
+            smoothPasses,
+            width,
+            height,
+            true,
+          );
+          if (holeRing) {
+            normalizedHoles.push(holeRing);
+          }
+        }
+      }
+
+      const newPolygon: Vec2[][] = normalizePolygonWinding([
+        outerRing,
+        ...normalizedHoles,
+      ]);
+      if (newPolygon.length === 0) return;
+
+      const mode = mutation.mode ?? 'append';
+      const existingPolys =
+        mode === 'append' ? normalizeMultiPolygonWinding(province.polygons) : [];
+      const nextPolys: Vec2[][][] =
+        mode === 'replace'
+          ? [newPolygon]
+          : mergeRealmPolygons(existingPolys, newPolygon);
+
+      province.polygons = nextPolys;
+      province.source = 'edited';
+      if (!province.locked && nextPolys.length > 0) {
+        province.labelAnchor = findMultiPolygonInteriorAnchor(
+          nextPolys,
+          province.labelAnchor,
+        );
+      }
+
+      const subtractOthers = mutation.subtractOthers ?? true;
+      if (subtractOthers) {
+        const cutterPolys: Vec2[][][] = [newPolygon];
+        for (const other of provinces) {
+          if (other.id === province.id || other.locked || other.polygons.length === 0) {
+            continue;
+          }
+          const otherNorm = normalizeMultiPolygonWinding(other.polygons);
+          if (otherNorm.length === 0) continue;
+
+          const remaining = subtractRealmOverlap(otherNorm, cutterPolys);
+          if (areMultiPolygonsEqual(otherNorm, remaining)) {
+            continue;
+          }
+          other.polygons = remaining;
+          other.source = 'edited';
+          if (remaining.length > 0) {
+            other.labelAnchor = findMultiPolygonInteriorAnchor(
+              remaining,
+              other.labelAnchor,
+            );
+          }
+          affectedEntityIds.add(other.id);
+        }
+      }
+
+      affectedEntityIds.add(province.id);
+      changedLayers.add('provinces');
+      changedLayers.add('labels');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'province:transferRealm': {
+      const provinces = doc.layers.provinces;
+      if (!provinces) return;
+      const province = provinces.find((p) => p.id === mutation.id);
+      if (!province) return;
+
+      const targetRealmId = mutation.targetRealmId;
+      if (
+        targetRealmId !== null &&
+        !doc.layers.realms.some((r) => r.id === targetRealmId)
+      ) {
+        return;
+      }
+
+      const prevRealmId = province.realmId;
+      province.realmId = targetRealmId;
+      province.source = 'edited';
+
+      const normPolys = normalizeMultiPolygonWinding(province.polygons);
+
+      // 1. Reassign settlements situated inside this province to targetRealmId
+      if (normPolys.length > 0) {
+        let settlementsTouched = false;
+        for (const settle of doc.layers.settlements) {
+          if (
+            normPolys.some((poly) => pointInPolygonWithHoles(settle.position, poly))
+          ) {
+            const oldRealmId = settle.realmId;
+            if (oldRealmId !== targetRealmId) {
+              settle.realmId = targetRealmId;
+              affectedEntityIds.add(settle.id);
+              settlementsTouched = true;
+              if (oldRealmId) {
+                const oldRealm = doc.layers.realms.find((r) => r.id === oldRealmId);
+                if (oldRealm && oldRealm.capitalId === settle.id) {
+                  oldRealm.capitalId = null;
+                }
+              }
+            }
+          }
+        }
+        if (settlementsTouched) {
+          changedLayers.add('settlements');
+        }
+      }
+
+      // 2. Sync source & target realm geometries / territories when province has geometry
+      if (mutation.syncRealmGeometry !== false && normPolys.length > 0) {
+        const sourceRealm = prevRealmId
+          ? doc.layers.realms.find((r) => r.id === prevRealmId)
+          : undefined;
+        const targetRealm = targetRealmId
+          ? doc.layers.realms.find((r) => r.id === targetRealmId)
+          : undefined;
+
+        const sourceUsesCustom = Boolean(
+          sourceRealm && hasCustomRealmGeometry(sourceRealm) && sourceRealm.geometry,
+        );
+        const targetUsesCustom = Boolean(
+          targetRealm && hasCustomRealmGeometry(targetRealm) && targetRealm.geometry,
+        );
+
+        // 2A. Subtract province geometry from source realm if it uses custom vector geometry
+        if (sourceRealm && !sourceRealm.locked && sourceUsesCustom && sourceRealm.geometry) {
+          const sourcePolys = normalizeMultiPolygonWinding(
+            realmGeometryToPolygons(sourceRealm.geometry),
+          );
+          const remaining = subtractRealmOverlap(sourcePolys, normPolys);
+          if (!areMultiPolygonsEqual(sourcePolys, remaining)) {
+            if (remaining.length > 0) {
+              const nextGeom = polygonsToRealmGeometry(remaining);
+              if (nextGeom) {
+                sourceRealm.geometry = nextGeom;
+                sourceRealm.source = 'edited';
+                setRealmExtensionFlag(doc, sourceRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+                sourceRealm.labelAnchor = findMultiPolygonInteriorAnchor(
+                  remaining,
+                  sourceRealm.labelAnchor,
+                );
+              } else {
+                delete sourceRealm.geometry;
+                removeRealmExtensionFlag(sourceRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+                sourceRealm.source = 'edited';
+              }
+            } else {
+              delete sourceRealm.geometry;
+              removeRealmExtensionFlag(sourceRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+              sourceRealm.source = 'edited';
+            }
+            affectedEntityIds.add(sourceRealm.id);
+            changedLayers.add('realms');
+          }
+        }
+
+        // 2B. Merge province geometry into target realm when target uses custom geometry (or backdrop/custom source)
+        if (targetRealm && !targetRealm.locked) {
+          const shouldMergeCustomIntoTarget =
+            targetUsesCustom ||
+            sourceUsesCustom ||
+            Boolean(doc.view.backdrop);
+          if (shouldMergeCustomIntoTarget) {
+            const existingTargetPolys =
+              targetUsesCustom && targetRealm.geometry
+                ? normalizeMultiPolygonWinding(
+                    realmGeometryToPolygons(targetRealm.geometry),
+                  )
+                : [];
+            let mergedPolys = existingTargetPolys;
+            for (const poly of normPolys) {
+              mergedPolys = mergeRealmPolygons(mergedPolys, poly);
+            }
+            const nextGeom = polygonsToRealmGeometry(mergedPolys);
+            if (nextGeom) {
+              targetRealm.geometry = nextGeom;
+              targetRealm.source = 'edited';
+              setRealmExtensionFlag(doc, targetRealm, CUSTOM_GEOMETRY_EXTENSION_KEY);
+              targetRealm.labelAnchor = findMultiPolygonInteriorAnchor(
+                mergedPolys,
+                targetRealm.labelAnchor,
+              );
+              affectedEntityIds.add(targetRealm.id);
+              changedLayers.add('realms');
+            }
+          }
+        }
+
+        // 2C. Voronoi cell-based territory sync for non-custom realms
+        if (!sourceUsesCustom && !targetUsesCustom && !doc.view.backdrop) {
+          const scene = ensureScene(ctx);
+          const { mesh, cells } = scene;
+          const allowAnyCanvas = scene.landmasses.length === 0;
+          let cellsTransferred = 0;
+          for (let i = 0; i < mesh.cellCount; i += 1) {
+            const cell = cells[i];
+            if (!cell || (!allowAnyCanvas && !cell.isLand)) continue;
+            if (prevRealmId !== null && cell.realmId !== prevRealmId) continue;
+            if (
+              normPolys.some((poly) =>
+                pointInPolygonWithHoles(mesh.cellCenters[i], poly),
+              )
+            ) {
+              doc.overrides.realmCells[String(i)] = targetRealmId;
+              cellsTransferred += 1;
+            }
+          }
+          if (cellsTransferred > 0) {
+            if (sourceRealm && !hasCustomRealmGeometry(sourceRealm)) {
+              delete sourceRealm.geometry;
+              affectedEntityIds.add(sourceRealm.id);
+            }
+            if (targetRealm && !hasCustomRealmGeometry(targetRealm)) {
+              delete targetRealm.geometry;
+              affectedEntityIds.add(targetRealm.id);
+            }
+            changedLayers.add('realms');
+            ctx.needsRealmMaterialize = true;
+          }
+        }
+      }
+
+      affectedEntityIds.add(province.id);
+      if (prevRealmId) affectedEntityIds.add(prevRealmId);
+      if (targetRealmId) affectedEntityIds.add(targetRealmId);
+      changedLayers.add('provinces');
+      changedLayers.add('realms');
+      changedLayers.add('labels');
       invalidateScene(ctx);
       return;
     }
@@ -1599,6 +2035,57 @@ function executeSingleMutation(
       affectedEntityIds.add(mutation.id);
       changedLayers.add('annotations');
       changedLayers.add('labels');
+      return;
+    }
+
+    case 'scale:update': {
+      const currentScale = doc.coordinateSystem.scale;
+      let nextUnits = mutation.units ?? currentScale.units;
+      let nextUnitsPerLogicalUnit = currentScale.unitsPerLogicalUnit;
+
+      if (mutation.twoPointCalibration) {
+        const cal = mutation.twoPointCalibration;
+        const computed = computeScaleFromTwoPoints(
+          cal.pointA,
+          cal.pointB,
+          cal.realDistance,
+        );
+        if (!Number.isFinite(computed) || computed <= 0) {
+          return;
+        }
+        nextUnits = cal.units ?? mutation.units ?? currentScale.units;
+        nextUnitsPerLogicalUnit = computed;
+      } else if (mutation.totalWidth !== undefined) {
+        const computed = computeScaleFromTotalWidth(
+          mutation.totalWidth,
+          doc.coordinateSystem.width,
+        );
+        if (!Number.isFinite(computed) || computed <= 0) {
+          return;
+        }
+        nextUnitsPerLogicalUnit = computed;
+      } else if (mutation.unitsPerLogicalUnit !== undefined) {
+        if (
+          !Number.isFinite(mutation.unitsPerLogicalUnit) ||
+          mutation.unitsPerLogicalUnit <= 0
+        ) {
+          return;
+        }
+        nextUnitsPerLogicalUnit = mutation.unitsPerLogicalUnit;
+      } else if (mutation.units !== undefined && mutation.units !== currentScale.units) {
+        // Pure unit switch: preserve real physical map size across units
+        const oldMeters = scaleUnitToMeters(currentScale.units);
+        const newMeters = scaleUnitToMeters(mutation.units);
+        nextUnitsPerLogicalUnit =
+          (currentScale.unitsPerLogicalUnit * oldMeters) / newMeters;
+      }
+
+      doc.coordinateSystem.scale = {
+        units: nextUnits,
+        unitsPerLogicalUnit: Math.max(1e-6, nextUnitsPerLogicalUnit),
+      };
+      changedLayers.add('decorations');
+      changedLayers.add('grid');
       return;
     }
 

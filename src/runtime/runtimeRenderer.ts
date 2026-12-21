@@ -61,6 +61,7 @@ import {
   drawSeaLaneStroke,
   drawSettlementIcon,
   getLabelLetterSpacing,
+  getStreetLayoutPalette,
   getVisibleWorldBounds,
   getZoomLodTier,
   layoutVisibleLabels,
@@ -77,9 +78,11 @@ import {
 } from '../renderer';
 import {
   ALL_SETTLEMENT_KINDS,
+  createDefaultLayerVisibility,
   type BackdropImageConfig,
   type BBox,
   type LayerVisibility,
+  type MapScaleUnit,
   type RenderScene,
   type RenderedLabel,
   type SettlementEntity,
@@ -2445,10 +2448,12 @@ export class RuntimeMapRenderer {
 
   private buildStaticLayerVis(mask: WorldMapLayerMask): LayerVisibility {
     return {
+      ...createDefaultLayerVisibility(),
       terrain: mask.terrain,
       biomes: mask.terrain,
       water: mask.terrain,
       realms: false, // Dynamic Layer 2 handles all temporal faction borders!
+      provinces: false,
       routes: false, // Dynamic Layer 3 handles all temporal routes!
       settlements: false,
       labels: false,
@@ -2888,13 +2893,18 @@ export class RuntimeMapRenderer {
     const isBackdropTracing =
       theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
 
+    const worldGeom = baseMap ? this.getWorldGeometry(baseMap) : null;
+    const activeStreetLayout = worldGeom?.renderScene?.streetLayout;
+
     // Seamless outer backdrop
-    ctx.fillStyle = isBackdropTracing ? theme.ui.surface : theme.ocean.deep;
+    ctx.fillStyle = isBackdropTracing
+      ? theme.ui.surface
+      : activeStreetLayout
+        ? getStreetLayoutPalette(theme, activeStreetLayout).ground
+        : theme.ocean.deep;
     ctx.fillRect(0, 0, vw, vh);
 
-    if (!baseMap) return;
-
-    const worldGeom = this.getWorldGeometry(baseMap);
+    if (!baseMap || !worldGeom) return;
     const lodTier = getZoomLodTier(viewport.scale);
     const isHighZoom = viewport.scale > ZOOM_LOD_THRESHOLDS.regionMax;
     const scaleComp = computeRouteScaleComp(viewport.scale);
@@ -3038,17 +3048,18 @@ export class RuntimeMapRenderer {
     }
 
     // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & LOD terrain symbols
-    // Skips procedural coastlines & terrain symbols in tracing-overlay artwork mode
+    // Skips procedural coastlines & terrain symbols in tracing-overlay artwork mode or structured street-layout mode
     if (worldGeom.renderScene && layerVisibility.terrain) {
+      const hasStreet = Boolean(worldGeom.renderScene.streetLayout);
       renderWaterAndCoastlinesToContext(
         ctx,
         worldGeom.renderScene,
         theme,
         this.buildStaticLayerVis(layerVisibility),
         isHighZoom ? scaleComp : 1,
-        { drawCoastlines: !isBackdropTracing },
+        { drawCoastlines: !isBackdropTracing && !hasStreet },
       );
-      if (!isBackdropTracing && worldGeom.renderScene.featureSymbols.length > 0) {
+      if (!isBackdropTracing && !hasStreet && worldGeom.renderScene.featureSymbols.length > 0) {
         drawFeatureSymbols(ctx, worldGeom.renderScene.featureSymbols, theme, {
           lodTier,
           visibleWorldBounds: visibleBounds,
@@ -3227,10 +3238,23 @@ export class RuntimeMapRenderer {
 
       drawCompassRose(ctx, compassCx, compassCy, compassR, theme);
       if (vw >= 340) {
+        let scaleUnitsPerLogical = 2.5;
+        let scaleUnits: MapScaleUnit = 'km';
+        if (isWmsBaseMapGeometry(baseMap.geometry)) {
+          const docScale = baseMap.geometry.document?.coordinateSystem?.scale;
+          if (
+            docScale &&
+            Number.isFinite(docScale.unitsPerLogicalUnit) &&
+            docScale.unitsPerLogicalUnit > 0
+          ) {
+            scaleUnitsPerLogical = docScale.unitsPerLogicalUnit;
+            scaleUnits = docScale.units;
+          }
+        }
         const metrics = computeScaleBarMetrics(
           viewport.scale,
-          2.5,
-          'km',
+          scaleUnitsPerLogical,
+          scaleUnits,
           Math.min(132, availW * 0.24),
         );
         drawScaleBar(ctx, compassCx + compassR * 1.4 + 12, bottomEdge - 22, metrics, theme);

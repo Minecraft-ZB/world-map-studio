@@ -55,6 +55,7 @@ export const ALL_LAYER_IDS = [
   'biomes',
   'water',
   'realms',
+  'provinces',
   'routes',
   'settlements',
   'labels',
@@ -171,8 +172,11 @@ export interface MapMeta {
   appVersion: string;
 }
 
+export const ALL_MAP_SCALE_UNITS = ['m', 'km', 'mi', 'leagues'] as const;
+export type MapScaleUnit = (typeof ALL_MAP_SCALE_UNITS)[number];
+
 export interface MapScaleConfig {
-  units: 'km' | 'mi' | 'leagues';
+  units: MapScaleUnit;
   unitsPerLogicalUnit: number;
 }
 
@@ -280,6 +284,21 @@ export interface RealmEntity {
   extensions?: ExtensionMap;
 }
 
+export interface ProvinceEntity {
+  id: string;
+  name: string;
+  realmId: string | null;
+  color?: string;
+  /** MultiPolygon: [polygonIndex][ringIndex][vertexIndex] (CW outer / CCW holes). */
+  polygons: Vec2[][][];
+  labelAnchor: Vec2;
+  capitalId?: string | null;
+  notes?: string;
+  source?: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
 export interface SettlementEntity {
   id: string;
   name: string;
@@ -338,6 +357,7 @@ export interface AnnotationEntity {
 export interface MapLayers {
   regions: RegionEntity[];
   realms: RealmEntity[];
+  provinces?: ProvinceEntity[];
   settlements: SettlementEntity[];
   routes: RouteEntity[];
   annotations: AnnotationEntity[];
@@ -568,6 +588,69 @@ export interface AnnotationRemoveMutation {
   id: string;
 }
 
+export interface ProvinceCreateInput {
+  id?: string;
+  name: string;
+  realmId?: string | null;
+  color?: string;
+  polygons?: Vec2[][][];
+  labelAnchor?: Vec2;
+  capitalId?: string | null;
+  notes?: string;
+  source?: EntitySource;
+  locked?: boolean;
+  extensions?: ExtensionMap;
+}
+
+export interface ProvinceCreateMutation {
+  type: 'province:create';
+  province: ProvinceCreateInput;
+}
+
+export interface ProvinceUpdateMutation {
+  type: 'province:update';
+  id: string;
+  patch: Partial<Omit<ProvinceEntity, 'id'>>;
+}
+
+export interface ProvinceRemoveMutation {
+  type: 'province:remove';
+  id: string;
+}
+
+export interface ProvinceAddPolygonMutation {
+  type: 'province:addPolygon';
+  provinceId: string;
+  ring: Vec2[];
+  holes?: Vec2[][];
+  mode?: 'append' | 'replace';
+  smoothPasses?: number;
+  subtractOthers?: boolean;
+}
+
+export interface ProvinceTransferRealmMutation {
+  type: 'province:transferRealm';
+  id: string;
+  targetRealmId: string | null;
+  /** Sync source/target realm custom geometry when present (default true). */
+  syncRealmGeometry?: boolean;
+}
+
+export interface ScaleTwoPointCalibration {
+  pointA: Vec2;
+  pointB: Vec2;
+  realDistance: number;
+  units?: MapScaleUnit;
+}
+
+export interface ScaleUpdateMutation {
+  type: 'scale:update';
+  units?: MapScaleUnit;
+  unitsPerLogicalUnit?: number;
+  totalWidth?: number;
+  twoPointCalibration?: ScaleTwoPointCalibration;
+}
+
 export interface MetaUpdateMutation {
   type: 'meta:update';
   patch: Partial<Pick<MapMeta, 'title' | 'description' | 'author' | 'tags' | 'license'>>;
@@ -587,11 +670,17 @@ export type SingleWorldMutation =
   | RealmRemoveMutation
   | RealmAddPolygonMutation
   | RealmClearCustomGeometryMutation
+  | ProvinceCreateMutation
+  | ProvinceUpdateMutation
+  | ProvinceRemoveMutation
+  | ProvinceAddPolygonMutation
+  | ProvinceTransferRealmMutation
   | TerritoryTransferMutation
   | RegionUpsertMutation
   | RegionRemoveMutation
   | AnnotationUpsertMutation
   | AnnotationRemoveMutation
+  | ScaleUpdateMutation
   | MetaUpdateMutation;
 
 export interface WorldBatchMutation {
@@ -700,6 +789,7 @@ export function createDefaultLayerVisibility(): LayerVisibility {
     biomes: true,
     water: true,
     realms: true,
+    provinces: true,
     routes: true,
     settlements: true,
     labels: true,

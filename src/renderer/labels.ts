@@ -52,6 +52,7 @@ export interface LabelLayoutOptions {
 const STYLE_RANK: Record<LabelStyleKind, number> = {
   realm: 6,
   capital: 5,
+  province: 4.5,
   region: 4,
   city: 3,
   annotation: 2,
@@ -136,6 +137,10 @@ export function computeScreenFontSize(
     const scaled = base * Math.pow(safeScale, 0.55);
     return Math.max(11, Math.min(28, scaled));
   }
+  if (label.style === 'province') {
+    const scaled = base * Math.pow(safeScale, 0.42);
+    return Math.max(11, Math.min(20, scaled));
+  }
   if (label.style === 'region' || label.style === 'water') {
     const scaled = base * Math.pow(safeScale, 0.45);
     return Math.max(10, Math.min(22, scaled));
@@ -155,6 +160,9 @@ export function getLabelLetterSpacing(
 ): number {
   if (label.style === 'realm') {
     return themeId === 'modern-atlas' ? 3.8 : 2.2;
+  }
+  if (label.style === 'province') {
+    return themeId === 'modern-atlas' ? 2.0 : 1.3;
   }
   if (label.style === 'region') {
     return themeId === 'modern-atlas' ? 1.8 : 1.4;
@@ -197,7 +205,11 @@ function isEligibleAtScale(
     return true;
   }
 
-  // World tier (`scale < 0.8`): spotlight realm titles, capitals, and high-priority regions
+  // World tier (`scale < 0.8`): spotlight realm titles, capitals, and high-priority regions;
+  // hide secondary province names so macro views stay crisp and uncluttered
+  if (label.style === 'province' || label.layer === 'provinces') {
+    return false;
+  }
   if (label.style === 'realm' || label.style === 'capital') {
     return true;
   }

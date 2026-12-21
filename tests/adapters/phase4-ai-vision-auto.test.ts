@@ -645,6 +645,7 @@ describe('Phase 4 Task 2: Pure-Browser BYOK Vision AI Client & Full-Auto Extract
       sourceWidth: 8000,
       sourceHeight: 5000,
       worldBounds,
+      enableRoadPass: false,
       retryDelaysMs: [10, 20],
       imageRenderer: async (req) => {
         if (!req.isMacro) {
@@ -949,6 +950,7 @@ describe('Phase 4 Task 2: Pure-Browser BYOK Vision AI Client & Full-Auto Extract
       sourceWidth: 4200,
       sourceHeight: 2200,
       worldBounds,
+      enableRoadPass: false,
       retryDelaysMs: [5, 10],
       imageRenderer: async () => `data:image/png;base64,${TINY_PNG_B64}`,
       fetchImpl: async () => {
@@ -1529,6 +1531,7 @@ describe('Phase 4 Task 2: Pure-Browser BYOK Vision AI Client & Full-Auto Extract
       worldBounds,
       maxImageBytes: 4_500_000,
       maxSubChunkSplitDepth: 1,
+      enableRoadPass: false,
       retryDelaysMs: [1],
       imageRenderer: async (req) => {
         renderCalls.push(req);

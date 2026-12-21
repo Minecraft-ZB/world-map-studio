@@ -3,7 +3,7 @@
  *
  * Pure TypeScript, zero DOM dependencies.
  * Priority hierarchy (respecting optional `layerVisibility` filtering):
- *   overlay > settlement > annotation > route > region (labelAnchor) > realm > region (geometry) > cell > none
+ *   overlay > settlement > annotation > route > region (labelAnchor) > province > realm > region (geometry) > cell > none
  * Uses O(1) amortized `scene.mesh.findCell` and always attaches `terrainInfo` when inside bounds.
  */
 
@@ -109,6 +109,7 @@ export function hitTest(
   const allowSettlements = vis?.settlements !== false;
   const allowAnnotations = vis?.annotations !== false;
   const allowRoutes = vis?.routes !== false;
+  const allowProvinces = vis?.provinces !== false;
   const allowRealms = vis?.realms !== false;
   const allowLabels = vis?.labels !== false;
   const allowTerrain = vis?.terrain !== false;
@@ -275,7 +276,39 @@ export function hitTest(
     };
   }
 
-  // 7. Realm territory hit (via O(1) Voronoi cell lookup when realms layer is visible)
+  // 7. Secondary Province polygon hit (takes precedence over parent realm fill when visible)
+  if (allowProvinces && scene.provinces && scene.provinces.length > 0) {
+    let bestProvId: string | null = null;
+    let bestProvArea = Infinity;
+    for (let i = 0; i < scene.provinces.length; i += 1) {
+      const prov = scene.provinces[i];
+      if (!prov.polygons || prov.polygons.length === 0) continue;
+      for (let p = 0; p < prov.polygons.length; p += 1) {
+        const poly = prov.polygons[p];
+        if (poly.length > 0 && pointInPolygonWithHoles(pt, poly)) {
+          const area = prov.area > 0 ? prov.area : polygonArea(poly[0]);
+          if (area < bestProvArea) {
+            bestProvArea = area;
+            bestProvId = prov.id;
+          }
+          break;
+        }
+      }
+    }
+    if (bestProvId !== null) {
+      return {
+        kind: 'province',
+        entityId: bestProvId,
+        layer: 'provinces',
+        cellId,
+        worldPoint: pt,
+        distance: 0,
+        terrainInfo,
+      };
+    }
+  }
+
+  // 8. Realm territory hit (via O(1) Voronoi cell lookup when realms layer is visible)
   if (allowRealms && cell.realmId !== null) {
     return {
       kind: 'realm',

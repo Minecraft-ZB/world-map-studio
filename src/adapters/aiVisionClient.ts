@@ -23,12 +23,14 @@ import {
   DEFAULT_AI_MAX_IMAGE_BYTES,
   blobToBase64DataUrl,
   buildAiExtractionPrompt,
+  buildAiRoadCompletionPrompt,
   parseAiMapExtractResponse,
   planAiLosslessGridChunks,
   renderRuledReferenceImage,
   splitCropRectInto2x2SubChunks,
   type AiMapExtractPayload,
   type AiReferenceImageMimeType,
+  type AiRoadPassSettlementSummary,
 } from './aiMapExtract';
 
 /* -------------------------------------------------------------------------- */
@@ -41,6 +43,7 @@ export const MAX_SAVED_AI_VISION_PROFILES = 20;
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const AI_MACRO_MAX_OUTPUT_EDGE = 2800;
+export const AI_ROAD_PASS_LABEL = '全图道路补全追踪';
 export const AI_VISION_MAX_IMAGE_BYTES = DEFAULT_AI_MAX_IMAGE_BYTES;
 export const AI_VISION_LARGE_UPLOAD_WARN_BYTES = 5 * 1024 * 1024;
 export const AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH = 1;
@@ -165,13 +168,14 @@ export interface FetchAiVisionModelsResult {
 }
 
 export interface AiAutoExtractionProgress {
-  phase: 'preparing' | 'macro' | 'chunks' | 'completed' | 'aborted' | 'error';
+  phase: 'preparing' | 'macro' | 'chunks' | 'roads' | 'completed' | 'aborted' | 'error';
   completedSteps: number;
   totalSteps: number;
   activeChunkLabels: string[];
   failedChunks: number;
   retriedChunks: number;
   discoveredRealms: number;
+  discoveredProvinces?: number;
   discoveredSettlements: number;
   discoveredRoutes: number;
   statusMessage: string;
@@ -183,6 +187,8 @@ export interface AiAutoExtractionChunkResult {
   totalSteps: number;
   chunkLabel: string;
   isMacro: boolean;
+  /** True when this step is the post-chunk global road-completion tracking pass. */
+  isRoadPass?: boolean;
   payload: AiMapExtractPayload;
   rawText: string;
   warnings: string[];
@@ -201,9 +207,11 @@ export interface AiStepImageRenderRequest {
   totalSteps: number;
   chunkLabel: string;
   isMacro: boolean;
+  /** True when rendering the macro reference image for the global road-completion tracking pass. */
+  isRoadPass?: boolean;
   cropPixelRect: [number, number, number, number];
   worldBounds: BBox;
-  /** `2800` for macro overview, `undefined` for strict 1:1 native-pixel lossless chunks. */
+  /** `2800` for macro overview / road pass, `undefined` for strict 1:1 native-pixel lossless chunks. */
   maxOutputEdge?: number;
   /** Recommended direct-upload MIME type (`'image/jpeg'` by default for auto AI extraction). */
   mimeType?: AiReferenceImageMimeType;
@@ -244,6 +252,11 @@ export interface RunAutoAiMapExtractionOptions {
   maxImageBytes?: number;
   /** Maximum sub-chunk 2×2 split recursion depth (clamped `0..1`, defaults to `1`). */
   maxSubChunkSplitDepth?: number;
+  /**
+   * Whether to automatically append 1 global road-completion tracking pass after all `'hd-chunks'`
+   * detail chunks finish when `>= 2` settlements were discovered (defaults to `true`).
+   */
+  enableRoadPass?: boolean;
 }
 
 export interface RunAutoAiMapExtractionSummary {
@@ -252,6 +265,7 @@ export interface RunAutoAiMapExtractionSummary {
   totalSteps: number;
   failedSteps: number;
   discoveredRealms: number;
+  discoveredProvinces?: number;
   discoveredSettlements: number;
   discoveredRoutes: number;
   errors: string[];
@@ -2015,9 +2029,10 @@ interface PlannedExtractionStep {
   stepIndex: number;
   chunkLabel: string;
   isMacro: boolean;
+  isRoadPass?: boolean;
   cropPixelRect: [number, number, number, number];
   worldBounds: BBox;
-  /** `2800` for macro overview; strictly `undefined` for 1:1 native lossless chunks. */
+  /** `2800` for macro overview & road-completion pass; strictly `undefined` for 1:1 native lossless chunks. */
   maxOutputEdge?: number;
   /** Current 2×2 sub-chunk split depth (`0` = primary chunk, `1` = already split once). */
   splitDepth: number;
@@ -2043,12 +2058,16 @@ function isExplicitEmptyMapJson(rawText: string): boolean {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
     const rec = parsed as Record<string, unknown>;
     const hasAtLeastOneKey =
-      Array.isArray(rec.realms) || Array.isArray(rec.settlements) || Array.isArray(rec.routes);
+      Array.isArray(rec.realms) ||
+      Array.isArray(rec.provinces) ||
+      Array.isArray(rec.settlements) ||
+      Array.isArray(rec.routes);
     if (!hasAtLeastOneKey) return false;
     const realmsEmpty = !Array.isArray(rec.realms) || rec.realms.length === 0;
+    const provincesEmpty = !Array.isArray(rec.provinces) || rec.provinces.length === 0;
     const settlementsEmpty = !Array.isArray(rec.settlements) || rec.settlements.length === 0;
     const routesEmpty = !Array.isArray(rec.routes) || rec.routes.length === 0;
-    return realmsEmpty && settlementsEmpty && routesEmpty;
+    return realmsEmpty && provincesEmpty && settlementsEmpty && routesEmpty;
   } catch {
     return false;
   }
@@ -2127,9 +2146,13 @@ export async function runAutoAiMapExtraction(
       : AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH;
 
   const discoveredRealmKeys = new Set<string>();
+  const discoveredProvinceKeys = new Set<string>();
   const discoveredSettlementKeys = new Set<string>();
   const discoveredRouteKeys = new Set<string>();
   const discoveredRealmDisplayNames: string[] = [];
+  const discoveredSettlementCatalog: AiRoadPassSettlementSummary[] = [];
+  const discoveredRoutePairLabels: string[] = [];
+  const discoveredRoutePairKeySet = new Set<string>();
   const activeChunkLabels = new Set<string>();
   const errors: string[] = [];
 
@@ -2151,6 +2174,7 @@ export async function runAutoAiMapExtraction(
       failedChunks,
       retriedChunks,
       discoveredRealms: discoveredRealmKeys.size,
+      discoveredProvinces: discoveredProvinceKeys.size,
       discoveredSettlements: discoveredSettlementKeys.size,
       discoveredRoutes: discoveredRouteKeys.size,
       statusMessage,
@@ -2166,6 +2190,7 @@ export async function runAutoAiMapExtraction(
       totalSteps: 0,
       failedSteps: 0,
       discoveredRealms: 0,
+      discoveredProvinces: 0,
       discoveredSettlements: 0,
       discoveredRoutes: 0,
       errors: [],
@@ -2183,6 +2208,7 @@ export async function runAutoAiMapExtraction(
       totalSteps: 0,
       failedSteps: 1,
       discoveredRealms: 0,
+      discoveredProvinces: 0,
       discoveredSettlements: 0,
       discoveredRoutes: 0,
       errors,
@@ -2203,6 +2229,7 @@ export async function runAutoAiMapExtraction(
       totalSteps: 0,
       failedSteps: 1,
       discoveredRealms: 0,
+      discoveredProvinces: 0,
       discoveredSettlements: 0,
       discoveredRoutes: 0,
       errors,
@@ -2272,9 +2299,32 @@ export async function runAutoAiMapExtraction(
         }
       }
     }
+    for (const prov of payload.provinces ?? []) {
+      const key = normalizeNameKey(prov.name);
+      if (key) discoveredProvinceKeys.add(key);
+    }
     for (const stl of payload.settlements) {
       const key = normalizeNameKey(stl.name);
-      if (key) discoveredSettlementKeys.add(key);
+      if (!key) continue;
+      const isNewName = !discoveredSettlementKeys.has(key);
+      discoveredSettlementKeys.add(key);
+      if (isNewName) {
+        const tooClose = discoveredSettlementCatalog.some(
+          (existing) =>
+            Math.hypot(
+              existing.position[0] - stl.position[0],
+              existing.position[1] - stl.position[1],
+            ) <= 24,
+        );
+        if (!tooClose) {
+          discoveredSettlementCatalog.push({
+            name: stl.name.trim(),
+            kind: stl.kind,
+            position: [stl.position[0], stl.position[1]],
+            realmName: stl.realmName?.trim() || undefined,
+          });
+        }
+      }
     }
     for (let i = 0; i < payload.routes.length; i += 1) {
       const route = payload.routes[i];
@@ -2284,6 +2334,13 @@ export async function runAutoAiMapExtraction(
           .sort()
           .join('::');
         discoveredRouteKeys.add(`ep:${pair}:${kind}`);
+        const pairKey = `${pair}::${kind}`;
+        if (!discoveredRoutePairKeySet.has(pairKey)) {
+          discoveredRoutePairKeySet.add(pairKey);
+          discoveredRoutePairLabels.push(
+            `${route.fromName.trim()}—${route.toName.trim()}`,
+          );
+        }
       } else if (route.name?.trim()) {
         discoveredRouteKeys.add(`nm:${normalizeNameKey(route.name)}:${kind}`);
       } else {
@@ -2301,6 +2358,7 @@ export async function runAutoAiMapExtraction(
         totalSteps,
         chunkLabel: step.chunkLabel,
         isMacro: step.isMacro,
+        isRoadPass: step.isRoadPass,
         cropPixelRect: step.cropPixelRect,
         worldBounds: step.worldBounds,
         maxOutputEdge: step.maxOutputEdge,
@@ -2352,10 +2410,21 @@ export async function runAutoAiMapExtraction(
   };
 
   const buildPromptForStep = (step: PlannedExtractionStep): string => {
+    if (step.isRoadPass) {
+      return buildAiRoadCompletionPrompt(
+        options.worldBounds,
+        discoveredSettlementCatalog,
+        {
+          existingRoutePairs: discoveredRoutePairLabels,
+          worldbookHints,
+        },
+      );
+    }
+
     if (step.isMacro) {
       const extraInstructions =
         options.mode === 'hd-chunks'
-          ? '当前为第 1 步【宏观总览】，请优先勾勒主要国家/势力的整体疆域边界、重要首都大城与跨区域主干路线；后续 1:1 高清分块会继续补全细小城镇。'
+          ? '当前为第 1 步【宏观总览】，请优先勾勒主要国家/势力的整体疆域边界、二级行省分区、重要首都大城与跨区域主干弯路（每条路采样 3~8 个弯曲 waypoints）；后续 1:1 高清分块会继续补全细小城镇。'
           : undefined;
       return buildAiExtractionPrompt(options.worldBounds, {
         worldbookHints,
@@ -2365,7 +2434,7 @@ export async function runAutoAiMapExtraction(
 
     const macroHint =
       discoveredRealmDisplayNames.length > 0
-        ? `已在宏观总图识别出的主要势力名称（遇到同名领土或城镇归属时请优先沿用相同名称便于自动融合）：${discoveredRealmDisplayNames.join('、')}`
+        ? `已在宏观总图识别出的主要势力名称（遇到同名领土、行省归属或城镇归属时请优先沿用相同名称便于自动融合）：${discoveredRealmDisplayNames.join('、')}`
         : undefined;
 
     return buildAiExtractionPrompt(options.worldBounds, {
@@ -2379,20 +2448,26 @@ export async function runAutoAiMapExtraction(
   const executeSingleStep = async (step: PlannedExtractionStep): Promise<void> => {
     if (signal?.aborted) return;
 
-    const phase: AiAutoExtractionProgress['phase'] = step.isMacro ? 'macro' : 'chunks';
+    const phase: AiAutoExtractionProgress['phase'] = step.isMacro
+      ? 'macro'
+      : step.isRoadPass
+        ? 'roads'
+        : 'chunks';
     activeChunkLabels.add(step.chunkLabel);
     emitProgress(
       phase,
       step.isMacro
-        ? '正在识别宏观总图，勾勒主要势力疆域与干线...'
-        : `正在精读 ${step.chunkLabel}（已完成 ${completedSteps}/${totalSteps}）...`,
+        ? '正在识别宏观总图，勾勒主要势力、行省与干线...'
+        : step.isRoadPass
+          ? `正在执行「${step.chunkLabel}」（汇总 ${discoveredSettlementCatalog.length} 座城镇，补全跨分块弯路）...`
+          : `正在精读 ${step.chunkLabel}（已完成 ${completedSteps}/${totalSteps}）...`,
     );
 
     try {
       const imagePayload = await renderImageForStep(step);
       if (signal?.aborted) return;
 
-      const canSubdivide = !step.isMacro && step.splitDepth < maxSplitDepth;
+      const canSubdivide = !step.isMacro && !step.isRoadPass && step.splitDepth < maxSplitDepth;
 
       // Pre-send byte budget guard: if a 1:1 chunk STILL exceeds maxImageBytes even after JPEG
       // quality ladder down to 0.72, subdivide into 2×2 native 1:1 sub-chunks without downscaling!
@@ -2569,9 +2644,13 @@ export async function runAutoAiMapExtraction(
         payload = parsed.payload;
         warnings = parsed.warnings;
       } else if (!step.isMacro && isExplicitEmptyMapJson(rawText)) {
-        // An ocean or blank-margin 1:1 chunk validly returned empty arrays
-        payload = { realms: [], settlements: [], routes: [] };
-        warnings = [`${step.chunkLabel} 未发现可识别的势力、城镇或路线（可能为海域或空白区域）。`];
+        // An ocean/blank 1:1 chunk or an already-complete road-pass validly returned empty arrays
+        payload = { realms: [], provinces: [], settlements: [], routes: [] };
+        warnings = [
+          step.isRoadPass
+            ? `${step.chunkLabel} 未发现额外遗漏的跨分块路线。`
+            : `${step.chunkLabel} 未发现可识别的势力、行省、城镇或路线（可能为海域或空白区域）。`,
+        ];
       } else {
         throw new Error(parsed.error);
       }
@@ -2587,14 +2666,17 @@ export async function runAutoAiMapExtraction(
         totalSteps,
         chunkLabel: step.chunkLabel,
         isMacro: step.isMacro,
+        isRoadPass: step.isRoadPass,
         payload,
         rawText,
         warnings,
       });
 
+      const provSeg =
+        discoveredProvinceKeys.size > 0 ? ` / ${discoveredProvinceKeys.size} 行省` : '';
       emitProgress(
         step.isMacro && options.mode === 'hd-chunks' ? 'chunks' : phase,
-        `已完成 ${step.chunkLabel}（${completedSteps}/${totalSteps}）· 已识别 ${discoveredRealmKeys.size} 势力 / ${discoveredSettlementKeys.size} 城镇 / ${discoveredRouteKeys.size} 路线`,
+        `已完成 ${step.chunkLabel}（${completedSteps}/${totalSteps}）· 已识别 ${discoveredRealmKeys.size} 势力${provSeg} / ${discoveredSettlementKeys.size} 城镇 / ${discoveredRouteKeys.size} 路线`,
       );
     } catch (stepErr) {
       activeChunkLabels.delete(step.chunkLabel);
@@ -2641,6 +2723,30 @@ export async function runAutoAiMapExtraction(
     await Promise.all(workers);
   }
 
+  // Phase 3: In `hd-chunks` mode, automatically append 1 global road-completion tracking pass
+  // when >= 2 settlements have been discovered and not aborted (defaults to enabled).
+  const roadPassEnabled = options.enableRoadPass !== false;
+  if (
+    options.mode === 'hd-chunks' &&
+    roadPassEnabled &&
+    !signal?.aborted &&
+    discoveredSettlementCatalog.length >= 2
+  ) {
+    totalSteps += 1;
+    const roadPassStep: PlannedExtractionStep = {
+      stepIndex: nextDynamicStepIndex,
+      chunkLabel: AI_ROAD_PASS_LABEL,
+      isMacro: false,
+      isRoadPass: true,
+      cropPixelRect: [0, 0, safeW, safeH],
+      worldBounds: options.worldBounds,
+      maxOutputEdge: AI_MACRO_MAX_OUTPUT_EDGE,
+      splitDepth: 0,
+    };
+    nextDynamicStepIndex += 1;
+    await executeSingleStep(roadPassStep);
+  }
+
   activeChunkLabels.clear();
 
   if (signal?.aborted) {
@@ -2656,6 +2762,7 @@ export async function runAutoAiMapExtraction(
       totalSteps,
       failedSteps: failedChunks,
       discoveredRealms: discoveredRealmKeys.size,
+      discoveredProvinces: discoveredProvinceKeys.size,
       discoveredSettlements: discoveredSettlementKeys.size,
       discoveredRoutes: discoveredRouteKeys.size,
       errors,
@@ -2677,15 +2784,18 @@ export async function runAutoAiMapExtraction(
       totalSteps,
       failedSteps: failedChunks,
       discoveredRealms: discoveredRealmKeys.size,
+      discoveredProvinces: discoveredProvinceKeys.size,
       discoveredSettlements: discoveredSettlementKeys.size,
       discoveredRoutes: discoveredRouteKeys.size,
       errors,
     };
   }
 
+  const finalProvSeg =
+    discoveredProvinceKeys.size > 0 ? `、${discoveredProvinceKeys.size} 个行省` : '';
   emitProgress(
     'completed',
-    `全自动识图完成！共完成 ${completedSteps}/${totalSteps} 块，提取 ${discoveredRealmKeys.size} 个势力、${discoveredSettlementKeys.size} 座城镇、${discoveredRouteKeys.size} 条路线。`,
+    `全自动识图完成！共完成 ${completedSteps}/${totalSteps} 块，提取 ${discoveredRealmKeys.size} 个势力${finalProvSeg}、${discoveredSettlementKeys.size} 座城镇、${discoveredRouteKeys.size} 条路线。`,
   );
 
   return {
@@ -2694,6 +2804,7 @@ export async function runAutoAiMapExtraction(
     totalSteps,
     failedSteps: 0,
     discoveredRealms: discoveredRealmKeys.size,
+    discoveredProvinces: discoveredProvinceKeys.size,
     discoveredSettlements: discoveredSettlementKeys.size,
     discoveredRoutes: discoveredRouteKeys.size,
     errors: [],

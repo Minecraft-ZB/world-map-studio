@@ -29,11 +29,22 @@ import {
   type GeneratorParams,
   type MapDocumentV1,
   type RouteEntity,
+  type SettlementKind,
   type ThemeId,
   type Vec2,
 } from '../schema/types';
+import {
+  SETTLEMENT_STREET_GENERATOR_ID,
+  getSettlementMetersPerUnit,
+} from '../generators/settlementStreetGenerator';
 import { buildRenderScene } from './generator';
-import { clamp, clamp01, dist, distanceToPolyline } from './geometry';
+import {
+  clamp,
+  clamp01,
+  dist,
+  distanceToPolyline,
+  scaleUnitToMeters,
+} from './geometry';
 import { cyrb128 } from './prng';
 import { getMapGenerator } from './registry';
 import { deepClone } from './utils';
@@ -81,6 +92,7 @@ export type MaterializeTargetInput =
       seed?: string;
       generatorId?: string;
       backdrop?: BackdropImageConfig | null;
+      settlementKind?: SettlementKind;
     };
 
 export interface MaterializeChildNodeOptions {
@@ -92,6 +104,7 @@ export interface MaterializeChildNodeOptions {
   backdrop?: BackdropImageConfig | null;
   params?: Partial<GeneratorParams>;
   childBounds?: { width: number; height: number };
+  settlementKind?: SettlementKind;
   /** Whether to update `manifest.activeNodeId` to the newly materialized node (default true). */
   activate?: boolean;
 }
@@ -120,9 +133,7 @@ export interface ExportAtlasBaseMapsOptions {
 function inferMetersPerUnitFromDoc(doc: MapDocumentV1): number {
   const { units, unitsPerLogicalUnit } = doc.coordinateSystem.scale;
   if (Number.isFinite(unitsPerLogicalUnit) && unitsPerLogicalUnit > 0) {
-    if (units === 'km') return unitsPerLogicalUnit * 1000;
-    if (units === 'mi') return unitsPerLogicalUnit * 1609.344;
-    if (units === 'leagues') return unitsPerLogicalUnit * 4828.032;
+    return unitsPerLogicalUnit * scaleUnitToMeters(units);
   }
   return getDefaultMetersPerUnit(doc.scaleKind ?? 'world');
 }
@@ -156,10 +167,16 @@ function shortDeterministicHash(input: string): string {
 function resolveEntityPositionAndName(
   parentDoc: MapDocumentV1,
   anchorRef: MapNodeParentAnchorRef,
-): { position: Vec2; name?: string } {
+): { position: Vec2; name?: string; settlementKind?: SettlementKind } {
   if (anchorRef.layer === 'settlements') {
     const found = parentDoc.layers.settlements.find((s) => s.id === anchorRef.entityId);
-    if (found) return { position: [found.position[0], found.position[1]], name: found.name };
+    if (found) {
+      return {
+        position: [found.position[0], found.position[1]],
+        name: found.name,
+        settlementKind: found.kind,
+      };
+    }
   } else if (anchorRef.layer === 'regions') {
     const found = parentDoc.layers.regions.find((r) => r.id === anchorRef.entityId);
     if (found) return { position: [found.labelAnchor[0], found.labelAnchor[1]], name: found.name };
@@ -439,7 +456,12 @@ export function ensureNodeStub(
     options?.metersPerUnit ?? getDefaultMetersPerUnit(scaleKind);
   const worldKey = options?.worldKey?.trim() || `${parent.worldKey}::${nodeId}`;
   const seed = options?.seed?.trim() || `${parent.seed}::${nodeId}`;
-  const generatorId = options?.generatorId?.trim() || 'child-skeleton';
+  const defaultGeneratorId =
+    anchorRef.layer === 'settlements' &&
+    (scaleKind === 'settlement' || scaleKind === 'district')
+      ? SETTLEMENT_STREET_GENERATOR_ID
+      : 'child-skeleton';
+  const generatorId = options?.generatorId?.trim() || defaultGeneratorId;
   const now = new Date().toISOString();
 
   const stub: MapNodeStub = {
@@ -716,6 +738,8 @@ export function materializeChildNode(
   let stub: MapNodeStub;
   let inputBackdrop: BackdropImageConfig | null | undefined;
   let inputThemeId: ThemeId | undefined;
+  let inputMetersPerUnit: number | undefined;
+  let inputSettlementKind: SettlementKind | undefined;
 
   if (typeof stubOrInput === 'string') {
     const found = workingManifest.nodes[stubOrInput];
@@ -737,9 +761,24 @@ export function materializeChildNode(
   } else {
     inputBackdrop = stubOrInput.backdrop;
     inputThemeId = stubOrInput.themeId;
+    inputMetersPerUnit = stubOrInput.metersPerUnit;
+    inputSettlementKind = stubOrInput.settlementKind;
     const effectiveBackdrop = options?.backdrop ?? inputBackdrop;
     const parentNodeId = stubOrInput.parentNodeId ?? workingManifest.activeNodeId;
+    const parentStub = workingManifest.nodes[parentNodeId];
     const resolvedEntity = resolveEntityPositionAndName(parentDoc, stubOrInput.anchorRef);
+    const resolvedScaleKind =
+      stubOrInput.scaleKind ??
+      options?.scaleKind ??
+      (parentStub
+        ? inferChildScaleKind(parentStub.scaleKind, stubOrInput.anchorRef.layer)
+        : 'settlement');
+    const defaultGenForInput = effectiveBackdrop
+      ? 'image-backdrop'
+      : stubOrInput.anchorRef.layer === 'settlements' &&
+          (resolvedScaleKind === 'settlement' || resolvedScaleKind === 'district')
+        ? SETTLEMENT_STREET_GENERATOR_ID
+        : 'child-skeleton';
     const ensured = ensureNodeStub(workingManifest, parentNodeId, stubOrInput.anchorRef, {
       nodeId: stubOrInput.nodeId,
       worldKey: stubOrInput.worldKey,
@@ -748,9 +787,7 @@ export function materializeChildNode(
       metersPerUnit: stubOrInput.metersPerUnit ?? options?.metersPerUnit,
       seed: stubOrInput.seed,
       generatorId:
-        stubOrInput.generatorId ??
-        options?.generatorId ??
-        (effectiveBackdrop ? 'image-backdrop' : 'child-skeleton'),
+        stubOrInput.generatorId ?? options?.generatorId ?? defaultGenForInput,
     });
     workingManifest = ensured.manifest;
     stub = ensured.stub;
@@ -761,20 +798,34 @@ export function materializeChildNode(
     height: DEFAULT_COORDINATE_HEIGHT,
   };
 
+  const resolvedParentEntity = stub.parentAnchorRef
+    ? resolveEntityPositionAndName(parentDoc, stub.parentAnchorRef)
+    : undefined;
+  const settlementKind =
+    options?.settlementKind ??
+    inputSettlementKind ??
+    resolvedParentEntity?.settlementKind;
+
   const boundaryAnchors: BoundaryAnchor[] = stub.parentAnchorRef
     ? computeBoundaryAnchors(parentDoc, parentScene, stub.parentAnchorRef, childBounds)
     : deepClone(stub.boundaryAnchors ?? []);
 
   const scaleKind = options?.scaleKind ?? stub.scaleKind;
-  const metersPerUnit =
-    options?.metersPerUnit ??
-    (options?.scaleKind ? getDefaultMetersPerUnit(scaleKind) : stub.metersPerUnit);
   const title = options?.title?.trim() || stub.title;
   const resolvedBackdrop = options?.backdrop !== undefined ? options.backdrop : inputBackdrop;
   const resolvedThemeId = options?.themeId ?? inputThemeId;
   const generatorId =
     options?.generatorId ??
     (resolvedBackdrop ? 'image-backdrop' : stub.generatorId || 'child-skeleton');
+
+  const explicitMetersPerUnit = options?.metersPerUnit ?? inputMetersPerUnit;
+  const metersPerUnit =
+    explicitMetersPerUnit ??
+    (generatorId === SETTLEMENT_STREET_GENERATOR_ID
+      ? getSettlementMetersPerUnit(settlementKind ?? 'city', scaleKind)
+      : options?.scaleKind
+        ? getDefaultMetersPerUnit(scaleKind)
+        : stub.metersPerUnit);
 
   const plugin =
     getMapGenerator(generatorId) ?? getMapGenerator('child-skeleton');
@@ -797,7 +848,10 @@ export function materializeChildNode(
     worldKey: stub.worldKey,
     atlasId: workingManifest.atlasId,
     childBounds,
+    settlementKind,
   });
+
+  const finalMetersPerUnit = inferMetersPerUnitFromDoc(childDoc);
 
   // Guarantee atlas metadata & boundary anchors are stored on the document
   const existingAtlasExt = (childDoc.extensions['wms.atlas'] ?? {}) as Record<
@@ -826,7 +880,7 @@ export function materializeChildNode(
     ...stub,
     title,
     scaleKind,
-    metersPerUnit,
+    metersPerUnit: finalMetersPerUnit,
     generatorId: plugin.id,
     status: 'materialized',
     boundaryAnchors: deepClone(boundaryAnchors),

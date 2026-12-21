@@ -9,6 +9,7 @@
 import type {
   BBox,
   MapScaleConfig,
+  MapScaleUnit,
   Vec2,
   ViewportState,
   ViewportTransform,
@@ -89,16 +90,18 @@ export function getZoomLodTier(scale: number): ZoomLodTier {
 }
 
 export interface ScaleBarMetrics {
-  /** Real-world distance represented by the full bar (e.g., 250). */
+  /** Real-world distance represented by the full bar in `units` (e.g., 250 for "250 km", 500 for "500 m"). */
   distance: number;
-  /** Half-mark distance for alternating bar segments. */
+  /** Half-mark distance for alternating bar segments in `units`. */
   halfDistance: number;
-  /** Units label ('km' | 'mi' | 'leagues'). */
-  units: MapScaleConfig['units'];
+  /** Displayed units label ('m' | 'km' | 'mi' | 'leagues'). */
+  units: MapScaleUnit;
   /** Exact width in screen pixels (or logical units when scale === 1). */
   pixelWidth: number;
-  /** Formatted label string, e.g. "250 km". */
+  /** Formatted label string, e.g. "250 km", "500 m", "2.5 km". */
   label: string;
+  /** Formatted half-mark tick string aligned with `units`, e.g. "125", "250", "1.25". */
+  halfLabel?: string;
 }
 
 function safePositive(value: number, fallback: number): number {
@@ -361,8 +364,92 @@ export function clampViewportToScene(
 const NICE_SCALE_STEPS = [1, 2, 2.5, 5];
 
 /**
+ * Formats a positive numeric scale value cleanly without floating-point noise
+ * (e.g. `250` -> `"250"`, `2.5` -> `"2.5"`, `1.25` -> `"1.25"`, `0.5` -> `"0.5"`).
+ */
+export function formatScaleNumber(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const rounded = Math.round(value);
+  if (Math.abs(value - rounded) < 1e-6) {
+    return rounded.toString();
+  }
+  if (value >= 100) {
+    return rounded.toString();
+  }
+  if (value >= 10) {
+    return Number(value.toFixed(1)).toString();
+  }
+  if (value >= 0.1) {
+    return Number(value.toFixed(2)).toString();
+  }
+  return Number(value.toFixed(3)).toString();
+}
+
+/**
+ * Formats a distance value with intelligent metric unit promotion/demotion:
+ * - `'m'` >= 1000 automatically promotes to `'km'` (e.g. `1500 m` -> `"1.5 km"`)
+ * - `'km'` < 1 automatically demotes to `'m'` (e.g. `0.2 km` -> `"200 m"`)
+ * - `'mi'` and `'leagues'` retain their exact units cleanly.
+ */
+export function formatScaleDistance(
+  distance: number,
+  units: MapScaleUnit,
+): string {
+  if (!Number.isFinite(distance) || distance <= 0) {
+    return `0 ${units}`;
+  }
+  if (units === 'm' || units === 'km') {
+    const meters = units === 'km' ? distance * 1000 : distance;
+    if (meters >= 1000 - 1e-6) {
+      return `${formatScaleNumber(meters / 1000)} km`;
+    }
+    return `${formatScaleNumber(meters)} m`;
+  }
+  return `${formatScaleNumber(distance)} ${units}`;
+}
+
+/**
+ * Formats a real-world area value with intelligent metric unit promotion/demotion
+ * (e.g. `2_500_000 m²` -> `"2.5 km²"`, `0.005 km²` -> `"5000 m²"`).
+ */
+export function formatScaleArea(
+  areaInSquareUnits: number,
+  units: MapScaleUnit,
+): string {
+  if (!Number.isFinite(areaInSquareUnits) || areaInSquareUnits <= 0) {
+    return `0 ${units}²`;
+  }
+  if (units === 'm' || units === 'km') {
+    const sqMeters =
+      units === 'km' ? areaInSquareUnits * 1_000_000 : areaInSquareUnits;
+    if (sqMeters >= 1_000_000 - 1e-3) {
+      return `${formatScaleNumber(sqMeters / 1_000_000)} km²`;
+    }
+    return `${formatScaleNumber(sqMeters)} m²`;
+  }
+  return `${formatScaleNumber(areaInSquareUnits)} ${units}²`;
+}
+
+function pickNiceStep(maxValue: number): number {
+  const safeMax = Math.max(1e-6, maxValue);
+  const exponent = Math.floor(Math.log10(safeMax));
+  const magnitude = Math.pow(10, exponent);
+
+  let chosen = NICE_SCALE_STEPS[0] * magnitude;
+  for (const step of NICE_SCALE_STEPS) {
+    const candidate = step * magnitude;
+    if (candidate <= safeMax * 1.0001) {
+      chosen = candidate;
+    }
+  }
+  return chosen;
+}
+
+/**
  * Computes a clean cartographic scale bar width & human-friendly distance label
  * driven by coordinateSystem.scale and the current viewport zoom.
+ * Automatically promotes `>= 1000 m` -> `km` and demotes `< 1 km` -> `m` so ugly
+ * fractional labels like `0.05 km` or `5000 m` never appear.
  */
 export function computeScaleBarMetrics(
   viewportScale: number,
@@ -375,30 +462,49 @@ export function computeScaleBarMetrics(
   const targetMaxPx = Math.max(48, maxBarPx);
 
   const maxLogical = targetMaxPx / safeScale;
-  const maxRealDistance = maxLogical * safeUnitsPerLogical;
 
-  const exponent = Math.floor(Math.log10(Math.max(1e-6, maxRealDistance)));
-  const magnitude = Math.pow(10, exponent);
+  if (units === 'm' || units === 'km') {
+    const metersPerLogical =
+      units === 'km' ? safeUnitsPerLogical * 1000 : safeUnitsPerLogical;
+    const maxMeters = maxLogical * metersPerLogical;
+    const chosenMeters = pickNiceStep(maxMeters);
+    const pixelWidth = (chosenMeters / metersPerLogical) * safeScale;
 
-  let chosen = NICE_SCALE_STEPS[0] * magnitude;
-  for (const step of NICE_SCALE_STEPS) {
-    const candidate = step * magnitude;
-    if (candidate <= maxRealDistance * 1.0001) {
-      chosen = candidate;
+    if (chosenMeters >= 1000 - 1e-6) {
+      const displayKm = chosenMeters / 1000;
+      const halfKm = displayKm * 0.5;
+      return {
+        distance: displayKm,
+        halfDistance: halfKm,
+        units: 'km',
+        pixelWidth,
+        label: `${formatScaleNumber(displayKm)} km`,
+        halfLabel: formatScaleNumber(halfKm),
+      };
     }
+
+    const halfMeters = chosenMeters * 0.5;
+    return {
+      distance: chosenMeters,
+      halfDistance: halfMeters,
+      units: 'm',
+      pixelWidth,
+      label: `${formatScaleNumber(chosenMeters)} m`,
+      halfLabel: formatScaleNumber(halfMeters),
+    };
   }
 
+  const maxRealDistance = maxLogical * safeUnitsPerLogical;
+  const chosen = pickNiceStep(maxRealDistance);
+  const half = chosen * 0.5;
   const pixelWidth = (chosen / safeUnitsPerLogical) * safeScale;
-  const formattedDistance =
-    chosen >= 10 || Number.isInteger(chosen)
-      ? Math.round(chosen).toString()
-      : chosen.toFixed(1);
 
   return {
     distance: chosen,
-    halfDistance: chosen * 0.5,
+    halfDistance: half,
     units,
     pixelWidth,
-    label: `${formattedDistance} ${units}`,
+    label: `${formatScaleNumber(chosen)} ${units}`,
+    halfLabel: formatScaleNumber(half),
   };
 }

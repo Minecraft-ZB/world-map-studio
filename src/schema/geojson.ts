@@ -41,6 +41,7 @@ export interface GeoJsonFeatureCollection {
 
 const DEFAULT_LAYERS: NonNullable<ExportGeoJsonOptions['layers']> = [
   'realms',
+  'provinces',
   'regions',
   'routes',
   'settlements',
@@ -251,6 +252,43 @@ export function exportToGeoJSON(
       features.push({
         type: 'Feature',
         id: realm.id,
+        geometry,
+        properties: props,
+      });
+    }
+  }
+
+  if (enabledLayers.has('provinces') && doc.layers.provinces) {
+    for (const province of doc.layers.provinces) {
+      if (!province.polygons || province.polygons.length === 0) {
+        continue;
+      }
+      const polys = province.polygons
+        .map((poly) => projectPolygonRings(poly, width, height, bounds))
+        .filter((poly) => poly.length > 0);
+      if (polys.length === 0) {
+        continue;
+      }
+      const geometry: GeoJsonGeometry =
+        polys.length === 1
+          ? { type: 'Polygon', coordinates: polys[0] }
+          : { type: 'MultiPolygon', coordinates: polys };
+
+      const props: Record<string, unknown> = {
+        layer: 'provinces',
+        name: province.name,
+        realmId: province.realmId ?? null,
+        color: province.color ?? null,
+        capitalId: province.capitalId ?? null,
+        notes: province.notes ?? '',
+      };
+      if (includeExtensions && province.extensions) {
+        props.extensions = province.extensions;
+      }
+
+      features.push({
+        type: 'Feature',
+        id: province.id,
         geometry,
         properties: props,
       });

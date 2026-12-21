@@ -68,6 +68,129 @@ export function darkenHexColor(hex: string, factor = 0.68): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+const UNCLAIMED_PROVINCE_PALETTE: readonly string[] = [
+  '#7A8EA3',
+  '#6E849B',
+  '#879AB0',
+  '#73889E',
+  '#8294A8',
+  '#6B8096',
+];
+
+function parseSixDigitHex(hex: string | undefined): [number, number, number] | null {
+  if (!hex) return null;
+  const clean = hex.trim();
+  const shortMatch = /^#([0-9a-fA-F]{3})$/.exec(clean);
+  if (shortMatch) {
+    const s = shortMatch[1];
+    return [
+      parseInt(s[0] + s[0], 16),
+      parseInt(s[1] + s[1], 16),
+      parseInt(s[2] + s[2], 16),
+    ];
+  }
+  const match = /^#([0-9a-fA-F]{6})/.exec(clean);
+  if (!match) return null;
+  const num = parseInt(match[1], 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) * 0.5;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) / 6;
+  else if (max === gn) h = ((bn - rn) / d + 2) / 6;
+  else h = ((rn - gn) / d + 4) / 6;
+  return [h * 360, s, l];
+}
+
+function hslToHex(hDeg: number, s: number, l: number): string {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  const sc = Math.max(0, Math.min(1, s));
+  const lc = Math.max(0, Math.min(1, l));
+  const hue2rgb = (p: number, q: number, tInput: number): number => {
+    let t = tInput;
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+
+  let r: number;
+  let g: number;
+  let b: number;
+  if (sc === 0) {
+    r = lc;
+    g = lc;
+    b = lc;
+  } else {
+    const q = lc < 0.5 ? lc * (1 + sc) : lc + sc - lc * sc;
+    const p = 2 * lc - q;
+    r = hue2rgb(p, q, h + 1 / 3);
+    g = hue2rgb(p, q, h);
+    b = hue2rgb(p, q, h - 1 / 3);
+  }
+  const toHex = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v * 255)))
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function hashStringDeterministic(text: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * Resolves fill and border colors for a secondary province:
+ * - Explicit province hex color is preserved directly;
+ * - Otherwise derives a harmonious tint/hue shift from the parent realm color;
+ * - Unclaimed provinces receive a refined slate blue-gray tone.
+ */
+export function deriveProvinceColors(
+  explicitColor: string | undefined,
+  parentRealmColor: string | undefined,
+  provinceId: string,
+): { color: string; borderColor: string } {
+  const explicitRgb = parseSixDigitHex(explicitColor);
+  if (explicitRgb) {
+    const toHex = (c: number) => c.toString(16).padStart(2, '0').toUpperCase();
+    const color = `#${toHex(explicitRgb[0])}${toHex(explicitRgb[1])}${toHex(explicitRgb[2])}`;
+    return { color, borderColor: darkenHexColor(color, 0.66) };
+  }
+
+  const h = hashStringDeterministic(provinceId);
+  const parentRgb = parseSixDigitHex(parentRealmColor);
+  if (parentRgb) {
+    const [hue, sat, light] = rgbToHsl(parentRgb[0], parentRgb[1], parentRgb[2]);
+    const hueOffset = ((h % 7) - 3) * 5.5; // -16.5° .. +16.5°
+    const lightOffset = 0.05 + (((h >>> 4) % 5) - 1) * 0.025; // +0.025 .. +0.125
+    const nextSat = Math.max(0.18, Math.min(0.75, sat * 0.88));
+    const nextLight = Math.max(0.36, Math.min(0.78, light + lightOffset));
+    const color = hslToHex(hue + hueOffset, nextSat, nextLight);
+    return { color, borderColor: darkenHexColor(color, 0.64) };
+  }
+
+  const color = UNCLAIMED_PROVINCE_PALETTE[h % UNCLAIMED_PROVINCE_PALETTE.length];
+  return { color, borderColor: darkenHexColor(color, 0.64) };
+}
+
 /**
  * Returns counts of all materialized entities in a `MapDocumentV1`.
  */
@@ -75,6 +198,7 @@ export function getEntityCounts(doc: MapDocumentV1): EntityCounts {
   return {
     regions: doc.layers.regions.length,
     realms: doc.layers.realms.length,
+    provinces: doc.layers.provinces?.length ?? 0,
     settlements: doc.layers.settlements.length,
     routes: doc.layers.routes.length,
     annotations: doc.layers.annotations.length,
@@ -92,7 +216,7 @@ function padPointBounds(pos: Vec2, pad: number): BBox {
 export function findEntityBounds(
   doc: MapDocumentV1,
   scene: RenderScene | null,
-  layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations',
+  layer: 'regions' | 'realms' | 'provinces' | 'settlements' | 'routes' | 'annotations',
   entityId: string,
 ): BBox | null {
   switch (layer) {
@@ -146,6 +270,36 @@ export function findEntityBounds(
         }
       }
       return padPointBounds(entity.labelAnchor, 140);
+    }
+    case 'provinces': {
+      if (scene?.provinces) {
+        const rendered = scene.provinces.find((p) => p.id === entityId);
+        if (rendered && rendered.polygons.length > 0) {
+          const boxes: BBox[] = [];
+          for (const poly of rendered.polygons) {
+            if (poly[0] && poly[0].length > 0) {
+              boxes.push(computeBBox(poly[0]));
+            }
+          }
+          if (boxes.length > 0) {
+            return mergeBBoxes(boxes);
+          }
+        }
+      }
+      const entity = (doc.layers.provinces ?? []).find((p) => p.id === entityId);
+      if (!entity) return null;
+      if (entity.polygons.length > 0) {
+        const boxes: BBox[] = [];
+        for (const poly of entity.polygons) {
+          if (poly[0] && poly[0].length > 0) {
+            boxes.push(computeBBox(poly[0]));
+          }
+        }
+        if (boxes.length > 0) {
+          return mergeBBoxes(boxes);
+        }
+      }
+      return padPointBounds(entity.labelAnchor, 110);
     }
     case 'regions': {
       const entity = doc.layers.regions.find((r) => r.id === entityId);

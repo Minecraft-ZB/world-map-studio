@@ -29,9 +29,11 @@ import {
   type RegionEntity,
   type RouteEntity,
   type SettlementEntity,
+  type SettlementKind,
   type ThemeId,
   type Vec2,
 } from '../schema/types';
+import { SETTLEMENT_STREET_PLUGIN } from '../generators/settlementStreetGenerator';
 import { generateDocument, getOrBuildMesh } from './generator';
 import { clamp, clamp01 } from './geometry';
 import { buildAirLaneArc } from './pathfinding';
@@ -53,6 +55,8 @@ export interface MapGeneratorContext {
   worldKey?: string;
   atlasId?: string;
   childBounds?: { width: number; height: number };
+  /** Parent settlement kind used by `'settlement-street'` to choose walled_city / port_city / rural_village. */
+  settlementKind?: SettlementKind;
 }
 
 export interface MapGeneratorPlugin {
@@ -112,10 +116,16 @@ function applyScaleAndZLayers(
   doc.scaleKind = scaleKind;
   doc.coordinateSystem.width = width;
   doc.coordinateSystem.height = height;
-  doc.coordinateSystem.scale = {
-    units: 'km',
-    unitsPerLogicalUnit: Math.max(1e-6, metersPerUnit / 1000),
-  };
+  doc.coordinateSystem.scale =
+    metersPerUnit < 500
+      ? {
+          units: 'm',
+          unitsPerLogicalUnit: Math.max(1e-4, metersPerUnit),
+        }
+      : {
+          units: 'km',
+          unitsPerLogicalUnit: Math.max(1e-6, metersPerUnit / 1000),
+        };
   doc.view.viewport = {
     center: [width * 0.5, height * 0.5],
     zoom: 1,
@@ -587,3 +597,4 @@ registerMapGenerator(PROCEDURAL_WORLD_PLUGIN);
 registerMapGenerator(BLANK_OCEAN_PLUGIN);
 registerMapGenerator(IMAGE_BACKDROP_PLUGIN);
 registerMapGenerator(CHILD_SKELETON_PLUGIN);
+registerMapGenerator(SETTLEMENT_STREET_PLUGIN);

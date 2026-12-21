@@ -25,6 +25,9 @@ export {
   viewportTransformToState,
   viewportStateToTransform,
   clampViewportToScene,
+  formatScaleNumber,
+  formatScaleDistance,
+  formatScaleArea,
   computeScaleBarMetrics,
   type ScaleBarMetrics,
   type ZoomLodTier,
@@ -97,12 +100,23 @@ export {
 } from './backdropRenderer';
 
 export {
+  getStreetLayoutPalette,
+  computeFarmFurrows,
+  splitWallRingByGates,
+  renderStreetLayoutToContext,
+  buildStreetLayoutSvg,
+  type StreetLayoutPalette,
+  type RenderStreetLayoutOptions,
+} from './drawStreetLayout';
+
+export {
   MapCanvasRenderer,
   extractContourSegments,
   resolveCellBathymetryZone,
   getBathymetryZonePalette,
   renderGeographyBaseToContext,
   renderRealmsToContext,
+  renderProvincesToContext,
   renderWaterAndCoastlinesToContext,
   renderBaseLayersToContext,
   renderSceneToContext,
@@ -123,6 +137,7 @@ export {
   type OverlayAnnotationNode,
   type OverlayPinNode,
   type OverlayHighlightRing,
+  type OverlayRouteHandle,
   type InteractiveOverlayModel,
 } from './overlayModel';
 

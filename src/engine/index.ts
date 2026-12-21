@@ -25,7 +25,15 @@ import {
   type MaterializeTargetInput,
 } from './atlasTree';
 import {
+  SETTLEMENT_STREET_GENERATOR_ID,
+  SETTLEMENT_STREET_PLUGIN,
+  generateSettlementStreetMap,
+  getSettlementMetersPerUnit,
+  resolveStreetStyle,
+} from '../generators/settlementStreetGenerator';
+import {
   BATHYMETRY_ZONE_THRESHOLDS,
+  STREET_LAYOUT_EXTENSION_KEY,
   buildRenderScene,
   classifyBathymetry,
   clearEngineCaches,
@@ -33,6 +41,13 @@ import {
   getOrBuildMesh,
   type BuildRenderSceneOptions,
 } from './generator';
+import {
+  computeScaleFromTotalWidth,
+  computeScaleFromTwoPoints,
+  computeTotalMapMetrics,
+  scaleUnitToMeters,
+  type TotalMapMetrics,
+} from './geometry';
 import { hitTest } from './hitTest';
 import { buildMesh } from './mesh';
 import { applyMutation } from './mutations';
@@ -46,7 +61,14 @@ import {
   type FbmOptions,
   type SimplexNoise2D,
 } from './noise';
-import { buildAirLaneArc, findTerrainPath, type PathfindingTerrain } from './pathfinding';
+import {
+  buildAirLaneArc,
+  findTerrainPath,
+  planSmartRoadNetwork,
+  type PathfindingTerrain,
+  type SmartRoadCompletionOptions,
+  type SmartRoadCompletionResult,
+} from './pathfinding';
 import {
   mergeRealmPolygons,
   normalizeMultiPolygonWinding,
@@ -79,6 +101,7 @@ import {
   REALM_COLOR_PALETTE,
   darkenHexColor,
   deepClone,
+  deriveProvinceColors,
   findEntityBounds,
   getEntityCounts,
 } from './utils';
@@ -103,9 +126,20 @@ export {
   deleteSnapshot,
   hasUnsavedChangesComparedToActiveSnapshot,
   hitTest,
-  // Bathymetry helpers
+  // Bathymetry & Street Layout helpers
   BATHYMETRY_ZONE_THRESHOLDS,
+  STREET_LAYOUT_EXTENSION_KEY,
   classifyBathymetry,
+  SETTLEMENT_STREET_GENERATOR_ID,
+  SETTLEMENT_STREET_PLUGIN,
+  generateSettlementStreetMap,
+  getSettlementMetersPerUnit,
+  resolveStreetStyle,
+  // Scale calibration utilities
+  scaleUnitToMeters,
+  computeScaleFromTotalWidth,
+  computeScaleFromTwoPoints,
+  computeTotalMapMetrics,
   // Infinite Atlas Tree & Pluggable Generator Registry
   registerMapGenerator,
   getMapGenerator,
@@ -126,6 +160,7 @@ export {
   findEntityBounds,
   REALM_COLOR_PALETTE,
   darkenHexColor,
+  deriveProvinceColors,
   deepClone,
   // Low-level deterministic primitives
   createPrng,
@@ -139,6 +174,7 @@ export {
   getOrBuildMesh,
   findTerrainPath,
   buildAirLaneArc,
+  planSmartRoadNetwork,
   // Pure-memory polygon boolean & winding primitives
   signedRingArea,
   normalizePolygonWinding,
@@ -153,6 +189,9 @@ export type {
   FbmOptions,
   ElevationFieldEvaluator,
   PathfindingTerrain,
+  SmartRoadCompletionOptions,
+  SmartRoadCompletionResult,
+  TotalMapMetrics,
   UndoRedoManager,
   UpdateSnapshotPatch,
   BuildRenderSceneOptions,

@@ -51,7 +51,7 @@
           "type": "object",
           "required": ["units", "unitsPerLogicalUnit"],
           "properties": {
-            "units": { "enum": ["km", "mi", "leagues"] },
+            "units": { "enum": ["m", "km", "mi", "leagues"] },
             "unitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 }
           }
         },
@@ -112,6 +112,7 @@
             "biomes": { "type": "boolean" },
             "water": { "type": "boolean" },
             "realms": { "type": "boolean" },
+            "provinces": { "type": "boolean" },
             "routes": { "type": "boolean" },
             "settlements": { "type": "boolean" },
             "labels": { "type": "boolean" },
@@ -345,6 +346,34 @@
         "extensions": { "$ref": "#/$defs/ExtensionMap" }
       }
     },
+    "ProvinceEntity": {
+      "type": "object",
+      "required": ["id", "name", "realmId", "polygons", "labelAnchor"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "realmId": { "type": ["string", "null"] },
+        "color": { "$ref": "#/$defs/HexColor" },
+        "polygons": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "array",
+              "minItems": 3,
+              "items": { "$ref": "#/$defs/Vec2" }
+            }
+          }
+        },
+        "labelAnchor": { "$ref": "#/$defs/Vec2" },
+        "capitalId": { "type": ["string", "null"] },
+        "notes": { "type": "string" },
+        "source": { "$ref": "#/$defs/EntitySource" },
+        "locked": { "type": "boolean" },
+        "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
     "SettlementEntity": {
       "type": "object",
       "required": ["id", "name", "kind", "status", "position", "importance", "source"],
@@ -428,6 +457,7 @@
       "properties": {
         "regions": { "type": "array", "items": { "$ref": "#/$defs/RegionEntity" } },
         "realms": { "type": "array", "items": { "$ref": "#/$defs/RealmEntity" } },
+        "provinces": { "type": "array", "items": { "$ref": "#/$defs/ProvinceEntity" } },
         "settlements": { "type": "array", "items": { "$ref": "#/$defs/SettlementEntity" } },
         "routes": { "type": "array", "items": { "$ref": "#/$defs/RouteEntity" } },
         "annotations": { "type": "array", "items": { "$ref": "#/$defs/AnnotationEntity" } }
@@ -483,11 +513,17 @@
                 "realm:remove",
                 "realm:addPolygon",
                 "realm:clearCustomGeometry",
+                "province:create",
+                "province:update",
+                "province:remove",
+                "province:addPolygon",
+                "province:transferRealm",
                 "territory:transfer",
                 "region:upsert",
                 "region:remove",
                 "annotation:upsert",
                 "annotation:remove",
+                "scale:update",
                 "meta:update",
                 "world:batch"
               ]
@@ -501,6 +537,18 @@
             {
               "if": { "properties": { "type": { "const": "realm:clearCustomGeometry" } } },
               "then": { "$ref": "#/$defs/RealmClearCustomGeometryMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:addPolygon" } } },
+              "then": { "$ref": "#/$defs/ProvinceAddPolygonMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:transferRealm" } } },
+              "then": { "$ref": "#/$defs/ProvinceTransferRealmMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "scale:update" } } },
+              "then": { "$ref": "#/$defs/ScaleUpdateMutation" }
             },
             {
               "if": { "properties": { "type": { "const": "territory:transfer" } } },
@@ -559,6 +607,60 @@
         "type": { "const": "realm:clearCustomGeometry" },
         "realmId": { "type": "string", "minLength": 1 },
         "polygonIndex": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ProvinceAddPolygonMutation": {
+      "type": "object",
+      "required": ["type", "provinceId", "ring"],
+      "properties": {
+        "type": { "const": "province:addPolygon" },
+        "provinceId": { "type": "string", "minLength": 1 },
+        "ring": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "$ref": "#/$defs/Vec2" }
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "items": { "$ref": "#/$defs/Vec2" }
+          }
+        },
+        "mode": { "enum": ["append", "replace"] },
+        "smoothPasses": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "subtractOthers": { "type": "boolean" }
+      }
+    },
+    "ProvinceTransferRealmMutation": {
+      "type": "object",
+      "required": ["type", "id", "targetRealmId"],
+      "properties": {
+        "type": { "const": "province:transferRealm" },
+        "id": { "type": "string", "minLength": 1 },
+        "targetRealmId": { "type": ["string", "null"] },
+        "syncRealmGeometry": { "type": "boolean" }
+      }
+    },
+    "ScaleUpdateMutation": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "scale:update" },
+        "units": { "enum": ["m", "km", "mi", "leagues"] },
+        "unitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 },
+        "totalWidth": { "type": "number", "exclusiveMinimum": 0 },
+        "twoPointCalibration": {
+          "type": "object",
+          "required": ["pointA", "pointB", "realDistance"],
+          "properties": {
+            "pointA": { "$ref": "#/$defs/Vec2" },
+            "pointB": { "$ref": "#/$defs/Vec2" },
+            "realDistance": { "type": "number", "exclusiveMinimum": 0 },
+            "units": { "enum": ["m", "km", "mi", "leagues"] }
+          }
+        }
       }
     },
     "AssetRecord": {

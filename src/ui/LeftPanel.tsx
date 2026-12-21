@@ -25,9 +25,11 @@ import {
   Globe2,
   Image as ImageIcon,
   Layers,
+  Map as MapIcon,
   MapPin,
   Mountain,
   Route,
+  Ruler,
   Search,
   Sparkles,
   Trash2,
@@ -35,6 +37,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { computeTotalMapMetrics } from '../engine';
 import {
   ALL_CONTINENT_TEMPLATES,
   ALL_ERA_PRESET_IDS,
@@ -62,19 +65,27 @@ import {
   ROUTE_KIND_LABELS,
   ROUTE_STATUS_LABELS,
   SETTLEMENT_KIND_LABELS,
+  STREET_STYLE_LABELS,
   formatBytesZh,
   formatScaleRatioZh,
 } from './labelsZh';
+import { formatDistanceWithUnitZh } from './ScaleCalibratePopover';
 
 interface LeftPanelProps {
   studio: UseMapStudioReturn;
 }
 
-type SearchCategory = 'all' | 'settlements' | 'realms' | 'routes' | 'regions';
+type SearchCategory =
+  | 'all'
+  | 'settlements'
+  | 'realms'
+  | 'provinces'
+  | 'routes'
+  | 'regions';
 
 interface QuickSearchEntry {
   id: string;
-  layer: 'settlements' | 'realms' | 'routes' | 'regions';
+  layer: 'settlements' | 'realms' | 'provinces' | 'routes' | 'regions';
   name: string;
   subtitle: string;
   searchText: string;
@@ -97,6 +108,7 @@ function BackdropImportTabContent({
     switchToTracingOverlay,
     openAiExtract,
     aiAutoState,
+    openScalePopover,
     setGenerateDrawerOpen,
   } = studio;
 
@@ -140,11 +152,26 @@ function BackdropImportTabContent({
     activeBackdrop?.calibratedUnitsPerLogicalUnit ??
     doc.coordinateSystem.scale.unitsPerLogicalUnit;
   const scaleUnitLabel =
-    doc.coordinateSystem.scale.units === 'km'
-      ? 'km'
-      : doc.coordinateSystem.scale.units === 'mi'
-        ? 'mi'
-        : '里格';
+    doc.coordinateSystem.scale.units === 'm'
+      ? 'm'
+      : doc.coordinateSystem.scale.units === 'km'
+        ? 'km'
+        : doc.coordinateSystem.scale.units === 'mi'
+          ? 'mi'
+          : '里格';
+  const backdropTotalMetrics = useMemo(
+    () =>
+      computeTotalMapMetrics(
+        doc.coordinateSystem.width,
+        doc.coordinateSystem.height,
+        doc.coordinateSystem.scale,
+      ),
+    [
+      doc.coordinateSystem.height,
+      doc.coordinateSystem.scale,
+      doc.coordinateSystem.width,
+    ],
+  );
 
   return (
     <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
@@ -400,6 +427,23 @@ function BackdropImportTabContent({
                 className="w-[68px] shrink-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-right font-mono text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
               />
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setGenerateDrawerOpen(false);
+                openScalePopover();
+              }}
+              aria-label="打开世界大小与两点定尺校准弹窗"
+              className="mt-0.5 inline-flex min-h-[34px] w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Ruler className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                <span>世界大小 / 两点定尺校准</span>
+              </span>
+              <span className="font-mono text-[11px] text-[var(--wms-accent)]">
+                宽 {formatDistanceWithUnitZh(backdropTotalMetrics.totalWidth, backdropTotalMetrics.units)}
+              </span>
+            </button>
           </div>
 
           {/* One-click Tracing Overlay Style Switch */}
@@ -429,7 +473,7 @@ function BackdropImportTabContent({
                   <p className="mt-1 mb-0 text-[11.5px] leading-snug text-[var(--wms-text-muted)]">
                     {aiAutoState.running
                       ? `正在识图（${aiAutoState.progress?.completedSteps ?? 0}/${aiAutoState.progress?.totalSteps ?? 1} 块），画布正在实时生成...`
-                      : '自动识别国家疆域、城镇与路网，支持 1:1 原图无损分块与单步撤销。'}
+                      : '自动识别国家疆域、二级行省、城镇与弯曲路网，支持 1:1 原图无损分块与单步撤销。'}
                   </p>
                 </div>
               </div>
@@ -449,6 +493,27 @@ function BackdropImportTabContent({
           )}
         </div>
       )}
+
+      {/* Direct World Size & Scale Entry (also reachable before importing a backdrop) */}
+      {!activeBackdrop && !isReadOnly && (
+        <button
+          type="button"
+          onClick={() => {
+            setGenerateDrawerOpen(false);
+            openScalePopover();
+          }}
+          aria-label="调整世界大小与比例尺"
+          className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Ruler className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+            <span>世界大小与比例尺</span>
+          </span>
+          <span className="font-mono text-[11px] text-[var(--wms-accent)]">
+            宽 {formatDistanceWithUnitZh(backdropTotalMetrics.totalWidth, backdropTotalMetrics.units)}
+          </span>
+        </button>
+      )}
     </div>
   );
 }
@@ -462,21 +527,41 @@ export function GenerateTabContent({
 }) {
   const {
     document: doc,
+    scene,
     eraPreset,
     setEraPreset,
     activeBackdrop,
     hasManualEdits,
     isReadOnly,
     requestRegenerate,
+    rerollStreetLayout,
+    importBackdropImage,
+    openScalePopover,
+    setGenerateDrawerOpen,
   } = studio;
 
   const [entryTab, setEntryTab] = useState<GenerateDrawerTab>(() =>
     activeBackdrop ? 'backdrop' : 'generate',
   );
+  const streetReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const [seedInput, setSeedInput] = useState<string>(doc.generator.seed);
   const [params, setParams] = useState<GeneratorParams>({
     ...doc.generator.params,
   });
+
+  const currentMapMetrics = useMemo(
+    () =>
+      computeTotalMapMetrics(
+        doc.coordinateSystem.width,
+        doc.coordinateSystem.height,
+        doc.coordinateSystem.scale,
+      ),
+    [
+      doc.coordinateSystem.height,
+      doc.coordinateSystem.scale,
+      doc.coordinateSystem.width,
+    ],
+  );
 
   useEffect(() => {
     setSeedInput(doc.generator.seed);
@@ -535,6 +620,64 @@ export function GenerateTabContent({
 
   return (
     <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
+      {/* Hidden native file input for switching a generated street sub-map to a custom city image */}
+      <input
+        ref={streetReplaceInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/avif,.avif,image/*"
+        aria-label="改贴现成城图文件"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file && !isReadOnly) {
+            void importBackdropImage(file, {
+              mode: 'clean-canvas',
+              autoSwitchTracing: true,
+            });
+            setEntryTab('backdrop');
+          }
+          e.currentTarget.value = '';
+        }}
+      />
+
+      {/* Active Street Sub-Map Dedicated Controls (Reroll Seed / Replace with Custom City Map) */}
+      {scene.streetLayout && !isReadOnly && (
+        <div className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-accent)]/55 bg-[var(--wms-accent-soft)]/60 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-accent)]">
+              <Building2 className="h-4 w-4 shrink-0" />
+              {STREET_STYLE_LABELS[scene.streetLayout.style] ?? '自动生成街道图'}
+            </span>
+            <span className="max-w-[110px] truncate rounded-md bg-[var(--wms-surface-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--wms-text-muted)]">
+              种子 {doc.generator.seed}
+            </span>
+          </div>
+          <p className="m-0 text-[11.5px] leading-snug text-[var(--wms-text-muted)]">
+            重摇街区布局会自动保留父级外部路口与城门锚点，并支持 Ctrl+Z 一键撤销。
+          </p>
+          <div className="flex flex-col gap-1.5">
+            <button
+              type="button"
+              onClick={() => rerollStreetLayout()}
+              aria-label="换个种子重摇街区布局"
+              className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+            >
+              <Dices className="h-4 w-4 shrink-0" />
+              🎲 换个种子重摇街区布局
+            </button>
+            <button
+              type="button"
+              onClick={() => streetReplaceInputRef.current?.click()}
+              aria-label="改贴现成城图"
+              className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            >
+              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+              🖼️ 改贴现成城图
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Dual-Entry Tab Switcher: Image Backdrop vs Procedural / Hand-Sculpted World */}
       <div
         role="tablist"
@@ -792,6 +935,25 @@ export function GenerateTabContent({
             </div>
           </div>
 
+          {/* World Size & Scale Direct Entry */}
+          <button
+            type="button"
+            onClick={() => {
+              setGenerateDrawerOpen(false);
+              openScalePopover();
+            }}
+            aria-label="调整世界大小与比例尺"
+            className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Ruler className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+              <span>世界大小与比例尺</span>
+            </span>
+            <span className="font-mono text-[11.5px] text-[var(--wms-accent)]">
+              宽 {formatDistanceWithUnitZh(currentMapMetrics.totalWidth, currentMapMetrics.units)}
+            </span>
+          </button>
+
           {/* Apply / Regenerate CTA */}
           {!isReadOnly && (
             <button
@@ -877,7 +1039,7 @@ export function LayersTabContent({ studio }: { studio: UseMapStudioReturn }) {
   return (
     <div className="grid grid-cols-2 gap-1 text-[12px]">
       {LAYER_LABELS.map((item) => {
-        const enabled = vis[item.id];
+        const enabled = vis[item.id] !== false;
         return (
           <button
             key={item.id}
@@ -1101,6 +1263,19 @@ export function LayersAndSearchContent({
       });
     }
 
+    for (const p of doc.layers.provinces ?? []) {
+      const parentInfo = p.realmId ? realmNameById.get(p.realmId) : undefined;
+      const subtitle = parentInfo ? `行省 · 隶属 ${parentInfo.name}` : '独立行省';
+      items.push({
+        id: p.id,
+        layer: 'provinces',
+        name: p.name,
+        subtitle,
+        searchText: `${p.name} ${subtitle} ${p.notes ?? ''}`.toLowerCase(),
+        colorDot: p.color ?? parentInfo?.color,
+      });
+    }
+
     for (const rt of doc.layers.routes) {
       const subtitle = `${ROUTE_KIND_LABELS[rt.kind]} · ${ROUTE_STATUS_LABELS[rt.status]}`;
       items.push({
@@ -1125,6 +1300,7 @@ export function LayersAndSearchContent({
 
     return items;
   }, [
+    doc.layers.provinces,
     doc.layers.realms,
     doc.layers.regions,
     doc.layers.routes,
@@ -1146,7 +1322,7 @@ export function LayersAndSearchContent({
   }, [query, category]);
 
   const visibleLayerCount = useMemo(
-    () => LAYER_LABELS.filter((l) => doc.view.layerVisibility[l.id]).length,
+    () => LAYER_LABELS.filter((l) => doc.view.layerVisibility[l.id] !== false).length,
     [doc.view.layerVisibility],
   );
 
@@ -1164,6 +1340,7 @@ export function LayersAndSearchContent({
     all: allEntries.length,
     settlements: doc.layers.settlements.length,
     realms: doc.layers.realms.length,
+    provinces: (doc.layers.provinces ?? []).length,
     routes: doc.layers.routes.length,
     regions: doc.layers.regions.length,
   };
@@ -1288,7 +1465,7 @@ export function LayersAndSearchContent({
                 if (picked) handlePickEntry(picked);
               }
             }}
-            placeholder="搜索城镇、势力、路线、地理区域..."
+            placeholder="搜索城镇、国家、行省、路线、区域..."
             aria-label="搜索地图实体"
             className="w-full rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] py-1.5 pl-8 pr-7 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
           />
@@ -1314,6 +1491,7 @@ export function LayersAndSearchContent({
               { id: 'all', label: '全部' },
               { id: 'settlements', label: '城镇' },
               { id: 'realms', label: '势力' },
+              { id: 'provinces', label: '行省' },
               { id: 'routes', label: '路线' },
               { id: 'regions', label: '区域' },
             ] as const
@@ -1351,9 +1529,11 @@ export function LayersAndSearchContent({
                   ? MapPin
                   : entry.layer === 'realms'
                     ? Flag
-                    : entry.layer === 'routes'
-                      ? Route
-                      : Mountain;
+                    : entry.layer === 'provinces'
+                      ? MapIcon
+                      : entry.layer === 'routes'
+                        ? Route
+                        : Mountain;
 
               return (
                 <button

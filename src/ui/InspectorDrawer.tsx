@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   ArrowRight,
   Check,
   ChevronDown,
@@ -22,9 +23,12 @@ import {
   Crosshair,
   Image as ImageIcon,
   Layers,
+  Lock,
   Paintbrush,
+  RotateCcw,
   Sparkles,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -749,17 +753,24 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
 
   const [liveImportance, setLiveImportance] = useState<number | null>(null);
   const [creatingChild, setCreatingChild] = useState(false);
+  const [transferRealmDraft, setTransferRealmDraft] = useState<string>('');
   const childBackdropInputRef = useRef<HTMLInputElement | null>(null);
+
+  const selectedProvinceRealmId =
+    selection?.layer === 'provinces'
+      ? ((doc.layers.provinces ?? []).find((p) => p.id === selection.entityId)?.realmId ?? '')
+      : '';
 
   useEffect(() => {
     setLiveImportance(null);
     setCreatingChild(false);
-  }, [selection?.entityId, selection?.layer]);
+    setTransferRealmDraft(selectedProvinceRealmId);
+  }, [selection?.entityId, selection?.layer, selectedProvinceRealmId]);
 
   if (!selection) {
     return (
       <div className="py-8 text-center text-[13px] text-[var(--wms-text-muted)]">
-        在地图上点击任意城镇、国家、路线、地理区域、标注或棋子即可查看与编辑属性。
+        在地图上点击任意城镇、国家、行省、路线、地理区域、标注或棋子即可查看与编辑属性。
       </div>
     );
   }
@@ -809,6 +820,17 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       );
     };
 
+    const streetMapCtaLabel =
+      stl.kind === 'village'
+        ? '✨ 自动生成乡村街道图'
+        : stl.kind === 'town'
+          ? '✨ 自动生成城镇街道图'
+          : stl.kind === 'port'
+            ? '✨ 自动生成港口街道图'
+            : stl.kind === 'fortress'
+              ? '✨ 自动生成要塞街道图'
+              : '✨ 自动生成城市街道图';
+
     const handleCreateSkeletonChild = async () => {
       if (isReadOnly || creatingChild) return;
       setCreatingChild(true);
@@ -820,8 +842,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             position: [stl.position[0], stl.position[1]],
           },
           {
-            title: `${stl.name}内部详图`,
-            generatorId: 'child-skeleton',
+            title: `${stl.name}街道图`,
+            generatorId: 'settlement-street',
           },
         );
       } finally {
@@ -915,21 +937,21 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                   type="button"
                   disabled={creatingChild}
                   onClick={() => void handleCreateSkeletonChild()}
-                  aria-label={`为「${stl.name}」创建内部详图并自动承接外部路口`}
+                  aria-label={`为「${stl.name}」自动生成街道图并承接外部路口`}
                   className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  {creatingChild ? '正在生成内部详图...' : '创建内部详图（自动承接外部路口）'}
+                  {creatingChild ? '正在生成街道图...' : streetMapCtaLabel}
                 </button>
                 <button
                   type="button"
                   disabled={creatingChild}
                   onClick={() => childBackdropInputRef.current?.click()}
-                  aria-label={`为「${stl.name}」贴入现成详图图片`}
+                  aria-label={`为「${stl.name}」贴入现成城图或详图图片`}
                   className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
                 >
                   <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-                  贴入现成详图
+                  贴入现成城图 / 详图
                 </button>
               </div>
             )}
@@ -1242,6 +1264,14 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           </div>
         )}
 
+        {!isReadOnly && !isRouteFromZLayer && (
+          <div className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--wms-text-muted)]">
+            共 <strong className="font-mono text-[var(--wms-text)]">{rte.waypoints.length}</strong>{' '}
+            个路径点：画布上可<strong>拖圆点改弯曲</strong>、<strong>点/拖「+」加弯点</strong>、
+            <strong>右键点中间拐点删除</strong>。
+          </div>
+        )}
+
         <div className="flex flex-col gap-1">
           <label className="text-[var(--wms-text-muted)]">线路说明</label>
           <DebouncedTextArea
@@ -1525,6 +1555,311 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     );
   }
 
+  /* ---- 3.5 Province Inspector (Secondary Administrative Division & Live Realm Transfer) ---- */
+  if (selection.layer === 'provinces') {
+    const prov = (doc.layers.provinces ?? []).find(
+      (p) => p.id === selection.entityId,
+    );
+    if (!prov) {
+      return (
+        <div className="py-6 text-center text-[13px] text-[var(--wms-text-muted)]">
+          该行省已不存在。
+        </div>
+      );
+    }
+
+    const parentRealm = prov.realmId
+      ? doc.layers.realms.find((r) => r.id === prov.realmId) ?? null
+      : null;
+    const effectiveColor = prov.color ?? parentRealm?.color ?? '#64748b';
+    const transferDirty = transferRealmDraft !== (prov.realmId ?? '');
+
+    const handleTransferRealm = () => {
+      if (isReadOnly || !transferDirty) return;
+      const targetId = transferRealmDraft || null;
+      const targetRealm = targetId
+        ? doc.layers.realms.find((r) => r.id === targetId) ?? null
+        : null;
+      runMutation(
+        {
+          type: 'province:transferRealm',
+          id: prov.id,
+          targetRealmId: targetId,
+          syncRealmGeometry: true,
+        },
+        {
+          actor: 'user',
+          summary: targetRealm
+            ? `将行省「${prov.name}」划转至「${targetRealm.name}」`
+            : `将行省「${prov.name}」设为独立无主行省`,
+        },
+      );
+      showToast(
+        targetRealm
+          ? `已将行省「${prov.name}」划转给「${targetRealm.name}」（可 Ctrl+Z 撤销）`
+          : `已将行省「${prov.name}」转为独立无主行省`,
+        'success',
+      );
+    };
+
+    return (
+      <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
+        {/* Province Name */}
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">行省名称</label>
+          <DebouncedTextInput
+            disabled={isReadOnly}
+            value={prov.name}
+            ariaLabel="行省名称"
+            onCommit={(nextName) => {
+              const trimmed = nextName.trim();
+              if (trimmed && trimmed !== prov.name) {
+                runMutation(
+                  { type: 'province:update', id: prov.id, patch: { name: trimmed } },
+                  { actor: 'user', summary: `重命名行省为「${trimmed}」` },
+                );
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          />
+        </div>
+
+        {/* Living Map Core Action: Transfer Province to Another Realm */}
+        <div className="flex flex-col gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-accent-soft)]/50 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--wms-text)]">
+              <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+              划转给其他国家
+            </span>
+            <span className="inline-flex max-w-[130px] items-center gap-1 rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--wms-text-muted)]">
+              {parentRealm && (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: parentRealm.color }}
+                />
+              )}
+              <span className="truncate">{parentRealm ? parentRealm.name : '独立无主'}</span>
+            </span>
+          </div>
+
+          <select
+            disabled={isReadOnly}
+            aria-label="选择划转目标国家"
+            value={transferRealmDraft}
+            onChange={(e) => setTransferRealmDraft(e.target.value)}
+            className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+          >
+            <option value="">无主 / 独立行省</option>
+            {doc.layers.realms.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+
+          {!isReadOnly && (
+            <button
+              type="button"
+              disabled={!transferDirty}
+              onClick={handleTransferRealm}
+              aria-label="确认将行省划转给所选国家"
+              className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-45"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+              {transferDirty ? '确认划转归属' : '选择不同国家以划转'}
+            </button>
+          )}
+        </div>
+
+        {/* Province Color Swatches */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[var(--wms-text-muted)]">行省配色</label>
+            <div className="flex items-center gap-1.5">
+              {prov.color && !isReadOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    runMutation(
+                      { type: 'province:update', id: prov.id, patch: { color: undefined } },
+                      { actor: 'user', summary: `恢复行省「${prov.name}」默认国色` },
+                    );
+                  }}
+                  title="恢复自动沿用所属国家同色系"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-1.5 py-0.5 text-[11px] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  随国色
+                </button>
+              )}
+              <DebouncedColorInput
+                disabled={isReadOnly}
+                value={effectiveColor}
+                ariaLabel="自定义行省颜色"
+                onCommit={(nextColor) => {
+                  if (nextColor.toLowerCase() !== (prov.color ?? '').toLowerCase()) {
+                    runMutation(
+                      { type: 'province:update', id: prov.id, patch: { color: nextColor } },
+                      { actor: 'user', summary: `调整行省「${prov.name}」配色` },
+                    );
+                  }
+                }}
+                className="h-7 w-10 cursor-pointer rounded border border-[var(--wms-border)] bg-transparent"
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {REALM_COLOR_PALETTE.slice(0, 10).map((swatch) => (
+              <button
+                key={swatch}
+                type="button"
+                disabled={isReadOnly}
+                aria-label={`选择行省颜色 ${swatch}`}
+                onClick={() => {
+                  if (swatch.toLowerCase() !== (prov.color ?? '').toLowerCase()) {
+                    runMutation(
+                      { type: 'province:update', id: prov.id, patch: { color: swatch } },
+                      { actor: 'user', summary: `调整行省「${prov.name}」配色` },
+                    );
+                  }
+                }}
+                className={`h-6 w-6 rounded-full border-2 transition-transform hover:scale-110 ${
+                  effectiveColor.toLowerCase() === swatch.toLowerCase()
+                    ? 'border-[var(--wms-text)]'
+                    : 'border-transparent'
+                }`}
+                style={{ backgroundColor: swatch }}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Lock Protection Toggle */}
+        <button
+          type="button"
+          disabled={isReadOnly}
+          aria-pressed={Boolean(prov.locked)}
+          onClick={() => {
+            const nextLocked = !prov.locked;
+            runMutation(
+              { type: 'province:update', id: prov.id, patch: { locked: nextLocked } },
+              {
+                actor: 'user',
+                summary: `${nextLocked ? '锁定' : '解锁'}行省「${prov.name}」`,
+              },
+            );
+            showToast(
+              nextLocked
+                ? `已锁定行省「${prov.name}」，AI 识图与重叠扣减不会修改其边界`
+                : `已解锁行省「${prov.name}」`,
+              'info',
+            );
+          }}
+          className={`flex min-h-[36px] items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12.5px] transition-colors disabled:opacity-55 ${
+            prov.locked
+              ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
+              : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+          }`}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {prov.locked ? (
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <Unlock className="h-3.5 w-3.5 shrink-0 text-[var(--wms-text-muted)]" />
+            )}
+            <span>{prov.locked ? '边界已锁定保护' : '边界未锁定'}</span>
+          </span>
+          <span className="text-[11px] opacity-80">
+            {prov.locked ? '点击解锁' : '点击锁定'}
+          </span>
+        </button>
+
+        {/* Province Notes */}
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">行省备注</label>
+          <DebouncedTextArea
+            rows={3}
+            disabled={isReadOnly}
+            value={prov.notes ?? ''}
+            placeholder="记录总督、物产、驻军或行政沿革..."
+            ariaLabel="行省备注"
+            onCommit={(nextNotes) => {
+              if (nextNotes !== (prov.notes ?? '')) {
+                runMutation(
+                  { type: 'province:update', id: prov.id, patch: { notes: nextNotes } },
+                  { actor: 'user', summary: `更新行省「${prov.name}」备注` },
+                );
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)]"
+          />
+        </div>
+
+        {/* Actions */}
+        <div className="flex flex-col gap-2 pt-1">
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                updateToolSettings({
+                  territoryEditTarget: 'province',
+                  provinceBrushTargetId: prov.id,
+                  provinceParentRealmId: prov.realmId ?? null,
+                });
+                setActiveTool('realm');
+                showToast(`已切换行省圈地画笔至「${prov.name}」`, 'info');
+              }}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent-soft)] px-3 py-2 text-[13px] font-medium text-[var(--wms-accent)] hover:opacity-90"
+            >
+              <Paintbrush className="h-3.5 w-3.5" />
+              用圈地工具扩划行省边界
+            </button>
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => focusEntity('provinces', prov.id, { animate: true })}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[13px] hover:bg-[var(--wms-surface-hover)]"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              聚焦行省
+            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  runMutation(
+                    { type: 'province:remove', id: prov.id },
+                    { actor: 'user', summary: `删除行省「${prov.name}」` },
+                  );
+                  setSelection(null);
+                  showToast(`已删除行省「${prov.name}」`, 'info');
+                }}
+                aria-label={`删除行省「${prov.name}」`}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-danger-soft)] px-3 py-2 text-[13px] font-medium text-[var(--wms-danger)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除
+              </button>
+            )}
+          </div>
+        </div>
+
+        <ExtensionsEditor
+          extensions={prov.extensions}
+          readOnly={isReadOnly}
+          onSave={(ext) => {
+            runMutation(
+              { type: 'province:update', id: prov.id, patch: { extensions: ext } },
+              { actor: 'user', summary: `更新行省「${prov.name}」扩展数据` },
+            );
+            showToast('已保存扩展数据', 'success');
+          }}
+        />
+      </div>
+    );
+  }
+
   /* ---- 4. Annotation Inspector ---- */
   if (selection.layer === 'annotations') {
     const zAnn = isNonSurfaceZLayer
@@ -1748,6 +2083,7 @@ const LAYER_TITLE_MAP = {
   settlements: '城镇聚落属性',
   routes: '交通路线属性',
   realms: '国家势力属性',
+  provinces: '行省疆域属性',
   annotations: '自定义标注',
   regions: '地理区域信息',
   overlays: '动态活地图棋子',

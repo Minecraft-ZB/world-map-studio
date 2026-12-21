@@ -5,7 +5,7 @@
  * Pure TypeScript, zero DOM / browser globals.
  */
 
-import type { BBox, Vec2 } from '../schema/types';
+import type { BBox, MapScaleConfig, MapScaleUnit, Vec2 } from '../schema/types';
 
 export function distSq(a: Vec2, b: Vec2): number {
   const dx = a[0] - b[0];
@@ -25,6 +25,108 @@ export function clamp(value: number, min: number, max: number): number {
 
 export function clamp01(value: number): number {
   return clamp(value, 0, 1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* World Scale & Real-Distance Calibration Utilities                          */
+/* -------------------------------------------------------------------------- */
+
+export interface TotalMapMetrics {
+  units: MapScaleUnit;
+  unitsPerLogicalUnit: number;
+  totalWidth: number;
+  totalHeight: number;
+  totalArea: number;
+  metersPerUnit: number;
+  totalWidthMeters: number;
+  totalHeightMeters: number;
+  totalAreaKm2: number;
+}
+
+export function scaleUnitToMeters(units: MapScaleUnit): number {
+  switch (units) {
+    case 'm':
+      return 1;
+    case 'km':
+      return 1000;
+    case 'mi':
+      return 1609.344;
+    case 'leagues':
+      return 4828.032;
+  }
+}
+
+/**
+ * Computes `unitsPerLogicalUnit` from the desired real-world `totalWidth` and logical map width.
+ * Returns `0` when inputs are non-finite or non-positive.
+ */
+export function computeScaleFromTotalWidth(
+  totalWidth: number,
+  logicalWidth: number,
+): number {
+  if (
+    !Number.isFinite(totalWidth) ||
+    totalWidth <= 0 ||
+    !Number.isFinite(logicalWidth) ||
+    logicalWidth <= 0
+  ) {
+    return 0;
+  }
+  return totalWidth / logicalWidth;
+}
+
+/**
+ * Computes `unitsPerLogicalUnit` from two logical map points and their known real-world distance.
+ * Returns `0` when the two points coincide or inputs are non-finite / non-positive.
+ */
+export function computeScaleFromTwoPoints(
+  pointA: Vec2,
+  pointB: Vec2,
+  realDistance: number,
+): number {
+  if (!Number.isFinite(realDistance) || realDistance <= 0) {
+    return 0;
+  }
+  const logicalDist = Math.hypot(pointB[0] - pointA[0], pointB[1] - pointA[1]);
+  if (!Number.isFinite(logicalDist) || logicalDist <= 1e-6) {
+    return 0;
+  }
+  return realDistance / logicalDist;
+}
+
+/**
+ * Computes physical total width, height, area, and meter/km2 conversions for a map canvas.
+ */
+export function computeTotalMapMetrics(
+  width: number,
+  height: number,
+  scale: MapScaleConfig,
+): TotalMapMetrics {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 0;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 0;
+  const safeUpl =
+    Number.isFinite(scale.unitsPerLogicalUnit) && scale.unitsPerLogicalUnit > 0
+      ? scale.unitsPerLogicalUnit
+      : 0;
+  const totalWidth = safeW * safeUpl;
+  const totalHeight = safeH * safeUpl;
+  const totalArea = totalWidth * totalHeight;
+  const metersPerUnit = safeUpl * scaleUnitToMeters(scale.units);
+  const totalWidthMeters = safeW * metersPerUnit;
+  const totalHeightMeters = safeH * metersPerUnit;
+  const totalAreaKm2 = (totalWidthMeters * totalHeightMeters) / 1_000_000;
+
+  return {
+    units: scale.units,
+    unitsPerLogicalUnit: safeUpl,
+    totalWidth,
+    totalHeight,
+    totalArea,
+    metersPerUnit,
+    totalWidthMeters,
+    totalHeightMeters,
+    totalAreaKm2,
+  };
 }
 
 /**

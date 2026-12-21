@@ -31,6 +31,8 @@ export type TerrainBrushMode = 'raise' | 'lower' | 'set_biome';
 
 export type RealmToolMode = 'brush' | 'polygon' | 'wand' | 'eraser';
 
+export type TerritoryEditTarget = 'realm' | 'province';
+
 export type BackdropImportMode = 'clean-canvas' | 'replace-only';
 
 export type AnnotationPresetKind = 'pin' | 'warning' | 'battle' | 'label';
@@ -39,9 +41,16 @@ export type SelectableLayer =
   | 'settlements'
   | 'routes'
   | 'realms'
+  | 'provinces'
   | 'regions'
   | 'annotations'
   | 'overlays';
+
+export interface TwoPointCalibrationState {
+  active: boolean;
+  pointA: Vec2 | null;
+  pointB: Vec2 | null;
+}
 
 export interface EntitySelection {
   layer: SelectableLayer;
@@ -120,6 +129,9 @@ export interface ToolSettings {
   realmBrushTargetId: string | null;
   realmBrushRadius: number;
   realmToolMode: RealmToolMode;
+  territoryEditTarget: TerritoryEditTarget;
+  provinceBrushTargetId: string | null;
+  provinceParentRealmId: string | null;
   wandTolerance: number;
   realmSubtractOthers: boolean;
   touchDrawLocked: boolean;
@@ -131,8 +143,11 @@ export interface AiAutoChunkLogEntry {
   totalSteps: number;
   chunkLabel: string;
   isMacro: boolean;
+  isRoadPass?: boolean;
   realmsAdded: number;
   realmsUpdated: number;
+  provincesAdded?: number;
+  provincesUpdated?: number;
   settlementsAdded: number;
   routesAdded: number;
   warnings: string[];

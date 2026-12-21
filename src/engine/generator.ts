@@ -27,8 +27,10 @@ import type {
   RenderedCoastline,
   RenderedFeatureSymbol,
   RenderedLabel,
+  RenderedProvince,
   RenderedRealm,
   RenderedRiver,
+  StreetLayoutScene,
 } from '../schema/engine-contract';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -41,6 +43,7 @@ import {
   type CellOverride,
   type GeneratorParams,
   type MapDocumentV1,
+  type ProvinceEntity,
   type RealmEntity,
   type RealmGeometry,
   type RealmType,
@@ -88,7 +91,12 @@ import {
 import { findTerrainPath, type PathfindingTerrain } from './pathfinding';
 import { normalizeMultiPolygonWinding } from './polygonBoolean';
 import { createPrng, cyrb128 } from './prng';
-import { REALM_COLOR_PALETTE, darkenHexColor, deepClone } from './utils';
+import {
+  REALM_COLOR_PALETTE,
+  darkenHexColor,
+  deepClone,
+  deriveProvinceColors,
+} from './utils';
 
 /* -------------------------------------------------------------------------- */
 /* Internal Stage Data Structures & LRU Cache                                 */
@@ -289,6 +297,7 @@ export function clearEngineCaches(): void {
 
 export const CUSTOM_GEOMETRY_EXTENSION_KEY = 'wms.customGeometry' as const;
 export const FREE_CANVAS_EXTENSION_KEY = 'wms.freeCanvas' as const;
+export const STREET_LAYOUT_EXTENSION_KEY = 'wms.streetLayout' as const;
 
 export function hasCustomRealmGeometry(realm: RealmEntity): boolean {
   const ext = realm.extensions?.[CUSTOM_GEOMETRY_EXTENSION_KEY];
@@ -475,12 +484,25 @@ function fingerprintRealmState(
   return acc;
 }
 
+function fingerprintProvinceState(
+  provinces: readonly ProvinceEntity[] | undefined,
+): string {
+  if (!provinces || provinces.length === 0) return 'p=0';
+  let acc = `p=${provinces.length}:`;
+  for (let i = 0; i < provinces.length; i += 1) {
+    const p = provinces[i];
+    acc += `${p.id},${p.name},${p.realmId ?? ''},${p.color ?? ''},${p.capitalId ?? ''},${p.locked ? '1' : '0'},${p.labelAnchor[0].toFixed(1)},${p.labelAnchor[1].toFixed(1)},${JSON.stringify(p.polygons)};`;
+  }
+  return acc;
+}
+
 function fingerprintEntityLayers(doc: MapDocumentV1): string {
   return JSON.stringify({
     settlements: doc.layers.settlements,
     routes: doc.layers.routes,
     annotations: doc.layers.annotations,
     regions: doc.layers.regions,
+    streetLayout: doc.extensions?.[STREET_LAYOUT_EXTENSION_KEY] ?? null,
   });
 }
 
@@ -2407,9 +2429,96 @@ function generateProceduralCivilization(
 /* Stage 6: Labels & Immutable RenderScene Assembly                           */
 /* -------------------------------------------------------------------------- */
 
+function resolveRenderedProvinces(
+  doc: MapDocumentV1,
+  renderedRealms: readonly RenderedRealm[],
+): RenderedProvince[] {
+  const rawProvinces = doc.layers.provinces;
+  if (!rawProvinces || rawProvinces.length === 0) {
+    return [];
+  }
+
+  const realmColorById = new Map<string, string>();
+  for (const r of renderedRealms) {
+    realmColorById.set(r.id, r.color);
+  }
+  for (const r of doc.layers.realms) {
+    if (!realmColorById.has(r.id)) {
+      realmColorById.set(r.id, r.color);
+    }
+  }
+
+  const out: RenderedProvince[] = [];
+  for (let i = 0; i < rawProvinces.length; i += 1) {
+    const prov = rawProvinces[i];
+    const polygons = normalizeMultiPolygonWinding(prov.polygons ?? []);
+    let area = 0;
+    for (let p = 0; p < polygons.length; p += 1) {
+      area += polygonWithHolesNetArea(polygons[p]);
+    }
+
+    const parentColor = prov.realmId ? realmColorById.get(prov.realmId) : undefined;
+    const { color, borderColor } = deriveProvinceColors(
+      prov.color,
+      parentColor,
+      prov.id,
+    );
+
+    let labelAnchor: Vec2 = [prov.labelAnchor[0], prov.labelAnchor[1]];
+    if (!prov.locked && polygons.length > 0) {
+      const anchorInside = polygons.some((poly) =>
+        pointInPolygonWithHoles(labelAnchor, poly),
+      );
+      if (!anchorInside) {
+        labelAnchor = findMultiPolygonInteriorAnchor(polygons, labelAnchor);
+      }
+    }
+
+    const rendered: RenderedProvince = {
+      id: prov.id,
+      name: prov.name,
+      realmId: prov.realmId ?? null,
+      color,
+      borderColor,
+      polygons,
+      labelAnchor,
+      area: Math.max(0, area),
+      capitalId: prov.capitalId ?? null,
+    };
+    if (prov.notes !== undefined) rendered.notes = prov.notes;
+    if (prov.locked !== undefined) rendered.locked = prov.locked;
+    out.push(rendered);
+  }
+
+  return out;
+}
+
+function extractStreetLayoutFromDoc(
+  doc: MapDocumentV1,
+): StreetLayoutScene | undefined {
+  const raw = doc.extensions?.[STREET_LAYOUT_EXTENSION_KEY];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.settlementKind !== 'string' ||
+    (rec.style !== 'walled_city' &&
+      rec.style !== 'port_city' &&
+      rec.style !== 'rural_village') ||
+    !Array.isArray(rec.waterFeatures) ||
+    !Array.isArray(rec.streets) ||
+    !Array.isArray(rec.blocks)
+  ) {
+    return undefined;
+  }
+  return deepClone(raw as unknown as StreetLayoutScene);
+}
+
 function buildRenderedLabels(
   doc: MapDocumentV1,
   renderedRealms: readonly RenderedRealm[],
+  renderedProvinces: readonly RenderedProvince[],
 ): RenderedLabel[] {
   const labels: RenderedLabel[] = [];
 
@@ -2429,6 +2538,24 @@ function buildRenderedLabels(
       style: 'realm',
       color: realm.borderColor,
       uppercase: true,
+    });
+  }
+
+  // Secondary provinces (emerge smoothly at regional / close zoom)
+  const maxProvArea = renderedProvinces.reduce((m, p) => Math.max(m, p.area), 1);
+  for (const prov of renderedProvinces) {
+    if (prov.polygons.length === 0) continue;
+    const ratio = clamp01(prov.area / maxProvArea);
+    labels.push({
+      id: `label_province_${prov.id}`,
+      entityId: prov.id,
+      layer: 'provinces',
+      text: prov.name,
+      position: [prov.labelAnchor[0], prov.labelAnchor[1]],
+      priority: Math.round(62 + ratio * 8),
+      fontSize: Math.round((12.5 + ratio * 2.5) * 2) / 2,
+      style: 'province',
+      color: prov.borderColor,
     });
   }
 
@@ -2624,14 +2751,23 @@ export function buildRenderScene(
     cells[i] = cell;
   }
 
-  const labels = buildRenderedLabels(doc, renderedRealms);
+  const renderedProvinces = resolveRenderedProvinces(doc, renderedRealms);
+  const streetLayout = extractStreetLayoutFromDoc(doc);
+  const labels = buildRenderedLabels(doc, renderedRealms, renderedProvinces);
   const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
   const activeZLayerId = doc.view.activeZLayerId ?? 'surface';
   sceneRevisionCounter += 1;
 
+  const provinceSig = fingerprintProvinceState(doc.layers.provinces);
+  const politicalKey = `${resolvedKey}|${provinceSig}`;
+
   const geographyRevision = resolveStageRevision(
     geoRevisionCache,
-    digestFingerprint(hydroPrefix),
+    digestFingerprint(
+      streetLayout
+        ? `${hydroPrefix}|sl=${streetLayout.style}:${streetLayout.settlementKind}:${streetLayout.blocks.length}`
+        : hydroPrefix,
+    ),
     () => {
       geoRevisionCounter += 1;
       return geoRevisionCounter;
@@ -2639,7 +2775,7 @@ export function buildRenderScene(
   );
   const politicalRevision = resolveStageRevision(
     politicalRevisionCache,
-    digestFingerprint(resolvedKey),
+    digestFingerprint(politicalKey),
     () => {
       politicalRevisionCounter += 1;
       return politicalRevisionCounter;
@@ -2648,7 +2784,7 @@ export function buildRenderScene(
   const entityRevision = resolveStageRevision(
     entityRevisionCache,
     digestFingerprint(
-      `${resolvedKey}|${fingerprintEntityLayers(doc)}|z=${activeZLayerId}|ba=${boundaryAnchors ? boundaryAnchors.length : 0}`,
+      `${politicalKey}|${fingerprintEntityLayers(doc)}|z=${activeZLayerId}|ba=${boundaryAnchors ? boundaryAnchors.length : 0}`,
     ),
     () => {
       entityRevisionCounter += 1;
@@ -2680,15 +2816,19 @@ export function buildRenderScene(
     shallowWaterPolygons: hydro.shallowWaterPolygons.map((ring) =>
       ring.map((p) => [p[0], p[1]] as Vec2),
     ),
-    rivers: hydro.rivers.map((r) => ({
-      ...r,
-      points: r.points.map((p) => [p[0], p[1]] as Vec2),
-      widths: [...r.widths],
-    })),
-    featureSymbols: hydro.featureSymbols.map((f) => ({
-      ...f,
-      position: [f.position[0], f.position[1]] as Vec2,
-    })),
+    rivers: streetLayout
+      ? []
+      : hydro.rivers.map((r) => ({
+          ...r,
+          points: r.points.map((p) => [p[0], p[1]] as Vec2),
+          widths: [...r.widths],
+        })),
+    featureSymbols: streetLayout
+      ? []
+      : hydro.featureSymbols.map((f) => ({
+          ...f,
+          position: [f.position[0], f.position[1]] as Vec2,
+        })),
     realms: renderedRealms.map((r) => ({
       ...r,
       labelAnchor: [r.labelAnchor[0], r.labelAnchor[1]] as Vec2,
@@ -2699,6 +2839,13 @@ export function buildRenderScene(
         seg.map((pt) => [pt[0], pt[1]] as Vec2),
       ),
       cellIds: [...r.cellIds],
+    })),
+    provinces: renderedProvinces.map((p) => ({
+      ...p,
+      labelAnchor: [p.labelAnchor[0], p.labelAnchor[1]] as Vec2,
+      polygons: p.polygons.map((poly) =>
+        poly.map((ring) => ring.map((pt) => [pt[0], pt[1]] as Vec2)),
+      ),
     })),
     regions: deepClone(doc.layers.regions),
     settlements: deepClone(doc.layers.settlements),
@@ -2725,6 +2872,9 @@ export function buildRenderScene(
 
   if (boundaryAnchors !== undefined) {
     scene.boundaryAnchors = boundaryAnchors;
+  }
+  if (streetLayout !== undefined) {
+    scene.streetLayout = streetLayout;
   }
 
   return scene;

@@ -20,6 +20,7 @@ import type {
 } from '../schema';
 import { drawAirplaneGlyph } from './drawRoutes';
 import {
+  formatScaleNumber,
   getZoomLodTier,
   type ScaleBarMetrics,
   type ZoomLodTier,
@@ -1476,9 +1477,7 @@ export function drawScaleBar(
   ctx.font = `600 10.5px ${fontFamily}`;
 
   const zeroText = '0';
-  const halfText = Number.isInteger(metrics.halfDistance)
-    ? String(metrics.halfDistance)
-    : metrics.halfDistance.toFixed(1);
+  const halfText = metrics.halfLabel ?? formatScaleNumber(metrics.halfDistance);
   const endText = metrics.label;
 
   const zeroW = ctx.measureText(zeroText).width;

@@ -10,6 +10,7 @@ import type {
   EraPresetId,
   LayerId,
   MapScaleKind,
+  MapScaleUnit,
   OverlayPinKind,
   RealmType,
   RegionKind,
@@ -36,6 +37,7 @@ export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
   { id: 'biomes', label: '生态色带' },
   { id: 'water', label: '水域河流' },
   { id: 'realms', label: '政区疆域' },
+  { id: 'provinces', label: '行省边界' },
   { id: 'routes', label: '道路与铁路' },
   { id: 'settlements', label: '城镇聚落' },
   { id: 'labels', label: '地名标签' },
@@ -43,6 +45,29 @@ export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
   { id: 'grid', label: '经纬网格' },
   { id: 'decorations', label: '罗盘与比例尺' },
 ];
+
+export const SCALE_UNIT_LABELS: Record<MapScaleUnit, string> = {
+  m: '米 (m)',
+  km: '公里 (km)',
+  mi: '英里 (mi)',
+  leagues: '里格 (leagues)',
+};
+
+export const SCALE_UNIT_SHORT_LABELS: Record<MapScaleUnit, string> = {
+  m: 'm',
+  km: 'km',
+  mi: 'mi',
+  leagues: '里格',
+};
+
+export const STREET_STYLE_LABELS: Record<
+  'walled_city' | 'port_city' | 'rural_village',
+  string
+> = {
+  walled_city: '城墙都市街区',
+  port_city: '海港商埠街区',
+  rural_village: '乡村聚落与农田',
+};
 
 export const SETTLEMENT_KIND_LABELS: Record<SettlementKind, string> = {
   capital: '首都',

@@ -28,6 +28,7 @@ import {
   type RenderScene,
   type RenderedBiomeCell,
   type RenderedCoastline,
+  type RenderedProvince,
   type RenderedRealm,
   type RenderedRiver,
   type SettlementEntity,
@@ -45,6 +46,10 @@ import {
   type CanvasBackdropSource,
 } from './backdropRenderer';
 import { computeRouteScaleComp, drawRoutes } from './drawRoutes';
+import {
+  getStreetLayoutPalette,
+  renderStreetLayoutToContext,
+} from './drawStreetLayout';
 import {
   drawAnnotationMarker,
   drawBoundaryAnchors,
@@ -1782,19 +1787,167 @@ function drawRealmHighlights(
   }
 }
 
+/**
+ * Renders secondary administrative provinces with LOD gating:
+ * - World LOD (`scale < 0.8`): hidden to keep macro view clean and uncluttered
+ * - Region / Detail LOD (`scale >= 0.8`): soft translucent wash (CW/CCW `'nonzero'`, zero holes)
+ *   plus refined dashed province borders strictly lighter than primary realm borders.
+ */
+export function renderProvincesToContext(
+  ctx: CanvasRenderingContext2D,
+  scene: RenderScene,
+  theme: ThemeTokens,
+  options: {
+    scaleComp?: number;
+    lodTier?: ZoomLodTier;
+    disableLodFiltering?: boolean;
+    clipToLandmasses?: boolean;
+  } = {},
+): void {
+  const provinces = scene.provinces;
+  if (!provinces || provinces.length === 0) return;
+  if (!options.disableLodFiltering && options.lodTier === 'world') return;
+
+  const scaleComp = options.scaleComp ?? 1;
+  const clipToLandmasses =
+    options.clipToLandmasses ?? shouldClipRealmsToLandmasses(scene, false);
+
+  const fillAlpha =
+    theme.id === 'tracing-overlay' ? 0.08 : theme.isDark ? 0.11 : 0.095;
+  const borderWidth = Math.max(0.85, theme.realms.borderWidth * 0.56 * scaleComp);
+  const borderAlpha = theme.isDark ? 0.76 : 0.72;
+
+  // Pass 1: Subtle micro-transparent province wash (never overpowering realm colors)
+  ctx.save();
+  if (clipToLandmasses && scene.landmasses.length > 0 && !scene.streetLayout) {
+    traceLandmassPaths(ctx, scene.landmasses);
+    ctx.clip();
+  }
+  for (let idx = 0; idx < provinces.length; idx += 1) {
+    const province = provinces[idx];
+    if (!province.polygons.length) continue;
+
+    const fillColor =
+      province.color?.trim() ||
+      theme.realms.palette[idx % Math.max(1, theme.realms.palette.length)] ||
+      '#64748b';
+
+    ctx.beginPath();
+    for (const poly of province.polygons) {
+      for (let rIdx = 0; rIdx < poly.length; rIdx += 1) {
+        traceOrientedPolygonRing(ctx, poly[rIdx], rIdx === 0);
+      }
+    }
+    ctx.fillStyle = fillColor;
+    ctx.globalAlpha = fillAlpha;
+    ctx.fill('nonzero');
+  }
+  ctx.restore();
+
+  // Pass 2: Crisp fine dashed province boundaries (`[6, 4]`)
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.setLineDash([6 * scaleComp, 4 * scaleComp]);
+  ctx.lineWidth = borderWidth;
+  ctx.globalAlpha = borderAlpha;
+
+  for (let idx = 0; idx < provinces.length; idx += 1) {
+    const province = provinces[idx];
+    if (!province.polygons.length) continue;
+
+    const strokeColor =
+      province.borderColor?.trim() ||
+      province.color?.trim() ||
+      theme.typography.regionColor;
+    ctx.strokeStyle = strokeColor;
+    ctx.beginPath();
+    for (const poly of province.polygons) {
+      for (let rIdx = 0; rIdx < poly.length; rIdx += 1) {
+        traceOrientedPolygonRing(ctx, poly[rIdx], rIdx === 0);
+      }
+    }
+    ctx.stroke();
+  }
+
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawProvinceHighlights(
+  ctx: CanvasRenderingContext2D,
+  provinces: readonly RenderedProvince[] | undefined,
+  theme: ThemeTokens,
+  selectedEntityId?: string | null,
+  highlightedEntityIds?: ReadonlySet<string>,
+  highlightColors?: ReadonlyMap<string, string>,
+  scaleComp = 1,
+): void {
+  if (!provinces || provinces.length === 0) return;
+  for (const province of provinces) {
+    const isSelected = selectedEntityId === province.id;
+    const isHighlighted = Boolean(highlightedEntityIds?.has(province.id));
+    if (!isSelected && !isHighlighted) continue;
+    if (!province.polygons.length) continue;
+
+    const glowColor =
+      highlightColors?.get(province.id) ??
+      (isSelected ? theme.overlays.selectionRing : theme.overlays.hoverRing);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (const poly of province.polygons) {
+      for (let rIdx = 0; rIdx < poly.length; rIdx += 1) {
+        traceOrientedPolygonRing(ctx, poly[rIdx], rIdx === 0);
+      }
+    }
+
+    ctx.strokeStyle = glowColor;
+    ctx.globalAlpha = 0.3;
+    ctx.lineWidth = (theme.realms.borderWidth + 4.5) * scaleComp;
+    ctx.stroke();
+
+    ctx.globalAlpha = 0.92;
+    ctx.setLineDash([6 * scaleComp, 4 * scaleComp]);
+    ctx.lineWidth = Math.max(1.4, theme.realms.borderWidth * 0.85 * scaleComp);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+}
+
+function filterLabelsByVisibility(
+  labels: RenderScene['labels'],
+  visibility: LayerVisibility,
+): RenderScene['labels'] {
+  return labels.filter((lbl) => {
+    if (lbl.layer === 'realms' && !visibility.realms) return false;
+    if (lbl.layer === 'provinces' && visibility.provinces === false) return false;
+    if (lbl.layer === 'settlements' && !visibility.settlements) return false;
+    if (lbl.layer === 'annotations' && !visibility.annotations) return false;
+    return true;
+  });
+}
+
 export function resolveLabelColor(
   label: PositionedLabel,
   theme: ThemeTokens,
 ): string {
-  // Engine-generated realm label colors are darkened for light parchment/atlas maps;
-  // on dark themes always use the crisp luminous theme realm color paired with dark halo.
+  // Engine-generated realm/province label colors are darkened for light parchment/atlas maps;
+  // on dark themes always use crisp luminous theme colors paired with dark halo.
   if (theme.isDark && label.style === 'realm') {
     return theme.typography.realmColor;
+  }
+  if (theme.isDark && label.style === 'province') {
+    return theme.typography.regionColor;
   }
   if (label.color) return label.color;
   switch (label.style) {
     case 'realm':
       return theme.typography.realmColor;
+    case 'province':
     case 'region':
       return theme.typography.regionColor;
     case 'water':
@@ -1810,6 +1963,7 @@ export function resolveLabelFontFamily(
 ): string {
   if (
     label.style === 'realm' ||
+    label.style === 'province' ||
     label.style === 'region' ||
     label.style === 'water'
   ) {
@@ -1841,7 +1995,7 @@ function drawLabelsOnCanvas(
     const weight =
       label.style === 'realm' || label.style === 'capital'
         ? '700'
-        : label.style === 'city'
+        : label.style === 'province' || label.style === 'city'
           ? '600'
           : '500';
     const italic = label.italic || label.style === 'water' ? 'italic ' : '';
@@ -1874,10 +2028,16 @@ function drawLabelsOnCanvas(
       ctx.textAlign = 'center';
     };
 
-    ctx.globalAlpha = label.style === 'realm' ? 0.9 : 0.96;
+    ctx.globalAlpha =
+      label.style === 'realm'
+        ? 0.9
+        : label.style === 'province'
+          ? 0.86
+          : 0.96;
     ctx.strokeStyle = theme.typography.haloColor;
     ctx.lineWidth =
-      (theme.typography.haloWidth / safeScale) * (label.style === 'realm' ? 1.18 : 1);
+      (theme.typography.haloWidth / safeScale) *
+      (label.style === 'realm' ? 1.18 : label.style === 'province' ? 1.06 : 1);
     drawTextWithTracking('stroke');
 
     ctx.fillStyle = resolveLabelColor(label, theme);
@@ -1945,6 +2105,21 @@ export function renderGeographyBaseToContext(
     return;
   }
 
+  // Settlement / rural village street-map mode: replace rough world Voronoi ocean/biomes
+  // with crisp cartographic town parchment, farms, water/piers, buildings, streets & walls.
+  if (scene.streetLayout) {
+    renderStreetLayoutToContext(ctx, scene.streetLayout, theme, {
+      sceneWidth: scene.width,
+      sceneHeight: scene.height,
+      scaleComp: 1,
+      paperTile,
+      background,
+      showGrid: visibility.grid,
+      clipBounds,
+    });
+    return;
+  }
+
   drawOceanBackground(ctx, scene, theme, background, clipBounds);
 
   // Subtle 5-tier surface bathymetry receding behind land and political realms
@@ -1997,15 +2172,25 @@ export function renderBaseLayersToContext(
     });
   }
 
+  if (visibility.provinces !== false && scene.provinces && scene.provinces.length > 0) {
+    renderProvincesToContext(ctx, scene, theme, {
+      scaleComp: options.scaleComp ?? 1,
+      lodTier: options.lodTier,
+      disableLodFiltering: options.lodTier === undefined,
+      clipToLandmasses: shouldClipRealmsToLandmasses(scene, false),
+    });
+  }
+
   renderWaterAndCoastlinesToContext(
     ctx,
     scene,
     theme,
     visibility,
     options.scaleComp ?? 1,
+    { drawCoastlines: !scene.streetLayout },
   );
 
-  if (visibility.terrain && scene.featureSymbols.length > 0) {
+  if (!scene.streetLayout && visibility.terrain && scene.featureSymbols.length > 0) {
     drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
       lodTier: options.lodTier,
       visibleWorldBounds: options.clipBounds,
@@ -2085,7 +2270,10 @@ export class MapCanvasRenderer {
     const cacheBucket = this.computeCacheBucket(scene, dpr);
     const geoMask = computeGeoLayerMask(visibility);
     const geoRev = getGeographyRevision(scene);
-    const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}|z:${zLayerMode}`;
+    const streetSig = scene.streetLayout
+      ? `${scene.streetLayout.style}:${scene.seed}:${scene.streetLayout.blocks.length}`
+      : 'none';
+    const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}|z:${zLayerMode}|st:${streetSig}`;
 
     if (this.geoCacheCanvas && this.geoCacheKey === key) {
       return this.geoCacheCanvas;
@@ -2196,7 +2384,10 @@ export class MapCanvasRenderer {
     const geoMask = computeGeoLayerMask(visibility);
     const realmsFlag = zLayerMode === 'surface' && visibility.realms ? 1 : 0;
     const clipToLandmasses = shouldClipRealmsToLandmasses(scene, false);
-    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|clip:${clipToLandmasses ? 1 : 0}`;
+    const streetSig = scene.streetLayout
+      ? `${scene.streetLayout.style}:${scene.seed}:${scene.streetLayout.blocks.length}`
+      : 'none';
+    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|clip:${clipToLandmasses ? 1 : 0}|st:${streetSig}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailCache && this.detailCache.key === baseKey) {
@@ -2369,6 +2560,8 @@ export class MapCanvasRenderer {
         ctx.fillStyle = theme.isDark ? '#0e1623' : '#efede6';
       } else if (isBackdropTracing) {
         ctx.fillStyle = theme.ui.surface;
+      } else if (scene.streetLayout) {
+        ctx.fillStyle = getStreetLayoutPalette(theme, scene.streetLayout).ground;
       } else {
         ctx.fillStyle = theme.ocean.deep;
       }
@@ -2622,6 +2815,19 @@ export class MapCanvasRenderer {
         });
       }
 
+      if (
+        visibility.provinces !== false &&
+        scene.provinces &&
+        scene.provinces.length > 0
+      ) {
+        renderProvincesToContext(ctx, scene, theme, {
+          scaleComp: vectorScaleComp,
+          lodTier,
+          disableLodFiltering: options.disableLodFiltering,
+          clipToLandmasses: false,
+        });
+      }
+
       if (visibility.water && (scene.rivers.length > 0 || scene.lakes.length > 0)) {
         renderWaterAndCoastlinesToContext(
           ctx,
@@ -2637,6 +2843,18 @@ export class MapCanvasRenderer {
         drawRealmHighlights(
           ctx,
           scene.realms,
+          theme,
+          options.selectedEntityId,
+          options.highlightedEntityIds,
+          options.highlightColors,
+          vectorScaleComp,
+        );
+      }
+
+      if (visibility.provinces !== false) {
+        drawProvinceHighlights(
+          ctx,
+          scene.provinces,
           theme,
           options.selectedEntityId,
           options.highlightedEntityIds,
@@ -2725,7 +2943,7 @@ export class MapCanvasRenderer {
 
         if (visibility.labels && scene.labels.length > 0) {
           const positioned = layoutVisibleLabels(
-            scene.labels,
+            filterLabelsByVisibility(scene.labels, visibility),
             options.viewport.scale,
             160,
             {
@@ -2742,6 +2960,7 @@ export class MapCanvasRenderer {
       // Standard Surface cartographic path (parchment / modern-atlas / dark-tactical / tracing-overlay line-art)
       // Extend world-aligned ocean grid seamlessly past scene bounds when zoomed out
       if (
+        !scene.streetLayout &&
         background === 'theme' &&
         (visibility.grid || theme.id === 'dark-tactical')
       ) {
@@ -2866,6 +3085,20 @@ export class MapCanvasRenderer {
         }
       }
 
+      // Secondary administrative provinces (hidden at world overview LOD, crisp dashed borders at region/detail)
+      if (
+        visibility.provinces !== false &&
+        scene.provinces &&
+        scene.provinces.length > 0
+      ) {
+        renderProvincesToContext(ctx, scene, theme, {
+          scaleComp: vectorScaleComp,
+          lodTier,
+          disableLodFiltering: options.disableLodFiltering,
+          clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
+        });
+      }
+
       // Crisp vector water (lakes + rivers) & coastlines (with dark coastal micro-glow) ABOVE realms
       renderWaterAndCoastlinesToContext(
         ctx,
@@ -2873,21 +3106,33 @@ export class MapCanvasRenderer {
         theme,
         visibility,
         isHighZoom ? vectorScaleComp : 1,
+        { drawCoastlines: !scene.streetLayout },
       );
 
-      // LOD-filtered & frustum-culled terrain feature symbols
-      if (visibility.terrain && scene.featureSymbols.length > 0) {
+      // LOD-filtered & frustum-culled terrain feature symbols (skipped on structured city/village street maps)
+      if (!scene.streetLayout && visibility.terrain && scene.featureSymbols.length > 0) {
         drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
           lodTier: options.disableLodFiltering ? undefined : lodTier,
           visibleWorldBounds: visibleBounds,
         });
       }
 
-      // Dynamic highlight glow for selected/highlighted realms
+      // Dynamic highlight glow for selected/highlighted realms & provinces
       if (visibility.realms) {
         drawRealmHighlights(
           ctx,
           scene.realms,
+          theme,
+          options.selectedEntityId,
+          options.highlightedEntityIds,
+          options.highlightColors,
+          vectorScaleComp,
+        );
+      }
+      if (visibility.provinces !== false) {
+        drawProvinceHighlights(
+          ctx,
+          scene.provinces,
           theme,
           options.selectedEntityId,
           options.highlightedEntityIds,
@@ -2979,7 +3224,7 @@ export class MapCanvasRenderer {
 
         if (visibility.labels && scene.labels.length > 0) {
           const positioned = layoutVisibleLabels(
-            scene.labels,
+            filterLabelsByVisibility(scene.labels, visibility),
             options.viewport.scale,
             160,
             {
@@ -3190,6 +3435,18 @@ export function renderSceneToContext(
         clipToLandmasses: false,
       });
     }
+    if (
+      visibility.provinces !== false &&
+      scene.provinces &&
+      scene.provinces.length > 0
+    ) {
+      renderProvincesToContext(ctx, scene, theme, {
+        scaleComp,
+        lodTier: getZoomLodTier(options.viewport.scale),
+        disableLodFiltering: options.disableLodFiltering ?? true,
+        clipToLandmasses: false,
+      });
+    }
     if (visibility.water && (scene.rivers.length > 0 || scene.lakes.length > 0)) {
       renderWaterAndCoastlinesToContext(ctx, scene, theme, visibility, scaleComp, {
         drawCoastlines: false,
@@ -3222,8 +3479,22 @@ export function renderSceneToContext(
         clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
       });
     }
-    renderWaterAndCoastlinesToContext(ctx, scene, theme, visibility, scaleComp);
-    if (visibility.terrain && scene.featureSymbols.length > 0) {
+    if (
+      visibility.provinces !== false &&
+      scene.provinces &&
+      scene.provinces.length > 0
+    ) {
+      renderProvincesToContext(ctx, scene, theme, {
+        scaleComp,
+        lodTier: getZoomLodTier(options.viewport.scale),
+        disableLodFiltering: options.disableLodFiltering ?? true,
+        clipToLandmasses: shouldClipRealmsToLandmasses(scene, hasBackdrop),
+      });
+    }
+    renderWaterAndCoastlinesToContext(ctx, scene, theme, visibility, scaleComp, {
+      drawCoastlines: !scene.streetLayout,
+    });
+    if (!scene.streetLayout && visibility.terrain && scene.featureSymbols.length > 0) {
       drawFeatureSymbols(ctx, scene.featureSymbols, theme);
     }
   }
@@ -3232,6 +3503,17 @@ export function renderSceneToContext(
     drawRealmHighlights(
       ctx,
       scene.realms,
+      theme,
+      options.selectedEntityId,
+      options.highlightedEntityIds,
+      options.highlightColors,
+      scaleComp,
+    );
+  }
+  if (visibility.provinces !== false) {
+    drawProvinceHighlights(
+      ctx,
+      scene.provinces,
       theme,
       options.selectedEntityId,
       options.highlightedEntityIds,
@@ -3290,12 +3572,12 @@ export function renderSceneToContext(
     if (visibility.labels && scene.labels.length > 0) {
       const visibleBounds = getVisibleWorldBounds(options.viewport);
       const positioned = layoutVisibleLabels(
-        scene.labels,
+        filterLabelsByVisibility(scene.labels, visibility),
         options.viewport.scale,
         220,
         {
           visibleWorldBounds: visibleBounds,
-          disableZoomFiltering: true,
+          disableZoomFiltering: options.disableLodFiltering ?? true,
           themeId: theme.id,
         },
       );

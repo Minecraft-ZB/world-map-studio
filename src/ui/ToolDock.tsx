@@ -29,6 +29,7 @@ import {
   Wand2,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ERA_PRESET_CONFIG,
@@ -41,6 +42,7 @@ import {
   type AnnotationPresetKind,
   type RealmToolMode,
   type StudioTool,
+  type TerritoryEditTarget,
   type UseMapStudioReturn,
 } from '../state';
 import {
@@ -102,6 +104,8 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     undo,
     redo,
     runMutation,
+    createNewProvince,
+    smartCompleteRoadNetwork,
     showToast,
   } = studio;
 
@@ -151,10 +155,31 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     if (createdId) {
       // Select directly as target WITHOUT opening InspectorDrawer / MobileSheet
       updateToolSettings({
+        territoryEditTarget: 'realm',
         realmBrushTargetId: createdId,
         ...(toolSettings.realmToolMode === 'eraser' ? { realmToolMode: 'brush' } : {}),
       });
       showToast(`已创建「${name}」，可直接开始圈地或涂色（随时可在右侧改名）`, 'success');
+    }
+  };
+
+  const handleCreateNewProvince = () => {
+    const parentId =
+      toolSettings.provinceParentRealmId &&
+      doc.layers.realms.some((r) => r.id === toolSettings.provinceParentRealmId)
+        ? toolSettings.provinceParentRealmId
+        : null;
+    const createdId = createNewProvince({ realmId: parentId });
+    if (createdId) {
+      const parentName = parentId
+        ? doc.layers.realms.find((r) => r.id === parentId)?.name
+        : null;
+      showToast(
+        parentName
+          ? `已新建行省（隶属「${parentName}」），可直接用多边形/魔棒/画笔圈划边界`
+          : '已新建独立行省，可直接用多边形/魔棒/画笔圈划边界',
+        'success',
+      );
     }
   };
 
@@ -331,11 +356,23 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </div>
           )}
 
+          <button
+            type="button"
+            onClick={() => smartCompleteRoadNetwork()}
+            disabled={doc.layers.settlements.length < 2}
+            aria-label="智能补全邻城路网"
+            title="按地理邻近与海岸跨海情况，自动补全所有尚未连通的邻城公路与航线（单步 Ctrl+Z 可撤销）"
+            className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90 disabled:opacity-45"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0" />
+            <span>智能补全邻城路网</span>
+          </button>
+
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--wms-text-muted)]">
             <span className="leading-snug">
               {routeDraft
                 ? `已选起点「${routeDraft.fromLabel}」，再点终点`
-                : '依次点击起止城镇或画布'}
+                : '依次点击起止城镇；选中路线可拖拐点、点「+」加弯点或右键删点'}
             </span>
             {routeDraft && (
               <button
@@ -500,13 +537,73 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
       ];
       const activeSubMode = toolSettings.realmToolMode;
       const isBrushOrEraser = activeSubMode === 'brush' || activeSubMode === 'eraser';
+      const editTarget: TerritoryEditTarget = toolSettings.territoryEditTarget;
+      const isProvinceTarget = editTarget === 'province';
+      const provinces = doc.layers.provinces ?? [];
+      const realmById = new Map(doc.layers.realms.map((r) => [r.id, r]));
 
       return (
         <div className="flex flex-col gap-2">
-          {/* 4 Realm Editing Sub-Modes */}
+          {/* Top Segmented Toggle: Realm (国家) | Province (行省) */}
+          <div
+            role="tablist"
+            aria-label="切换圈地层级：国家或行省"
+            className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-0.5"
+          >
+            {(
+              [
+                { id: 'realm' as const, label: '国家' },
+                { id: 'province' as const, label: '行省' },
+              ]
+            ).map((seg) => {
+              const active = editTarget === seg.id;
+              return (
+                <button
+                  key={seg.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    if (seg.id === 'province') {
+                      const nextProvId =
+                        toolSettings.provinceBrushTargetId &&
+                        provinces.some((p) => p.id === toolSettings.provinceBrushTargetId)
+                          ? toolSettings.provinceBrushTargetId
+                          : (provinces[0]?.id ?? null);
+                      const nextParentId =
+                        toolSettings.provinceParentRealmId &&
+                        doc.layers.realms.some(
+                          (r) => r.id === toolSettings.provinceParentRealmId,
+                        )
+                          ? toolSettings.provinceParentRealmId
+                          : (toolSettings.realmBrushTargetId ??
+                              doc.layers.realms[0]?.id ??
+                              null);
+                      updateToolSettings({
+                        territoryEditTarget: 'province',
+                        provinceBrushTargetId: nextProvId,
+                        provinceParentRealmId: nextParentId,
+                      });
+                    } else {
+                      updateToolSettings({ territoryEditTarget: 'realm' });
+                    }
+                  }}
+                  className={`min-h-[28px] rounded-lg px-2 py-1 text-[12px] font-semibold transition-colors ${
+                    active
+                      ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                      : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+                  }`}
+                >
+                  {seg.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 4 Realm / Province Editing Sub-Modes */}
           <div
             role="group"
-            aria-label="势力编辑子模式"
+            aria-label={isProvinceTarget ? '行省圈地子模式' : '势力编辑子模式'}
             className="grid grid-cols-2 gap-1"
           >
             {realmSubModes.map((m) => {
@@ -517,7 +614,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                   key={m.id}
                   type="button"
                   aria-pressed={active}
-                  aria-label={`切换势力模式：${m.label}`}
+                  aria-label={`切换${isProvinceTarget ? '行省' : '势力'}模式：${m.label}`}
                   onClick={() => updateToolSettings({ realmToolMode: m.id })}
                   className={`inline-flex min-h-[30px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[11.5px] font-medium transition-colors ${
                     active
@@ -540,7 +637,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
               </span>
               <input
                 type="range"
-                aria-label="势力画笔半径"
+                aria-label={isProvinceTarget ? '行省画笔半径' : '势力画笔半径'}
                 min={22}
                 max={130}
                 step={4}
@@ -559,7 +656,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
           {activeSubMode === 'polygon' && (
             <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-2">
               <div className="flex items-center justify-between text-[11px] text-[var(--wms-text-muted)]">
-                <span>多边形勾勒</span>
+                <span>{isProvinceTarget ? '行省多边形圈地' : '多边形勾勒'}</span>
                 <span className="font-mono font-medium text-[var(--wms-accent)]">
                   已点 {polygonDraft.length} 点
                 </span>
@@ -584,7 +681,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                   onClick={() => {
                     commitPolygonDraft();
                   }}
-                  aria-label="闭合完成多边形疆域"
+                  aria-label={isProvinceTarget ? '闭合完成行省边界' : '闭合完成多边形疆域'}
                   className="inline-flex min-h-[28px] items-center justify-center gap-1 rounded-lg bg-[var(--wms-accent)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-accent-text)] hover:opacity-90 disabled:opacity-40"
                 >
                   <Check className="h-3 w-3" />
@@ -631,9 +728,15 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </div>
           )}
 
-          {(activeSubMode === 'polygon' || activeSubMode === 'wand') && (
+          {(activeSubMode === 'polygon' ||
+            activeSubMode === 'wand' ||
+            (isProvinceTarget && activeSubMode === 'brush')) && (
             <label
-              title="跨势力圈地时自动扣除邻国被覆盖的重叠区域，边界严丝合缝"
+              title={
+                isProvinceTarget
+                  ? '跨行省圈地时自动扣除邻省被覆盖的重叠区域，省界严丝合缝'
+                  : '跨势力圈地时自动扣除邻国被覆盖的重叠区域，边界严丝合缝'
+              }
               className="flex min-h-[30px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
             >
               <span className="inline-flex items-center gap-1.5 font-medium">
@@ -654,8 +757,8 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </label>
           )}
 
-          {/* Target Realm Swatch Picker (hidden only in pure Eraser mode) */}
-          {activeSubMode !== 'eraser' && (
+          {/* Target Realm OR Province Swatch Picker (hidden only in pure Eraser mode) */}
+          {activeSubMode !== 'eraser' && !isProvinceTarget && (
             <>
               <div
                 className={`wms-scroll flex gap-1 ${
@@ -713,9 +816,108 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </>
           )}
 
+          {activeSubMode !== 'eraser' && isProvinceTarget && (
+            <>
+              {/* Parent Realm Selector for New Provinces */}
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="wms-prov-parent-realm"
+                  className="text-[11px] font-medium text-[var(--wms-text-muted)]"
+                >
+                  新建行省所属国家
+                </label>
+                <select
+                  id="wms-prov-parent-realm"
+                  aria-label="选择新建行省所属国家"
+                  value={toolSettings.provinceParentRealmId ?? ''}
+                  onChange={(e) =>
+                    updateToolSettings({
+                      provinceParentRealmId: e.target.value || null,
+                    })
+                  }
+                  className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                >
+                  <option value="">无主 / 独立行省</option>
+                  {doc.layers.realms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Target Province Picker */}
+              <div
+                className={`wms-scroll flex gap-1 ${
+                  isDesktop
+                    ? 'max-h-32 flex-col overflow-y-auto pr-0.5'
+                    : 'max-w-full flex-row items-center overflow-x-auto pb-0.5'
+                }`}
+              >
+                {provinces.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-[var(--wms-border)] px-2 py-1.5 text-[11px] text-[var(--wms-text-muted)]">
+                    暂无行省，直接圈地或点下方「新建行省」
+                  </div>
+                ) : (
+                  provinces.map((prov) => {
+                    const selected = toolSettings.provinceBrushTargetId === prov.id;
+                    const parent = prov.realmId ? realmById.get(prov.realmId) : undefined;
+                    const swatch = prov.color ?? parent?.color ?? '#64748b';
+                    return (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        onClick={() =>
+                          updateToolSettings({
+                            provinceBrushTargetId: prov.id,
+                            ...(prov.realmId !== undefined
+                              ? { provinceParentRealmId: prov.realmId }
+                              : {}),
+                          })
+                        }
+                        className={`inline-flex shrink-0 items-center justify-between gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-[12px] transition-colors ${
+                          selected
+                            ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium'
+                            : 'border-transparent hover:bg-[var(--wms-surface-hover)]'
+                        }`}
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-black/15"
+                            style={{ backgroundColor: swatch }}
+                          />
+                          <span className={isDesktop ? 'truncate' : 'max-w-[82px] truncate'}>
+                            {prov.name}
+                          </span>
+                        </span>
+                        {isDesktop && parent && (
+                          <span className="max-w-[68px] shrink-0 truncate text-[10.5px] text-[var(--wms-text-muted)]">
+                            {parent.name}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCreateNewProvince}
+                aria-label="新建行省"
+                className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--wms-surface-hover)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建行省
+              </button>
+            </>
+          )}
+
           {activeSubMode === 'eraser' && (
             <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
-              {REALM_TOOL_MODE_LABELS.eraser.hint}
+              {isProvinceTarget
+                ? '在画布上拖曳即可局部擦除已绘制的行省边界'
+                : REALM_TOOL_MODE_LABELS.eraser.hint}
             </p>
           )}
 
@@ -805,7 +1007,11 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             <div className="flex items-center justify-between gap-2 border-b border-[var(--wms-border)] pb-1.5">
               <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-text)]">
                 <ActiveToolIcon className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
-                {activeToolMeta.label}
+                {activeTool === 'realm'
+                  ? toolSettings.territoryEditTarget === 'province'
+                    ? '行省圈地画笔'
+                    : '国家疆域画笔'
+                  : activeToolMeta.label}
               </span>
               <button
                 type="button"

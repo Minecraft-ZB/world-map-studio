@@ -22,6 +22,7 @@ import {
   LayersSearchDrawer,
   MapViewport,
   MobileSheet,
+  ScaleCalibratePopover,
   SnapshotSwitchGuardDialog,
   TimelineBar,
   ToastBanner,
@@ -69,6 +70,7 @@ export function App() {
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
           <ImportExportModal studio={studio} />
           <AiExtractModal studio={studio} />
+          <ScaleCalibratePopover studio={studio} />
           <ConfirmDialog
             open={studio.pendingRegenerate !== null}
             title="确认重新生成世界？"

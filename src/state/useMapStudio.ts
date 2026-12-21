@@ -63,10 +63,12 @@ import {
   findEntityBounds,
   generateDocument,
   getEntityCounts,
+  getMapGenerator,
   getNodeBreadcrumb,
   hasUnsavedChangesComparedToActiveSnapshot,
   listMaterializedNodes,
   materializeChildNode,
+  planSmartRoadNetwork,
   switchSnapshot,
   updateSnapshot,
   type UndoRedoManager,
@@ -121,13 +123,17 @@ import {
   type MapDocumentV1,
   type MapNodeParentAnchorRef,
   type MapNodeStub,
+  type MapScaleConfig,
   type MapScaleKind,
   type MapSummary,
   type MutationResult,
   type OnionSkinConfig,
+  type ProvinceEntity,
   type RenderScene,
   type RouteEntity,
+  type ScaleUpdateMutation,
   type SettlementEntity,
+  type SettlementKind,
   type SingleWorldMutation,
   type ThemeId,
   type ThemeTokens,
@@ -156,6 +162,7 @@ import type {
   StudioToast,
   StudioTool,
   ToolSettings,
+  TwoPointCalibrationState,
 } from './types';
 
 const DEFAULT_STUDIO_SEED = 'emerald-crown-108';
@@ -235,7 +242,48 @@ export function hasDocumentManualEdits(doc: MapDocumentV1): boolean {
   if (doc.layers.settlements.some((s) => s.source !== 'generated')) return true;
   if (doc.layers.routes.some((r) => r.source !== 'generated')) return true;
   if (doc.layers.realms.some((r) => r.source !== 'generated')) return true;
+  if ((doc.layers.provinces ?? []).some((p) => p.source !== 'generated')) return true;
   return false;
+}
+
+function inferMetersPerUnitFromScale(scale: MapScaleConfig): number {
+  const v = Number.isFinite(scale.unitsPerLogicalUnit) && scale.unitsPerLogicalUnit > 0
+    ? scale.unitsPerLogicalUnit
+    : 2.5;
+  switch (scale.units) {
+    case 'm':
+      return v;
+    case 'km':
+      return v * 1000;
+    case 'mi':
+      return v * 1609.344;
+    case 'leagues':
+      return v * 4828.032;
+  }
+}
+
+function computeProvinceFallbackBounds(
+  prov: ProvinceEntity,
+): [number, number, number, number] {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const poly of prov.polygons) {
+    const outer = poly[0];
+    if (!outer) continue;
+    for (const [x, y] of outer) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (Number.isFinite(minX) && Number.isFinite(minY)) {
+    return [minX, minY, maxX, maxY];
+  }
+  const [ax, ay] = prov.labelAnchor;
+  return [ax - 60, ay - 60, ax + 60, ay + 60];
 }
 
 function prefersReducedMotion(): boolean {
@@ -263,8 +311,9 @@ function pickSnapshotSummary(
 function findEntityLayerInDoc(
   doc: MapDocumentV1,
   entityId: string,
-): 'settlements' | 'realms' | 'routes' | 'regions' | 'annotations' | null {
+): 'settlements' | 'realms' | 'provinces' | 'routes' | 'regions' | 'annotations' | null {
   if (doc.layers.settlements.some((e) => e.id === entityId)) return 'settlements';
+  if ((doc.layers.provinces ?? []).some((e) => e.id === entityId)) return 'provinces';
   if (doc.layers.realms.some((e) => e.id === entityId)) return 'realms';
   if (doc.layers.routes.some((e) => e.id === entityId)) return 'routes';
   if (doc.layers.annotations.some((e) => e.id === entityId)) return 'annotations';
@@ -453,6 +502,28 @@ export interface UseMapStudioReturn {
   enterChildNode: (nodeId: string) => void;
   navigateToAtlasNode: (nodeId: string) => void;
   navigateToParentNode: () => void;
+  rerollStreetLayout: () => boolean;
+
+  // Smart Road Completion & Scale Calibration / Two-Point Calibration
+  smartCompleteRoadNetwork: () => { created: number; skipped: number };
+  scalePopoverOpen: boolean;
+  openScalePopover: () => void;
+  closeScalePopover: () => void;
+  toggleScalePopover: () => void;
+  twoPointCalibration: TwoPointCalibrationState;
+  startTwoPointCalibration: () => void;
+  pickTwoPointCalibrationPoint: (worldPoint: Vec2) => void;
+  resetTwoPointCalibrationPoints: () => void;
+  cancelTwoPointCalibration: () => void;
+  applyScaleUpdate: (
+    input: Omit<ScaleUpdateMutation, 'type'>,
+    customSummary?: string,
+  ) => boolean;
+  createNewProvince: (options?: {
+    name?: string;
+    realmId?: string | null;
+    color?: string;
+  }) => string | null;
 
   // Era Preset
   eraPreset: EraPresetId;
@@ -612,7 +683,7 @@ export interface UseMapStudioReturn {
   zoomByFactor: (factor: number, focalScreenPoint?: Vec2) => void;
   fitToScreen: (animate?: boolean) => void;
   focusEntity: (
-    layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations',
+    layer: 'regions' | 'realms' | 'provinces' | 'settlements' | 'routes' | 'annotations',
     entityId: string,
     options?: { zoom?: number; highlight?: boolean; animate?: boolean },
   ) => { focused: boolean; bounds?: [number, number, number, number] };
@@ -734,8 +805,14 @@ export function useMapStudio(): UseMapStudioReturn {
     useState<CanvasImageSource | null>(null);
   const [backdropVersion, setBackdropVersion] = useState<number>(0);
 
-  // Realm polygon draft & AI extraction modal / 1:1 crop / full-auto state
+  // Realm/Province polygon draft, scale calibration & AI extraction modal / 1:1 crop / full-auto state
   const [polygonDraft, setPolygonDraft] = useState<Vec2[]>([]);
+  const [scalePopoverOpen, setScalePopoverOpen] = useState<boolean>(false);
+  const [twoPointCalibration, setTwoPointCalibration] = useState<TwoPointCalibrationState>({
+    active: false,
+    pointA: null,
+    pointB: null,
+  });
   const [aiExtractOpen, setAiExtractOpen] = useState<boolean>(false);
   const [aiCropMode, setAiCropMode] = useState<boolean>(false);
   const [aiCropRect, setAiCropRect] = useState<BBox | null>(null);
@@ -796,6 +873,9 @@ export function useMapStudio(): UseMapStudioReturn {
     realmBrushTargetId: initialBundle.document.layers.realms[0]?.id ?? null,
     realmBrushRadius: 56,
     realmToolMode: 'brush',
+    territoryEditTarget: 'realm',
+    provinceBrushTargetId: initialBundle.document.layers.provinces?.[0]?.id ?? null,
+    provinceParentRealmId: initialBundle.document.layers.realms[0]?.id ?? null,
     wandTolerance: 24,
     realmSubtractOthers: true,
     touchDrawLocked: true,
@@ -982,10 +1062,14 @@ export function useMapStudio(): UseMapStudioReturn {
     const curStub = curManifest.nodes[curNodeId];
     if (curStub) {
       const nextZIds = docToSync.zLayers?.map((z) => z.id) ?? curStub.zLayerIds;
+      const nextMetersPerUnit = inferMetersPerUnitFromScale(
+        docToSync.coordinateSystem.scale,
+      );
       const titleChanged = curStub.title !== docToSync.meta.title;
+      const scaleChanged = Math.abs(curStub.metersPerUnit - nextMetersPerUnit) > 1e-6;
       const rootTitleChanged =
         curNodeId === curManifest.rootNodeId && curManifest.title !== docToSync.meta.title;
-      if (titleChanged || rootTitleChanged || nextZIds !== curStub.zLayerIds) {
+      if (titleChanged || scaleChanged || rootTitleChanged || nextZIds !== curStub.zLayerIds) {
         const now = docToSync.meta.updatedAt || new Date().toISOString();
         const nextManifest: AtlasManifest = {
           ...curManifest,
@@ -996,6 +1080,7 @@ export function useMapStudio(): UseMapStudioReturn {
             [curNodeId]: {
               ...curStub,
               title: docToSync.meta.title,
+              metersPerUnit: nextMetersPerUnit,
               zLayerIds: nextZIds,
               updatedAt: now,
             },
@@ -1259,11 +1344,21 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const focusEntity = useCallback(
     (
-      layer: 'regions' | 'realms' | 'settlements' | 'routes' | 'annotations',
+      layer: 'regions' | 'realms' | 'provinces' | 'settlements' | 'routes' | 'annotations',
       entityId: string,
       options?: { zoom?: number; highlight?: boolean; animate?: boolean },
     ): { focused: boolean; bounds?: [number, number, number, number] } => {
-      const bounds = findEntityBounds(docRef.current, sceneRef.current, layer, entityId);
+      let bounds: [number, number, number, number] | null = null;
+      if (layer === 'provinces') {
+        const prov = (docRef.current.layers.provinces ?? []).find(
+          (p) => p.id === entityId,
+        );
+        if (prov) {
+          bounds = computeProvinceFallbackBounds(prov);
+        }
+      } else {
+        bounds = findEntityBounds(docRef.current, sceneRef.current, layer, entityId);
+      }
       if (!bounds) {
         return { focused: false };
       }
@@ -1345,15 +1440,35 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const syncRealmBrushDefault = useCallback((doc: MapDocumentV1) => {
     setToolSettings((prev) => {
-      if (
+      const provinces = doc.layers.provinces ?? [];
+      const nextRealmId =
         prev.realmBrushTargetId &&
         doc.layers.realms.some((r) => r.id === prev.realmBrushTargetId)
+          ? prev.realmBrushTargetId
+          : (doc.layers.realms[0]?.id ?? null);
+      const nextProvinceId =
+        prev.provinceBrushTargetId &&
+        provinces.some((p) => p.id === prev.provinceBrushTargetId)
+          ? prev.provinceBrushTargetId
+          : (provinces[0]?.id ?? null);
+      const nextParentRealmId =
+        prev.provinceParentRealmId &&
+        doc.layers.realms.some((r) => r.id === prev.provinceParentRealmId)
+          ? prev.provinceParentRealmId
+          : (doc.layers.realms[0]?.id ?? null);
+
+      if (
+        nextRealmId === prev.realmBrushTargetId &&
+        nextProvinceId === prev.provinceBrushTargetId &&
+        nextParentRealmId === prev.provinceParentRealmId
       ) {
         return prev;
       }
       return {
         ...prev,
-        realmBrushTargetId: doc.layers.realms[0]?.id ?? null,
+        realmBrushTargetId: nextRealmId,
+        provinceBrushTargetId: nextProvinceId,
+        provinceParentRealmId: nextParentRealmId,
       };
     });
   }, []);
@@ -1890,6 +2005,12 @@ export function useMapStudio(): UseMapStudioReturn {
           };
           baseDoc.overrides = createEmptyOverrides();
           baseDoc.layers = createEmptyLayers();
+          if (baseDoc.extensions['wms.streetLayout']) {
+            delete baseDoc.extensions['wms.streetLayout'];
+            baseDoc.extensionsUsed = baseDoc.extensionsUsed.filter(
+              (ns) => ns !== 'wms.streetLayout',
+            );
+          }
           baseDoc.assets = {
             [cleanAssetRecord.id]: cleanAssetRecord,
           };
@@ -1900,6 +2021,7 @@ export function useMapStudio(): UseMapStudioReturn {
             layerVisibility: {
               ...baseDoc.view.layerVisibility,
               realms: true,
+              provinces: true,
               settlements: true,
               routes: true,
               labels: true,
@@ -2145,14 +2267,148 @@ export function useMapStudio(): UseMapStudioReturn {
     syncUndoFlags,
   ]);
 
-  /* ---- Realm Polygon Drawing, Local Magic Wand & AI Visual Extraction ---- */
+  /* ---- Realm / Province Polygon Drawing, Local Magic Wand & AI Visual Extraction ---- */
 
-  const commitRingToActiveRealm = useCallback(
-    (ring: Vec2[], actionVerb: string): { realmId: string; realmName: string } | null => {
+  const createNewProvince = useCallback(
+    (options?: {
+      name?: string;
+      realmId?: string | null;
+      color?: string;
+    }): string | null => {
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+      const existingProvinces = curDoc.layers.provinces ?? [];
+      const idx = existingProvinces.length;
+      const parentRealmId =
+        options?.realmId !== undefined
+          ? options.realmId
+          : toolSettingsRef.current.provinceParentRealmId;
+      const validParentId =
+        parentRealmId && curDoc.layers.realms.some((r) => r.id === parentRealmId)
+          ? parentRealmId
+          : null;
+      const name = options?.name?.trim() || `新行省 ${idx + 1}`;
+      const anchor: Vec2 = [curScene.width * 0.5, curScene.height * 0.5];
+      const res = runMutation(
+        {
+          type: 'province:create',
+          province: {
+            name,
+            realmId: validParentId,
+            ...(options?.color ? { color: options.color } : {}),
+            labelAnchor: anchor,
+            source: 'manual',
+          },
+        },
+        { actor: 'user', summary: `建立新行省「${name}」` },
+      );
+      const createdId = res.affectedEntityIds[0] ?? null;
+      if (createdId) {
+        setToolSettings((prev) => ({
+          ...prev,
+          territoryEditTarget: 'province',
+          provinceBrushTargetId: createdId,
+          ...(prev.realmToolMode === 'eraser' ? { realmToolMode: 'brush' } : {}),
+        }));
+      }
+      return createdId;
+    },
+    [runMutation],
+  );
+
+  const commitRingToActiveTerritory = useCallback(
+    (
+      ring: Vec2[],
+      actionVerb: string,
+    ): { id: string; name: string; isProvince: boolean } | null => {
       if (ring.length < 3) return null;
       const curDoc = docRef.current;
-      const targetId = toolSettingsRef.current.realmBrushTargetId;
-      const subtractOthers = toolSettingsRef.current.realmSubtractOthers;
+      const settings = toolSettingsRef.current;
+      const subtractOthers = settings.realmSubtractOthers;
+
+      if (settings.territoryEditTarget === 'province') {
+        const existingProvinces = curDoc.layers.provinces ?? [];
+        const targetProv = settings.provinceBrushTargetId
+          ? existingProvinces.find((p) => p.id === settings.provinceBrushTargetId)
+          : undefined;
+
+        if (targetProv) {
+          runMutation(
+            {
+              type: 'province:addPolygon',
+              provinceId: targetProv.id,
+              ring,
+              mode: 'append',
+              smoothPasses: 0,
+              subtractOthers,
+            },
+            { actor: 'user', summary: `${actionVerb}「${targetProv.name}」行省边界` },
+          );
+          return { id: targetProv.id, name: targetProv.name, isProvince: true };
+        }
+
+        const usedIds = new Set(existingProvinces.map((p) => p.id));
+        let idx = existingProvinces.length + 1;
+        while (usedIds.has(`prov_${idx}`)) {
+          idx += 1;
+        }
+        const newProvId = `prov_${idx}`;
+        const newProvName = `新行省 ${existingProvinces.length + 1}`;
+        const parentRealmId =
+          settings.provinceParentRealmId &&
+          curDoc.layers.realms.some((r) => r.id === settings.provinceParentRealmId)
+            ? settings.provinceParentRealmId
+            : null;
+
+        let cx = 0;
+        let cy = 0;
+        for (const pt of ring) {
+          cx += pt[0];
+          cy += pt[1];
+        }
+        const anchor: Vec2 = [
+          Math.round((cx / ring.length) * 10) / 10,
+          Math.round((cy / ring.length) * 10) / 10,
+        ];
+
+        const batchMutations: SingleWorldMutation[] = [
+          {
+            type: 'province:create',
+            province: {
+              id: newProvId,
+              name: newProvName,
+              realmId: parentRealmId,
+              labelAnchor: anchor,
+              source: 'manual',
+            },
+          },
+          {
+            type: 'province:addPolygon',
+            provinceId: newProvId,
+            ring,
+            mode: 'append',
+            smoothPasses: 0,
+            subtractOthers,
+          },
+        ];
+
+        runMutation(
+          {
+            type: 'world:batch',
+            mutations: batchMutations,
+            summary: `${actionVerb}并新建行省「${newProvName}」`,
+          },
+          { actor: 'user', summary: `${actionVerb}并新建行省「${newProvName}」` },
+        );
+
+        setToolSettings((prev) => ({
+          ...prev,
+          provinceBrushTargetId: newProvId,
+        }));
+        return { id: newProvId, name: newProvName, isProvince: true };
+      }
+
+      const targetId = settings.realmBrushTargetId;
       const existingRealm = targetId
         ? curDoc.layers.realms.find((r) => r.id === targetId)
         : undefined;
@@ -2170,7 +2426,7 @@ export function useMapStudio(): UseMapStudioReturn {
           },
           { actor: 'user', summary: `${actionVerb}「${existingRealm.name}」疆域` },
         );
-        return { realmId: existingRealm.id, realmName: existingRealm.name };
+        return { id: existingRealm.id, name: existingRealm.name, isProvince: false };
       }
 
       // Auto-create a new realm atomically alongside its first polygon on clean canvases
@@ -2229,7 +2485,7 @@ export function useMapStudio(): UseMapStudioReturn {
       );
 
       setToolSettings((prev) => ({ ...prev, realmBrushTargetId: newRealmId }));
-      return { realmId: newRealmId, realmName: newRealmName };
+      return { id: newRealmId, name: newRealmName, isProvince: false };
     },
     [runMutation],
   );
@@ -2252,17 +2508,19 @@ export function useMapStudio(): UseMapStudioReturn {
       showToast('多边形至少需要 3 个顶点才能闭合', 'warning');
       return false;
     }
-    const committed = commitRingToActiveRealm(pts, '多边形圈地');
+    const committed = commitRingToActiveTerritory(pts, '多边形圈地');
     setPolygonDraft([]);
     if (committed) {
       showToast(
-        `已为「${committed.realmName}」写入多边形疆域（${pts.length} 个顶点，可 Ctrl+Z 撤销）`,
+        committed.isProvince
+          ? `已为行省「${committed.name}」写入多边形边界（${pts.length} 个顶点，可 Ctrl+Z 撤销）`
+          : `已为「${committed.name}」写入多边形疆域（${pts.length} 个顶点，可 Ctrl+Z 撤销）`,
         'success',
       );
       return true;
     }
     return false;
-  }, [commitRingToActiveRealm, showToast]);
+  }, [commitRingToActiveTerritory, showToast]);
 
   const runMagicWandAtPoint = useCallback(
     async (worldPoint: Vec2): Promise<boolean> => {
@@ -2325,10 +2583,12 @@ export function useMapStudio(): UseMapStudioReturn {
           );
           return false;
         }
-        const committed = commitRingToActiveRealm(res.ring, '魔棒吸色圈地');
+        const committed = commitRingToActiveTerritory(res.ring, '魔棒吸色圈地');
         if (committed) {
           showToast(
-            `魔棒已圈选「${committed.realmName}」疆域（${res.ring.length} 个边界点，可 Ctrl+Z 撤销）`,
+            committed.isProvince
+              ? `魔棒已圈选行省「${committed.name}」边界（${res.ring.length} 个边界点，可 Ctrl+Z 撤销）`
+              : `魔棒已圈选「${committed.name}」疆域（${res.ring.length} 个边界点，可 Ctrl+Z 撤销）`,
             'success',
           );
           return true;
@@ -2344,7 +2604,174 @@ export function useMapStudio(): UseMapStudioReturn {
         releaseTemp();
       }
     },
-    [commitRingToActiveRealm, getIdbAdapter, showToast],
+    [commitRingToActiveTerritory, getIdbAdapter, showToast],
+  );
+
+  /* ---- Smart Road Completion & Scale Calibration ---- */
+
+  const smartCompleteRoadNetwork = useCallback((): {
+    created: number;
+    skipped: number;
+  } => {
+    const curDoc = docRef.current;
+    const curScene = sceneRef.current;
+    if (curDoc.layers.settlements.length < 2) {
+      showToast('地图上至少需要 2 座城镇才能智能补全路网', 'warning');
+      return { created: 0, skipped: 0 };
+    }
+
+    const plan = planSmartRoadNetwork(curDoc, curScene);
+    if (plan.routesToCreate.length === 0) {
+      showToast(
+        plan.skippedExistingPairs > 0
+          ? `邻近城镇已全部连通（跳过 ${plan.skippedExistingPairs} 对已连通城对），无需重复补路`
+          : '当前暂无需要补全的邻城路线',
+        'info',
+      );
+      return { created: 0, skipped: plan.skippedExistingPairs };
+    }
+
+    const mutations: SingleWorldMutation[] = plan.routesToCreate.map((route) => ({
+      type: 'route:create',
+      route,
+    }));
+    const summary = `智能补全 ${plan.routesToCreate.length} 条邻城路线`;
+    runMutation(
+      {
+        type: 'world:batch',
+        mutations,
+        summary,
+      },
+      { actor: 'user', summary },
+    );
+    showToast(
+      `已智能补全 ${plan.routesToCreate.length} 条邻城路线（跳过 ${plan.skippedExistingPairs} 对已连通城对，可 Ctrl+Z 撤销）`,
+      'success',
+    );
+    return {
+      created: plan.routesToCreate.length,
+      skipped: plan.skippedExistingPairs,
+    };
+  }, [runMutation, showToast]);
+
+  const openScalePopover = useCallback(() => {
+    setTwoPointCalibration({ active: false, pointA: null, pointB: null });
+    setScalePopoverOpen(true);
+  }, []);
+
+  const closeScalePopover = useCallback(() => {
+    setScalePopoverOpen(false);
+  }, []);
+
+  const toggleScalePopover = useCallback(() => {
+    setTwoPointCalibration({ active: false, pointA: null, pointB: null });
+    setScalePopoverOpen((prev) => !prev);
+  }, []);
+
+  const startTwoPointCalibration = useCallback(() => {
+    setScalePopoverOpen(false);
+    setAiCropMode(false);
+    setRouteDraft(null);
+    setPolygonDraft([]);
+    setTwoPointCalibration({ active: true, pointA: null, pointB: null });
+    showToast('已进入图上两点定尺：请先点击第 1 个参考点（按 Esc 取消）', 'info');
+  }, [showToast]);
+
+  const pickTwoPointCalibrationPoint = useCallback(
+    (worldPoint: Vec2) => {
+      const snapped: Vec2 = [
+        Math.round(worldPoint[0] * 10) / 10,
+        Math.round(worldPoint[1] * 10) / 10,
+      ];
+      setTwoPointCalibration((prev) => {
+        if (!prev.active) return prev;
+        if (!prev.pointA) {
+          return { active: true, pointA: snapped, pointB: null };
+        }
+        if (!prev.pointB) {
+          const d = Math.hypot(
+            snapped[0] - prev.pointA[0],
+            snapped[1] - prev.pointA[1],
+          );
+          if (d < 2) {
+            showToast('两点距离过近，请点击距离更远的第 2 个参考点', 'warning');
+            return prev;
+          }
+          return { active: true, pointA: prev.pointA, pointB: snapped };
+        }
+        return prev;
+      });
+    },
+    [showToast],
+  );
+
+  const resetTwoPointCalibrationPoints = useCallback(() => {
+    setTwoPointCalibration({ active: true, pointA: null, pointB: null });
+  }, []);
+
+  const cancelTwoPointCalibration = useCallback(() => {
+    setTwoPointCalibration({ active: false, pointA: null, pointB: null });
+  }, []);
+
+  const applyScaleUpdate = useCallback(
+    (
+      input: Omit<ScaleUpdateMutation, 'type'>,
+      customSummary?: string,
+    ): boolean => {
+      const res = runMutation(
+        {
+          type: 'scale:update',
+          ...input,
+        },
+        { actor: 'user', summary: customSummary ?? '调整地图世界大小与比例尺' },
+      );
+
+      // Keep active backdrop's cached calibrated scale aligned if present
+      const curDoc = res.document;
+      const nextScale = curDoc.coordinateSystem.scale;
+      const curLayer = resolveActiveZLayer(curDoc);
+      const curBd = resolveActiveBackdrop(curDoc, curLayer);
+      if (
+        curBd &&
+        curBd.calibratedUnitsPerLogicalUnit !== nextScale.unitsPerLogicalUnit
+      ) {
+        const syncedDoc: MapDocumentV1 = {
+          ...curDoc,
+          view:
+            curLayer.id === 'surface' && curDoc.view.backdrop
+              ? {
+                  ...curDoc.view,
+                  backdrop: {
+                    ...curDoc.view.backdrop,
+                    calibratedUnitsPerLogicalUnit: nextScale.unitsPerLogicalUnit,
+                  },
+                }
+              : curDoc.view,
+          zLayers:
+            curLayer.id !== 'surface' && curDoc.zLayers
+              ? curDoc.zLayers.map((l) =>
+                  l.id === curLayer.id && l.backdrop
+                    ? {
+                        ...l,
+                        backdrop: {
+                          ...l.backdrop,
+                          calibratedUnitsPerLogicalUnit: nextScale.unitsPerLogicalUnit,
+                        },
+                      }
+                    : l,
+                )
+              : curDoc.zLayers,
+        };
+        docRef.current = syncedDoc;
+        setDocument(syncedDoc);
+        scheduleAutoSave(syncedDoc);
+      }
+
+      setTwoPointCalibration({ active: false, pointA: null, pointB: null });
+      showToast(customSummary ?? '已更新地图比例尺（可 Ctrl+Z 撤销）', 'success');
+      return true;
+    },
+    [runMutation, scheduleAutoSave, showToast],
   );
 
   const openAiExtract = useCallback(() => {
@@ -2555,6 +2982,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
       let appliedRealmsCreated = 0;
       let appliedRealmsUpdated = 0;
+      let appliedProvincesCreated = 0;
+      let appliedProvincesUpdated = 0;
       let appliedSettlementsCreated = 0;
       let appliedRoutesCreated = 0;
       const collectedMutations: SingleWorldMutation[] = [];
@@ -2580,6 +3009,8 @@ export function useMapStudio(): UseMapStudioReturn {
         const statParts: string[] = [];
         if (appliedRealmsCreated > 0) statParts.push(`新增 ${appliedRealmsCreated} 个势力`);
         if (appliedRealmsUpdated > 0) statParts.push(`融合 ${appliedRealmsUpdated} 处势力边界`);
+        if (appliedProvincesCreated > 0) statParts.push(`新增 ${appliedProvincesCreated} 个行省`);
+        if (appliedProvincesUpdated > 0) statParts.push(`融合 ${appliedProvincesUpdated} 处行省边界`);
         if (appliedSettlementsCreated > 0) {
           statParts.push(`新增 ${appliedSettlementsCreated} 座城镇`);
         }
@@ -2616,7 +3047,7 @@ export function useMapStudio(): UseMapStudioReturn {
           revision: nextRev,
           reason: 'edit',
           dirty: true,
-          changedLayers: ['realms', 'settlements', 'routes', 'labels'],
+          changedLayers: ['realms', 'provinces', 'settlements', 'routes', 'labels'],
         });
 
         return summaryText;
@@ -2661,8 +3092,11 @@ export function useMapStudio(): UseMapStudioReturn {
                 totalSteps: result.totalSteps,
                 chunkLabel: result.chunkLabel,
                 isMacro: result.isMacro,
+                isRoadPass: result.isRoadPass,
                 realmsAdded: plan.stats.realmsCreated,
                 realmsUpdated: plan.stats.realmsUpdated,
+                provincesAdded: plan.stats.provincesCreated,
+                provincesUpdated: plan.stats.provincesUpdated,
                 settlementsAdded: plan.stats.settlementsCreated,
                 routesAdded: plan.stats.routesCreated,
                 warnings: [...result.warnings, ...plan.warnings].slice(0, 5),
@@ -2692,6 +3126,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
             appliedRealmsCreated += plan.stats.realmsCreated;
             appliedRealmsUpdated += plan.stats.realmsUpdated;
+            appliedProvincesCreated += plan.stats.provincesCreated;
+            appliedProvincesUpdated += plan.stats.provincesUpdated;
             appliedSettlementsCreated += plan.stats.settlementsCreated;
             appliedRoutesCreated += plan.stats.routesCreated;
             for (const m of plan.mutation.mutations) {
@@ -3215,6 +3651,8 @@ export function useMapStudio(): UseMapStudioReturn {
       setRouteDraft(null);
       setPolygonDraft([]);
       setAiCropRect(null);
+      setScalePopoverOpen(false);
+      setTwoPointCalibration({ active: false, pointA: null, pointB: null });
       if (aiAutoAbortRef.current) {
         aiAutoRunIdRef.current += 1;
         aiAutoAbortRef.current.abort();
@@ -3406,6 +3844,14 @@ export function useMapStudio(): UseMapStudioReturn {
           tilingPromise = res.tilingPromise;
         }
 
+        const resolvedChildGeneratorId =
+          options?.generatorId ??
+          (ingestedBackdrop
+            ? 'image-backdrop'
+            : anchorRef.layer === 'settlements'
+              ? 'settlement-street'
+              : 'child-skeleton');
+
         const materialized = materializeChildNode(
           atlasManifestRef.current,
           parentDoc,
@@ -3415,14 +3861,10 @@ export function useMapStudio(): UseMapStudioReturn {
             anchorRef,
             title: options?.title,
             scaleKind: options?.scaleKind,
-            generatorId:
-              options?.generatorId ??
-              (ingestedBackdrop ? 'image-backdrop' : 'child-skeleton'),
+            generatorId: resolvedChildGeneratorId,
           },
           {
-            generatorId:
-              options?.generatorId ??
-              (ingestedBackdrop ? 'image-backdrop' : 'child-skeleton'),
+            generatorId: resolvedChildGeneratorId,
             title: options?.title,
             scaleKind: options?.scaleKind,
             themeId: ingestedBackdrop ? 'tracing-overlay' : parentDoc.view.themeId,
@@ -3559,6 +4001,148 @@ export function useMapStudio(): UseMapStudioReturn {
       syncUndoFlags,
     ],
   );
+
+  const rerollStreetLayout = useCallback((): boolean => {
+    const curDoc = docRef.current;
+    const curScene = sceneRef.current;
+    const curNodeId = activeNodeIdRef.current;
+    const curManifest = atlasManifestRef.current;
+    const curStub = curManifest.nodes[curNodeId];
+    const streetPlugin = getMapGenerator('settlement-street');
+
+    if (!streetPlugin) {
+      showToast('街道生成器卡带尚未注册', 'error');
+      return false;
+    }
+
+    const parentDoc = curStub?.parentNodeId
+      ? nodesByIdRef.current[curStub.parentNodeId]
+      : undefined;
+    const parentSettlement =
+      parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
+        ? parentDoc.layers.settlements.find(
+            (s) => s.id === curStub.parentAnchorRef?.entityId,
+          )
+        : undefined;
+
+    const settlementKind: SettlementKind =
+      curScene.streetLayout?.settlementKind ??
+      parentSettlement?.kind ??
+      'city';
+
+    const atlasExt = curDoc.extensions['wms.atlas'] as
+      | { boundaryAnchors?: typeof curScene.boundaryAnchors }
+      | undefined;
+    const boundaryAnchors = deepClone(
+      curScene.boundaryAnchors ??
+        curStub?.boundaryAnchors ??
+        atlasExt?.boundaryAnchors ??
+        [],
+    );
+
+    const newSeed = generateRandomSeed();
+    const resolvedTheme =
+      curDoc.view.themeId === 'tracing-overlay'
+        ? 'parchment-fantasy'
+        : curDoc.view.themeId;
+
+    const regenerated = streetPlugin.generate({
+      seed: newSeed,
+      title: curDoc.meta.title,
+      themeId: resolvedTheme,
+      scaleKind: curDoc.scaleKind ?? curStub?.scaleKind ?? 'settlement',
+      boundaryAnchors,
+      parentNodeId: curStub?.parentNodeId ?? null,
+      parentAnchorRef: curStub?.parentAnchorRef,
+      nodeId: curNodeId,
+      worldKey: curStub?.worldKey ?? 'main',
+      atlasId: curManifest.atlasId,
+      settlementKind,
+      childBounds: {
+        width: curDoc.coordinateSystem.width,
+        height: curDoc.coordinateSystem.height,
+      },
+    });
+
+    // Preserve atlas linkage metadata losslessly
+    const existingAtlasMeta = (curDoc.extensions['wms.atlas'] ?? {}) as Record<
+      string,
+      unknown
+    >;
+    regenerated.extensions['wms.atlas'] = {
+      ...existingAtlasMeta,
+      atlasId: curManifest.atlasId,
+      nodeId: curNodeId,
+      worldKey: curStub?.worldKey ?? 'main',
+      parentNodeId: curStub?.parentNodeId ?? null,
+      ...(curStub?.parentAnchorRef
+        ? { parentAnchorRef: deepClone(curStub.parentAnchorRef) }
+        : {}),
+      boundaryAnchors: deepClone(boundaryAnchors),
+    };
+    if (!regenerated.extensionsUsed.includes('wms.atlas')) {
+      regenerated.extensionsUsed = [...regenerated.extensionsUsed, 'wms.atlas'].sort(
+        (a, b) => a.localeCompare(b),
+      );
+    }
+
+    hasUserActedRef.current = true;
+    setTimelinePlaying(false);
+
+    const nextScene = buildRenderScene(regenerated);
+    docRef.current = regenerated;
+    sceneRef.current = nextScene;
+    revisionRef.current += 1;
+
+    undoManagerRef.current.push(regenerated);
+    syncUndoFlags();
+
+    if (curStub) {
+      const now = new Date().toISOString();
+      const updatedManifest: AtlasManifest = {
+        ...curManifest,
+        updatedAt: now,
+        nodes: {
+          ...curManifest.nodes,
+          [curNodeId]: {
+            ...curStub,
+            seed: newSeed,
+            generatorId: 'settlement-street',
+            metersPerUnit: inferMetersPerUnitFromScale(
+              regenerated.coordinateSystem.scale,
+            ),
+            updatedAt: now,
+          },
+        },
+      };
+      atlasManifestRef.current = updatedManifest;
+      setAtlasManifest(updatedManifest);
+    }
+
+    clearLiveBackdropReference();
+    setBackdropOverviewSafely(null);
+    setBackdropImportState({ stage: 'idle', percent: 0 });
+    setDocument(regenerated);
+    setScene(nextScene);
+    setRevision(revisionRef.current);
+    setSelection(null);
+    setRouteDraft(null);
+    syncRealmBrushDefault(regenerated);
+    scheduleAutoSave(regenerated);
+
+    showToast(
+      `已换种子（${newSeed}）重摇「${regenerated.meta.title}」街区布局（支持 Ctrl+Z 撤销）`,
+      'success',
+    );
+    return true;
+  }, [
+    clearLiveBackdropReference,
+    scheduleAutoSave,
+    setBackdropOverviewSafely,
+    showToast,
+    syncRealmBrushDefault,
+    syncUndoFlags,
+  ]);
 
   const toggleLayerVisibility = useCallback(
     (layerId: LayerId, value?: boolean) => {
@@ -4028,7 +4612,10 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const updateToolSettings = useCallback((patch: Partial<ToolSettings>) => {
     setToolSettings((prev) => ({ ...prev, ...patch }));
-    if (patch.realmToolMode && patch.realmToolMode !== 'polygon') {
+    if (
+      (patch.realmToolMode && patch.realmToolMode !== 'polygon') ||
+      patch.territoryEditTarget !== undefined
+    ) {
       setPolygonDraft([]);
     }
   }, []);
@@ -4042,6 +4629,8 @@ export function useMapStudio(): UseMapStudioReturn {
       setRouteDraft(null);
       setPolygonDraft([]);
       setAiCropMode(false);
+      setScalePopoverOpen(false);
+      setTwoPointCalibration({ active: false, pointA: null, pointB: null });
       setGenerateDrawerOpen(false);
     }
   }, []);
@@ -4628,6 +5217,16 @@ export function useMapStudio(): UseMapStudioReturn {
         }
       }
 
+      if (hit.kind === 'province' && hit.entityId) {
+        const prov = (docRef.current.layers.provinces ?? []).find(
+          (p) => p.id === hit.entityId,
+        );
+        if (prov) {
+          setSelection({ layer: 'provinces', entityId: prov.id });
+          return;
+        }
+      }
+
       const layerMap: Partial<
         Record<
           HitTestResult['kind'],
@@ -5166,6 +5765,14 @@ export function useMapStudio(): UseMapStudioReturn {
       }
 
       if (e.key === 'Escape') {
+        if (twoPointCalibration.active) {
+          cancelTwoPointCalibration();
+          return;
+        }
+        if (scalePopoverOpen) {
+          setScalePopoverOpen(false);
+          return;
+        }
         if (aiCropMode) {
           cancelAiCropSelection();
           return;
@@ -5330,6 +5937,7 @@ export function useMapStudio(): UseMapStudioReturn {
     aiCropMode,
     aiExtractOpen,
     cancelAiCropSelection,
+    cancelTwoPointCalibration,
     commitPolygonDraft,
     fitToScreen,
     generateDrawerOpen,
@@ -5343,8 +5951,10 @@ export function useMapStudio(): UseMapStudioReturn {
     redo,
     requestMobileSheetTab,
     routeDraft,
+    scalePopoverOpen,
     selection,
     setActiveTool,
+    twoPointCalibration.active,
     undo,
   ]);
 
@@ -5402,6 +6012,19 @@ export function useMapStudio(): UseMapStudioReturn {
     enterChildNode,
     navigateToAtlasNode,
     navigateToParentNode,
+    rerollStreetLayout,
+    smartCompleteRoadNetwork,
+    scalePopoverOpen,
+    openScalePopover,
+    closeScalePopover,
+    toggleScalePopover,
+    twoPointCalibration,
+    startTwoPointCalibration,
+    pickTwoPointCalibrationPoint,
+    resetTwoPointCalibrationPoints,
+    cancelTwoPointCalibration,
+    applyScaleUpdate,
+    createNewProvince,
     eraPreset,
     setEraPreset,
     activeBackdrop,

@@ -15,6 +15,7 @@ import {
   type LayerVisibility,
   type MapScaleConfig,
   type RenderScene,
+  type RouteEntity,
   type SettlementEntity,
   type SettlementKind,
   type SettlementStatus,
@@ -56,6 +57,8 @@ export interface OverlayInteractionState {
   activeZLayerKind?: ZLayerKind;
   /** Optional active non-surface Z-layer entity payload (annotations/settlements). */
   activeZLayer?: ZLayer | null;
+  /** When true (viewer/embed readonly mode), suppresses draggable route vertex/midpoint handles. */
+  readonly?: boolean;
 }
 
 export interface OverlaySettlementNode {
@@ -83,10 +86,11 @@ export interface OverlaySettlementNode {
 export interface OverlayLabelNode {
   id: string;
   entityId: string;
-  layer: 'realms' | 'regions' | 'settlements' | 'annotations';
+  layer: 'realms' | 'provinces' | 'regions' | 'settlements' | 'annotations';
   text: string;
   style:
     | 'realm'
+    | 'province'
     | 'region'
     | 'capital'
     | 'city'
@@ -147,12 +151,21 @@ export interface OverlayPinNode {
 export interface OverlayHighlightRing {
   id: string;
   entityId: string;
-  layer: 'settlements' | 'annotations' | 'realms' | 'regions' | 'overlays';
+  layer: 'settlements' | 'annotations' | 'realms' | 'provinces' | 'regions' | 'overlays';
   screenPosition: Vec2;
   radius: number;
   color: string;
   kind: 'selected' | 'hovered' | 'highlighted';
   pulse: boolean;
+}
+
+export interface OverlayRouteHandle {
+  routeId: string;
+  kind: 'vertex' | 'midpoint';
+  index: number;
+  worldPosition: Vec2;
+  screenPosition: Vec2;
+  isEndpoint: boolean;
 }
 
 export interface InteractiveOverlayModel {
@@ -165,6 +178,8 @@ export interface InteractiveOverlayModel {
   annotations: OverlayAnnotationNode[];
   overlays: OverlayPinNode[];
   highlights: OverlayHighlightRing[];
+  /** Draggable waypoint vertices and segment midpoints (`+`) for the currently selected route. */
+  selectedRouteHandles?: OverlayRouteHandle[];
   scaleBar: ScaleBarMetrics;
   /** Total interactive elements projected (strictly < 300). */
   nodeCount: number;
@@ -319,6 +334,7 @@ export function buildInteractiveOverlayModel(
   const settlements: OverlaySettlementNode[] = [];
   const annotations: OverlayAnnotationNode[] = [];
   const labels: OverlayLabelNode[] = [];
+  const selectedRouteHandles: OverlayRouteHandle[] = [];
 
   // 1. Dynamic Living World overlay pins (highest interactive priority)
   const rawPins = state.overlays ?? [];
@@ -382,6 +398,104 @@ export function buildInteractiveOverlayModel(
   const effectiveAnnotations: readonly AnnotationEntity[] = isSurface
     ? scene.annotations
     : state.activeZLayer?.annotations ?? [];
+  const effectiveRoutes: readonly RouteEntity[] = isSurface
+    ? scene.routes
+    : state.activeZLayer?.routes ?? [];
+
+  // 1b. Selected route draggable vertex & midpoint (`+`) handles (high interactive priority, budget-capped)
+  if (
+    selectedId &&
+    visibility.routes &&
+    !state.readonly &&
+    remainingBudget > 0 &&
+    effectiveRoutes.length > 0
+  ) {
+    const selectedRoute = effectiveRoutes.find((r) => r.id === selectedId);
+    if (selectedRoute && selectedRoute.waypoints && selectedRoute.waypoints.length >= 2) {
+      const waypoints = selectedRoute.waypoints;
+      const n = waypoints.length;
+      const handleBudget = Math.min(
+        remainingBudget,
+        Math.max(16, Math.floor(budgetCap * 0.42)),
+      );
+
+      // Collect visible vertex handles (`index: 0..n-1`)
+      const allVertexHandles: OverlayRouteHandle[] = [];
+      for (let i = 0; i < n; i += 1) {
+        const wp = waypoints[i];
+        const sp = worldToScreen(wp, viewport);
+        if (!isInViewportBounds(sp, viewport, 48)) continue;
+        allVertexHandles.push({
+          routeId: selectedRoute.id,
+          kind: 'vertex',
+          index: i,
+          worldPosition: [wp[0], wp[1]],
+          screenPosition: sp,
+          isEndpoint: i === 0 || i === n - 1,
+        });
+      }
+
+      let chosenVertices: OverlayRouteHandle[];
+      if (allVertexHandles.length <= handleBudget) {
+        chosenVertices = allVertexHandles;
+      } else if (handleBudget <= 2) {
+        chosenVertices = allVertexHandles.slice(0, handleBudget);
+      } else {
+        // Preserve first & last visible vertices and uniformly stride interior vertices
+        chosenVertices = [allVertexHandles[0]];
+        const interiorSlots = handleBudget - 2;
+        const interiorCount = allVertexHandles.length - 2;
+        for (let k = 0; k < interiorSlots; k += 1) {
+          const srcIdx = 1 + Math.floor(((k + 0.5) * interiorCount) / interiorSlots);
+          chosenVertices.push(allVertexHandles[Math.min(allVertexHandles.length - 2, srcIdx)]);
+        }
+        chosenVertices.push(allVertexHandles[allVertexHandles.length - 1]);
+      }
+
+      // Collect adjacent midpoint (`+`) handles when segment screen length >= 28px
+      const midBudget = Math.max(0, handleBudget - chosenVertices.length);
+      const chosenMidpoints: OverlayRouteHandle[] = [];
+      if (midBudget > 0) {
+        const eligibleMidpoints: OverlayRouteHandle[] = [];
+        for (let i = 0; i < n - 1; i += 1) {
+          const a = waypoints[i];
+          const b = waypoints[i + 1];
+          const sa = worldToScreen(a, viewport);
+          const sb = worldToScreen(b, viewport);
+          const segScreenLen = Math.hypot(sb[0] - sa[0], sb[1] - sa[1]);
+          if (segScreenLen < 28) continue;
+
+          const worldMid: Vec2 = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+          const screenMid = worldToScreen(worldMid, viewport);
+          if (!isInViewportBounds(screenMid, viewport, 48)) continue;
+
+          eligibleMidpoints.push({
+            routeId: selectedRoute.id,
+            kind: 'midpoint',
+            index: i,
+            worldPosition: worldMid,
+            screenPosition: screenMid,
+            isEndpoint: false,
+          });
+        }
+
+        if (eligibleMidpoints.length <= midBudget) {
+          chosenMidpoints.push(...eligibleMidpoints);
+        } else {
+          // Uniformly thin midpoint handles on ultra-long routes to stay strictly under SVG budget
+          for (let k = 0; k < midBudget; k += 1) {
+            const srcIdx = Math.floor(((k + 0.5) * eligibleMidpoints.length) / midBudget);
+            chosenMidpoints.push(
+              eligibleMidpoints[Math.min(eligibleMidpoints.length - 1, srcIdx)],
+            );
+          }
+        }
+      }
+
+      selectedRouteHandles.push(...chosenVertices, ...chosenMidpoints);
+      remainingBudget -= selectedRouteHandles.length;
+    }
+  }
 
   // 2. Settlements (3-tier LOD filtered & sorted by selection/highlight/importance)
   const projectedSettlementIds = new Set<string>();
@@ -577,6 +691,29 @@ export function buildInteractiveOverlayModel(
         remainingBudget -= 1;
       }
     }
+    if (visibility.provinces !== false && scene.provinces) {
+      for (const province of scene.provinces) {
+        if (remainingBudget <= 0) break;
+        const selected = selectedId === province.id;
+        const highlighted = highlightedSet.has(province.id);
+        if (!selected && !highlighted) continue;
+        const sp = worldToScreen(province.labelAnchor, viewport);
+        if (!isInViewportBounds(sp, viewport, 80)) continue;
+        highlights.push({
+          id: `hl_prv_${province.id}`,
+          entityId: province.id,
+          layer: 'provinces',
+          screenPosition: sp,
+          radius: 16,
+          color:
+            resolveHighlightColor(province.id, state.highlightColors) ??
+            (selected ? theme.overlays.selectionRing : theme.overlays.hoverRing),
+          kind: selected ? 'selected' : 'highlighted',
+          pulse: true,
+        });
+        remainingBudget -= 1;
+      }
+    }
     for (const region of scene.regions) {
       if (remainingBudget <= 0) break;
       const selected = selectedId === region.id;
@@ -635,6 +772,10 @@ export function buildInteractiveOverlayModel(
 
     const filteredSourceLabels = sourceLabels.filter((lbl) => {
       if (lbl.layer === 'realms' && !visibility.realms) return false;
+      if (lbl.layer === 'provinces') {
+        if (visibility.provinces === false) return false;
+        if (lodTier === 'world' && !boostedIds.has(lbl.entityId)) return false;
+      }
       if (lbl.layer === 'settlements') {
         if (!visibility.settlements) return false;
         if (effectiveSettlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
@@ -682,7 +823,7 @@ export function buildInteractiveOverlayModel(
         fontWeight:
           lbl.style === 'realm' || lbl.style === 'capital'
             ? 700
-            : lbl.style === 'city'
+            : lbl.style === 'province' || lbl.style === 'city'
               ? 600
               : 500,
         letterSpacing: getLabelLetterSpacing(lbl, theme.id),
@@ -691,7 +832,16 @@ export function buildInteractiveOverlayModel(
         haloWidth: theme.typography.haloWidth,
         italic: Boolean(lbl.italic || lbl.style === 'water'),
         uppercase: Boolean(lbl.uppercase),
-        opacity: lbl.style === 'realm' ? (theme.isDark ? 0.96 : 0.88) : 0.96,
+        opacity:
+          lbl.style === 'realm'
+            ? theme.isDark
+              ? 0.96
+              : 0.88
+            : lbl.style === 'province'
+              ? theme.isDark
+                ? 0.9
+                : 0.84
+              : 0.96,
         selected,
         highlighted,
       });
@@ -701,6 +851,7 @@ export function buildInteractiveOverlayModel(
 
   const nodeCount =
     overlays.length +
+    selectedRouteHandles.length +
     settlements.length +
     annotations.length +
     labels.length +
@@ -715,6 +866,7 @@ export function buildInteractiveOverlayModel(
     annotations,
     overlays,
     highlights,
+    selectedRouteHandles,
     scaleBar,
     nodeCount,
   };

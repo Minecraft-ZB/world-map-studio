@@ -22,6 +22,7 @@ import type {
   RegionEntity,
   RouteEntity,
   SettlementEntity,
+  SettlementKind,
   ThemeId,
   TimelineSnapshot,
   TransientOverlayPin,
@@ -136,6 +137,87 @@ export interface RenderedRealm {
   source?: EntitySource;
 }
 
+export interface RenderedProvince {
+  id: string;
+  name: string;
+  realmId: string | null;
+  color: string;
+  borderColor: string;
+  polygons: Vec2[][][];
+  labelAnchor: Vec2;
+  area: number;
+  capitalId: string | null;
+  notes?: string;
+  locked?: boolean;
+}
+
+export type StreetBlockKind =
+  | 'core'
+  | 'commercial'
+  | 'residential'
+  | 'workshop'
+  | 'farm'
+  | 'dock'
+  | 'plaza'
+  | 'park';
+
+export interface StreetBuildingFootprint {
+  id: string;
+  polygon: Vec2[];
+  kind: StreetBlockKind;
+  roofColor?: string;
+  heightTier?: 1 | 2 | 3;
+}
+
+export interface StreetBlockZone {
+  id: string;
+  name?: string;
+  kind: StreetBlockKind;
+  polygon: Vec2[];
+  buildings: StreetBuildingFootprint[];
+}
+
+export interface StreetWallGate {
+  id: string;
+  name: string;
+  position: Vec2;
+  angle: number;
+  anchorId?: string;
+  kind: 'gate' | 'rail_gate' | 'harbor_gate';
+}
+
+export interface StreetWallRing {
+  outerRing: Vec2[];
+  gates: StreetWallGate[];
+  thickness: number;
+}
+
+export interface StreetWaterFeature {
+  id: string;
+  kind: 'river' | 'harbor' | 'canal' | 'pond';
+  polygon: Vec2[];
+  centerline?: Vec2[];
+  bridges?: Array<{ position: Vec2; angle: number; width: number }>;
+  piers?: Vec2[][];
+}
+
+export interface StreetSegment {
+  id: string;
+  kind: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
+  points: Vec2[];
+  width: number;
+}
+
+export interface StreetLayoutScene {
+  settlementKind: SettlementKind;
+  style: 'walled_city' | 'port_city' | 'rural_village';
+  groundTint?: string;
+  wall?: StreetWallRing;
+  waterFeatures: StreetWaterFeature[];
+  streets: StreetSegment[];
+  blocks: StreetBlockZone[];
+}
+
 export type FeatureSymbolKind =
   | 'mountain'
   | 'hill'
@@ -158,6 +240,7 @@ export interface RenderedFeatureSymbol {
 
 export type LabelStyleKind =
   | 'realm'
+  | 'province'
   | 'region'
   | 'capital'
   | 'city'
@@ -168,7 +251,7 @@ export type LabelStyleKind =
 export interface RenderedLabel {
   id: string;
   entityId: string;
-  layer: 'realms' | 'regions' | 'settlements' | 'annotations';
+  layer: 'realms' | 'provinces' | 'regions' | 'settlements' | 'annotations';
   text: string;
   position: Vec2;
   /** Higher priority labels win collision avoidance. */
@@ -202,6 +285,7 @@ export interface RenderScene {
   rivers: RenderedRiver[];
   featureSymbols: RenderedFeatureSymbol[];
   realms: RenderedRealm[];
+  provinces?: RenderedProvince[];
   regions: RegionEntity[];
   settlements: SettlementEntity[];
   routes: RouteEntity[];
@@ -210,6 +294,7 @@ export interface RenderScene {
   bathymetry?: RenderedBathymetry;
   boundaryAnchors?: BoundaryAnchor[];
   activeZLayerId?: string;
+  streetLayout?: StreetLayoutScene;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -413,6 +498,7 @@ export interface HitTestResult {
     | 'settlement'
     | 'annotation'
     | 'route'
+    | 'province'
     | 'realm'
     | 'region'
     | 'cell'
@@ -424,6 +510,17 @@ export interface HitTestResult {
   distance?: number;
   terrainInfo?: TerrainPointInfo;
 }
+
+export type HitTarget =
+  | { kind: 'overlay'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'settlement'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'annotation'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'route'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'province'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'realm'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'region'; id: string; distance: number; worldPoint: Vec2 }
+  | { kind: 'cell'; cellId: number; distance: number; worldPoint: Vec2 }
+  | { kind: 'none'; distance: number; worldPoint: Vec2 };
 
 /* -------------------------------------------------------------------------- */
 /* 5. Multi-Format Export Options                                             */
@@ -463,7 +560,7 @@ export interface ExportGeoJsonOptions {
   /** Explicit [west, south, east, north] bounds overriding document defaults. */
   bounds?: BBox;
   layers?: Array<
-    'realms' | 'regions' | 'routes' | 'settlements' | 'annotations' | 'terrain'
+    'realms' | 'provinces' | 'regions' | 'routes' | 'settlements' | 'annotations' | 'terrain'
   >;
   /** Optional landmass MultiPolygon rings from RenderScene when 'terrain' is included. */
   landmassPolygons?: Vec2[][][];
@@ -555,6 +652,7 @@ export interface UrlLaunchOptions {
 export interface EntityCounts {
   regions: number;
   realms: number;
+  provinces?: number;
   settlements: number;
   routes: number;
   annotations: number;
