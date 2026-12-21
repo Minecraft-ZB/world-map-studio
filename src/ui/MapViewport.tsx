@@ -23,6 +23,7 @@ import {
   Crop,
   Dices,
   Image as ImageIcon,
+  Landmark,
   Loader2,
   Maximize2,
   Minus,
@@ -76,6 +77,7 @@ interface DragSettlementState {
   startScreen: Vec2;
   worldPos: Vec2;
   active: boolean;
+  fromZLayer?: boolean;
 }
 
 interface DragRouteVertexState {
@@ -150,10 +152,57 @@ function renderSettlementGlyph(
   screenPos: Vec2,
   hasChildMap: boolean,
   accentColor: string,
+  isDragging = false,
 ) {
   const [x, y] = screenPos;
   const r = node.radius;
   const isRuined = node.status === 'ruined';
+
+  // Composite RPG landmarks are drawn with full architectural footprints & titles on Canvas 2D;
+  // render a transparent interactive hotspot here to avoid double icons/overlapping text.
+  if (node.isStreetLandmark) {
+    const hitR = Math.max(15, r + 6);
+    return (
+      <g
+        key={node.id}
+        data-entity-id={node.entityId}
+        data-layer="settlements"
+        className="cursor-pointer"
+      >
+        <circle
+          cx={x}
+          cy={y}
+          r={hitR}
+          fill={isDragging ? accentColor : 'transparent'}
+          fillOpacity={isDragging ? 0.16 : 0}
+          stroke={isDragging || node.selected ? accentColor : node.hovered ? accentColor : 'none'}
+          strokeWidth={isDragging || node.selected ? 2 : 1.5}
+          strokeDasharray={node.hovered && !node.selected && !isDragging ? '4 3' : undefined}
+        />
+        {hasChildMap && (
+          <g aria-hidden="true">
+            <circle
+              cx={x + hitR * 0.72}
+              cy={y - hitR * 0.72}
+              r={4.6}
+              fill={accentColor}
+              stroke={node.haloColor}
+              strokeWidth={1.4}
+            />
+            <polygon
+              points={`${x + hitR * 0.72},${y - hitR * 0.72 - 2.2} ${x + hitR * 0.72 + 2.2},${y - hitR * 0.72} ${x + hitR * 0.72},${y - hitR * 0.72 + 2.2} ${x + hitR * 0.72 - 2.2},${y - hitR * 0.72}`}
+              fill="#ffffff"
+            />
+          </g>
+        )}
+        <title>
+          {hasChildMap
+            ? `${node.name}（双击潜入室内平面）`
+            : `${node.name}（单击查看属性 · 双击创建室内平面）`}
+        </title>
+      </g>
+    );
+  }
 
   return (
     <g
@@ -548,8 +597,10 @@ export function MapViewport({ studio }: MapViewportProps) {
     activeZLayer,
     onionSkin,
     getChildNodeForEntity,
+    createAndEnterChildNode,
     enterChildNode,
     rerollStreetLayout,
+    openCityBlueprintModal,
     scalePopoverOpen,
     toggleScalePopover,
     openScalePopover,
@@ -911,6 +962,59 @@ export function MapViewport({ studio }: MapViewportProps) {
     return [clientX - rect.left, clientY - rect.top];
   }, []);
 
+  /**
+   * Finds a settlement / RPG landmark owned by the active non-surface Z-layer (e.g. 1F/2F/3F/B1)
+   * using either point proximity or RenderedCityLandmark composite footprint bounding box.
+   */
+  const findHitZLayerSettlement = useCallback(
+    (worldPt: Vec2, tolerance: number) => {
+      const zList = activeZLayer.settlements ?? [];
+      if (zList.length === 0) return null;
+
+      let best: (typeof zList)[number] | null = null;
+      let bestDist = Infinity;
+
+      for (const s of zList) {
+        const d = Math.hypot(s.position[0] - worldPt[0], s.position[1] - worldPt[1]);
+        if (d <= tolerance * 1.45 && d < bestDist) {
+          bestDist = d;
+          best = s;
+        }
+      }
+      if (best) return best;
+
+      // Also hit-test rendered composite landmark footprints so clicking anywhere on a palace/guild roof selects it
+      const renderedLandmarks = scene.streetLayout?.landmarks ?? [];
+      for (const lm of renderedLandmarks) {
+        const pts = lm.courtyard && lm.courtyard.length >= 3 ? lm.courtyard : lm.footprint;
+        if (!pts || pts.length < 3) continue;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const [px, py] of pts) {
+          if (px < minX) minX = px;
+          if (py < minY) minY = py;
+          if (px > maxX) maxX = px;
+          if (py > maxY) maxY = py;
+        }
+        const pad = Math.min(12, tolerance * 0.45);
+        if (
+          worldPt[0] >= minX - pad &&
+          worldPt[0] <= maxX + pad &&
+          worldPt[1] >= minY - pad &&
+          worldPt[1] <= maxY + pad
+        ) {
+          const matched = zList.find((s) => s.id === lm.entityId);
+          if (matched) return matched;
+        }
+      }
+
+      return null;
+    },
+    [activeZLayer.settlements, scene.streetLayout?.landmarks],
+  );
+
   const applyBrushAtWorld = useCallback(
     (worldPt: Vec2, force = false) => {
       const now = performance.now();
@@ -1085,9 +1189,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (mode !== 'editor' || activeTool === 'select') {
         // When editing a non-surface Z-layer, prioritize hitting entities owned by this Z-layer
         if (activeZLayerId !== 'surface') {
-          const zSettle = (activeZLayer.settlements ?? []).find(
-            (s) => Math.hypot(s.position[0] - worldPt[0], s.position[1] - worldPt[1]) <= worldTolerance * 1.25,
-          );
+          const zSettle = findHitZLayerSettlement(worldPt, worldTolerance);
           if (zSettle) {
             setSelection({ layer: 'settlements', entityId: zSettle.id });
             return;
@@ -1354,6 +1456,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       doc.layers.routes.length,
       doc.layers.settlements,
       doc.view.layerVisibility,
+      findHitZLayerSettlement,
       mode,
       notifyMapClick,
       polygonDraft,
@@ -1524,21 +1627,18 @@ export function MapViewport({ studio }: MapViewportProps) {
         return;
       }
 
-      // Settlement direct drag in editor select mode (mouse / pen / touch)
+      // Settlement / city landmark direct drag in editor select mode (surface AND 1F/2F/3F/B1 floor layers)
       if (mode === 'editor' && activeTool === 'select' && !isForcePan && e.button === 0) {
         const tol = Math.max(11, 15 / Math.max(0.35, viewportRef.current.scale));
-        const hit = hitTest(scene, worldPt, tol, allOverlays, {
-          layerVisibility: doc.view.layerVisibility,
-          includeRegions: false,
-        });
-        if (hit.kind === 'settlement' && hit.entityId) {
-          const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
-          if (stl) {
+        if (activeZLayerId !== 'surface') {
+          const zStl = findHitZLayerSettlement(worldPt, tol);
+          if (zStl) {
             setDragSettlement({
-              id: stl.id,
+              id: zStl.id,
               startScreen: screenPt,
-              worldPos: [stl.position[0], stl.position[1]],
+              worldPos: [zStl.position[0], zStl.position[1]],
               active: false,
+              fromZLayer: true,
             });
             panStateRef.current = {
               pointerId: e.pointerId,
@@ -1548,6 +1648,31 @@ export function MapViewport({ studio }: MapViewportProps) {
               button: e.button,
             };
             return;
+          }
+        } else {
+          const hit = hitTest(scene, worldPt, tol, allOverlays, {
+            layerVisibility: doc.view.layerVisibility,
+            includeRegions: false,
+          });
+          if (hit.kind === 'settlement' && hit.entityId) {
+            const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
+            if (stl) {
+              setDragSettlement({
+                id: stl.id,
+                startScreen: screenPt,
+                worldPos: [stl.position[0], stl.position[1]],
+                active: false,
+                fromZLayer: false,
+              });
+              panStateRef.current = {
+                pointerId: e.pointerId,
+                lastScreen: screenPt,
+                startScreen: screenPt,
+                moved: false,
+                button: e.button,
+              };
+              return;
+            }
           }
         }
       }
@@ -1575,6 +1700,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       doc.layers.settlements,
       doc.view.layerVisibility,
       endBrushStroke,
+      findHitZLayerSettlement,
       getLocalScreenPoint,
       isEmbed,
       mode,
@@ -1748,24 +1874,41 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (e.pointerType === 'mouse') {
         const worldPt = screenToWorld(screenPt, viewportRef.current);
         const tol = Math.max(10, 14 / Math.max(0.35, viewportRef.current.scale));
-        const hit = hitTest(scene, worldPt, tol, allOverlays, {
-          layerVisibility: doc.view.layerVisibility,
-          includeRegions: true,
-        });
-        const nextHover =
-          hit.kind === 'overlay' ||
-          hit.kind === 'settlement' ||
-          hit.kind === 'annotation' ||
-          hit.kind === 'route' ||
-          hit.kind === 'province' ||
-          hit.kind === 'region'
-            ? (hit.entityId ?? null)
+        let nextHover: string | null = null;
+        if (activeZLayerId !== 'surface') {
+          const zStl = findHitZLayerSettlement(worldPt, tol);
+          if (zStl) {
+            nextHover = zStl.id;
+          } else {
+            const zAnn = (activeZLayer.annotations ?? []).find(
+              (a) => Math.hypot(a.position[0] - worldPt[0], a.position[1] - worldPt[1]) <= tol * 1.25,
+            );
+            nextHover = zAnn?.id ?? null;
+          }
+        }
+        const hit =
+          nextHover === null
+            ? hitTest(scene, worldPt, tol, allOverlays, {
+                layerVisibility: doc.view.layerVisibility,
+                includeRegions: true,
+              })
             : null;
+        if (nextHover === null && hit) {
+          nextHover =
+            hit.kind === 'overlay' ||
+            hit.kind === 'settlement' ||
+            hit.kind === 'annotation' ||
+            hit.kind === 'route' ||
+            hit.kind === 'province' ||
+            hit.kind === 'region'
+              ? (hit.entityId ?? null)
+              : null;
+        }
         if (nextHover !== hoveredEntityId) {
           setHoveredEntityId(nextHover);
         }
 
-        if (activeZLayer.kind === 'bathymetry') {
+        if (activeZLayer.kind === 'bathymetry' && hit) {
           const info = hit.terrainInfo;
           if (
             info &&
@@ -1787,11 +1930,14 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      activeZLayer.annotations,
       activeZLayer.kind,
+      activeZLayerId,
       allOverlays,
       applyBrushAtWorld,
       beginBrushStroke,
       doc.view.layerVisibility,
+      findHitZLayerSettlement,
       getLocalScreenPoint,
       hoveredEntityId,
       mode,
@@ -1940,14 +2086,24 @@ export function MapViewport({ studio }: MapViewportProps) {
         setIsPanning(false);
 
         if (curDrag.active && !cancelled) {
-          runMutation(
-            {
-              type: 'settlement:update',
-              id: curDrag.id,
-              patch: { position: curDrag.worldPos },
-            },
-            { actor: 'user', summary: '移动聚落位置' },
-          );
+          if (curDrag.fromZLayer) {
+            const zStl = (activeZLayer.settlements ?? []).find((s) => s.id === curDrag.id);
+            if (zStl) {
+              upsertActiveZLayerSettlement({
+                ...zStl,
+                position: curDrag.worldPos,
+              });
+            }
+          } else {
+            runMutation(
+              {
+                type: 'settlement:update',
+                id: curDrag.id,
+                patch: { position: curDrag.worldPos },
+              },
+              { actor: 'user', summary: '移动聚落位置' },
+            );
+          }
           setSelection({ layer: 'settlements', entityId: curDrag.id });
           return;
         }
@@ -1982,6 +2138,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       }
     },
     [
+      activeZLayer.settlements,
       applyBrushAtWorld,
       beginBrushStroke,
       completeAiCropSelection,
@@ -1996,6 +2153,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       setSelection,
       showToast,
       spacePressed,
+      upsertActiveZLayerSettlement,
     ],
   );
 
@@ -2438,10 +2596,36 @@ export function MapViewport({ studio }: MapViewportProps) {
         return;
       }
       if (activeTool !== 'select' && mode === 'editor') return;
-      if (activeZLayerId !== 'surface') return;
       const screenPt = getLocalScreenPoint(e.clientX, e.clientY);
       const worldPt = screenToWorld(screenPt, viewportRef.current);
       const tol = Math.max(12, 16 / Math.max(0.35, viewportRef.current.scale));
+
+      if (activeZLayer.kind === 'floor' || activeZLayerId !== 'surface') {
+        const zStl = findHitZLayerSettlement(worldPt, tol);
+        if (zStl) {
+          const child = getChildNodeForEntity(zStl.id, 'settlements');
+          if (child) {
+            enterChildNode(child.nodeId);
+            return;
+          }
+          if (mode === 'editor' && activeZLayer.kind === 'floor') {
+            void createAndEnterChildNode(
+              {
+                entityId: zStl.id,
+                layer: 'settlements',
+                position: [zStl.position[0], zStl.position[1]],
+              },
+              {
+                title: `${zStl.name}室内平面`,
+                scaleKind: 'interior',
+                generatorId: 'child-skeleton',
+              },
+            );
+          }
+        }
+        return;
+      }
+
       const hit = hitTest(scene, worldPt, tol, [], {
         layerVisibility: doc.view.layerVisibility,
         includeRegions: false,
@@ -2450,16 +2634,38 @@ export function MapViewport({ studio }: MapViewportProps) {
         const child = getChildNodeForEntity(hit.entityId, 'settlements');
         if (child) {
           enterChildNode(child.nodeId);
+          return;
+        }
+        if (mode === 'editor' && scene.streetLayout) {
+          const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
+          if (stl) {
+            void createAndEnterChildNode(
+              {
+                entityId: stl.id,
+                layer: 'settlements',
+                position: [stl.position[0], stl.position[1]],
+              },
+              {
+                title: `${stl.name}室内平面`,
+                scaleKind: 'interior',
+                generatorId: 'child-skeleton',
+              },
+            );
+          }
         }
       }
     },
     [
       activeTool,
+      activeZLayer.kind,
       activeZLayerId,
       aiCropMode,
       commitPolygonDraft,
+      createAndEnterChildNode,
+      doc.layers.settlements,
       doc.view.layerVisibility,
       enterChildNode,
+      findHitZLayerSettlement,
       getChildNodeForEntity,
       getLocalScreenPoint,
       mode,
@@ -2576,18 +2782,21 @@ export function MapViewport({ studio }: MapViewportProps) {
         {/* 2.4 Settlements (with live position override when user drags a settlement + sub-map corner badge) */}
         <g id="wms-ov-settlements">
           {overlayModel.settlements.map((node) => {
-            const screenPos =
-              dragSettlement?.active && dragSettlement.id === node.entityId
-                ? worldToScreen(dragSettlement.worldPos, viewport)
-                : node.screenPosition;
+            const isDraggingThis = Boolean(
+              dragSettlement?.active && dragSettlement.id === node.entityId,
+            );
+            const screenPos = isDraggingThis && dragSettlement
+              ? worldToScreen(dragSettlement.worldPos, viewport)
+              : node.screenPosition;
             const hasChildMap =
-              activeZLayerId === 'surface' &&
+              (activeZLayerId === 'surface' || activeZLayer.kind === 'floor') &&
               getChildNodeForEntity(node.entityId, 'settlements') !== null;
             return renderSettlementGlyph(
               node,
               screenPos,
               hasChildMap,
               theme.ui.accent,
+              isDraggingThis,
             );
           })}
         </g>
@@ -3236,6 +3445,17 @@ export function MapViewport({ studio }: MapViewportProps) {
           >
             <Dices className="h-3.5 w-3.5 shrink-0" />
             <span>换个种子重摇街区布局</span>
+          </button>
+          <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
+          <button
+            type="button"
+            onClick={() => openCityBlueprintModal({ mode: 'reshape-current' })}
+            aria-label="定制分层与地标"
+            title="用自然语言或蓝图清单重新定制当前城池的楼层、RPG 地标与命名街道"
+            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Landmark className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+            <span>🏛️ 定制分层与地标</span>
           </button>
           <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
           <button

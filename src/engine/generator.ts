@@ -298,6 +298,9 @@ export function clearEngineCaches(): void {
 export const CUSTOM_GEOMETRY_EXTENSION_KEY = 'wms.customGeometry' as const;
 export const FREE_CANVAS_EXTENSION_KEY = 'wms.freeCanvas' as const;
 export const STREET_LAYOUT_EXTENSION_KEY = 'wms.streetLayout' as const;
+export const STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY =
+  'wms.streetLayoutsByLayer' as const;
+export const CITY_BLUEPRINT_EXTENSION_KEY = 'wms.cityBlueprint' as const;
 
 export function hasCustomRealmGeometry(realm: RealmEntity): boolean {
   const ext = realm.extensions?.[CUSTOM_GEOMETRY_EXTENSION_KEY];
@@ -497,12 +500,24 @@ function fingerprintProvinceState(
 }
 
 function fingerprintEntityLayers(doc: MapDocumentV1): string {
+  const activeZId = doc.view.activeZLayerId ?? 'surface';
+  const activeZ = doc.zLayers?.find((z) => z.id === activeZId) ?? null;
   return JSON.stringify({
     settlements: doc.layers.settlements,
     routes: doc.layers.routes,
     annotations: doc.layers.annotations,
     regions: doc.layers.regions,
+    activeZLayer: activeZ
+      ? {
+          id: activeZ.id,
+          settlements: activeZ.settlements ?? [],
+          routes: activeZ.routes ?? [],
+          annotations: activeZ.annotations ?? [],
+        }
+      : null,
     streetLayout: doc.extensions?.[STREET_LAYOUT_EXTENSION_KEY] ?? null,
+    streetLayoutsByLayer:
+      doc.extensions?.[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ?? null,
   });
 }
 
@@ -2493,26 +2508,48 @@ function resolveRenderedProvinces(
   return out;
 }
 
+function isValidStreetLayoutRecord(raw: unknown): raw is StreetLayoutScene {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return false;
+  }
+  const rec = raw as Record<string, unknown>;
+  return (
+    typeof rec.settlementKind === 'string' &&
+    (rec.style === 'walled_city' ||
+      rec.style === 'port_city' ||
+      rec.style === 'rural_village') &&
+    Array.isArray(rec.waterFeatures) &&
+    Array.isArray(rec.streets) &&
+    Array.isArray(rec.blocks)
+  );
+}
+
 function extractStreetLayoutFromDoc(
   doc: MapDocumentV1,
 ): StreetLayoutScene | undefined {
   const raw = doc.extensions?.[STREET_LAYOUT_EXTENSION_KEY];
+  if (!isValidStreetLayoutRecord(raw)) {
+    return undefined;
+  }
+  return deepClone(raw);
+}
+
+function extractStreetLayoutsByLayerFromDoc(
+  doc: MapDocumentV1,
+): Record<string, StreetLayoutScene> | undefined {
+  const raw = doc.extensions?.[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;
   }
-  const rec = raw as Record<string, unknown>;
-  if (
-    typeof rec.settlementKind !== 'string' ||
-    (rec.style !== 'walled_city' &&
-      rec.style !== 'port_city' &&
-      rec.style !== 'rural_village') ||
-    !Array.isArray(rec.waterFeatures) ||
-    !Array.isArray(rec.streets) ||
-    !Array.isArray(rec.blocks)
-  ) {
-    return undefined;
+  const out: Record<string, StreetLayoutScene> = {};
+  let count = 0;
+  for (const [layerId, candidate] of Object.entries(raw)) {
+    if (isValidStreetLayoutRecord(candidate)) {
+      out[layerId] = deepClone(candidate);
+      count += 1;
+    }
   }
-  return deepClone(raw as unknown as StreetLayoutScene);
+  return count > 0 ? out : undefined;
 }
 
 function buildRenderedLabels(
@@ -2752,10 +2789,14 @@ export function buildRenderScene(
   }
 
   const renderedProvinces = resolveRenderedProvinces(doc, renderedRealms);
-  const streetLayout = extractStreetLayoutFromDoc(doc);
+  const activeZLayerId = doc.view.activeZLayerId ?? 'surface';
+  const streetLayoutsByLayer = extractStreetLayoutsByLayerFromDoc(doc);
+  const streetLayout =
+    (streetLayoutsByLayer && streetLayoutsByLayer[activeZLayerId]
+      ? deepClone(streetLayoutsByLayer[activeZLayerId])
+      : undefined) ?? extractStreetLayoutFromDoc(doc);
   const labels = buildRenderedLabels(doc, renderedRealms, renderedProvinces);
   const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
-  const activeZLayerId = doc.view.activeZLayerId ?? 'surface';
   sceneRevisionCounter += 1;
 
   const provinceSig = fingerprintProvinceState(doc.layers.provinces);
@@ -2765,7 +2806,7 @@ export function buildRenderScene(
     geoRevisionCache,
     digestFingerprint(
       streetLayout
-        ? `${hydroPrefix}|sl=${streetLayout.style}:${streetLayout.settlementKind}:${streetLayout.blocks.length}`
+        ? `${hydroPrefix}|z=${activeZLayerId}|sl=${JSON.stringify(streetLayout)}`
         : hydroPrefix,
     ),
     () => {
@@ -2875,6 +2916,9 @@ export function buildRenderScene(
   }
   if (streetLayout !== undefined) {
     scene.streetLayout = streetLayout;
+  }
+  if (streetLayoutsByLayer !== undefined) {
+    scene.streetLayoutsByLayer = streetLayoutsByLayer;
   }
 
   return scene;

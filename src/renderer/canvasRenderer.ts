@@ -32,6 +32,7 @@ import {
   type RenderedRealm,
   type RenderedRiver,
   type SettlementEntity,
+  type StreetLayoutScene,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
@@ -47,7 +48,9 @@ import {
 } from './backdropRenderer';
 import { computeRouteScaleComp, drawRoutes } from './drawRoutes';
 import {
-  getStreetLayoutPalette,
+  getStreetLayoutBackdropColor,
+  isUnderworldStreetLayout,
+  renderStreetLayoutOnionSkinToContext,
   renderStreetLayoutToContext,
 } from './drawStreetLayout';
 import {
@@ -996,10 +999,156 @@ function drawNonSurfaceLayerBackdrop(
   ctx.restore();
 }
 
+function computeNorthSafeTopWorld(
+  viewport: ViewportTransform,
+  sceneHeight: number,
+  safeInsets?: CanvasSafeInsets,
+): number {
+  const minScreenTop = Math.max(166, (safeInsets?.top ?? 0) + 118);
+  const worldNeeded =
+    (minScreenTop - viewport.ty) / Math.max(0.25, Number.isFinite(viewport.scale) ? viewport.scale : 1);
+  return clamp(worldNeeded, 84, Math.max(170, sceneHeight * 0.24));
+}
+
+function buildLandmarkNameOverrideMap(
+  settlements?: readonly SettlementEntity[],
+): Map<string, string> | undefined {
+  if (!settlements || settlements.length === 0) return undefined;
+  const map = new Map<string, string>();
+  for (let i = 0; i < settlements.length; i += 1) {
+    const s = settlements[i];
+    if (s.name.trim()) {
+      map.set(s.id, s.name.trim());
+    }
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+function buildStreetCacheSignature(
+  scene: RenderScene,
+  landmarkNameOverrides?: ReadonlyMap<string, string>,
+): string {
+  const sl = scene.streetLayout;
+  if (!sl) return 'none';
+  const tm = sl.tierMeta;
+  const lmCount = sl.landmarks?.length ?? 0;
+  const vlCount = sl.verticalLinks?.length ?? 0;
+  let nameSig = '';
+  if (sl.landmarks && sl.landmarks.length > 0) {
+    nameSig = sl.landmarks
+      .map((lm) => `${lm.id}:${landmarkNameOverrides?.get(lm.entityId) ?? lm.name}`)
+      .join(',');
+  }
+  return `${scene.activeZLayerId ?? ''}|${sl.style}|${tm?.layerId ?? ''}|z:${tm?.zIndex ?? 0}|r:${tm?.radiusRatio ?? 1}|${scene.seed}|b:${sl.blocks.length}|s:${sl.streets.length}|lm:${lmCount}|vl:${vlCount}|n:${nameSig}`;
+}
+
+function filterUncoveredVerticalPortals(
+  portals: readonly VerticalPortal[],
+  streetLayout?: StreetLayoutScene,
+): readonly VerticalPortal[] {
+  const links = streetLayout?.verticalLinks;
+  if (!links || links.length === 0) return portals;
+  return portals.filter((portal) => {
+    for (let i = 0; i < links.length; i += 1) {
+      const lp = links[i].position;
+      if (Math.hypot(portal.position[0] - lp[0], portal.position[1] - lp[1]) <= 14) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function inferStreetLayoutZIndex(layerId: string, layout: StreetLayoutScene): number {
+  if (layout.tierMeta && Number.isFinite(layout.tierMeta.zIndex)) {
+    return layout.tierMeta.zIndex;
+  }
+  const lower = layerId.toLowerCase();
+  const bMatch = lower.match(/b(\d+)/);
+  if (bMatch) return -Number(bMatch[1]);
+  const fMatch = lower.match(/(\d+)f/);
+  if (fMatch) return Number(fMatch[1]) - 1;
+  return 0;
+}
+
 /**
- * Renders translucent onion-skin reference geometry (surface coastlines, routes,
- * cities, or an explicit reference floor Z-layer) at `opacity` in `[0, 0.6]` so users
- * can align vertical layers (bathymetry / subterranean / sky / multi-story floors).
+ * Resolves the target reference `StreetLayoutScene` when multi-tier city onion-skin
+ * is enabled: prefers explicit `onionSkin.targetZLayerId`, then `referenceLayer.id`,
+ * and otherwise auto-falls back to the immediately adjacent lower tier (`zIndex - 1`)
+ * or main ground floor (`floor-1f`).
+ */
+export function resolveOnionSkinStreetLayout(
+  scene: RenderScene,
+  onionSkin: CanvasOnionSkinOptions,
+  activeLayerId?: string,
+): StreetLayoutScene | null {
+  const byLayer = scene.streetLayoutsByLayer;
+  if (!byLayer) return null;
+
+  const currentId =
+    activeLayerId ?? scene.activeZLayerId ?? scene.streetLayout?.tierMeta?.layerId ?? '';
+
+  if (
+    onionSkin.targetZLayerId &&
+    onionSkin.targetZLayerId !== currentId &&
+    byLayer[onionSkin.targetZLayerId]
+  ) {
+    return byLayer[onionSkin.targetZLayerId];
+  }
+
+  if (
+    onionSkin.referenceLayer?.id &&
+    onionSkin.referenceLayer.id !== currentId &&
+    byLayer[onionSkin.referenceLayer.id]
+  ) {
+    return byLayer[onionSkin.referenceLayer.id];
+  }
+
+  const candidates = Object.entries(byLayer).filter(([id]) => id !== currentId);
+  if (candidates.length === 0) return null;
+
+  const currentZ = scene.streetLayout
+    ? inferStreetLayoutZIndex(currentId, scene.streetLayout)
+    : 0;
+
+  if (currentZ > 0) {
+    const lowerTiers = candidates
+      .map(([id, sl]) => ({ id, sl, z: inferStreetLayoutZIndex(id, sl) }))
+      .filter((item) => item.z < currentZ)
+      .sort((a, b) => b.z - a.z);
+    if (lowerTiers.length > 0) return lowerTiers[0].sl;
+  } else if (currentZ < 0) {
+    const aboveTiers = candidates
+      .map(([id, sl]) => ({ id, sl, z: inferStreetLayoutZIndex(id, sl) }))
+      .filter((item) => item.z > currentZ)
+      .sort((a, b) => a.z - b.z);
+    const ground = aboveTiers.find((item) => item.z === 0);
+    if (ground) return ground.sl;
+    if (aboveTiers.length > 0) return aboveTiers[0].sl;
+  } else {
+    // Ground floor (z === 0): prefer immediately below (B1), otherwise immediately above (2F)
+    const sortedBelow = candidates
+      .map(([id, sl]) => ({ id, sl, z: inferStreetLayoutZIndex(id, sl) }))
+      .filter((item) => item.z < 0)
+      .sort((a, b) => b.z - a.z);
+    if (sortedBelow.length > 0) return sortedBelow[0].sl;
+    const sortedAbove = candidates
+      .map(([id, sl]) => ({ id, sl, z: inferStreetLayoutZIndex(id, sl) }))
+      .filter((item) => item.z > 0)
+      .sort((a, b) => a.z - b.z);
+    if (sortedAbove.length > 0) return sortedAbove[0].sl;
+  }
+
+  if (currentId !== 'floor-1f' && byLayer['floor-1f']) {
+    return byLayer['floor-1f'];
+  }
+  return candidates[0][1];
+}
+
+/**
+ * Renders translucent onion-skin reference geometry (multi-tier city street layout,
+ * surface coastlines/routes/cities, or an explicit reference floor Z-layer) at
+ * `opacity` in `[0, 0.6]` so users can align vertical layers cleanly.
  */
 function drawOnionSkinOverlay(
   ctx: CanvasRenderingContext2D,
@@ -1008,6 +1157,7 @@ function drawOnionSkinOverlay(
   onionSkin: CanvasOnionSkinOptions,
   activeZKind: ZLayerKind,
   scaleComp: number,
+  activeLayerId?: string,
 ): void {
   if (!onionSkin.enabled) return;
   const opacity = clamp(
@@ -1020,7 +1170,20 @@ function drawOnionSkinOverlay(
   const isDarkSubstrate =
     activeZKind === 'bathymetry' ||
     activeZKind === 'subterranean' ||
-    theme.isDark;
+    theme.isDark ||
+    isUnderworldStreetLayout(scene.streetLayout);
+
+  // Multi-tier city street layout onion skin (ghosted walls, arterial streets, landmarks & aligned vertical links)
+  const refStreetLayout = resolveOnionSkinStreetLayout(scene, onionSkin, activeLayerId);
+  if (refStreetLayout) {
+    renderStreetLayoutOnionSkinToContext(ctx, refStreetLayout, theme, {
+      opacity,
+      scaleComp,
+      isDarkSubstrate,
+    });
+    return;
+  }
+
   const ghostStroke = isDarkSubstrate ? '#e2e8f0' : '#334155';
   const ghostAccent = isDarkSubstrate ? '#7dd3fc' : '#0284c7';
 
@@ -2079,6 +2242,7 @@ export function renderGeographyBaseToContext(
   paperTile: HTMLCanvasElement | null = null,
   clipBounds?: BBox,
   zLayerMode: 'surface' | 'bathymetry' = 'surface',
+  landmarkNameOverrides?: ReadonlyMap<string, string>,
 ): void {
   if (zLayerMode === 'bathymetry') {
     // Dedicated seabed perspective: vivid 5-tier bathymetry ocean + luminous isobaths + seamless abyssal edge fade + muted dark land silhouette
@@ -2105,8 +2269,8 @@ export function renderGeographyBaseToContext(
     return;
   }
 
-  // Settlement / rural village street-map mode: replace rough world Voronoi ocean/biomes
-  // with crisp cartographic town parchment, farms, water/piers, buildings, streets & walls.
+  // Settlement / multi-tier citadel / underworld / rural village street-map mode:
+  // replace rough world Voronoi ocean/biomes with crisp cartographic street layout.
   if (scene.streetLayout) {
     renderStreetLayoutToContext(ctx, scene.streetLayout, theme, {
       sceneWidth: scene.width,
@@ -2116,6 +2280,7 @@ export function renderGeographyBaseToContext(
       background,
       showGrid: visibility.grid,
       clipBounds,
+      landmarkNameOverrides,
     });
     return;
   }
@@ -2264,15 +2429,14 @@ export class MapCanvasRenderer {
     dpr: number,
     background: 'theme' | 'transparent' | string,
     zLayerMode: 'surface' | 'bathymetry' = 'surface',
+    landmarkNameOverrides?: ReadonlyMap<string, string>,
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
     const cacheBucket = this.computeCacheBucket(scene, dpr);
     const geoMask = computeGeoLayerMask(visibility);
     const geoRev = getGeographyRevision(scene);
-    const streetSig = scene.streetLayout
-      ? `${scene.streetLayout.style}:${scene.seed}:${scene.streetLayout.blocks.length}`
-      : 'none';
+    const streetSig = buildStreetCacheSignature(scene, landmarkNameOverrides);
     const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}|z:${zLayerMode}|st:${streetSig}`;
 
     if (this.geoCacheCanvas && this.geoCacheKey === key) {
@@ -2302,6 +2466,7 @@ export class MapCanvasRenderer {
       this.getPaperTile(theme),
       undefined,
       zLayerMode,
+      landmarkNameOverrides,
     );
 
     this.geoCacheCanvas = canvas;
@@ -2375,6 +2540,7 @@ export class MapCanvasRenderer {
     dpr: number,
     background: 'theme' | 'transparent' | string,
     zLayerMode: 'surface' | 'bathymetry' = 'surface',
+    landmarkNameOverrides?: ReadonlyMap<string, string>,
   ): DetailTileCache | null {
     if (typeof document === 'undefined') return null;
 
@@ -2384,9 +2550,7 @@ export class MapCanvasRenderer {
     const geoMask = computeGeoLayerMask(visibility);
     const realmsFlag = zLayerMode === 'surface' && visibility.realms ? 1 : 0;
     const clipToLandmasses = shouldClipRealmsToLandmasses(scene, false);
-    const streetSig = scene.streetLayout
-      ? `${scene.streetLayout.style}:${scene.seed}:${scene.streetLayout.blocks.length}`
-      : 'none';
+    const streetSig = buildStreetCacheSignature(scene, landmarkNameOverrides);
     const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|clip:${clipToLandmasses ? 1 : 0}|st:${streetSig}`;
     const desiredPixelScale = viewport.scale * dpr;
 
@@ -2447,6 +2611,7 @@ export class MapCanvasRenderer {
       this.getPaperTile(theme),
       tileBounds,
       zLayerMode,
+      landmarkNameOverrides,
     );
 
     if (zLayerMode === 'surface' && visibility.realms && scene.realms.length > 0) {
@@ -2541,6 +2706,23 @@ export class MapCanvasRenderer {
     const vectorScaleComp = computeRouteScaleComp(options.viewport.scale);
     const visibleBounds = getVisibleWorldBounds(options.viewport);
     const activeZKind = resolveActiveZLayerKind(options, scene);
+    const activeLayerId = options.activeZLayer?.id ?? scene.activeZLayerId;
+    const isFloorWithStreetLayout =
+      Boolean(scene.streetLayout) &&
+      (activeZKind === 'floor' ||
+        (Boolean(activeLayerId) && Boolean(scene.streetLayoutsByLayer?.[activeLayerId!])));
+    const landmarkNameOverrides = scene.streetLayout
+      ? buildLandmarkNameOverrideMap(
+          activeZKind === 'surface'
+            ? scene.settlements
+            : options.activeZLayer?.settlements ?? scene.settlements,
+        )
+      : undefined;
+    const northSafeTopWorld = computeNorthSafeTopWorld(
+      options.viewport,
+      scene.height,
+      options.safeInsets,
+    );
     const hasBackdrop = hasRenderableBackdrop(options.backdropSource);
     const isBackdropTracing =
       activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
@@ -2548,7 +2730,7 @@ export class MapCanvasRenderer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, vw, vh);
 
-    // Fill outer backdrop seamlessly according to active Z-layer & tracing mode
+    // Fill outer backdrop seamlessly according to active Z-layer, multi-tier city floor & tracing mode
     if (background === 'theme') {
       if (activeZKind === 'bathymetry') {
         ctx.fillStyle = BATHYMETRY_ABYSSAL_BG;
@@ -2556,12 +2738,14 @@ export class MapCanvasRenderer {
         ctx.fillStyle = '#141219';
       } else if (activeZKind === 'sky') {
         ctx.fillStyle = theme.isDark ? '#0a162e' : '#d8ecff';
+      } else if (isFloorWithStreetLayout && scene.streetLayout) {
+        ctx.fillStyle = getStreetLayoutBackdropColor(theme, scene.streetLayout);
       } else if (activeZKind === 'floor') {
         ctx.fillStyle = theme.isDark ? '#0e1623' : '#efede6';
       } else if (isBackdropTracing) {
         ctx.fillStyle = theme.ui.surface;
       } else if (scene.streetLayout) {
-        ctx.fillStyle = getStreetLayoutPalette(theme, scene.streetLayout).ground;
+        ctx.fillStyle = getStreetLayoutBackdropColor(theme, scene.streetLayout);
       } else {
         ctx.fillStyle = theme.ocean.deep;
       }
@@ -2580,15 +2764,77 @@ export class MapCanvasRenderer {
       activeZKind === 'sky' ||
       activeZKind === 'floor'
     ) {
-      // Blank editable vertical layer substrate (cavern / sky / interior floorplan)
-      drawNonSurfaceLayerBackdrop(
-        ctx,
-        scene,
-        theme,
-        activeZKind,
-        options.viewport,
-        visibility,
-      );
+      if (isFloorWithStreetLayout && scene.streetLayout) {
+        // Multi-tier city floor with structured street layout (1F / 2F / 3F / B1):
+        // render full stepped terrace / underworld / landmarks / streets / vertical links
+        if (isHighZoom && !hasBackdrop) {
+          const detail = this.ensureHighZoomDetailCache(
+            scene,
+            theme,
+            visibility,
+            options.viewport,
+            dpr,
+            background,
+            'surface',
+            landmarkNameOverrides,
+          );
+          if (detail) {
+            const [minX, minY, maxX, maxY] = detail.worldBounds;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(detail.canvas, minX, minY, maxX - minX, maxY - minY);
+          } else {
+            renderGeographyBaseToContext(
+              ctx,
+              scene,
+              theme,
+              visibility,
+              background,
+              this.getPaperTile(theme),
+              visibleBounds,
+              'surface',
+              landmarkNameOverrides,
+            );
+          }
+        } else {
+          const cachedFloor = this.ensureGeoCache(
+            scene,
+            theme,
+            visibility,
+            dpr,
+            background,
+            'surface',
+            landmarkNameOverrides,
+          );
+          if (cachedFloor) {
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(cachedFloor, 0, 0, scene.width, scene.height);
+          } else {
+            renderGeographyBaseToContext(
+              ctx,
+              scene,
+              theme,
+              visibility,
+              background,
+              this.getPaperTile(theme),
+              undefined,
+              'surface',
+              landmarkNameOverrides,
+            );
+          }
+        }
+      } else {
+        // Blank editable vertical layer substrate (cavern / sky / interior floorplan)
+        drawNonSurfaceLayerBackdrop(
+          ctx,
+          scene,
+          theme,
+          activeZKind,
+          options.viewport,
+          visibility,
+        );
+      }
 
       if (hasBackdrop && options.backdropSource) {
         drawBackdropToContext(
@@ -2609,6 +2855,7 @@ export class MapCanvasRenderer {
           options.onionSkin,
           activeZKind,
           vectorScaleComp,
+          activeLayerId,
         );
       }
 
@@ -2626,20 +2873,29 @@ export class MapCanvasRenderer {
       }
 
       if (options.verticalPortals && options.verticalPortals.length > 0) {
-        drawVerticalPortals(
-          ctx,
-          options.verticalPortals,
-          options.activeZLayer?.id ?? scene.activeZLayerId,
-          theme,
-          vectorScaleComp,
-        );
+        const visiblePortals = isFloorWithStreetLayout
+          ? filterUncoveredVerticalPortals(options.verticalPortals, scene.streetLayout)
+          : options.verticalPortals;
+        if (visiblePortals.length > 0) {
+          drawVerticalPortals(
+            ctx,
+            visiblePortals,
+            activeLayerId,
+            theme,
+            vectorScaleComp,
+          );
+        }
       }
 
       if (options.renderInteractiveOnCanvas) {
         const layerSettlements = options.activeZLayer?.settlements ?? [];
         const layerAnnotations = options.activeZLayer?.annotations ?? [];
+        const streetLandmarkIds = new Set<string>(
+          (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+        );
         if (visibility.settlements) {
           for (const s of layerSettlements) {
+            if (streetLandmarkIds.has(s.id)) continue;
             drawSettlementIcon(ctx, s, theme, vectorScaleComp);
           }
         }
@@ -2658,6 +2914,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
+          { northSafeTopWorld },
         );
       }
     } else if (activeZKind === 'bathymetry') {
@@ -2787,6 +3044,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
+          { northSafeTopWorld },
         );
       }
     } else if (isBackdropTracing && options.backdropSource) {
@@ -2900,6 +3158,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
+          { northSafeTopWorld },
         );
       }
 
@@ -2984,6 +3243,7 @@ export class MapCanvasRenderer {
           dpr,
           background,
           'surface',
+          landmarkNameOverrides,
         );
         if (detail) {
           const [minX, minY, maxX, maxY] = detail.worldBounds;
@@ -3000,6 +3260,7 @@ export class MapCanvasRenderer {
             this.getPaperTile(theme),
             visibleBounds,
             'surface',
+            landmarkNameOverrides,
           );
           if (visibility.realms) {
             renderRealmsToContext(ctx, scene, theme, {
@@ -3028,6 +3289,7 @@ export class MapCanvasRenderer {
           dpr,
           background,
           'surface',
+          landmarkNameOverrides,
         );
         if (cachedGeo) {
           ctx.imageSmoothingEnabled = true;
@@ -3043,6 +3305,7 @@ export class MapCanvasRenderer {
             this.getPaperTile(theme),
             undefined,
             'surface',
+            landmarkNameOverrides,
           );
         }
 
@@ -3162,14 +3425,31 @@ export class MapCanvasRenderer {
         });
       }
 
-      if (options.verticalPortals && options.verticalPortals.length > 0) {
-        drawVerticalPortals(
+      if (scene.streetLayout && options.onionSkin?.enabled) {
+        drawOnionSkinOverlay(
           ctx,
-          options.verticalPortals,
-          options.activeZLayer?.id ?? 'surface',
+          scene,
           theme,
+          options.onionSkin,
+          activeZKind,
           vectorScaleComp,
+          activeLayerId,
         );
+      }
+
+      if (options.verticalPortals && options.verticalPortals.length > 0) {
+        const visiblePortals = scene.streetLayout
+          ? filterUncoveredVerticalPortals(options.verticalPortals, scene.streetLayout)
+          : options.verticalPortals;
+        if (visiblePortals.length > 0) {
+          drawVerticalPortals(
+            ctx,
+            visiblePortals,
+            options.activeZLayer?.id ?? 'surface',
+            theme,
+            vectorScaleComp,
+          );
+        }
       }
 
       if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
@@ -3180,6 +3460,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
+          { northSafeTopWorld },
         );
       }
 
@@ -3187,9 +3468,13 @@ export class MapCanvasRenderer {
       if (options.renderInteractiveOnCanvas) {
         const boostedSet = new Set<string>(options.highlightedEntityIds ?? []);
         if (options.selectedEntityId) boostedSet.add(options.selectedEntityId);
+        const streetLandmarkIds = new Set<string>(
+          (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+        );
 
         if (visibility.settlements) {
           for (const s of scene.settlements) {
+            if (streetLandmarkIds.has(s.id)) continue;
             if (
               !options.disableLodFiltering &&
               !isSettlementVisibleAtLod(s, lodTier, boostedSet.has(s.id))
@@ -3223,8 +3508,11 @@ export class MapCanvasRenderer {
         }
 
         if (visibility.labels && scene.labels.length > 0) {
+          const baseLabels = filterLabelsByVisibility(scene.labels, visibility).filter(
+            (lbl) => !(lbl.layer === 'settlements' && streetLandmarkIds.has(lbl.entityId)),
+          );
           const positioned = layoutVisibleLabels(
-            filterLabelsByVisibility(scene.labels, visibility),
+            baseLabels,
             options.viewport.scale,
             160,
             {
@@ -3308,6 +3596,18 @@ export function renderSceneToContext(
   const scaleComp = computeRouteScaleComp(options.viewport.scale);
   const dpr = options.devicePixelRatio ?? 1;
   const activeZKind = resolveActiveZLayerKind(options, scene);
+  const activeLayerId = options.activeZLayer?.id ?? scene.activeZLayerId;
+  const isFloorWithStreetLayout =
+    Boolean(scene.streetLayout) &&
+    (activeZKind === 'floor' ||
+      (Boolean(activeLayerId) && Boolean(scene.streetLayoutsByLayer?.[activeLayerId!])));
+  const landmarkNameOverrides = scene.streetLayout
+    ? buildLandmarkNameOverrideMap(
+        activeZKind === 'surface'
+          ? scene.settlements
+          : options.activeZLayer?.settlements ?? scene.settlements,
+      )
+    : undefined;
   const hasBackdrop = hasRenderableBackdrop(options.backdropSource);
   const isBackdropTracing =
     activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
@@ -3321,14 +3621,28 @@ export function renderSceneToContext(
     activeZKind === 'sky' ||
     activeZKind === 'floor'
   ) {
-    drawNonSurfaceLayerBackdrop(
-      ctx,
-      scene,
-      theme,
-      activeZKind,
-      options.viewport,
-      visibility,
-    );
+    if (isFloorWithStreetLayout && scene.streetLayout) {
+      renderGeographyBaseToContext(
+        ctx,
+        scene,
+        theme,
+        visibility,
+        background,
+        paperTile,
+        undefined,
+        'surface',
+        landmarkNameOverrides,
+      );
+    } else {
+      drawNonSurfaceLayerBackdrop(
+        ctx,
+        scene,
+        theme,
+        activeZKind,
+        options.viewport,
+        visibility,
+      );
+    }
     if (hasBackdrop && options.backdropSource) {
       drawBackdropToContext(
         ctx,
@@ -3340,7 +3654,15 @@ export function renderSceneToContext(
       );
     }
     if (options.onionSkin?.enabled) {
-      drawOnionSkinOverlay(ctx, scene, theme, options.onionSkin, activeZKind, scaleComp);
+      drawOnionSkinOverlay(
+        ctx,
+        scene,
+        theme,
+        options.onionSkin,
+        activeZKind,
+        scaleComp,
+        activeLayerId,
+      );
     }
     const layerRoutes = options.activeZLayer?.routes ?? [];
     if (visibility.routes && layerRoutes.length > 0) {
@@ -3350,7 +3672,11 @@ export function renderSceneToContext(
       });
     }
     if (options.renderInteractiveOnCanvas) {
+      const streetLandmarkIds = new Set<string>(
+        (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+      );
       for (const s of options.activeZLayer?.settlements ?? []) {
+        if (streetLandmarkIds.has(s.id)) continue;
         if (visibility.settlements) drawSettlementIcon(ctx, s, theme, scaleComp);
       }
       for (const ann of options.activeZLayer?.annotations ?? []) {
@@ -3551,8 +3877,12 @@ export function renderSceneToContext(
   }
 
   if (options.renderInteractiveOnCanvas) {
+    const streetLandmarkIds = new Set<string>(
+      (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+    );
     if (visibility.settlements) {
       for (const s of scene.settlements) {
+        if (streetLandmarkIds.has(s.id)) continue;
         drawSettlementIcon(ctx, s, theme, scaleComp);
       }
     }
@@ -3571,8 +3901,11 @@ export function renderSceneToContext(
 
     if (visibility.labels && scene.labels.length > 0) {
       const visibleBounds = getVisibleWorldBounds(options.viewport);
+      const baseLabels = filterLabelsByVisibility(scene.labels, visibility).filter(
+        (lbl) => !(lbl.layer === 'settlements' && streetLandmarkIds.has(lbl.entityId)),
+      );
       const positioned = layoutVisibleLabels(
-        filterLabelsByVisibility(scene.labels, visibility),
+        baseLabels,
         options.viewport.scale,
         220,
         {

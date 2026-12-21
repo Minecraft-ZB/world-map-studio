@@ -81,6 +81,8 @@ export interface OverlaySettlementNode {
   hovered: boolean;
   highlighted: boolean;
   highlightColor?: string;
+  /** True when rendered as a composite RPG landmark on `scene.streetLayout` (transparent hotspot to prevent double icon/text). */
+  isStreetLandmark?: boolean;
 }
 
 export interface OverlayLabelNode {
@@ -392,9 +394,19 @@ export function buildInteractiveOverlayModel(
   const activeZKind: ZLayerKind =
     state.activeZLayer?.kind ?? state.activeZLayerKind ?? 'surface';
   const isSurface = activeZKind === 'surface';
+  const hasStreetLayout = Boolean(scene.streetLayout);
+  const isStreetOrFloor = hasStreetLayout || activeZKind === 'floor';
+  const streetLandmarkEntityIds = new Set<string>(
+    (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+  );
+
   const effectiveSettlements: readonly SettlementEntity[] = isSurface
     ? scene.settlements
-    : state.activeZLayer?.settlements ?? [];
+    : state.activeZLayer?.settlements !== undefined
+      ? state.activeZLayer.settlements
+      : hasStreetLayout
+        ? scene.settlements
+        : [];
   const effectiveAnnotations: readonly AnnotationEntity[] = isSurface
     ? scene.annotations
     : state.activeZLayer?.annotations ?? [];
@@ -497,13 +509,13 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 2. Settlements (3-tier LOD filtered & sorted by selection/highlight/importance)
+  // 2. Settlements (3-tier LOD filtered on world maps; all floor/street landmarks projected cleanly)
   const projectedSettlementIds = new Set<string>();
   if (visibility.settlements && effectiveSettlements.length > 0 && remainingBudget > 0) {
     const settlementCap = Math.min(remainingBudget, Math.max(40, Math.floor(budgetCap * 0.42)));
     const visibleSettlements = effectiveSettlements
       .filter((s) => {
-        if (boostedIds.has(s.id) || lodTier === 'detail') return true;
+        if (isStreetOrFloor || boostedIds.has(s.id) || lodTier === 'detail') return true;
         if (lodTier === 'region') {
           return s.kind !== 'village' && s.kind !== 'ruin';
         }
@@ -521,6 +533,7 @@ export function buildInteractiveOverlayModel(
           (selectedId === s.id ? 100 : 0) +
           (highlightedSet.has(s.id) ? 50 : 0) +
           (hoveredId === s.id ? 25 : 0) +
+          (streetLandmarkEntityIds.has(s.id) ? 18 : 0) +
           (s.kind === 'capital'
             ? 12
             : s.kind === 'city' || s.kind === 'airport'
@@ -538,6 +551,7 @@ export function buildInteractiveOverlayModel(
       const hovered = hoveredId === s.id;
       const highlighted = highlightedSet.has(s.id);
       const highlightColor = resolveHighlightColor(s.id, state.highlightColors);
+      const isStreetLandmark = streetLandmarkEntityIds.has(s.id);
 
       const colors = resolveSettlementColors(s, theme);
       const baseR = getSettlementRadius(s.kind);
@@ -546,7 +560,9 @@ export function buildInteractiveOverlayModel(
         viewport.scale > 2.0
           ? Math.max(0.86, 1.12 - (viewport.scale - 2.0) * 0.055)
           : Math.pow(Math.max(0.4, viewport.scale), 0.16);
-      const radius = Math.max(2.4, Math.min(10.5, baseR * zoomFactor));
+      const radius = isStreetLandmark
+        ? Math.max(8, Math.min(13, (baseR + 2.5) * zoomFactor))
+        : Math.max(2.4, Math.min(10.5, baseR * zoomFactor));
 
       settlements.push({
         id: `ov_stl_${s.id}`,
@@ -559,15 +575,22 @@ export function buildInteractiveOverlayModel(
         worldPosition: s.position,
         screenPosition: item.screenPosition,
         radius,
-        fill: colors.fill,
-        stroke: colors.stroke,
-        haloColor: theme.typography.haloColor,
+        fill: isStreetLandmark ? 'rgba(0, 0, 0, 0)' : colors.fill,
+        stroke: isStreetLandmark
+          ? selected
+            ? theme.overlays.selectionRing
+            : hovered
+              ? theme.overlays.hoverRing
+              : 'rgba(0, 0, 0, 0)'
+          : colors.stroke,
+        haloColor: isStreetLandmark ? 'rgba(0, 0, 0, 0)' : theme.typography.haloColor,
         statusBadge: colors.statusBadge,
         statusColor: colors.statusColor,
         selected,
         hovered,
         highlighted,
         highlightColor,
+        ...(isStreetLandmark ? { isStreetLandmark: true } : {}),
       });
       projectedSettlementIds.add(s.id);
       remainingBudget -= 1;
@@ -778,6 +801,8 @@ export function buildInteractiveOverlayModel(
       }
       if (lbl.layer === 'settlements') {
         if (!visibility.settlements) return false;
+        // Avoid double-layered overlapping text when `drawStreetLayout` already renders the landmark title
+        if (streetLandmarkEntityIds.has(lbl.entityId)) return false;
         if (effectiveSettlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
           return false;
         }
@@ -798,6 +823,7 @@ export function buildInteractiveOverlayModel(
       {
         visibleWorldBounds,
         boostedEntityIds: boostedIds,
+        disableZoomFiltering: isStreetOrFloor,
         themeId: theme.id,
       },
     );

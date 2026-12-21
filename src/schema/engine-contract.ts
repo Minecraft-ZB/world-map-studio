@@ -201,11 +201,139 @@ export interface StreetWaterFeature {
   piers?: Vec2[][];
 }
 
+export const ALL_CITY_STACK_MODES = [
+  'single',
+  'tiered_citadel',
+  'stacked_decks',
+] as const;
+export type CityStackMode = (typeof ALL_CITY_STACK_MODES)[number];
+
+export const ALL_CITY_LANDMARK_CATEGORIES = [
+  'palace',
+  'alchemy_guild',
+  'adventurer_guild',
+  'inn',
+  'tavern',
+  'cathedral',
+  'academy',
+  'market',
+  'smith',
+  'library',
+  'harbor',
+  'black_market',
+  'guardhouse',
+  'hospital',
+  'station',
+  'custom',
+] as const;
+export type CityLandmarkCategory = (typeof ALL_CITY_LANDMARK_CATEGORIES)[number];
+
+export type CityLandmarkSize = 'monumental' | 'large' | 'medium' | 'small';
+
+export type CityLandmarkDistrictHint =
+  | 'core'
+  | 'commercial'
+  | 'residential'
+  | 'workshop'
+  | 'waterfront'
+  | 'gate'
+  | 'underworld';
+
+export type StreetVerticalLinkKind = 'stairway' | 'elevator' | 'ramp' | 'portal';
+
+export interface CityTierSpec {
+  id: string;
+  zIndex: number;
+  label: string;
+  shortCode: string;
+  role?: 'outer' | 'commercial' | 'citadel' | 'underworld' | 'deck';
+  radiusRatio?: number;
+  description?: string;
+}
+
+export interface CityLandmarkSpec {
+  id: string;
+  name: string;
+  category: CityLandmarkCategory;
+  tierId: string;
+  size?: CityLandmarkSize;
+  districtHint?: CityLandmarkDistrictHint;
+  summary?: string;
+}
+
+export interface CityNamedStreetSpec {
+  id: string;
+  name: string;
+  tierId: string;
+  kind?: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
+  summary?: string;
+}
+
+export interface CityBlueprintSpec {
+  title?: string;
+  settlementKind?: SettlementKind;
+  stackMode: CityStackMode;
+  tiers: CityTierSpec[];
+  landmarks: CityLandmarkSpec[];
+  namedStreets: CityNamedStreetSpec[];
+  rawPrompt?: string;
+  presetId?: string;
+}
+
+export interface CityBlueprintPreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  description: string;
+  samplePrompt: string;
+  blueprint: CityBlueprintSpec;
+}
+
+export interface StreetTierMeta {
+  layerId: string;
+  zIndex: number;
+  label: string;
+  shortCode: string;
+  stackMode: CityStackMode;
+  radiusRatio: number;
+  terraceOuterRing?: Vec2[];
+  lowerTierShadowRing?: Vec2[];
+  role?: string;
+}
+
+export interface RenderedCityLandmark {
+  id: string;
+  entityId: string;
+  name: string;
+  category: CityLandmarkCategory;
+  size: CityLandmarkSize;
+  position: Vec2;
+  footprint: Vec2[];
+  courtyard?: Vec2[];
+  wings?: Vec2[][];
+  accentColor: string;
+  roofColor: string;
+  summary?: string;
+}
+
+export interface StreetVerticalLink {
+  id: string;
+  kind: StreetVerticalLinkKind;
+  label: string;
+  position: Vec2;
+  fromLayerId: string;
+  toLayerId: string;
+  direction: 'up' | 'down' | 'both';
+}
+
 export interface StreetSegment {
   id: string;
   kind: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
   points: Vec2[];
   width: number;
+  name?: string;
+  isLandmarkStreet?: boolean;
+  summary?: string;
 }
 
 export interface StreetLayoutScene {
@@ -216,6 +344,9 @@ export interface StreetLayoutScene {
   waterFeatures: StreetWaterFeature[];
   streets: StreetSegment[];
   blocks: StreetBlockZone[];
+  tierMeta?: StreetTierMeta;
+  landmarks?: RenderedCityLandmark[];
+  verticalLinks?: StreetVerticalLink[];
 }
 
 export type FeatureSymbolKind =
@@ -295,6 +426,7 @@ export interface RenderScene {
   boundaryAnchors?: BoundaryAnchor[];
   activeZLayerId?: string;
   streetLayout?: StreetLayoutScene;
+  streetLayoutsByLayer?: Record<string, StreetLayoutScene>;
 }
 
 /* -------------------------------------------------------------------------- */

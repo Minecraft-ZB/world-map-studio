@@ -22,6 +22,7 @@ import {
   Copy,
   Crosshair,
   Image as ImageIcon,
+  Landmark,
   Layers,
   Lock,
   Paintbrush,
@@ -32,6 +33,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  CITY_LANDMARK_CATEGORY_META,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+} from '../engine';
+import {
   ALL_ANNOTATION_KINDS,
   ALL_REALM_TYPES,
   ALL_ROUTE_KINDS,
@@ -40,6 +46,8 @@ import {
   ALL_SETTLEMENT_STATUSES,
   EXTENSION_NAMESPACE_REGEX,
   type AnnotationKind,
+  type CityLandmarkCategory,
+  type CityLandmarkSize,
   type ExtensionMap,
   type RealmType,
   type RouteKind,
@@ -728,6 +736,7 @@ function ExtensionsEditor({
 export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
   const {
     document: doc,
+    scene,
     activeZLayerId,
     activeZLayer,
     selection,
@@ -742,6 +751,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     getChildNodeForEntity,
     createAndEnterChildNode,
     enterChildNode,
+    openCityBlueprintModal,
     upsertActiveZLayerAnnotation,
     removeActiveZLayerAnnotation,
     upsertActiveZLayerSettlement,
@@ -820,16 +830,44 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       );
     };
 
+    const isInsideStreetCity = Boolean(
+      scene.streetLayout ||
+        doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ||
+        doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY],
+    );
+    const isFloorLandmark = isInsideStreetCity || isFromZLayer;
+    const landmarkExt = stl.extensions?.['wms.landmark'] as
+      | { category?: CityLandmarkCategory; size?: CityLandmarkSize; tierId?: string }
+      | undefined;
+    const renderedLandmark = scene.streetLayout?.landmarks?.find(
+      (lm) => lm.entityId === stl.id,
+    );
+    const landmarkCategory = landmarkExt?.category ?? renderedLandmark?.category;
+    const landmarkSize = landmarkExt?.size ?? renderedLandmark?.size;
+    const landmarkMeta = landmarkCategory
+      ? CITY_LANDMARK_CATEGORY_META[landmarkCategory]
+      : undefined;
+    const landmarkSizeLabel =
+      landmarkSize === 'monumental'
+        ? '宏伟地标'
+        : landmarkSize === 'large'
+          ? '大型建筑'
+          : landmarkSize === 'small'
+            ? '小型建筑'
+            : landmarkSize === 'medium'
+              ? '中型建筑'
+              : null;
+
     const streetMapCtaLabel =
       stl.kind === 'village'
-        ? '✨ 自动生成乡村街道图'
+        ? '一键快捷生成乡村街道图'
         : stl.kind === 'town'
-          ? '✨ 自动生成城镇街道图'
+          ? '一键快捷生成城镇街道图'
           : stl.kind === 'port'
-            ? '✨ 自动生成港口街道图'
+            ? '一键快捷生成港口街道图'
             : stl.kind === 'fortress'
-              ? '✨ 自动生成要塞街道图'
-              : '✨ 自动生成城市街道图';
+              ? '一键快捷生成要塞街道图'
+              : '一键快捷生成城市街道图';
 
     const handleCreateSkeletonChild = async () => {
       if (isReadOnly || creatingChild) return;
@@ -841,10 +879,16 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             layer: 'settlements',
             position: [stl.position[0], stl.position[1]],
           },
-          {
-            title: `${stl.name}街道图`,
-            generatorId: 'settlement-street',
-          },
+          isFloorLandmark
+            ? {
+                title: `${stl.name}室内平面`,
+                scaleKind: 'interior',
+                generatorId: 'child-skeleton',
+              }
+            : {
+                title: `${stl.name}街道图`,
+                generatorId: 'settlement-street',
+              },
         );
       } finally {
         setCreatingChild(false);
@@ -862,7 +906,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             position: [stl.position[0], stl.position[1]],
           },
           {
-            title: `${stl.name}详图`,
+            title: isFloorLandmark ? `${stl.name}室内详图` : `${stl.name}详图`,
+            ...(isFloorLandmark ? { scaleKind: 'interior' as const } : {}),
             generatorId: 'image-backdrop',
             backdropFile: file,
           },
@@ -889,78 +934,134 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           }}
         />
 
-        {/* Interior Space / Child Map Drill-Down Card */}
-        {!isFromZLayer && (
-          <div className="flex flex-col gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-accent-soft)]/55 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--wms-text)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
-                内部空间
+        {/* Interior Space / Child Map Drill-Down Card (enabled on both overworld AND 1F/2F/3F/B1 city landmarks!) */}
+        <div className="flex flex-col gap-2 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-accent-soft)]/55 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--wms-text)]">
+              <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+              内部空间
+            </span>
+            {childNode && (
+              <span className="rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--wms-accent)]">
+                {MAP_SCALE_LABELS[childNode.scaleKind]}
               </span>
-              {childNode && (
-                <span className="rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--wms-accent)]">
-                  {MAP_SCALE_LABELS[childNode.scaleKind]}
-                </span>
-              )}
-            </div>
-
-            {childNode ? (
-              <>
-                <div className="min-w-0">
-                  <div className="truncate font-semibold text-[var(--wms-text)]">
-                    {childNode.title}
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-[var(--wms-text-muted)]">
-                    {formatScaleRatioZh(childNode.metersPerUnit)}
-                    {childNode.boundaryAnchors && childNode.boundaryAnchors.length > 0
-                      ? ` · 已接 ${childNode.boundaryAnchors.length} 处外部路口`
-                      : ''}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => enterChildNode(childNode.nodeId)}
-                  aria-label={`潜入查看或编辑「${childNode.title}」`}
-                  className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
-                >
-                  潜入查看 / 编辑
-                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-                </button>
-              </>
-            ) : isReadOnly ? (
-              <p className="m-0 text-[12px] text-[var(--wms-text-muted)]">
-                该地点暂未展开内部详图。
-              </p>
-            ) : (
-              <div className="flex flex-col gap-1.5">
-                <button
-                  type="button"
-                  disabled={creatingChild}
-                  onClick={() => void handleCreateSkeletonChild()}
-                  aria-label={`为「${stl.name}」自动生成街道图并承接外部路口`}
-                  className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  {creatingChild ? '正在生成街道图...' : streetMapCtaLabel}
-                </button>
-                <button
-                  type="button"
-                  disabled={creatingChild}
-                  onClick={() => childBackdropInputRef.current?.click()}
-                  aria-label={`为「${stl.name}」贴入现成城图或详图图片`}
-                  className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-                  贴入现成城图 / 详图
-                </button>
-              </div>
             )}
           </div>
-        )}
 
-        {isFromZLayer && (
-          <div className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-1.5 text-[11px] text-[var(--wms-text-muted)]">
-            归属立体层：<strong>{activeZLayer.label}</strong>（独立于地表层）
+          {childNode ? (
+            <>
+              <div className="min-w-0">
+                <div className="truncate font-semibold text-[var(--wms-text)]">
+                  {childNode.title}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--wms-text-muted)]">
+                  {formatScaleRatioZh(childNode.metersPerUnit)}
+                  {childNode.boundaryAnchors && childNode.boundaryAnchors.length > 0
+                    ? ` · 已接 ${childNode.boundaryAnchors.length} 处外部路口`
+                    : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => enterChildNode(childNode.nodeId)}
+                aria-label={`潜入查看或编辑「${childNode.title}」`}
+                className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+              >
+                潜入查看 / 编辑
+                <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+              </button>
+            </>
+          ) : isReadOnly ? (
+            <p className="m-0 text-[12px] text-[var(--wms-text-muted)]">
+              该地点暂未展开内部详图。
+            </p>
+          ) : isFloorLandmark ? (
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                disabled={creatingChild}
+                onClick={() => void handleCreateSkeletonChild()}
+                aria-label={`为「${stl.name}」创建内部详图`}
+                className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                {creatingChild ? '正在创建室内平面...' : '✨ 创建内部详图（室内平面）'}
+              </button>
+              <button
+                type="button"
+                disabled={creatingChild}
+                onClick={() => childBackdropInputRef.current?.click()}
+                aria-label={`为「${stl.name}」贴入现成室内平面图`}
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
+              >
+                <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                贴入现成室内 / 详图
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                disabled={creatingChild}
+                onClick={() =>
+                  openCityBlueprintModal({
+                    mode: 'create-child',
+                    targetSettlementId: stl.id,
+                  })
+                }
+                aria-label={`为「${stl.name}」定制生成城池或街道图`}
+                className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <Landmark className="h-3.5 w-3.5 shrink-0" />
+                定制生成城池 / 街道图
+              </button>
+              <button
+                type="button"
+                disabled={creatingChild}
+                onClick={() => void handleCreateSkeletonChild()}
+                aria-label={`为「${stl.name}」自动生成街道图并承接外部路口`}
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                {creatingChild ? '正在生成街道图...' : streetMapCtaLabel}
+              </button>
+              <button
+                type="button"
+                disabled={creatingChild}
+                onClick={() => childBackdropInputRef.current?.click()}
+                aria-label={`为「${stl.name}」贴入现成城图或详图图片`}
+                className="inline-flex min-h-[32px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)] disabled:opacity-50"
+              >
+                <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                贴入现成城图 / 详图
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* RPG Landmark Category Badge & Floor Tag */}
+        {(landmarkMeta || isFromZLayer) && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2 text-[11.5px]">
+            {landmarkMeta ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-text)]">
+                <span className="inline-flex h-5 min-w-[24px] items-center justify-center rounded-md bg-[var(--wms-accent-soft)] px-1 text-[10.5px] font-bold text-[var(--wms-accent)]">
+                  {landmarkMeta.badgeText}
+                </span>
+                <span>{landmarkMeta.labelZh}</span>
+                {landmarkSizeLabel && (
+                  <span className="rounded bg-[var(--wms-surface-elevated)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--wms-text-muted)]">
+                    {landmarkSizeLabel}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-[var(--wms-text-muted)]">独立立体层地标</span>
+            )}
+            {isFromZLayer && (
+              <span className="rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--wms-accent)]">
+                {activeZLayer.label}
+              </span>
+            )}
           </div>
         )}
 
@@ -1087,13 +1188,19 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         </div>
 
         <div className="flex flex-col gap-1">
-          <label className="text-[var(--wms-text-muted)]">世界观简介</label>
+          <label className="text-[var(--wms-text-muted)]">
+            {isFloorLandmark ? '跑团场景简介' : '世界观简介'}
+          </label>
           <DebouncedTextArea
             rows={3}
             disabled={isReadOnly}
             value={stl.summary ?? ''}
-            placeholder="记录这座城镇的历史、特产或当前局势..."
-            ariaLabel="聚落世界观简介"
+            placeholder={
+              isFloorLandmark
+                ? '记录这座地标的氛围、关键 NPC、暗门或跑团剧情线索...'
+                : '记录这座城镇的历史、特产或当前局势...'
+            }
+            ariaLabel={isFloorLandmark ? '地标跑团简介' : '聚落世界观简介'}
             onCommit={(nextSummary) => {
               if (nextSummary !== (stl.summary ?? '')) {
                 patchSettlement({ summary: nextSummary }, `更新「${stl.name}」简介`);

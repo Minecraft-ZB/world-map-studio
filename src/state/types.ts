@@ -163,6 +163,14 @@ export interface AiAutoExtractionState {
   worldbookName: string | null;
 }
 
+export type CityBlueprintModalMode = 'create-child' | 'reshape-current';
+
+export interface CityBlueprintModalState {
+  open: boolean;
+  targetSettlementId: string | null;
+  mode: CityBlueprintModalMode;
+}
+
 export interface StudioRuntimeConfig {
   mode: AppMode;
   controls: EmbedControlsMode;

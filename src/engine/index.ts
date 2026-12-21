@@ -25,6 +25,16 @@ import {
   type MaterializeTargetInput,
 } from './atlasTree';
 import {
+  CITY_BLUEPRINT_PRESETS,
+  CITY_LANDMARK_CATEGORY_META,
+  computeDefaultTierRadiusRatio,
+  normalizeCityBlueprintSpec,
+  parseCityBlueprintPrompt,
+  type CityLandmarkCategoryMeta,
+  type NormalizeCityBlueprintFallback,
+  type ParseCityBlueprintOptions,
+} from '../generators/cityBlueprintParser';
+import {
   SETTLEMENT_STREET_GENERATOR_ID,
   SETTLEMENT_STREET_PLUGIN,
   generateSettlementStreetMap,
@@ -33,6 +43,8 @@ import {
 } from '../generators/settlementStreetGenerator';
 import {
   BATHYMETRY_ZONE_THRESHOLDS,
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   STREET_LAYOUT_EXTENSION_KEY,
   buildRenderScene,
   classifyBathymetry,
@@ -129,12 +141,20 @@ export {
   // Bathymetry & Street Layout helpers
   BATHYMETRY_ZONE_THRESHOLDS,
   STREET_LAYOUT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+  CITY_BLUEPRINT_EXTENSION_KEY,
   classifyBathymetry,
   SETTLEMENT_STREET_GENERATOR_ID,
   SETTLEMENT_STREET_PLUGIN,
   generateSettlementStreetMap,
   getSettlementMetersPerUnit,
   resolveStreetStyle,
+  // Multi-Tier City Blueprint Parser & RPG Presets
+  CITY_BLUEPRINT_PRESETS,
+  CITY_LANDMARK_CATEGORY_META,
+  computeDefaultTierRadiusRatio,
+  parseCityBlueprintPrompt,
+  normalizeCityBlueprintSpec,
   // Scale calibration utilities
   scaleUnitToMeters,
   computeScaleFromTotalWidth,
@@ -206,4 +226,7 @@ export type {
   ExportAtlasBaseMapsOptions,
   PolygonRings,
   PolygonBooleanOptions,
+  CityLandmarkCategoryMeta,
+  ParseCityBlueprintOptions,
+  NormalizeCityBlueprintFallback,
 };

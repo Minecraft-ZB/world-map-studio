@@ -16,7 +16,15 @@
  *        immediate per-chunk streaming callbacks, partial-error resilience, and clean AbortSignal cancellation.
  */
 
-import type { BBox } from '../schema';
+import { normalizeCityBlueprintSpec } from '../engine';
+import {
+  ALL_CITY_LANDMARK_CATEGORIES,
+  ALL_CITY_STACK_MODES,
+  type BBox,
+  type CityBlueprintSpec,
+  type CityStackMode,
+  type SettlementKind,
+} from '../schema';
 import {
   DEFAULT_AI_DIRECT_MIME_TYPE,
   DEFAULT_AI_DIRECT_QUALITY,
@@ -275,6 +283,29 @@ export interface WorldbookPlaceExtractionResult {
   places: string[];
   sourceFormat: 'sillytavern-worldbook' | 'json-array' | 'json-generic' | 'plain-text';
   entryCount: number;
+}
+
+export interface PlanCityBlueprintWithAiOptions {
+  config: AiVisionProviderConfig;
+  promptText: string;
+  context?: {
+    cityName?: string;
+    settlementKind?: SettlementKind;
+    preferredStackMode?: CityStackMode;
+    existingAnchorsSummary?: string[];
+    worldbookExcerpt?: string;
+  };
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface PlanCityBlueprintWithAiResult {
+  ok: boolean;
+  blueprint?: CityBlueprintSpec;
+  latencyMs: number;
+  message: string;
+  errorKind?: AiVisionErrorKind;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2809,4 +2840,466 @@ export async function runAutoAiMapExtraction(
     discoveredRoutes: discoveredRouteKeys.size,
     errors: [],
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 8. Pure-Text AI Multi-Tier City Blueprint Planner (Shared Contract #114 ③) */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_CITY_PLANNER_TIMEOUT_MS = 45_000;
+
+function validateAiTextConfig(config: AiVisionProviderConfig | null | undefined): string | null {
+  if (!config || typeof config !== 'object') {
+    return '请先配置 AI 接口信息（API Key、模型名称与 Base URL）。';
+  }
+  const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
+  if (!apiKey) {
+    return '请先填写 API Key（可在 AI 识图设置中保存一次，全站复用）。';
+  }
+  const model = typeof config.model === 'string' ? config.model.trim() : '';
+  if (!model) {
+    return '请先填写模型名称（如 gpt-4o / gemini-2.5-flash / deepseek-chat）。';
+  }
+  const provider: AiVisionProviderKind =
+    config.provider === 'gemini' ? 'gemini' : 'openai-compatible';
+  const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
+
+  if (provider === 'openai-compatible') {
+    if (!isValidHttpUrl(rawBaseUrl)) {
+      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
+    }
+  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
+    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+  }
+
+  return null;
+}
+
+/**
+ * Builds an OpenAI-compatible pure-text Chat Completions HTTP request (`temperature: 0.3`).
+ * Normalizes `/chat/completions` and passes the key strictly via `Authorization: Bearer`.
+ */
+export function buildOpenAiTextRequest(
+  config: AiVisionProviderConfig,
+  systemPrompt: string,
+  userPrompt: string,
+): AiVisionHttpRequest<Record<string, unknown>> {
+  const url = normalizeOpenAiCompletionsUrl(config.baseUrl);
+  const apiKey = config.apiKey.trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+  if (systemPrompt.trim()) {
+    messages.push({ role: 'system', content: systemPrompt });
+  }
+  messages.push({ role: 'user', content: userPrompt });
+
+  return {
+    url,
+    method: 'POST',
+    headers,
+    body: {
+      model: config.model.trim() || DEFAULT_AI_VISION_CONFIG.model,
+      temperature: 0.3,
+      messages,
+    },
+  };
+}
+
+/**
+ * Builds a Google Gemini native pure-text `generateContent` HTTP request (`temperature: 0.3`).
+ * Always passes the API key strictly via `x-goog-api-key` header (NEVER in the URL query).
+ */
+export function buildGeminiTextRequest(
+  config: AiVisionProviderConfig,
+  systemPrompt: string,
+  userPrompt: string,
+): AiVisionHttpRequest<Record<string, unknown>> {
+  let url = normalizeGeminiGenerateContentUrl(config.baseUrl, config.model);
+  try {
+    const parsedUrl = new URL(url);
+    parsedUrl.searchParams.delete('key');
+    parsedUrl.searchParams.delete('api_key');
+    url = parsedUrl.toString();
+  } catch {
+    // Keep normalized URL if custom non-standard string
+  }
+  const apiKey = config.apiKey.trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['x-goog-api-key'] = apiKey;
+  }
+
+  const body: Record<string, unknown> = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: userPrompt }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.3,
+    },
+  };
+
+  if (systemPrompt.trim()) {
+    body.systemInstruction = {
+      parts: [{ text: systemPrompt }],
+    };
+  }
+
+  return {
+    url,
+    method: 'POST',
+    headers,
+    body,
+  };
+}
+
+function stripForbiddenKeysDeep(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripForbiddenKeysDeep(item, depth + 1));
+  }
+  const clean: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    clean[key] = stripForbiddenKeysDeep(val, depth + 1);
+  }
+  return { ...clean };
+}
+
+function extractBalancedJsonObjectString(text: string): string | null {
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          return text.slice(start, i + 1);
+        }
+      }
+    }
+  }
+
+  const fallbackStart = text.indexOf('{');
+  const fallbackEnd = text.lastIndexOf('}');
+  if (fallbackStart >= 0 && fallbackEnd > fallbackStart) {
+    return text.slice(fallbackStart, fallbackEnd + 1);
+  }
+  return null;
+}
+
+function parseCityBlueprintJsonText(rawText: string): unknown | null {
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const candidates: string[] = [];
+
+  const fenceRegex = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fenceRegex.exec(withoutThink)) !== null) {
+    const inner = fenceMatch[1].trim();
+    if (inner) candidates.push(inner);
+  }
+  candidates.push(withoutThink);
+
+  for (const candidate of candidates) {
+    const jsonSlice = extractBalancedJsonObjectString(candidate);
+    if (!jsonSlice) continue;
+    try {
+      const parsed: unknown = JSON.parse(jsonSlice);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return stripForbiddenKeysDeep(parsed);
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function buildCityBlueprintPlannerPrompts(
+  options: PlanCityBlueprintWithAiOptions,
+): { systemPrompt: string; userPrompt: string } {
+  const stackModes = ALL_CITY_STACK_MODES.join(' | ');
+  const landmarkCategories = ALL_CITY_LANDMARK_CATEGORIES.join(' | ');
+
+  const systemPrompt = [
+    '你是资深架空世界与 TRPG 跑团城池建筑规划师。请将用户的城池自然语言描述或世界书设定，整理并适度扩写为严格合法的 JSON 格式《多层城池蓝图（CityBlueprintSpec）》。',
+    '',
+    '【严格 JSON 结构要求】只输出一个纯 JSON 对象，不要附加任何解释或 Markdown 前后缀：',
+    '{',
+    '  "title": "城池中文名",',
+    `  "stackMode": "${stackModes} 三选一（single=单层平铺；tiered_citadel=阶梯多层塔城，逐层向内收窄抬升；stacked_decks=同宽叠层巨构如上下城）",`,
+    '  "tiers": [',
+    '    {',
+    '      "id": "floor-1f（或 floor-2f / floor-3f / floor-b1 等唯一短 ID）",',
+    '      "zIndex": 0,',
+    '      "label": "王都一层·外城平民区",',
+    '      "shortCode": "1F",',
+    '      "role": "outer | commercial | citadel | underworld | deck",',
+    '      "radiusRatio": 1.0,',
+    '      "description": "一句话说明该层氛围与职能"',
+    '    }',
+    '  ],',
+    '  "landmarks": [',
+    '    {',
+    '      "id": "lm-1",',
+    '      "name": "炼金术师公会",',
+    `      "category": "${landmarkCategories} 十六选一",`,
+    '      "tierId": "对应 tiers 中的某个 id",',
+    '      "size": "monumental | large | medium | small",',
+    '      "districtHint": "core | commercial | residential | workshop | waterfront | gate | underworld",',
+    '      "summary": "一句20~50字生动有画面感的跑团场景简介，方便主持人直接带团"',
+    '    }',
+    '  ],',
+    '  "namedStreets": [',
+    '    {',
+    '      "id": "st-1",',
+    '      "name": "白银商业大道",',
+    '      "tierId": "对应 tiers 中的某个 id",',
+    '      "kind": "arterial | street | alley | rail | dirt_path",',
+    '      "summary": "一句话街道风貌"',
+    '    }',
+    '  ]',
+    '}',
+    '',
+    '【规划准则】',
+    '1. 忠实保留用户点名的每一个楼层、建筑与街道。如果用户写了数量词（如“三家旅店”“两座酒馆”），务必展开为对应数量的独立地标并起各具特色的雅致名称。',
+    '2. 主地表/底层 zIndex 必须为 0（shortCode 为 "1F"），地上高层依次为 1、2、3…（2F、3F…），地下暗渠/黑市层为 -1、-2（B1、B2）。',
+    '3. tiered_citadel 模式下，1F radiusRatio=1.0，上层逐层向内收窄（如 2F≈0.72，3F≈0.48）。',
+    '4. 可以在忠实原意的基础上，为缺少建筑的楼层自然补足 1~3 处契合氛围的 RPG 特色地标与 1~2 条命名主街，每处地标必须写出 1 句生动跑团简介。',
+  ].join('\n');
+
+  const ctx = options.context;
+  const userLines: string[] = [];
+  if (ctx?.cityName?.trim()) {
+    userLines.push(`【城池名称】${ctx.cityName.trim()}`);
+  }
+  if (ctx?.settlementKind) {
+    userLines.push(`【聚落规模类型】${ctx.settlementKind}`);
+  }
+  if (ctx?.preferredStackMode) {
+    userLines.push(`【用户倾向的空间形态】${ctx.preferredStackMode}`);
+  }
+  if (ctx?.existingAnchorsSummary && ctx.existingAnchorsSummary.length > 0) {
+    userLines.push(`【承接的外部父图路口】${ctx.existingAnchorsSummary.join('、')}`);
+  }
+  if (ctx?.worldbookExcerpt?.trim()) {
+    const excerpt = ctx.worldbookExcerpt.trim().slice(0, 3200);
+    userLines.push(`【世界书设定参考片段】\n${excerpt}`);
+  }
+  if (options.promptText.trim()) {
+    userLines.push(`【用户城池构想描述】\n${options.promptText.trim()}`);
+  }
+  userLines.push('请严格输出上述格式的单个 JSON 对象。');
+
+  return {
+    systemPrompt,
+    userPrompt: userLines.join('\n\n'),
+  };
+}
+
+/**
+ * Sends a single lightweight pure-text AI request (reusing existing BYOK `AiVisionProviderConfig`)
+ * to expand natural-language city ideas or worldbook excerpts into a validated `CityBlueprintSpec`.
+ * Never leaks API keys in errors or returned blueprint objects.
+ */
+export async function planCityBlueprintWithAi(
+  options: PlanCityBlueprintWithAiOptions,
+): Promise<PlanCityBlueprintWithAiResult> {
+  const sanitized = sanitizeConfigObject(options.config);
+  const validationError = validateAiTextConfig(sanitized);
+  if (validationError) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: validationError,
+      errorKind: 'invalid_config',
+    };
+  }
+
+  const trimmedPrompt = typeof options.promptText === 'string' ? options.promptText.trim() : '';
+  const trimmedExcerpt =
+    typeof options.context?.worldbookExcerpt === 'string'
+      ? options.context.worldbookExcerpt.trim()
+      : '';
+  if (!trimmedPrompt && !trimmedExcerpt) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '请先输入城池设想描述，或导入世界书片段后再让 AI 规划。',
+      errorKind: 'invalid_config',
+    };
+  }
+
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '已取消 AI 城池规划。',
+      errorKind: 'network',
+    };
+  }
+
+  const fetchFn =
+    options.fetchImpl ??
+    (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      message: '当前运行环境不支持 fetch 网络请求，请改用「本地秒解析（0 费用）」。',
+      errorKind: 'network',
+    };
+  }
+
+  const { systemPrompt, userPrompt } = buildCityBlueprintPlannerPrompts(options);
+  const req =
+    sanitized.provider === 'gemini'
+      ? buildGeminiTextRequest(sanitized, systemPrompt, userPrompt)
+      : buildOpenAiTextRequest(sanitized, systemPrompt, userPrompt);
+
+  const startedAt = nowMs();
+  const linked = createLinkedTimeoutSignal(
+    options.signal,
+    options.timeoutMs ?? DEFAULT_CITY_PLANNER_TIMEOUT_MS,
+  );
+
+  try {
+    const response = await fetchFn(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      signal: linked.signal,
+    });
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      const translated = translateAiVisionError(null, response.status, bodyText);
+      return {
+        ok: false,
+        latencyMs,
+        message: redactSecrets(translated.message, sanitized.apiKey),
+        errorKind: translated.errorKind,
+      };
+    }
+
+    let parsedEnvelope: unknown;
+    try {
+      parsedEnvelope = await response.json();
+    } catch {
+      return {
+        ok: false,
+        latencyMs,
+        message: 'AI 接口返回了非 JSON 响应（可能 Base URL 填成了网页地址），请检查接口设置。',
+        errorKind: 'unknown',
+      };
+    }
+
+    const rawText = extractAiVisionResponseText(sanitized.provider, parsedEnvelope);
+    if (!rawText.trim()) {
+      const blockReason = detectGeminiBlockReason(parsedEnvelope);
+      if (blockReason) {
+        return {
+          ok: false,
+          latencyMs,
+          message: `模型因安全策略拦截了本次城池规划输出（${blockReason}），可调整措辞重试或改用本地秒解析。`,
+          errorKind: 'unknown',
+        };
+      }
+      return {
+        ok: false,
+        latencyMs,
+        message: 'AI 返回了空白内容，未能生成城池蓝图，请重试或改用本地秒解析。',
+        errorKind: 'unknown',
+      };
+    }
+
+    const extractedObj = parseCityBlueprintJsonText(rawText);
+    if (!extractedObj) {
+      return {
+        ok: false,
+        latencyMs,
+        message: 'AI 回复中未找到可解析的城池蓝图 JSON，请重试或改用「本地秒解析（0 费用）」。',
+        errorKind: 'unknown',
+      };
+    }
+
+    const normalized = normalizeCityBlueprintSpec(extractedObj, {
+      title: options.context?.cityName,
+      settlementKind: options.context?.settlementKind,
+    });
+
+    const blueprint: CityBlueprintSpec = {
+      ...normalized,
+      ...(trimmedPrompt ? { rawPrompt: trimmedPrompt } : {}),
+    };
+
+    return {
+      ok: true,
+      blueprint,
+      latencyMs,
+      message: `AI 已规划 ${blueprint.tiers.length} 层、${blueprint.landmarks.length} 处地标与 ${blueprint.namedStreets.length} 条命名街道（耗时 ${latencyMs} ms）。`,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        latencyMs,
+        message: '已取消 AI 城池规划。',
+        errorKind: 'network',
+      };
+    }
+    if (linked.didTimeout()) {
+      return {
+        ok: false,
+        latencyMs,
+        message: 'AI 城池规划请求超时，请检查网络或代理设置后重试。',
+        errorKind: 'network',
+      };
+    }
+    const translated = translateAiVisionError(err);
+    return {
+      ok: false,
+      latencyMs,
+      message: redactSecrets(translated.message, sanitized.apiKey),
+      errorKind: translated.errorKind,
+    };
+  } finally {
+    linked.cleanup();
+  }
 }

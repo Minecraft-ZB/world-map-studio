@@ -1,0 +1,1730 @@
+/**
+ * World Map Studio — Multi-Tier Vertical City & RPG Blueprint Customizer Modal (`CityBlueprintModal.tsx`)
+ *
+ * Clean 3-zone workflow in plain Chinese (zero native alert/confirm/prompt dialogs):
+ *  1. Top Zone   : 3 spatial stack-mode cards (`单层平铺` / `阶梯多层塔城` / `同宽叠层巨构`)
+ *                  + 3 one-click RPG presets (`CITY_BLUEPRINT_PRESETS`)
+ *  2. Middle Zone: Plain-language prompt textarea (supports drag-drop / picking `.json`/`.txt` Worldbook)
+ *                  + Dual actions:「⚡ 本地秒解析（0 费用）」and「✨ AI 深度规划」(reusing saved BYOK config)
+ *  3. Lower Zone : Lightweight interactive blueprint editor for Tiers, Quick-Add Landmark Chips,
+ *                  16-category RPG Landmarks (name / category / tier / size / summary), and Named Streets
+ *  4. Footer     : Primary CTA「开始生成多层城池」or「确认重塑当前城池」
+ */
+
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Building2,
+  CheckCircle2,
+  Dices,
+  FileUp,
+  KeyRound,
+  Landmark,
+  Layers,
+  Loader2,
+  MapPin,
+  Plus,
+  Route,
+  Sparkles,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  extractKnownPlacesFromWorldbookText,
+  loadAiVisionConfig,
+  loadSavedAiVisionProfiles,
+  planCityBlueprintWithAi,
+  saveAiVisionConfig,
+  type AiVisionProviderConfig,
+  type SavedAiVisionProfile,
+} from '../adapters';
+import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  CITY_BLUEPRINT_PRESETS,
+  CITY_LANDMARK_CATEGORY_META,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+  deepClone,
+  normalizeCityBlueprintSpec,
+  parseCityBlueprintPrompt,
+} from '../engine';
+import {
+  ALL_CITY_LANDMARK_CATEGORIES,
+  type CityBlueprintPreset,
+  type CityBlueprintSpec,
+  type CityLandmarkCategory,
+  type CityLandmarkSize,
+  type CityLandmarkSpec,
+  type CityNamedStreetSpec,
+  type CityStackMode,
+  type CityTierSpec,
+  type SettlementKind,
+  type StreetLayoutScene,
+} from '../schema';
+import { generateRandomSeed, type UseMapStudioReturn } from '../state';
+
+interface CityBlueprintModalProps {
+  studio: UseMapStudioReturn;
+}
+
+const STACK_MODE_CARDS: ReadonlyArray<{
+  mode: CityStackMode;
+  title: string;
+  subtitle: string;
+  badge: string;
+}> = [
+  {
+    mode: 'single',
+    title: '单层平铺',
+    subtitle: '传统单层城墙城市、海港商埠或乡村聚落',
+    badge: '1 层',
+  },
+  {
+    mode: 'tiered_citadel',
+    title: '阶梯多层塔城',
+    subtitle: '外城 → 中城 → 顶层王宫逐层收窄抬升，可附地下层',
+    badge: '推荐',
+  },
+  {
+    mode: 'stacked_decks',
+    title: '同宽叠层巨构',
+    subtitle: '上下同宽甲板都市（蒸汽工业、赛博上下城、浮空城）',
+    badge: '叠层',
+  },
+];
+
+const LANDMARK_SIZE_LABELS: Record<CityLandmarkSize, string> = {
+  monumental: '宏伟',
+  large: '大型',
+  medium: '中型',
+  small: '小型',
+};
+
+const NAMED_STREET_KIND_LABELS: Record<NonNullable<CityNamedStreetSpec['kind']>, string> = {
+  arterial: '主干大道',
+  street: '商业街',
+  alley: '暗巷',
+  rail: '铁道线',
+  dirt_path: '土路',
+};
+
+const QUICK_ADD_LANDMARK_CHIPS: ReadonlyArray<{
+  label: string;
+  category: CityLandmarkCategory;
+  defaultName: string;
+}> = [
+  { label: '王宫', category: 'palace', defaultName: '星辉王宫' },
+  { label: '炼金公会', category: 'alchemy_guild', defaultName: '炼金术师公会' },
+  { label: '冒险者公会', category: 'adventurer_guild', defaultName: '冒险者公会' },
+  { label: '旅店', category: 'inn', defaultName: '金穗旅店' },
+  { label: '酒馆', category: 'tavern', defaultName: '橡木酒馆' },
+  { label: '圣殿', category: 'cathedral', defaultName: '晨曦圣殿' },
+  { label: '学院', category: 'academy', defaultName: '奥术学院' },
+  { label: '集市', category: 'market', defaultName: '白银大集市' },
+  { label: '铁匠铺', category: 'smith', defaultName: '矮人炉坊' },
+  { label: '黑市', category: 'black_market', defaultName: '影巷黑市' },
+];
+
+const SYSTEM_WORLDBOOK_TITLE_RE =
+  /(?:状态栏|属性栏|提示词|写作规则|输出格式|规则说明|更新日志|思维链|系统提示|变量|正则|前端|美化|mvu|ooc|system|prompt|rules?|template|regex)/i;
+
+function makeLocalId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function getPreferredTierIdForCategory(
+  tiers: readonly CityTierSpec[],
+  category: CityLandmarkCategory,
+): string {
+  if (tiers.length === 0) return 'floor-1f';
+  const sortedAsc = [...tiers].sort((a, b) => a.zIndex - b.zIndex);
+  const aboveGround = sortedAsc.filter((t) => t.zIndex >= 0);
+  const underground = sortedAsc.filter((t) => t.zIndex < 0);
+  const ground = aboveGround[0] ?? sortedAsc[0];
+  const top = aboveGround[aboveGround.length - 1] ?? sortedAsc[sortedAsc.length - 1];
+  const mid =
+    aboveGround.length >= 3
+      ? aboveGround[Math.floor(aboveGround.length / 2)]
+      : aboveGround[aboveGround.length - 1] ?? ground;
+
+  if (category === 'black_market' && underground.length > 0) {
+    return underground[underground.length - 1].id;
+  }
+  if (category === 'palace' || category === 'cathedral') {
+    return top.id;
+  }
+  if (
+    category === 'alchemy_guild' ||
+    category === 'academy' ||
+    category === 'library' ||
+    category === 'market'
+  ) {
+    return mid.id;
+  }
+  return ground.id;
+}
+
+function buildInitialBlueprintFromCurrentDoc(
+  studio: UseMapStudioReturn,
+  fallbackTitle: string,
+  fallbackKind: SettlementKind,
+): CityBlueprintSpec {
+  const { document: doc, scene, zLayers } = studio;
+  const savedBp = doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+    | unknown
+    | undefined as CityBlueprintSpec | undefined;
+  if (savedBp && typeof savedBp === 'object') {
+    return normalizeCityBlueprintSpec(deepClone(savedBp), {
+      title: savedBp.title?.trim() || fallbackTitle,
+      settlementKind: savedBp.settlementKind ?? fallbackKind,
+    });
+  }
+
+  const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
+    | Record<string, StreetLayoutScene>
+    | undefined;
+  const floorLayers = zLayers.filter((l) => l.kind === 'floor');
+
+  if (byLayer && floorLayers.length > 0) {
+    const tiers: CityTierSpec[] = [...floorLayers]
+      .sort((a, b) => a.zIndex - b.zIndex)
+      .map((layer) => {
+        const meta = byLayer[layer.id]?.tierMeta;
+        return {
+          id: layer.id,
+          zIndex: layer.zIndex,
+          label: layer.label,
+          shortCode:
+            meta?.shortCode ??
+            (layer.zIndex < 0 ? `B${Math.abs(layer.zIndex)}` : `${layer.zIndex + 1}F`),
+          role:
+            (meta?.role as CityTierSpec['role']) ??
+            (layer.zIndex < 0 ? 'underworld' : layer.zIndex === 0 ? 'outer' : 'citadel'),
+          radiusRatio: meta?.radiusRatio ?? 1,
+        };
+      });
+
+    const landmarks: CityLandmarkSpec[] = [];
+    const namedStreets: CityNamedStreetSpec[] = [];
+    const seenStreetKeys = new Set<string>();
+
+    for (const tier of tiers) {
+      const layout = byLayer[tier.id];
+      if (!layout) continue;
+      for (const lm of layout.landmarks ?? []) {
+        landmarks.push({
+          id: lm.id,
+          name: lm.name,
+          category: lm.category,
+          tierId: tier.id,
+          size: lm.size,
+          summary: lm.summary,
+        });
+      }
+      for (const st of layout.streets ?? []) {
+        if (!st.name?.trim()) continue;
+        const key = `${tier.id}::${st.name.trim()}`;
+        if (seenStreetKeys.has(key)) continue;
+        seenStreetKeys.add(key);
+        namedStreets.push({
+          id: st.id,
+          name: st.name.trim(),
+          tierId: tier.id,
+          kind: st.kind,
+          summary: st.summary,
+        });
+      }
+    }
+
+    const firstMeta = byLayer[tiers[0]?.id]?.tierMeta;
+    return normalizeCityBlueprintSpec(
+      {
+        title: fallbackTitle,
+        settlementKind: fallbackKind,
+        stackMode:
+          firstMeta?.stackMode ?? (tiers.length > 1 ? 'tiered_citadel' : 'single'),
+        tiers,
+        landmarks,
+        namedStreets,
+      },
+      { title: fallbackTitle, settlementKind: fallbackKind },
+    );
+  }
+
+  // Fallback for existing single-layer street map without a saved blueprint
+  const singleLandmarks: CityLandmarkSpec[] = (scene.streetLayout?.landmarks ?? []).map(
+    (lm) => ({
+      id: lm.id,
+      name: lm.name,
+      category: lm.category,
+      tierId: 'floor-1f',
+      size: lm.size,
+      summary: lm.summary,
+    }),
+  );
+  const singleStreets: CityNamedStreetSpec[] = (scene.streetLayout?.streets ?? [])
+    .filter((st) => Boolean(st.name?.trim()))
+    .map((st) => ({
+      id: st.id,
+      name: st.name!.trim(),
+      tierId: 'floor-1f',
+      kind: st.kind,
+      summary: st.summary,
+    }));
+
+  return normalizeCityBlueprintSpec(
+    {
+      title: fallbackTitle,
+      settlementKind: fallbackKind,
+      stackMode: 'single',
+      tiers: [
+        {
+          id: 'floor-1f',
+          zIndex: 0,
+          label: `${fallbackTitle}·主城区`,
+          shortCode: '1F',
+          role: 'outer',
+          radiusRatio: 1,
+        },
+      ],
+      landmarks: singleLandmarks,
+      namedStreets: singleStreets,
+    },
+    { title: fallbackTitle, settlementKind: fallbackKind },
+  );
+}
+
+function extractCityLoreFromWorldbookFile(
+  rawText: string,
+  fileName: string,
+  cityName: string,
+): { excerpt: string; summaryLabel: string } {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) {
+    return { excerpt: '', summaryLabel: '文件内容为空' };
+  }
+
+  if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(cleaned);
+      const rawEntries: Record<string, unknown>[] = [];
+      const collectEntries = (node: unknown) => {
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              rawEntries.push(item as Record<string, unknown>);
+            }
+          }
+        } else if (node && typeof node === 'object') {
+          const rec = node as Record<string, unknown>;
+          for (const val of Object.values(rec)) {
+            if (val && typeof val === 'object' && !Array.isArray(val)) {
+              rawEntries.push(val as Record<string, unknown>);
+            }
+          }
+        }
+      };
+
+      if (Array.isArray(parsed)) {
+        collectEntries(parsed);
+      } else if (parsed && typeof parsed === 'object') {
+        const root = parsed as Record<string, unknown>;
+        if (root.entries) {
+          collectEntries(root.entries);
+        } else if (
+          root.character_book &&
+          typeof root.character_book === 'object' &&
+          'entries' in (root.character_book as Record<string, unknown>)
+        ) {
+          collectEntries((root.character_book as Record<string, unknown>).entries);
+        } else if (
+          root.data &&
+          typeof root.data === 'object' &&
+          (root.data as Record<string, unknown>).character_book &&
+          typeof (root.data as Record<string, unknown>).character_book === 'object'
+        ) {
+          collectEntries(
+            ((root.data as Record<string, unknown>).character_book as Record<string, unknown>)
+              .entries,
+          );
+        }
+      }
+
+      const cityKey = cityName.trim().toLowerCase();
+      const scored: Array<{ score: number; text: string }> = [];
+
+      for (const entry of rawEntries) {
+        const title = [entry.comment, entry.name, entry.title]
+          .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          ?.trim();
+        const content = [entry.content, entry.description, entry.text]
+          .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          ?.trim();
+        if (title && SYSTEM_WORLDBOOK_TITLE_RE.test(title)) continue;
+        if (!title && !content) continue;
+
+        const combined = `${title ?? ''} ${content ?? ''}`;
+        let score = 1;
+        if (cityKey && combined.toLowerCase().includes(cityKey)) {
+          score += 10;
+        }
+        if (/(?:城|王都|港|街|层|公会|王宫|酒馆|旅店|圣殿|学院|黑市|城区)/.test(combined)) {
+          score += 3;
+        }
+        const snippet = [title ? `【${title}】` : '', (content ?? '').slice(0, 380)]
+          .filter(Boolean)
+          .join('');
+        scored.push({ score, text: snippet });
+      }
+
+      if (scored.length > 0) {
+        scored.sort((a, b) => b.score - a.score);
+        const picked = scored.slice(0, 8).map((s) => s.text);
+        const excerpt = picked.join('\n').slice(0, 2800);
+        return {
+          excerpt,
+          summaryLabel: `已从「${fileName}」提取 ${picked.length} 条城池相关设定`,
+        };
+      }
+    } catch {
+      // Fallback to place-name extraction / raw text below
+    }
+  }
+
+  const placeRes = extractKnownPlacesFromWorldbookText(cleaned, fileName);
+  if (placeRes.places.length > 0 && /\.json$/i.test(fileName)) {
+    return {
+      excerpt: `相关地名与建筑参考：${placeRes.places.slice(0, 30).join('、')}`,
+      summaryLabel: `已从「${fileName}」提取 ${placeRes.places.length} 个地名参考`,
+    };
+  }
+
+  return {
+    excerpt: cleaned.slice(0, 2800),
+    summaryLabel: `已导入文本设定「${fileName}」（${Math.min(cleaned.length, 2800)} 字）`,
+  };
+}
+
+export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
+  const {
+    document: doc,
+    scene,
+    activeZLayer,
+    cityBlueprintModalState,
+    closeCityBlueprintModal,
+    generateCityFromBlueprint,
+    aiExtractOpen,
+    openAiExtract,
+    showToast,
+  } = studio;
+
+  const isOpen = cityBlueprintModalState.open;
+  const isReshape = cityBlueprintModalState.mode === 'reshape-current';
+
+  // Resolve target settlement context
+  const targetSettlement = useMemo(() => {
+    if (isReshape) return null;
+    const targetId = cityBlueprintModalState.targetSettlementId;
+    if (!targetId) return null;
+    return (
+      doc.layers.settlements.find((s) => s.id === targetId) ??
+      (activeZLayer.settlements ?? []).find((s) => s.id === targetId) ??
+      null
+    );
+  }, [
+    activeZLayer.settlements,
+    cityBlueprintModalState.targetSettlementId,
+    doc.layers.settlements,
+    isReshape,
+  ]);
+
+  const initialCityTitle = isReshape
+    ? doc.meta.title
+    : targetSettlement?.name ?? doc.meta.title ?? '王都';
+  const initialSettlementKind: SettlementKind = isReshape
+    ? scene.streetLayout?.settlementKind ?? 'city'
+    : targetSettlement?.kind ?? 'city';
+
+  const [cityTitle, setCityTitle] = useState<string>(initialCityTitle);
+  const [promptText, setPromptText] = useState<string>('');
+  const [blueprint, setBlueprint] = useState<CityBlueprintSpec>(() =>
+    deepClone(CITY_BLUEPRINT_PRESETS[0].blueprint),
+  );
+  const [customSeed, setCustomSeed] = useState<string>('');
+  const [worldbookName, setWorldbookName] = useState<string | null>(null);
+  const [worldbookExcerpt, setWorldbookExcerpt] = useState<string>('');
+  const [worldbookDragOver, setWorldbookDragOver] = useState<boolean>(false);
+
+  // BYOK AI config synced from localStorage (0 duplicate config)
+  const [aiConfig, setAiConfig] = useState<AiVisionProviderConfig>(() =>
+    loadAiVisionConfig(),
+  );
+  const [savedProfiles, setSavedProfiles] = useState<SavedAiVisionProfile[]>(() =>
+    loadSavedAiVisionProfiles(),
+  );
+  const [activeProfileId, setActiveProfileId] = useState<string>('');
+  const [aiMissingKeyHint, setAiMissingKeyHint] = useState<boolean>(false);
+  const [aiPlanning, setAiPlanning] = useState<boolean>(false);
+  const [plannerNotice, setPlannerNotice] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const worldbookInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Initialize modal state cleanly every time it opens
+  useEffect(() => {
+    if (!isOpen) {
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+      setAiPlanning(false);
+      setSubmitting(false);
+      return;
+    }
+
+    const cfg = loadAiVisionConfig();
+    const profiles = loadSavedAiVisionProfiles();
+    setAiConfig(cfg);
+    setSavedProfiles(profiles);
+    const matched = profiles.find(
+      (p) =>
+        p.config.provider === cfg.provider &&
+        p.config.baseUrl === cfg.baseUrl &&
+        p.config.model === cfg.model &&
+        p.config.apiKey === cfg.apiKey,
+    );
+    setActiveProfileId(matched?.id ?? '');
+    setAiMissingKeyHint(false);
+    setPlannerNotice(null);
+    setWorldbookName(null);
+    setWorldbookExcerpt('');
+    setCustomSeed('');
+    setCityTitle(initialCityTitle);
+
+    if (isReshape) {
+      const initialBp = buildInitialBlueprintFromCurrentDoc(
+        studio,
+        initialCityTitle,
+        initialSettlementKind,
+      );
+      setBlueprint(initialBp);
+      setPromptText(initialBp.rawPrompt ?? '');
+    } else {
+      // Pick a fitting default preset based on settlement kind
+      const defaultPreset =
+        initialSettlementKind === 'port'
+          ? CITY_BLUEPRINT_PRESETS[1]
+          : CITY_BLUEPRINT_PRESETS[0];
+      const nextBp = normalizeCityBlueprintSpec(deepClone(defaultPreset.blueprint), {
+        title: initialCityTitle,
+        settlementKind: initialSettlementKind,
+      });
+      setBlueprint(nextBp);
+      setPromptText(defaultPreset.samplePrompt);
+    }
+  }, [isOpen, isReshape, cityBlueprintModalState.targetSettlementId]);
+
+  // Refresh BYOK config immediately when user returns from AiExtractModal
+  useEffect(() => {
+    if (isOpen && !aiExtractOpen) {
+      const refreshed = loadAiVisionConfig();
+      const profiles = loadSavedAiVisionProfiles();
+      setAiConfig(refreshed);
+      setSavedProfiles(profiles);
+      if (refreshed.apiKey.trim()) {
+        setAiMissingKeyHint(false);
+      }
+    }
+  }, [aiExtractOpen, isOpen]);
+
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+    };
+  }, []);
+
+  const sortedTiersDesc = useMemo(
+    () => [...blueprint.tiers].sort((a, b) => b.zIndex - a.zIndex),
+    [blueprint.tiers],
+  );
+
+  const tierLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of blueprint.tiers) {
+      map.set(t.id, `${t.shortCode} · ${t.label}`);
+    }
+    return map;
+  }, [blueprint.tiers]);
+
+  if (!isOpen) {
+    return null;
+  }
+
+  /* ---- Stack Mode & Presets ---- */
+
+  const handleSelectStackMode = (nextMode: CityStackMode) => {
+    setBlueprint((prev) => {
+      if (nextMode === 'single') {
+        const primaryTier =
+          prev.tiers.find((t) => t.zIndex === 0) ??
+          prev.tiers[0] ?? {
+            id: 'floor-1f',
+            zIndex: 0,
+            label: `${cityTitle || '城池'}·主城区`,
+            shortCode: '1F',
+            role: 'outer' as const,
+            radiusRatio: 1,
+          };
+        const singleTier: CityTierSpec = {
+          ...primaryTier,
+          zIndex: 0,
+          shortCode: '1F',
+          radiusRatio: 1,
+        };
+        return {
+          ...prev,
+          stackMode: 'single',
+          tiers: [singleTier],
+          landmarks: prev.landmarks.map((lm) => ({ ...lm, tierId: singleTier.id })),
+          namedStreets: prev.namedStreets.map((st) => ({ ...st, tierId: singleTier.id })),
+        };
+      }
+
+      if (prev.tiers.length < 2) {
+        const baseTier: CityTierSpec = prev.tiers[0]
+          ? { ...prev.tiers[0], zIndex: 0, shortCode: '1F', radiusRatio: 1 }
+          : {
+              id: 'floor-1f',
+              zIndex: 0,
+              label: nextMode === 'stacked_decks' ? '下城工坊层' : '一层·外城平民区',
+              shortCode: '1F',
+              role: nextMode === 'stacked_decks' ? 'deck' : 'outer',
+              radiusRatio: nextMode === 'stacked_decks' ? 0.96 : 1,
+            };
+        const nextTiers: CityTierSpec[] =
+          nextMode === 'stacked_decks'
+            ? [
+                { ...baseTier, radiusRatio: 0.96, role: 'deck' },
+                {
+                  id: 'floor-2f',
+                  zIndex: 1,
+                  label: '上城议会甲板',
+                  shortCode: '2F',
+                  role: 'deck',
+                  radiusRatio: 0.96,
+                },
+              ]
+            : [
+                baseTier,
+                {
+                  id: 'floor-2f',
+                  zIndex: 1,
+                  label: '二层·商业与公会层',
+                  shortCode: '2F',
+                  role: 'commercial',
+                  radiusRatio: 0.72,
+                },
+                {
+                  id: 'floor-3f',
+                  zIndex: 2,
+                  label: '三层·王宫高台',
+                  shortCode: '3F',
+                  role: 'citadel',
+                  radiusRatio: 0.48,
+                },
+              ];
+        return {
+          ...prev,
+          stackMode: nextMode,
+          tiers: nextTiers,
+        };
+      }
+
+      const adjustedTiers = prev.tiers.map((t, idx) => ({
+        ...t,
+        radiusRatio:
+          nextMode === 'stacked_decks'
+            ? 0.96
+            : t.zIndex < 0
+              ? 0.85
+              : t.zIndex === 0
+                ? 1
+                : Math.max(0.4, Math.round((1 - idx * 0.22) * 100) / 100),
+      }));
+      return {
+        ...prev,
+        stackMode: nextMode,
+        tiers: adjustedTiers,
+      };
+    });
+  };
+
+  const handleApplyPreset = (preset: CityBlueprintPreset) => {
+    const resolvedTitle = cityTitle.trim() || preset.blueprint.title || initialCityTitle;
+    const parsed = normalizeCityBlueprintSpec(deepClone(preset.blueprint), {
+      title: resolvedTitle,
+      settlementKind: initialSettlementKind,
+    });
+    parsed.title = resolvedTitle;
+    parsed.presetId = preset.id;
+    parsed.rawPrompt = preset.samplePrompt;
+    setPromptText(preset.samplePrompt);
+    setBlueprint(parsed);
+    setPlannerNotice({
+      tone: 'success',
+      message: `已载入预设「${preset.name}」（${parsed.tiers.length} 层 · ${parsed.landmarks.length} 处地标 · ${parsed.namedStreets.length} 条街道），可直接生成或微调。`,
+    });
+  };
+
+  /* ---- Worldbook Drop / Upload ---- */
+
+  const handleWorldbookFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const extracted = extractCityLoreFromWorldbookFile(
+        text,
+        file.name,
+        cityTitle || initialCityTitle,
+      );
+      if (!extracted.excerpt) {
+        showToast('未能从该文件提取到有效的城池设定文本', 'warning');
+        return;
+      }
+      setWorldbookName(file.name);
+      setWorldbookExcerpt(extracted.excerpt);
+      setPromptText((prev) =>
+        prev.trim()
+          ? `${prev.trim()}\n\n${extracted.excerpt}`
+          : extracted.excerpt,
+      );
+      setPlannerNotice({
+        tone: 'success',
+        message: `${extracted.summaryLabel}，点击「⚡ 本地秒解析」或「✨ AI 深度规划」即可生成蓝图。`,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取世界书文件失败', 'error');
+    }
+  };
+
+  const handlePromptDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setWorldbookDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    void handleWorldbookFile(file);
+  };
+
+  /* ---- Local 0-Cost Parse & AI Deep Plan ---- */
+
+  const handleLocalParse = () => {
+    const combinedPrompt = promptText.trim() || worldbookExcerpt.trim();
+    if (!combinedPrompt) {
+      setPlannerNotice({
+        tone: 'warning',
+        message: '请先输入一段大白话城池设想，或点上方 RPG 预设模板体验！',
+      });
+      return;
+    }
+    const parsed = parseCityBlueprintPrompt(combinedPrompt, {
+      title: cityTitle.trim() || initialCityTitle,
+      settlementKind: initialSettlementKind,
+      preferredStackMode: blueprint.stackMode,
+    });
+    setBlueprint(parsed);
+    setAiMissingKeyHint(false);
+    setPlannerNotice({
+      tone: 'success',
+      message: `⚡ 本地秒解析完成（0 费用）：已识别 ${parsed.tiers.length} 层、${parsed.landmarks.length} 处地标与 ${parsed.namedStreets.length} 条地标街道。`,
+    });
+  };
+
+  const handleAiDeepPlan = async () => {
+    if (aiPlanning) return;
+    const latestConfig = aiConfig;
+    if (!latestConfig.apiKey.trim()) {
+      setAiMissingKeyHint(true);
+      setPlannerNotice({
+        tone: 'warning',
+        message: '尚未配置 AI 接口 Key，可先用免费「⚡ 本地秒解析」，或点右侧「去配置 API」填一次 Key 后全站通用。',
+      });
+      return;
+    }
+
+    const combinedPrompt = promptText.trim() || worldbookExcerpt.trim();
+    if (!combinedPrompt) {
+      setPlannerNotice({
+        tone: 'warning',
+        message: '请先填写城池构想描述或导入世界书片段，再让 AI 深度规划。',
+      });
+      return;
+    }
+
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiMissingKeyHint(false);
+    setAiPlanning(true);
+    setPlannerNotice(null);
+
+    const anchorsSummary = (scene.boundaryAnchors ?? [])
+      .map((a) => a.label)
+      .filter(Boolean);
+
+    try {
+      const res = await planCityBlueprintWithAi({
+        config: latestConfig,
+        promptText: promptText.trim(),
+        context: {
+          cityName: cityTitle.trim() || initialCityTitle,
+          settlementKind: initialSettlementKind,
+          preferredStackMode: blueprint.stackMode,
+          existingAnchorsSummary: anchorsSummary.length > 0 ? anchorsSummary : undefined,
+          worldbookExcerpt: worldbookExcerpt.trim() || undefined,
+        },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      if (res.ok && res.blueprint) {
+        setBlueprint(res.blueprint);
+        if (res.blueprint.title?.trim() && !cityTitle.trim()) {
+          setCityTitle(res.blueprint.title.trim());
+        }
+        setPlannerNotice({
+          tone: 'success',
+          message: `✨ ${res.message}`,
+        });
+      } else {
+        setPlannerNotice({
+          tone: 'error',
+          message: res.message,
+        });
+      }
+    } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      setAiPlanning(false);
+    }
+  };
+
+  const handleCancelAiPlan = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiPlanning(false);
+    setPlannerNotice({
+      tone: 'warning',
+      message: '已取消 AI 城池规划请求。',
+    });
+  };
+
+  const handleSelectSavedProfile = (profileId: string) => {
+    setActiveProfileId(profileId);
+    const found = savedProfiles.find((p) => p.id === profileId);
+    if (!found) return;
+    setAiConfig(found.config);
+    saveAiVisionConfig(found.config);
+    if (found.config.apiKey.trim()) {
+      setAiMissingKeyHint(false);
+    }
+  };
+
+  /* ---- Lower Blueprint Editor Mutations ---- */
+
+  const handleAddTier = (underground: boolean) => {
+    setBlueprint((prev) => {
+      const above = prev.tiers.filter((t) => t.zIndex >= 0);
+      const below = prev.tiers.filter((t) => t.zIndex < 0);
+      const nextZ = underground
+        ? below.length > 0
+          ? Math.min(...below.map((t) => t.zIndex)) - 1
+          : -1
+        : above.length > 0
+          ? Math.max(...above.map((t) => t.zIndex)) + 1
+          : 0;
+      const shortCode = underground
+        ? `B${Math.abs(nextZ)}`
+        : `${above.length + 1}F`;
+      let tierId = `floor-${shortCode.toLowerCase()}`;
+      let suffix = 2;
+      while (prev.tiers.some((t) => t.id === tierId)) {
+        tierId = `floor-${shortCode.toLowerCase()}-${suffix}`;
+        suffix += 1;
+      }
+      const nextMode: CityStackMode =
+        prev.stackMode === 'single' ? 'tiered_citadel' : prev.stackMode;
+      const label = underground
+        ? `地下${Math.abs(nextZ)}层·暗渠黑市`
+        : nextMode === 'stacked_decks'
+          ? `${shortCode}·上层甲板`
+          : `第${above.length + 1}层·高台城区`;
+      const radiusRatio = underground
+        ? 0.84
+        : nextMode === 'stacked_decks'
+          ? 0.96
+          : Math.max(0.38, Math.round((1 - above.length * 0.22) * 100) / 100);
+      const newTier: CityTierSpec = {
+        id: tierId,
+        zIndex: nextZ,
+        label,
+        shortCode,
+        role: underground ? 'underworld' : nextMode === 'stacked_decks' ? 'deck' : 'citadel',
+        radiusRatio,
+      };
+      return {
+        ...prev,
+        stackMode: nextMode,
+        tiers: [...prev.tiers, newTier].sort((a, b) => a.zIndex - b.zIndex),
+      };
+    });
+  };
+
+  const handleUpdateTierLabel = (tierId: string, nextLabel: string) => {
+    setBlueprint((prev) => ({
+      ...prev,
+      tiers: prev.tiers.map((t) => (t.id === tierId ? { ...t, label: nextLabel } : t)),
+    }));
+  };
+
+  const handleDeleteTier = (tierId: string) => {
+    setBlueprint((prev) => {
+      if (prev.tiers.length <= 1) return prev;
+      const remaining = prev.tiers.filter((t) => t.id !== tierId);
+      const fallbackTier =
+        remaining.find((t) => t.zIndex === 0) ?? remaining[0];
+      return {
+        ...prev,
+        stackMode: remaining.length === 1 ? 'single' : prev.stackMode,
+        tiers: remaining,
+        landmarks: prev.landmarks.map((lm) =>
+          lm.tierId === tierId ? { ...lm, tierId: fallbackTier.id } : lm,
+        ),
+        namedStreets: prev.namedStreets.map((st) =>
+          st.tierId === tierId ? { ...st, tierId: fallbackTier.id } : st,
+        ),
+      };
+    });
+  };
+
+  const handleQuickAddLandmark = (
+    category: CityLandmarkCategory,
+    defaultName: string,
+  ) => {
+    setBlueprint((prev) => {
+      const meta = CITY_LANDMARK_CATEGORY_META[category];
+      const existingSameCat = prev.landmarks.filter((l) => l.category === category).length;
+      const name =
+        existingSameCat === 0 ? defaultName : `${defaultName} ${existingSameCat + 1}`;
+      const tierId = getPreferredTierIdForCategory(prev.tiers, category);
+      const added: CityLandmarkSpec = {
+        id: makeLocalId('lm'),
+        name,
+        category,
+        tierId,
+        size: meta.defaultSize,
+        districtHint: meta.defaultDistrict,
+        summary: meta.defaultSummary,
+      };
+      return {
+        ...prev,
+        landmarks: [...prev.landmarks, added],
+      };
+    });
+  };
+
+  const handleQuickAddStreet = () => {
+    setBlueprint((prev) => {
+      const primaryTier =
+        prev.tiers.find((t) => t.zIndex === 0) ?? prev.tiers[0];
+      const count = prev.namedStreets.length + 1;
+      const added: CityNamedStreetSpec = {
+        id: makeLocalId('st'),
+        name: count === 1 ? '白银商业大道' : `星辉长街 ${count}`,
+        tierId: primaryTier?.id ?? 'floor-1f',
+        kind: count === 1 ? 'arterial' : 'street',
+      };
+      return {
+        ...prev,
+        namedStreets: [...prev.namedStreets, added],
+      };
+    });
+  };
+
+  const handleUpdateLandmark = (
+    landmarkId: string,
+    patch: Partial<CityLandmarkSpec>,
+  ) => {
+    setBlueprint((prev) => ({
+      ...prev,
+      landmarks: prev.landmarks.map((lm) =>
+        lm.id === landmarkId ? { ...lm, ...patch } : lm,
+      ),
+    }));
+  };
+
+  const handleDeleteLandmark = (landmarkId: string) => {
+    setBlueprint((prev) => ({
+      ...prev,
+      landmarks: prev.landmarks.filter((lm) => lm.id !== landmarkId),
+    }));
+  };
+
+  const handleUpdateStreet = (
+    streetId: string,
+    patch: Partial<CityNamedStreetSpec>,
+  ) => {
+    setBlueprint((prev) => ({
+      ...prev,
+      namedStreets: prev.namedStreets.map((st) =>
+        st.id === streetId ? { ...st, ...patch } : st,
+      ),
+    }));
+  };
+
+  const handleDeleteStreet = (streetId: string) => {
+    setBlueprint((prev) => ({
+      ...prev,
+      namedStreets: prev.namedStreets.filter((st) => st.id !== streetId),
+    }));
+  };
+
+  /* ---- Final Submit ---- */
+
+  const handleConfirmGenerate = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const finalSpec = normalizeCityBlueprintSpec(
+        {
+          ...blueprint,
+          title: cityTitle.trim() || initialCityTitle,
+          settlementKind: initialSettlementKind,
+          rawPrompt: promptText.trim() || undefined,
+        },
+        {
+          title: cityTitle.trim() || initialCityTitle,
+          settlementKind: initialSettlementKind,
+        },
+      );
+      await generateCityFromBlueprint(finalSpec, {
+        seed: customSeed.trim() || undefined,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={isReshape ? '定制分层与地标' : '定制多层城池'}
+      className="fixed inset-0 z-[45] flex items-center justify-center bg-black/45 p-2 backdrop-blur-xs sm:p-4 md:p-6"
+      onClick={closeCityBlueprintModal}
+    >
+      <div
+        className="wms-glass-elevated flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Hidden Worldbook File Input */}
+        <input
+          ref={worldbookInputRef}
+          type="file"
+          accept=".json,.txt,application/json,text/plain"
+          aria-label="导入世界书城池设定文件"
+          className="hidden"
+          onChange={(e) => {
+            void handleWorldbookFile(e.target.files?.[0]);
+            e.currentTarget.value = '';
+          }}
+        />
+
+        {/* ==================== HEADER ==================== */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--wms-border)] px-4 py-3 sm:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]">
+              <Landmark className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h2 className="m-0 truncate text-[15px] font-semibold sm:text-[16px]">
+                {isReshape ? '🏛️ 定制当前城池的分层与地标' : '✨ 定制多层城池与 RPG 地标'}
+              </h2>
+              <p className="m-0 truncate text-[11.5px] text-[var(--wms-text-muted)]">
+                用大白话写下楼层、公会、酒馆和地标街，支持 0 费用本地秒解析或 AI 深度扩写
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label className="hidden items-center gap-1.5 text-[12px] text-[var(--wms-text-muted)] sm:inline-flex">
+              <span>城池名</span>
+              <input
+                type="text"
+                value={cityTitle}
+                onChange={(e) => setCityTitle(e.target.value)}
+                placeholder="输入城池名称"
+                aria-label="城池名称"
+                className="w-[148px] rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={closeCityBlueprintModal}
+              aria-label="关闭定制城池弹窗"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* ==================== SCROLLABLE BODY (3 ZONES) ==================== */}
+        <div className="wms-scroll flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-3.5 sm:px-5">
+          {/* Mobile city name input */}
+          <div className="flex items-center gap-2 sm:hidden">
+            <label className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">
+              城池名称
+            </label>
+            <input
+              type="text"
+              value={cityTitle}
+              onChange={(e) => setCityTitle(e.target.value)}
+              placeholder="输入城池名称"
+              aria-label="移动端城池名称"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+            />
+          </div>
+
+          {/* ---------- TOP ZONE: Stack Mode 3 Cards + 3 One-Click RPG Presets ---------- */}
+          <section className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
+                <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                1. 选择城池空间形态
+              </span>
+              <span className="text-[11px] text-[var(--wms-text-muted)]">
+                支持单层平铺或 2–7 层立体纵深
+              </span>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="选择城池空间形态"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            >
+              {STACK_MODE_CARDS.map((card) => {
+                const active = blueprint.stackMode === card.mode;
+                return (
+                  <button
+                    key={card.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => handleSelectStackMode(card.mode)}
+                    className={`flex flex-col gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className={`text-[13px] font-semibold ${
+                          active ? 'text-[var(--wms-accent)]' : 'text-[var(--wms-text)]'
+                        }`}
+                      >
+                        {card.title}
+                      </span>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                          active
+                            ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
+                            : 'bg-[var(--wms-surface-elevated)] text-[var(--wms-text-muted)]'
+                        }`}
+                      >
+                        {card.badge}
+                      </span>
+                    </div>
+                    <p className="m-0 text-[11.5px] leading-snug text-[var(--wms-text-muted)]">
+                      {card.subtitle}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 3 One-Click RPG Preset Buttons */}
+            <div className="flex flex-col gap-1.5 pt-0.5">
+              <span className="text-[11.5px] font-medium text-[var(--wms-text-muted)]">
+                一键开箱 RPG 预设（点击立刻填入示例描述并预览蓝图）：
+              </span>
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                {CITY_BLUEPRINT_PRESETS.map((preset) => {
+                  const isActivePreset = blueprint.presetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleApplyPreset(preset)}
+                      className={`flex flex-col gap-0.5 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                        isActivePreset
+                          ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]/70'
+                          : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] hover:bg-[var(--wms-surface-hover)]'
+                      }`}
+                    >
+                      <span className="truncate text-[12.5px] font-semibold text-[var(--wms-text)]">
+                        {preset.name}
+                      </span>
+                      <span className="truncate text-[11px] text-[var(--wms-text-muted)]">
+                        {preset.subtitle}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* ---------- MIDDLE ZONE: Plain-Language Prompt + Worldbook + Parse / AI Plan ---------- */}
+          <section className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="wms-city-blueprint-prompt"
+                className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]"
+              >
+                <BookOpen className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                2. 描述你的城池（支持大白话或拖入世界书 .json / .txt）
+              </label>
+
+              <div className="flex items-center gap-1.5">
+                {worldbookName && (
+                  <span className="inline-flex max-w-[180px] items-center gap-1 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[11px] text-[var(--wms-accent)]">
+                    <span className="truncate">{worldbookName}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWorldbookName(null);
+                        setWorldbookExcerpt('');
+                      }}
+                      aria-label="清除已导入世界书"
+                      className="hover:opacity-75"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => worldbookInputRef.current?.click()}
+                  aria-label="导入世界书片段 (.json / .txt)"
+                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <FileUp className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                  导入世界书 (.json / .txt)
+                </button>
+              </div>
+            </div>
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setWorldbookDragOver(true);
+              }}
+              onDragLeave={() => setWorldbookDragOver(false)}
+              onDrop={handlePromptDrop}
+              className={`relative rounded-xl transition-colors ${
+                worldbookDragOver
+                  ? 'ring-2 ring-[var(--wms-accent)] ring-offset-1'
+                  : ''
+              }`}
+            >
+              <textarea
+                id="wms-city-blueprint-prompt"
+                rows={3}
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                placeholder="例：这是一座分三层的白石王都。一层外城有冒险者公会、老酒馆街和三家旅店；二层中城有白银商业大道、炼金术师公会和铁匠铺；三层顶层是星辉王宫与皇家圣殿；地下还有一层暗巷黑市。"
+                className="w-full resize-y rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2.5 text-[13px] leading-relaxed text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+              />
+              {worldbookDragOver && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-[var(--wms-accent-soft)]/90 text-[13px] font-semibold text-[var(--wms-accent)]">
+                  松开鼠标，提取世界书城池设定片段
+                </div>
+              )}
+            </div>
+
+            {/* Dual Action Buttons: 0-Cost Local Parse vs AI Deep Plan */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleLocalParse}
+                  disabled={aiPlanning}
+                  aria-label="本地秒解析（0 费用）"
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
+                >
+                  <Zap className="h-3.5 w-3.5 text-amber-500" />
+                  本地秒解析（0 费用）
+                </button>
+
+                {aiPlanning ? (
+                  <button
+                    type="button"
+                    onClick={handleCancelAiPlan}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--wms-danger)]/50 bg-[var(--wms-danger-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--wms-danger)]"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    AI 规划中...（点击取消）
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleAiDeepPlan()}
+                    aria-label="AI 深度规划"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-[var(--wms-accent-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-accent)] transition-opacity hover:opacity-90"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    AI 深度规划
+                  </button>
+                )}
+              </div>
+
+              {/* Active BYOK Model / Saved Profile Switcher (0 duplicate setup) */}
+              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--wms-text-muted)]">
+                {savedProfiles.length > 0 && (
+                  <select
+                    aria-label="切换已保存 AI 配置方案"
+                    value={activeProfileId}
+                    onChange={(e) => handleSelectSavedProfile(e.target.value)}
+                    className="max-w-[156px] rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                  >
+                    <option value="">
+                      当前：{aiConfig.model || '未填模型'}
+                    </option>
+                    {savedProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {savedProfiles.length === 0 && aiConfig.apiKey.trim() && (
+                  <span className="rounded-lg bg-[var(--wms-surface-elevated)] px-2 py-1 font-mono text-[11px]">
+                    已复用：{aiConfig.model}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={openAiExtract}
+                  aria-label="打开 AI 接口配置"
+                  title="复用全站本机 AI 接口配置（API Key 仅存于本机浏览器）"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  {aiConfig.apiKey.trim() ? '接口设置' : '配置 API'}
+                </button>
+              </div>
+            </div>
+
+            {/* Gentle inline hint when API key is missing (zero native dialogs) */}
+            {aiMissingKeyHint && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-[var(--wms-text)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                  尚未填写 AI API Key（本地秒解析完全免费可用，如需 AI 深度扩写请先填一次 Key）
+                </span>
+                <button
+                  type="button"
+                  onClick={openAiExtract}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  去配置 API
+                </button>
+              </div>
+            )}
+
+            {/* Inline status / parse / AI result notice */}
+            {plannerNotice && !aiMissingKeyHint && (
+              <div
+                className={`flex items-start gap-1.5 rounded-xl border px-3 py-2 text-[12px] ${
+                  plannerNotice.tone === 'success'
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-[var(--wms-text)]'
+                    : plannerNotice.tone === 'warning'
+                      ? 'border-amber-500/35 bg-amber-500/10 text-[var(--wms-text)]'
+                      : 'border-[var(--wms-danger)]/40 bg-[var(--wms-danger-soft)] text-[var(--wms-danger)]'
+                }`}
+              >
+                {plannerNotice.tone === 'success' ? (
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                ) : (
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>{plannerNotice.message}</span>
+              </div>
+            )}
+          </section>
+
+          {/* ---------- LOWER ZONE: Interactive Tiers, Landmarks & Named Streets Editor ---------- */}
+          <section className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
+                <Building2 className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                3. 蓝图清单预览与微调（楼层 · 地标建筑 · 地标街道）
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleAddTier(false)}
+                  aria-label="新增地上楼层"
+                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
+                  新增上层
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddTier(true)}
+                  aria-label="新增地下楼层"
+                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
+                  新增地下层
+                </button>
+              </div>
+            </div>
+
+            {/* 3.1 Tiers List */}
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {sortedTiersDesc.map((tier) => {
+                const lmCount = blueprint.landmarks.filter(
+                  (l) => l.tierId === tier.id,
+                ).length;
+                const stCount = blueprint.namedStreets.filter(
+                  (s) => s.tierId === tier.id,
+                ).length;
+                return (
+                  <div
+                    key={tier.id}
+                    className="flex items-center gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5"
+                  >
+                    <span className="flex h-7 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--wms-accent-soft)] font-mono text-[11px] font-bold text-[var(--wms-accent)]">
+                      {tier.shortCode}
+                    </span>
+                    <input
+                      type="text"
+                      value={tier.label}
+                      onChange={(e) => handleUpdateTierLabel(tier.id, e.target.value)}
+                      aria-label={`编辑楼层 ${tier.shortCode} 名称`}
+                      className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--wms-text)] outline-none hover:border-[var(--wms-border)] focus:border-[var(--wms-accent)] focus:bg-[var(--wms-surface)]"
+                    />
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--wms-text-muted)]">
+                      {lmCount}地标 · {stCount}街
+                    </span>
+                    <button
+                      type="button"
+                      disabled={blueprint.tiers.length <= 1}
+                      onClick={() => handleDeleteTier(tier.id)}
+                      aria-label={`删除楼层 ${tier.label}`}
+                      title={
+                        blueprint.tiers.length <= 1
+                          ? '至少保留 1 个楼层'
+                          : '删除该层（其地标会自动合并到主层）'
+                      }
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-danger-soft)] hover:text-[var(--wms-danger)] disabled:opacity-30"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 3.2 Quick-Add RPG Landmark & Street Chips */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2">
+              <span className="mr-0.5 text-[11.5px] font-medium text-[var(--wms-text-muted)]">
+                快捷添加：
+              </span>
+              {QUICK_ADD_LANDMARK_CHIPS.map((chip) => (
+                <button
+                  key={chip.category}
+                  type="button"
+                  onClick={() => handleQuickAddLandmark(chip.category, chip.defaultName)}
+                  className="inline-flex items-center gap-0.5 rounded-full border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:border-[var(--wms-accent)] hover:bg-[var(--wms-accent-soft)] hover:text-[var(--wms-accent)]"
+                >
+                  <Plus className="h-3 w-3" />
+                  {chip.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={handleQuickAddStreet}
+                className="inline-flex items-center gap-0.5 rounded-full border border-[var(--wms-accent)]/50 bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[11.5px] font-semibold text-[var(--wms-accent)] transition-opacity hover:opacity-90"
+              >
+                <Plus className="h-3 w-3" />
+                地标街
+              </button>
+            </div>
+
+            {/* 3.3 Landmarks Editable List */}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-[12px] text-[var(--wms-text-muted)]">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <MapPin className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                  RPG 地标建筑（{blueprint.landmarks.length}）
+                </span>
+                <span className="text-[11px]">
+                  每座地标均带专属复合建筑造型，生成后可点选、拖拽与继续下钻室内
+                </span>
+              </div>
+
+              {blueprint.landmarks.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--wms-border)] py-4 text-center text-[12px] text-[var(--wms-text-muted)]">
+                  暂未指定地标建筑，可点上方快捷标签添加（或直接生成基础街区）
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {blueprint.landmarks.map((lm) => {
+                    const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
+                    return (
+                      <div
+                        key={lm.id}
+                        className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            title={meta?.labelZh}
+                            className="inline-flex h-6 min-w-[28px] shrink-0 items-center justify-center rounded-md bg-[var(--wms-accent-soft)] px-1.5 text-[11px] font-bold text-[var(--wms-accent)]"
+                          >
+                            {meta?.badgeText ?? '标'}
+                          </span>
+                          <input
+                            type="text"
+                            value={lm.name}
+                            onChange={(e) =>
+                              handleUpdateLandmark(lm.id, { name: e.target.value })
+                            }
+                            aria-label="地标名称"
+                            placeholder="地标建筑名称"
+                            className="min-w-[120px] flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[12.5px] font-medium text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                          />
+                          <select
+                            aria-label={`选择「${lm.name}」建筑分类`}
+                            value={lm.category}
+                            onChange={(e) =>
+                              handleUpdateLandmark(lm.id, {
+                                category: e.target.value as CityLandmarkCategory,
+                              })
+                            }
+                            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                          >
+                            {ALL_CITY_LANDMARK_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {CITY_LANDMARK_CATEGORY_META[cat].labelZh}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`选择「${lm.name}」所属楼层`}
+                            value={lm.tierId}
+                            onChange={(e) =>
+                              handleUpdateLandmark(lm.id, { tierId: e.target.value })
+                            }
+                            className="max-w-[140px] rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                          >
+                            {sortedTiersDesc.map((tier) => (
+                              <option key={tier.id} value={tier.id}>
+                                {tierLabelMap.get(tier.id) ?? tier.label}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`选择「${lm.name}」建筑体量`}
+                            value={lm.size ?? 'medium'}
+                            onChange={(e) =>
+                              handleUpdateLandmark(lm.id, {
+                                size: e.target.value as CityLandmarkSize,
+                              })
+                            }
+                            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-1.5 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                          >
+                            {(
+                              ['monumental', 'large', 'medium', 'small'] as const
+                            ).map((sz) => (
+                              <option key={sz} value={sz}>
+                                {LANDMARK_SIZE_LABELS[sz]}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteLandmark(lm.id)}
+                            aria-label={`删除地标「${lm.name}」`}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-danger-soft)] hover:text-[var(--wms-danger)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={lm.summary ?? ''}
+                          onChange={(e) =>
+                            handleUpdateLandmark(lm.id, { summary: e.target.value })
+                          }
+                          aria-label={`编辑「${lm.name}」跑团简介`}
+                          placeholder="跑团场景简介（选填，点击地标即可查看与复制）"
+                          className="w-full rounded-lg border border-transparent bg-[var(--wms-surface)]/70 px-2 py-1 text-[11.5px] text-[var(--wms-text-muted)] outline-none hover:border-[var(--wms-border)] focus:border-[var(--wms-accent)] focus:text-[var(--wms-text)]"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 3.4 Named Streets Editable List */}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-[12px] text-[var(--wms-text-muted)]">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Route className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+                  地标街道（{blueprint.namedStreets.length}）
+                </span>
+                <span className="text-[11px]">街名将沿真实道路曲线优雅排字</span>
+              </div>
+
+              {blueprint.namedStreets.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {blueprint.namedStreets.map((st) => (
+                    <div
+                      key={st.id}
+                      className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2"
+                    >
+                      <input
+                        type="text"
+                        value={st.name}
+                        onChange={(e) =>
+                          handleUpdateStreet(st.id, { name: e.target.value })
+                        }
+                        aria-label="地标街道名称"
+                        placeholder="街道名称（如 白银商业大道）"
+                        className="min-w-[130px] flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[12.5px] font-medium text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                      />
+                      <select
+                        aria-label={`选择「${st.name}」所属楼层`}
+                        value={st.tierId}
+                        onChange={(e) =>
+                          handleUpdateStreet(st.id, { tierId: e.target.value })
+                        }
+                        className="max-w-[140px] rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                      >
+                        {sortedTiersDesc.map((tier) => (
+                          <option key={tier.id} value={tier.id}>
+                            {tierLabelMap.get(tier.id) ?? tier.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label={`选择「${st.name}」道路等级`}
+                        value={st.kind ?? 'arterial'}
+                        onChange={(e) =>
+                          handleUpdateStreet(st.id, {
+                            kind: e.target.value as NonNullable<
+                              CityNamedStreetSpec['kind']
+                            >,
+                          })
+                        }
+                        className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                      >
+                        {(
+                          ['arterial', 'street', 'alley', 'rail', 'dirt_path'] as const
+                        ).map((k) => (
+                          <option key={k} value={k}>
+                            {NAMED_STREET_KIND_LABELS[k]}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteStreet(st.id)}
+                        aria-label={`删除街道「${st.name}」`}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-danger-soft)] hover:text-[var(--wms-danger)]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+
+        {/* ==================== FOOTER ==================== */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--wms-border)] bg-[var(--wms-surface)]/80 px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--wms-text-muted)]">
+            <span className="font-medium text-[var(--wms-text)]">
+              共 {blueprint.tiers.length} 层 · {blueprint.landmarks.length} 处地标 ·{' '}
+              {blueprint.namedStreets.length} 条街
+            </span>
+            {isReshape && (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={customSeed}
+                  onChange={(e) => setCustomSeed(e.target.value)}
+                  placeholder="自动随机新种子"
+                  aria-label="重塑城池自定义种子（选填）"
+                  className="w-[126px] rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setCustomSeed(generateRandomSeed())}
+                  aria-label="随机生成种子"
+                  title="掷骰子填入新种子"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                </button>
+                <span className="hidden text-[11px] md:inline">
+                  （保留父级路口 · Ctrl+Z 可撤销）
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={closeCityBlueprintModal}
+              className="min-h-[38px] rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={submitting || aiPlanning}
+              onClick={() => void handleConfirmGenerate()}
+              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-4 py-1.5 text-[13px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {submitting
+                ? '正在构建城池...'
+                : isReshape
+                  ? '确认重塑当前城池'
+                  : '开始生成多层城池'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

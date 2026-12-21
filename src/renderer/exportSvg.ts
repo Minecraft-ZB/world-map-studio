@@ -43,7 +43,7 @@ import {
 } from './drawRoutes';
 import {
   buildStreetLayoutSvg,
-  getStreetLayoutPalette,
+  getStreetLayoutBackdropColor,
 } from './drawStreetLayout';
 import {
   buildStarPolygon,
@@ -875,6 +875,28 @@ export function exportToSvg(
   const hasBackdropMeta = Boolean(doc.view.backdrop && doc.view.backdrop.assetId);
   const isBackdropTracingSvg = activeTheme.id === 'tracing-overlay' && hasBackdropMeta;
   const hasStreetLayout = Boolean(scene.streetLayout);
+  const activeZLayerId = scene.activeZLayerId ?? doc.view.activeZLayerId ?? 'surface';
+  const activeZLayer =
+    activeZLayerId !== 'surface'
+      ? doc.zLayers?.find((l) => l.id === activeZLayerId) ?? null
+      : null;
+  const isFloorZLayer = activeZLayer?.kind === 'floor';
+  const effectiveRoutes = isFloorZLayer
+    ? activeZLayer.routes ?? []
+    : scene.routes;
+  const effectiveSettlements = isFloorZLayer
+    ? activeZLayer.settlements ?? []
+    : scene.settlements;
+  const effectiveAnnotations = isFloorZLayer
+    ? activeZLayer.annotations ?? []
+    : scene.annotations;
+  const streetLandmarkEntityIds = new Set<string>(
+    (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+  );
+  const landmarkNameOverrides = new Map<string, string>();
+  for (const s of effectiveSettlements) {
+    if (s.name.trim()) landmarkNameOverrides.set(s.id, s.name.trim());
+  }
 
   /* ---------------------------------------------------------------------- */
   /* 1. layer-background                                                    */
@@ -893,9 +915,9 @@ export function exportToSvg(
       );
     }
   } else if (hasStreetLayout && scene.streetLayout) {
-    // Structured city / rural village street map substrate (hides world Voronoi ocean/clutter)
+    // Structured city / tiered citadel / underworld / rural village street map substrate
     const streetGround = sanitizeColor(
-      getStreetLayoutPalette(activeTheme, scene.streetLayout).ground,
+      getStreetLayoutBackdropColor(activeTheme, scene.streetLayout),
       activeTheme.land.base,
     );
     if (background === 'theme') {
@@ -1211,7 +1233,9 @@ export function exportToSvg(
   /* ---------------------------------------------------------------------- */
   const streetLayoutSvg =
     hasStreetLayout && scene.streetLayout
-      ? buildStreetLayoutSvg(scene.streetLayout, activeTheme, fmt)
+      ? buildStreetLayoutSvg(scene.streetLayout, activeTheme, fmt, {
+          landmarkNameOverrides,
+        })
       : '';
 
   /* ---------------------------------------------------------------------- */
@@ -1259,10 +1283,10 @@ export function exportToSvg(
   /* 6. layer-routes (railways, roads, sea lanes + status indicators)       */
   /* ---------------------------------------------------------------------- */
   const routeParts: string[] = [];
-  if (visibility.routes && scene.routes.length > 0) {
+  if (visibility.routes && effectiveRoutes.length > 0) {
     const orderWeight = (k: RouteEntity['kind']): number =>
       k === 'sea_lane' ? 0 : k === 'road' ? 1 : k === 'railway' ? 2 : 3;
-    const sortedRoutes = [...scene.routes].sort(
+    const sortedRoutes = [...effectiveRoutes].sort(
       (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
     );
     for (const route of sortedRoutes) {
@@ -1275,8 +1299,9 @@ export function exportToSvg(
   /* 7. layer-settlements (vector icons + Living World status badges)       */
   /* ---------------------------------------------------------------------- */
   const settlementParts: string[] = [];
-  if (visibility.settlements && scene.settlements.length > 0) {
-    for (const s of scene.settlements) {
+  if (visibility.settlements && effectiveSettlements.length > 0) {
+    for (const s of effectiveSettlements) {
+      if (streetLandmarkEntityIds.has(s.id)) continue;
       settlementParts.push(buildSettlementSvg(s, activeTheme, fmt));
     }
   }
@@ -1285,8 +1310,8 @@ export function exportToSvg(
   /* 8. layer-annotations (custom annotations + optional overlay pins)      */
   /* ---------------------------------------------------------------------- */
   const annotationParts: string[] = [];
-  if (visibility.annotations && scene.annotations.length > 0) {
-    for (const ann of scene.annotations) {
+  if (visibility.annotations && effectiveAnnotations.length > 0) {
+    for (const ann of effectiveAnnotations) {
       const aSvg = buildAnnotationSvg(ann, activeTheme, fmt);
       if (aSvg) annotationParts.push(aSvg);
     }
@@ -1469,23 +1494,44 @@ export function exportToSvg(
       const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
       const pillH = 22;
       const edgeInset = 18;
+      const northEdgeInset = Math.min(Math.max(82, height * 0.082), height * 0.22);
       const rawX = Number.isFinite(anchor.position[0]) ? anchor.position[0] : anchor.edgeOffset * width;
       const rawY = Number.isFinite(anchor.position[1]) ? anchor.position[1] : anchor.edgeOffset * height;
 
       let cx = rawX;
       let cy = rawY;
+      let edgePtX = cx;
+      let edgePtY = cy;
+      let stubEndX = cx;
+      let stubEndY = cy;
       if (anchor.edge === 'north') {
         cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
-        cy = edgeInset + pillH * 0.5;
+        cy = northEdgeInset + pillH * 0.5;
+        edgePtX = cx;
+        edgePtY = 0;
+        stubEndX = cx;
+        stubEndY = northEdgeInset + pillH + 26;
       } else if (anchor.edge === 'south') {
         cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
         cy = height - edgeInset - pillH * 0.5;
+        edgePtX = cx;
+        edgePtY = height;
+        stubEndX = cx;
+        stubEndY = height - edgeInset - pillH - 26;
       } else if (anchor.edge === 'west') {
         cx = edgeInset + pillW * 0.5;
-        cy = Math.max(pillH * 0.5 + 14, Math.min(height - pillH * 0.5 - 14, rawY));
+        cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+        edgePtX = 0;
+        edgePtY = cy;
+        stubEndX = edgeInset + pillW + 26;
+        stubEndY = cy;
       } else {
         cx = width - edgeInset - pillW * 0.5;
-        cy = Math.max(pillH * 0.5 + 14, Math.min(height - pillH * 0.5 - 14, rawY));
+        cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+        edgePtX = width;
+        edgePtY = cy;
+        stubEndX = width - edgeInset - pillW - 26;
+        stubEndY = cy;
       }
 
       const stroke = sanitizeColor(
@@ -1501,6 +1547,7 @@ export function exportToSvg(
         '#475569',
       );
       anchorShapes.push(
+        `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${stroke}" stroke-opacity="0.62" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round"/>`,
         `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.25"/>`,
       );
       decorationTextParts.push(
@@ -1516,20 +1563,58 @@ export function exportToSvg(
   /* 10. layer-labels (ALL typography consolidated cleanly at topmost layer)*/
   /* ---------------------------------------------------------------------- */
   const labelParts: string[] = [];
-  if (visibility.labels && scene.labels.length > 0) {
-    const filtered = scene.labels.filter((lbl) => {
-      if (lbl.layer === 'realms' && !visibility.realms) return false;
-      if (lbl.layer === 'provinces' && visibility.provinces === false) return false;
-      if (lbl.layer === 'settlements' && !visibility.settlements) return false;
-      if (lbl.layer === 'annotations' && !visibility.annotations) return false;
-      return true;
-    });
-    const positioned = layoutVisibleLabels(filtered, 1, 220, {
-      disableZoomFiltering: true,
-      themeId: activeTheme.id,
-    });
-    for (const lbl of positioned) {
-      labelParts.push(buildLabelTextSvg(lbl, activeTheme, fmt));
+  if (visibility.labels) {
+    const sourceLabels = isFloorZLayer
+      ? [
+          ...effectiveSettlements
+            .filter((s) => !streetLandmarkEntityIds.has(s.id))
+            .map((s) => ({
+              id: `z_lbl_stl_${s.id}`,
+              entityId: s.id,
+              layer: 'settlements' as const,
+              text: s.name,
+              position: s.position,
+              priority: s.kind === 'capital' ? 88 : s.kind === 'city' ? 74 : 52,
+              fontSize: s.kind === 'capital' ? 14 : s.kind === 'city' ? 12.5 : 11,
+              style: (s.kind === 'capital' ? 'capital' : s.kind === 'city' ? 'city' : 'town') as
+                | 'capital'
+                | 'city'
+                | 'town',
+            })),
+          ...effectiveAnnotations
+            .filter((ann) => ann.text.trim().length > 0)
+            .map((ann) => ({
+              id: `z_lbl_ann_${ann.id}`,
+              entityId: ann.id,
+              layer: 'annotations' as const,
+              text: ann.text,
+              position: ann.position,
+              priority: 64,
+              fontSize: ann.style?.fontSize ?? 12,
+              style: 'annotation' as const,
+              color: ann.style?.color,
+            })),
+        ]
+      : scene.labels;
+
+    if (sourceLabels.length > 0) {
+      const filtered = sourceLabels.filter((lbl) => {
+        if (lbl.layer === 'realms' && !visibility.realms) return false;
+        if (lbl.layer === 'provinces' && visibility.provinces === false) return false;
+        if (lbl.layer === 'settlements') {
+          if (!visibility.settlements) return false;
+          if (streetLandmarkEntityIds.has(lbl.entityId)) return false;
+        }
+        if (lbl.layer === 'annotations' && !visibility.annotations) return false;
+        return true;
+      });
+      const positioned = layoutVisibleLabels(filtered, 1, 220, {
+        disableZoomFiltering: true,
+        themeId: activeTheme.id,
+      });
+      for (const lbl of positioned) {
+        labelParts.push(buildLabelTextSvg(lbl, activeTheme, fmt));
+      }
     }
   }
 

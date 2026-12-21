@@ -15,6 +15,7 @@ import { buildThemeCssVariables, useMapStudio } from './state';
 import {
   AiExtractModal,
   AtlasBreadcrumb,
+  CityBlueprintModal,
   ConfirmDialog,
   GenerateDrawer,
   ImportExportModal,
@@ -69,6 +70,7 @@ export function App() {
           <TimelineBar studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
           <ImportExportModal studio={studio} />
+          <CityBlueprintModal studio={studio} />
           <AiExtractModal studio={studio} />
           <ScaleCalibratePopover studio={studio} />
           <ConfirmDialog

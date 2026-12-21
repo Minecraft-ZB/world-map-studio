@@ -24,6 +24,7 @@ import {
   GitBranch,
   Globe2,
   Image as ImageIcon,
+  Landmark,
   Layers,
   Map as MapIcon,
   MapPin,
@@ -90,6 +91,7 @@ interface QuickSearchEntry {
   subtitle: string;
   searchText: string;
   colorDot?: string;
+  zLayerId?: string;
 }
 
 function BackdropImportTabContent({
@@ -535,6 +537,7 @@ export function GenerateTabContent({
     isReadOnly,
     requestRegenerate,
     rerollStreetLayout,
+    openCityBlueprintModal,
     importBackdropImage,
     openScalePopover,
     setGenerateDrawerOpen,
@@ -658,11 +661,23 @@ export function GenerateTabContent({
           <div className="flex flex-col gap-1.5">
             <button
               type="button"
-              onClick={() => rerollStreetLayout()}
-              aria-label="换个种子重摇街区布局"
+              onClick={() => {
+                setGenerateDrawerOpen(false);
+                openCityBlueprintModal({ mode: 'reshape-current' });
+              }}
+              aria-label="定制分层与地标"
               className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
             >
-              <Dices className="h-4 w-4 shrink-0" />
+              <Landmark className="h-4 w-4 shrink-0" />
+              🏛️ 定制分层与地标
+            </button>
+            <button
+              type="button"
+              onClick={() => rerollStreetLayout()}
+              aria-label="换个种子重摇街区布局"
+              className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            >
+              <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
               🎲 换个种子重摇街区布局
             </button>
             <button
@@ -1208,7 +1223,15 @@ export function LayersAndSearchContent({
   focusToken?: number;
   onSelectEntity?: () => void;
 }) {
-  const { document: doc, materializedNodes, focusEntity, setSelection } = studio;
+  const {
+    document: doc,
+    zLayers,
+    activeZLayerId,
+    setActiveZLayer,
+    materializedNodes,
+    focusEntity,
+    setSelection,
+  } = studio;
   const [drawerTab, setDrawerTab] = useState<LayersDrawerTab>('layers');
   const [layersExpanded, setLayersExpanded] = useState(true);
   const [query, setQuery] = useState('');
@@ -1237,7 +1260,9 @@ export function LayersAndSearchContent({
   const allEntries = useMemo<QuickSearchEntry[]>(() => {
     const items: QuickSearchEntry[] = [];
 
+    const seenSettlementIds = new Set<string>();
     for (const s of doc.layers.settlements) {
+      seenSettlementIds.add(s.id);
       const kindLabel = SETTLEMENT_KIND_LABELS[s.kind];
       const realmInfo = s.realmId ? realmNameById.get(s.realmId) : undefined;
       const subtitle = realmInfo ? `${kindLabel} · ${realmInfo.name}` : kindLabel;
@@ -1249,6 +1274,24 @@ export function LayersAndSearchContent({
         searchText: `${s.name} ${subtitle} ${s.summary ?? ''}`.toLowerCase(),
         colorDot: realmInfo?.color,
       });
+    }
+
+    // Also include multi-tier floor landmarks (e.g. 2F/3F/B1) so Ctrl+K quick search finds landmarks across every floor
+    for (const zLayer of zLayers) {
+      if (zLayer.kind !== 'floor' || !zLayer.enabled) continue;
+      for (const s of zLayer.settlements ?? []) {
+        if (seenSettlementIds.has(s.id)) continue;
+        seenSettlementIds.add(s.id);
+        const subtitle = `${zLayer.label} · ${SETTLEMENT_KIND_LABELS[s.kind]}`;
+        items.push({
+          id: s.id,
+          layer: 'settlements',
+          name: s.name,
+          subtitle,
+          searchText: `${s.name} ${subtitle} ${s.summary ?? ''}`.toLowerCase(),
+          zLayerId: zLayer.id,
+        });
+      }
     }
 
     for (const r of doc.layers.realms) {
@@ -1306,6 +1349,7 @@ export function LayersAndSearchContent({
     doc.layers.routes,
     doc.layers.settlements,
     realmNameById,
+    zLayers,
   ]);
 
   const filteredEntries = useMemo(() => {
@@ -1327,6 +1371,9 @@ export function LayersAndSearchContent({
   );
 
   const handlePickEntry = (entry: QuickSearchEntry) => {
+    if (entry.zLayerId && entry.zLayerId !== activeZLayerId) {
+      setActiveZLayer(entry.zLayerId);
+    }
     focusEntity(entry.layer, entry.id, {
       zoom: entry.layer === 'settlements' ? 1.85 : undefined,
       highlight: true,
@@ -1336,9 +1383,14 @@ export function LayersAndSearchContent({
     onSelectEntity?.();
   };
 
+  const totalSettlementCount = useMemo(
+    () => allEntries.filter((e) => e.layer === 'settlements').length,
+    [allEntries],
+  );
+
   const categoryCounts: Record<SearchCategory, number> = {
     all: allEntries.length,
-    settlements: doc.layers.settlements.length,
+    settlements: totalSettlementCount,
     realms: doc.layers.realms.length,
     provinces: (doc.layers.provinces ?? []).length,
     routes: doc.layers.routes.length,

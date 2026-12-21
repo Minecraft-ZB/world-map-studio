@@ -1822,10 +1822,19 @@ function resolveBoundaryAnchorColor(
   }
 }
 
+export interface DrawBoundaryAnchorsOptions {
+  /**
+   * Extra world-space top clearance (from `y = 0`) for `edge === 'north'` signpost
+   * capsules so floating top UI chrome (TopBar + child-map action bar) never covers
+   * north-gate / north-waterway badges. Defaults to safe clearance (`>= 76` world units).
+   */
+  northSafeTopWorld?: number;
+}
+
 /**
  * Draws refined directional signpost badges along the 4 edges of a materialized child map
  * (`scene.boundaryAnchors`), showing where parent roads, rails, rivers, and sea/air lanes
- * enter the map without obstructing the central editing workspace.
+ * enter the map without obstructing the central editing workspace or colliding with top chrome.
  */
 export function drawBoundaryAnchors(
   ctx: CanvasRenderingContext2D,
@@ -1834,6 +1843,7 @@ export function drawBoundaryAnchors(
   sceneHeight: number,
   theme: ThemeTokens,
   viewportScale = 1,
+  options: DrawBoundaryAnchorsOptions = {},
 ): void {
   if (!anchors.length) return;
   const safeScale = Math.max(0.35, Number.isFinite(viewportScale) ? viewportScale : 1);
@@ -1843,6 +1853,14 @@ export function drawBoundaryAnchors(
   const padX = 9 * inv;
   const pillH = Math.max(18, 22 * inv);
   const edgeInset = 18 * inv;
+  const maxNorthInset = Math.max(170, sceneHeight * 0.24);
+  const requestedNorthInset = Number.isFinite(options.northSafeTopWorld)
+    ? options.northSafeTopWorld!
+    : 0;
+  const northEdgeInset = Math.min(
+    maxNorthInset,
+    Math.max(76, 82 * inv, requestedNorthInset),
+  );
   const stubLen = 28 * inv;
 
   const pillBg = theme.isDark
@@ -1858,6 +1876,10 @@ export function drawBoundaryAnchors(
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
+
+  // Track horizontal intervals on north/south edges to prevent adjacent signposts colliding
+  const placedNorthSpans: Array<[number, number]> = [];
+  const placedSouthSpans: Array<[number, number]> = [];
 
   for (let i = 0; i < anchors.length; i += 1) {
     const anchor = anchors[i];
@@ -1885,22 +1907,57 @@ export function drawBoundaryAnchors(
     let cy = rawY;
     let inwardX = 0;
     let inwardY = 0;
+    let activeInset = edgeInset;
 
     if (anchor.edge === 'north') {
       cx = Math.max(pillW * 0.5 + 10, Math.min(sceneWidth - pillW * 0.5 - 10, rawX));
-      cy = edgeInset + pillH * 0.5;
+      activeInset = northEdgeInset;
+      cy = activeInset + pillH * 0.5;
+      // Nudge downward slightly only if another north pill sits directly on top horizontally
+      let overlapTier = 0;
+      const minX = cx - pillW * 0.5 - 4;
+      const maxX = cx + pillW * 0.5 + 4;
+      for (const [s0, s1] of placedNorthSpans) {
+        if (!(maxX <= s0 || minX >= s1)) {
+          overlapTier += 1;
+        }
+      }
+      if (overlapTier > 0) {
+        cy += overlapTier * (pillH + 6 * inv);
+        activeInset = cy - pillH * 0.5;
+      }
+      placedNorthSpans.push([minX, maxX]);
       inwardY = 1;
     } else if (anchor.edge === 'south') {
       cx = Math.max(pillW * 0.5 + 10, Math.min(sceneWidth - pillW * 0.5 - 10, rawX));
       cy = sceneHeight - edgeInset - pillH * 0.5;
+      let overlapTier = 0;
+      const minX = cx - pillW * 0.5 - 4;
+      const maxX = cx + pillW * 0.5 + 4;
+      for (const [s0, s1] of placedSouthSpans) {
+        if (!(maxX <= s0 || minX >= s1)) {
+          overlapTier += 1;
+        }
+      }
+      if (overlapTier > 0) {
+        cy -= overlapTier * (pillH + 6 * inv);
+        activeInset = sceneHeight - (cy + pillH * 0.5);
+      }
+      placedSouthSpans.push([minX, maxX]);
       inwardY = -1;
     } else if (anchor.edge === 'west') {
       cx = edgeInset + pillW * 0.5;
-      cy = Math.max(pillH * 0.5 + 14, Math.min(sceneHeight - pillH * 0.5 - 14, rawY));
+      cy = Math.max(
+        northEdgeInset + pillH * 0.5,
+        Math.min(sceneHeight - pillH * 0.5 - 14, rawY),
+      );
       inwardX = 1;
     } else {
       cx = sceneWidth - edgeInset - pillW * 0.5;
-      cy = Math.max(pillH * 0.5 + 14, Math.min(sceneHeight - pillH * 0.5 - 14, rawY));
+      cy = Math.max(
+        northEdgeInset + pillH * 0.5,
+        Math.min(sceneHeight - pillH * 0.5 - 14, rawY),
+      );
       inwardX = -1;
     }
 
@@ -1911,17 +1968,26 @@ export function drawBoundaryAnchors(
 
     ctx.save();
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.58;
+    ctx.globalAlpha = 0.62;
     ctx.lineWidth = Math.max(1.2, 2.0 * inv);
     ctx.setLineDash([4 * inv, 3 * inv]);
     ctx.beginPath();
     ctx.moveTo(edgePtX, edgePtY);
     ctx.lineTo(
-      edgePtX + inwardX * (edgeInset + pillH + stubLen),
-      edgePtY + inwardY * (edgeInset + pillH + stubLen),
+      edgePtX + inwardX * (activeInset + pillH + stubLen),
+      edgePtY + inwardY * (activeInset + pillH + stubLen),
     );
     ctx.stroke();
     ctx.setLineDash([]);
+
+    // Crisp entry anchor marker right at the map border so extended north leader reads unmistakably
+    if (anchor.edge === 'north') {
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(edgePtX, Math.max(3, 3.2 * inv), Math.max(2.4, 3.0 * inv), 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
 
     const rx = cx - pillW * 0.5;

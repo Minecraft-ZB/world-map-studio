@@ -15,13 +15,28 @@ import {
   type BoundaryAnchor,
   type BoundaryAnchorEdge,
   type MapScaleKind,
+  type VerticalPortal,
+  type VerticalPortalKind,
+  type ZLayer,
 } from '../schema/atlas';
 import type {
+  CityBlueprintSpec,
+  CityLandmarkCategory,
+  CityLandmarkDistrictHint,
+  CityLandmarkSize,
+  CityLandmarkSpec,
+  CityNamedStreetSpec,
+  CityStackMode,
+  CityTierSpec,
+  RenderedCityLandmark,
   StreetBlockKind,
   StreetBlockZone,
   StreetBuildingFootprint,
   StreetLayoutScene,
   StreetSegment,
+  StreetTierMeta,
+  StreetVerticalLink,
+  StreetVerticalLinkKind,
   StreetWallGate,
   StreetWallRing,
   StreetWaterFeature,
@@ -37,6 +52,8 @@ import {
   type Vec2,
 } from '../schema/types';
 import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   STREET_LAYOUT_EXTENSION_KEY,
   generateDocument,
 } from '../engine/generator';
@@ -58,6 +75,11 @@ import { buildAirLaneArc } from '../engine/pathfinding';
 import { createPrng, type Prng } from '../engine/prng';
 import type { MapGeneratorContext, MapGeneratorPlugin } from '../engine/registry';
 import { deepClone } from '../engine/utils';
+import {
+  CITY_LANDMARK_CATEGORY_META,
+  computeDefaultTierRadiusRatio,
+  normalizeCityBlueprintSpec,
+} from './cityBlueprintParser';
 
 export const SETTLEMENT_STREET_GENERATOR_ID = 'settlement-street' as const;
 
@@ -1936,13 +1958,1956 @@ function buildRuralVillageLayout(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. Plugin Entry Point                                                      */
+/* 8. Multi-Tier Vertical City, Composite Landmarks & Named Street Engine     */
+/* -------------------------------------------------------------------------- */
+
+interface BuiltTierBundle {
+  tier: CityTierSpec;
+  streetLayout: StreetLayoutScene;
+  settlements: SettlementEntity[];
+  routes: RouteEntity[];
+  annotations: AnnotationEntity[];
+  terraceRing: Vec2[];
+  plazaRadius: number;
+}
+
+const LANDMARK_VISUAL_PALETTE: Record<
+  CityLandmarkCategory,
+  { accentColor: string; roofColor: string }
+> = {
+  palace: { accentColor: '#D4A017', roofColor: '#9A2E2A' },
+  alchemy_guild: { accentColor: '#2EA89C', roofColor: '#4E3B78' },
+  adventurer_guild: { accentColor: '#C97B2A', roofColor: '#8B4A2B' },
+  inn: { accentColor: '#E08A3C', roofColor: '#B85C38' },
+  tavern: { accentColor: '#D16A2E', roofColor: '#9E472A' },
+  cathedral: { accentColor: '#C9B368', roofColor: '#5B6C8F' },
+  academy: { accentColor: '#4A7BC7', roofColor: '#3D4F7A' },
+  market: { accentColor: '#D99B26', roofColor: '#B5693A' },
+  smith: { accentColor: '#C4452C', roofColor: '#5B504B' },
+  library: { accentColor: '#7B68A6', roofColor: '#5C5470' },
+  harbor: { accentColor: '#2E7D9B', roofColor: '#4A6878' },
+  black_market: { accentColor: '#8B4CA8', roofColor: '#3A3147' },
+  guardhouse: { accentColor: '#7C8794', roofColor: '#5A5E66' },
+  hospital: { accentColor: '#4CA376', roofColor: '#758E7F' },
+  station: { accentColor: '#B87333', roofColor: '#4D5C66' },
+  custom: { accentColor: '#5B8F6B', roofColor: '#6E7F5C' },
+};
+
+const LANDMARK_SIZE_ORDER: Record<CityLandmarkSize, number> = {
+  monumental: 4,
+  large: 3,
+  medium: 2,
+  small: 1,
+};
+
+function createRegularPolygonOpen(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  sides: number,
+  angle: number,
+): Vec2[] {
+  const pts: Vec2[] = [];
+  for (let i = 0; i < sides; i += 1) {
+    const th = angle + (i / sides) * Math.PI * 2;
+    pts.push(roundPt(cx + Math.cos(th) * rx, cy + Math.sin(th) * ry));
+  }
+  return pts;
+}
+
+function createOffsetRotatedRectOpen(
+  cx: number,
+  cy: number,
+  localDx: number,
+  localDy: number,
+  w: number,
+  h: number,
+  angle: number,
+): Vec2[] {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const wx = cx + localDx * cos - localDy * sin;
+  const wy = cy + localDx * sin + localDy * cos;
+  return createRotatedRectOpen(wx, wy, w, h, angle);
+}
+
+interface CompositeLandmarkGeom {
+  footprint: Vec2[];
+  courtyard?: Vec2[];
+  wings?: Vec2[][];
+  outerOpenPoly: Vec2[];
+  allOpenPolys: Vec2[][];
+  boundRadius: number;
+}
+
+function buildCompositeLandmarkGeometry(
+  cx: number,
+  cy: number,
+  angle: number,
+  category: CityLandmarkCategory,
+  size: CityLandmarkSize,
+  radiusRatio: number,
+  scaleMult = 1.0,
+): CompositeLandmarkGeom {
+  const tierFactor = clamp(0.66 + radiusRatio * 0.34, 0.72, 1.0) * scaleMult;
+  let baseW = 40;
+  let baseH = 28;
+  if (size === 'monumental') {
+    baseW = 74;
+    baseH = 52;
+  } else if (size === 'large') {
+    baseW = 54;
+    baseH = 38;
+  } else if (size === 'small') {
+    baseW = 30;
+    baseH = 22;
+  }
+
+  const w = baseW * tierFactor;
+  const h = baseH * tierFactor;
+
+  let mainOpen: Vec2[];
+  let courtyardOpen: Vec2[] | undefined;
+  const wingsOpen: Vec2[][] = [];
+
+  switch (category) {
+    case 'palace': {
+      mainOpen = createRotatedRectOpen(cx, cy, w, h * 0.82, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.42, h * 1.42, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.56, 0, w * 0.28, h * 1.12, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.56, 0, w * 0.28, h * 1.12, angle),
+        createOffsetRotatedRectOpen(cx, cy, 0, h * 0.56, w * 0.5, h * 0.24, angle),
+      );
+      break;
+    }
+    case 'cathedral': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 0.54, h * 1.12, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.32, h * 1.36, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, 0, -h * 0.08, w * 1.08, h * 0.42, angle),
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.32, h * 0.46, w * 0.24, h * 0.24, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.32, h * 0.46, w * 0.24, h * 0.24, angle),
+      );
+      break;
+    }
+    case 'academy': {
+      mainOpen = createRegularPolygonOpen(cx, cy, w * 0.44, w * 0.44, 8, angle + Math.PI / 8);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.36, h * 1.32, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.52, 0, w * 0.32, h * 0.72, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.52, 0, w * 0.32, h * 0.72, angle),
+      );
+      break;
+    }
+    case 'alchemy_guild': {
+      mainOpen = createRegularPolygonOpen(cx, cy, w * 0.46, h * 0.54, 6, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.32, h * 1.3, angle);
+      wingsOpen.push(
+        createRegularPolygonOpen(
+          cx + Math.cos(angle) * w * 0.46,
+          cy + Math.sin(angle) * w * 0.46,
+          w * 0.22,
+          w * 0.22,
+          8,
+          angle,
+        ),
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.44, h * 0.14, w * 0.3, h * 0.58, angle),
+      );
+      break;
+    }
+    case 'adventurer_guild': {
+      mainOpen = createRotatedRectOpen(cx, cy, w, h * 0.86, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.34, h * 1.28, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.48, h * 0.18, w * 0.32, h * 0.56, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.46, -h * 0.16, w * 0.28, h * 0.52, angle),
+      );
+      break;
+    }
+    case 'market': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 1.05, h * 0.72, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.38, h * 1.32, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, 0, -h * 0.48, w * 0.92, h * 0.22, angle),
+        createOffsetRotatedRectOpen(cx, cy, 0, h * 0.48, w * 0.92, h * 0.22, angle),
+      );
+      break;
+    }
+    case 'library': {
+      mainOpen = createRegularPolygonOpen(cx, cy, w * 0.44, h * 0.52, 8, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.32, h * 1.24, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.48, 0, w * 0.3, h * 0.74, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.48, 0, w * 0.3, h * 0.74, angle),
+      );
+      break;
+    }
+    case 'harbor': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 1.18, h * 0.66, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.36, h * 1.18, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.44, h * 0.42, w * 0.32, h * 0.3, angle),
+      );
+      break;
+    }
+    case 'station': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 1.24, h * 0.62, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.4, h * 1.22, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, 0, -h * 0.42, w * 1.12, h * 0.18, angle),
+        createOffsetRotatedRectOpen(cx, cy, 0, h * 0.42, w * 1.12, h * 0.18, angle),
+      );
+      break;
+    }
+    case 'guardhouse': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 0.96, h * 0.86, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.3, h * 1.28, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.48, -h * 0.38, w * 0.24, h * 0.28, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.48, -h * 0.38, w * 0.24, h * 0.28, angle),
+      );
+      break;
+    }
+    case 'black_market': {
+      mainOpen = createLShapeOpen(cx, cy, w * 1.02, h * 0.96, angle, false);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.26, h * 1.22, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, w * 0.38, -h * 0.34, w * 0.34, h * 0.36, angle),
+      );
+      break;
+    }
+    case 'smith': {
+      mainOpen = createRotatedRectOpen(cx, cy, w, h * 0.8, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.46, 0, w * 0.28, h * 0.56, angle),
+      );
+      break;
+    }
+    case 'hospital': {
+      mainOpen = createRotatedRectOpen(cx, cy, w * 0.96, h * 0.72, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.26, h * 1.26, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, 0, 0, w * 0.46, h * 1.06, angle),
+      );
+      break;
+    }
+    case 'inn':
+    case 'tavern': {
+      mainOpen = createLShapeOpen(cx, cy, w, h * 0.92, angle, category === 'tavern');
+      if (size !== 'small') {
+        wingsOpen.push(
+          createOffsetRotatedRectOpen(cx, cy, w * 0.36, -h * 0.28, w * 0.32, h * 0.36, angle),
+        );
+      }
+      break;
+    }
+    case 'custom': {
+      mainOpen = createRegularPolygonOpen(cx, cy, w * 0.42, h * 0.46, 8, angle);
+      courtyardOpen = createRotatedRectOpen(cx, cy, w * 1.38, h * 1.34, angle);
+      wingsOpen.push(
+        createOffsetRotatedRectOpen(cx, cy, -w * 0.44, 0, w * 0.24, h * 0.54, angle),
+        createOffsetRotatedRectOpen(cx, cy, w * 0.44, 0, w * 0.24, h * 0.54, angle),
+      );
+      break;
+    }
+  }
+
+  const outerOpenPoly = courtyardOpen ?? mainOpen;
+  const allOpenPolys: Vec2[][] = [mainOpen, ...wingsOpen];
+  if (courtyardOpen) allOpenPolys.push(courtyardOpen);
+
+  let boundRadius = Math.hypot(w * 0.5, h * 0.5);
+  for (const poly of allOpenPolys) {
+    for (const pt of poly) {
+      const d = Math.hypot(pt[0] - cx, pt[1] - cy);
+      if (d > boundRadius) boundRadius = d;
+    }
+  }
+
+  return {
+    footprint: makeClosedCwPolygon(mainOpen),
+    ...(courtyardOpen ? { courtyard: makeClosedCwPolygon(courtyardOpen) } : {}),
+    ...(wingsOpen.length > 0
+      ? { wings: wingsOpen.map((wp) => makeClosedCwPolygon(wp)) }
+      : {}),
+    outerOpenPoly,
+    allOpenPolys,
+    boundRadius,
+  };
+}
+
+function polylineLength(points: readonly Vec2[]): number {
+  let total = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    total += dist(points[i], points[i + 1]);
+  }
+  return total;
+}
+
+function samplePolylineMidpointAndTangent(
+  points: readonly Vec2[],
+  fraction = 0.5,
+): { point: Vec2; angle: number } | null {
+  if (points.length < 2) return null;
+  const totalLen = polylineLength(points);
+  if (totalLen < 1e-4) {
+    return { point: [points[0][0], points[0][1]], angle: 0 };
+  }
+  const target = clamp(fraction, 0.1, 0.9) * totalLen;
+  let acc = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const a = points[i];
+    const b = points[i + 1];
+    const segLen = dist(a, b);
+    if (acc + segLen >= target || i === points.length - 2) {
+      const localT = segLen > 1e-6 ? clamp((target - acc) / segLen, 0, 1) : 0;
+      return {
+        point: roundPt(a[0] + (b[0] - a[0]) * localT, a[1] + (b[1] - a[1]) * localT),
+        angle: Math.atan2(b[1] - a[1], b[0] - a[0]),
+      };
+    }
+    acc += segLen;
+  }
+  return null;
+}
+
+interface LandmarkCandidateSpot {
+  x: number;
+  y: number;
+  angle: number;
+  allowCenterPlaza?: boolean;
+}
+
+function collectLandmarkCandidates(
+  spec: CityLandmarkSpec,
+  layout: StreetLayoutScene,
+  tier: CityTierSpec,
+  width: number,
+  height: number,
+  terraceRing: readonly Vec2[] | undefined,
+  verticalLinks: readonly StreetVerticalLink[],
+  rng: Prng,
+): LandmarkCandidateSpot[] {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const hint: CityLandmarkDistrictHint =
+    spec.districtHint ?? CITY_LANDMARK_CATEGORY_META[spec.category].defaultDistrict;
+  const candidates: LandmarkCandidateSpot[] = [];
+
+  const pushBlockSamples = (kinds: readonly StreetBlockKind[]) => {
+    for (const blk of layout.blocks) {
+      if (!kinds.includes(blk.kind)) continue;
+      const open = stripClosingDuplicate(blk.polygon);
+      if (open.length < 3) continue;
+      const [bx, by] = polygonCentroid(open);
+      const ang = Math.atan2(by - cy, bx - cx) + Math.PI * 0.5;
+      candidates.push({ x: bx, y: by, angle: ang });
+      // Also push 2 interior samples shifted slightly toward vertices for spacious blocks
+      for (let v = 0; v < Math.min(open.length, 4); v += 2) {
+        const sx = bx + (open[v][0] - bx) * 0.42;
+        const sy = by + (open[v][1] - by) * 0.42;
+        if (pointInPolygon([sx, sy], open)) {
+          candidates.push({ x: sx, y: sy, angle: ang });
+        }
+      }
+    }
+  };
+
+  const pushRoadsideSamples = (
+    kinds: readonly StreetSegment['kind'][],
+    offsetDist: number,
+  ) => {
+    for (const st of layout.streets) {
+      if (!kinds.includes(st.kind)) continue;
+      if (polylineLength(st.points) < 70) continue;
+      for (const frac of [0.35, 0.55, 0.72]) {
+        const sample = samplePolylineMidpointAndTangent(st.points, frac);
+        if (!sample) continue;
+        const nx = -Math.sin(sample.angle);
+        const ny = Math.cos(sample.angle);
+        const d = st.width * 0.5 + offsetDist;
+        candidates.push({
+          x: sample.point[0] + nx * d,
+          y: sample.point[1] + ny * d,
+          angle: sample.angle,
+        });
+        candidates.push({
+          x: sample.point[0] - nx * d,
+          y: sample.point[1] - ny * d,
+          angle: sample.angle,
+        });
+      }
+    }
+  };
+
+  // 1) Semantic district candidates ordered by preference
+  if (hint === 'core' || spec.category === 'palace' || spec.category === 'cathedral') {
+    if (
+      spec.category === 'palace' ||
+      (spec.size === 'monumental' && (tier.zIndex > 0 || tier.role === 'citadel'))
+    ) {
+      candidates.push({ x: cx, y: cy, angle: 0, allowCenterPlaza: true });
+    }
+    pushBlockSamples(['core', 'plaza', 'park']);
+    pushBlockSamples(['commercial']);
+  } else if (hint === 'waterfront' || spec.category === 'harbor') {
+    // Search landward side of harbors and rivers
+    for (const wf of layout.waterFeatures) {
+      if (wf.kind === 'harbor' && wf.piers && wf.piers.length > 0) {
+        for (const pier of wf.piers) {
+          const [px, py] = polygonCentroid(stripClosingDuplicate(pier));
+          const toCenterAng = Math.atan2(cy - py, cx - px);
+          for (const push of [65, 95, 130]) {
+            candidates.push({
+              x: px + Math.cos(toCenterAng) * push,
+              y: py + Math.sin(toCenterAng) * push,
+              angle: toCenterAng + Math.PI * 0.5,
+            });
+          }
+        }
+      } else if (wf.centerline && wf.centerline.length >= 2) {
+        for (const frac of [0.3, 0.5, 0.7]) {
+          const sample = samplePolylineMidpointAndTangent(wf.centerline, frac);
+          if (!sample) continue;
+          const nx = -Math.sin(sample.angle);
+          const ny = Math.cos(sample.angle);
+          for (const side of [1, -1]) {
+            candidates.push({
+              x: sample.point[0] + nx * side * 52,
+              y: sample.point[1] + ny * side * 52,
+              angle: sample.angle,
+            });
+          }
+        }
+      }
+    }
+    pushBlockSamples(['dock', 'commercial', 'workshop']);
+  } else if (hint === 'commercial') {
+    pushRoadsideSamples(['arterial', 'street'], 28);
+    pushBlockSamples(['commercial', 'core', 'residential']);
+  } else if (hint === 'workshop') {
+    pushBlockSamples(['workshop', 'dock', 'commercial']);
+    pushRoadsideSamples(['street', 'arterial'], 26);
+  } else if (hint === 'gate') {
+    if (layout.wall && layout.wall.gates.length > 0) {
+      for (const g of layout.wall.gates) {
+        const inwardAngle = Math.atan2(cy - g.position[1], cx - g.position[0]);
+        for (const inwardDist of [58, 86]) {
+          candidates.push({
+            x: g.position[0] + Math.cos(inwardAngle) * inwardDist,
+            y: g.position[1] + Math.sin(inwardAngle) * inwardDist,
+            angle: inwardAngle + Math.PI * 0.5,
+          });
+        }
+      }
+    }
+    for (const vl of verticalLinks) {
+      const ang = Math.atan2(cy - vl.position[1], cx - vl.position[0]);
+      candidates.push({
+        x: vl.position[0] + Math.cos(ang) * 62,
+        y: vl.position[1] + Math.sin(ang) * 62,
+        angle: ang + Math.PI * 0.5,
+      });
+    }
+    pushRoadsideSamples(['arterial', 'rail'], 30);
+    pushBlockSamples(['commercial', 'workshop', 'residential']);
+  } else if (hint === 'underworld') {
+    pushRoadsideSamples(['alley', 'street'], 24);
+    pushBlockSamples(['workshop', 'residential', 'dock', 'commercial']);
+  } else {
+    pushBlockSamples(['residential', 'commercial', 'park', 'core']);
+    pushRoadsideSamples(['street', 'arterial'], 26);
+  }
+
+  // 2) Guaranteed golden-angle spiral sweep inside the safe terrace interior
+  let maxRx = width * 0.32;
+  let maxRy = height * 0.34;
+  if (terraceRing && terraceRing.length >= 4) {
+    const [minX, minY, maxX, maxY] = computeBBox(terraceRing);
+    maxRx = Math.max(80, (maxX - minX) * 0.44);
+    maxRy = Math.max(60, (maxY - minY) * 0.44);
+  }
+  const goldenAngle = 2.399963229728653;
+  const startPhase = rng.range(0, Math.PI * 2);
+  for (let i = 0; i < 84; i += 1) {
+    const t = Math.sqrt((i + 1) / 84);
+    const th = startPhase + i * goldenAngle;
+    const x = cx + Math.cos(th) * maxRx * (0.14 + t * 0.72);
+    const y = cy + Math.sin(th) * maxRy * (0.14 + t * 0.72);
+    candidates.push({ x, y, angle: th + Math.PI * 0.5 });
+  }
+
+  return candidates;
+}
+
+function pruneOverlappingBlockBuildings(
+  blocks: StreetBlockZone[],
+  placedLandmarkPolys: readonly Vec2[][],
+  verticalLinks: readonly StreetVerticalLink[],
+): void {
+  for (const blk of blocks) {
+    if (blk.buildings.length === 0) continue;
+    blk.buildings = blk.buildings.filter((bldg) => {
+      const bOpen = stripClosingDuplicate(bldg.polygon);
+      if (bOpen.length < 3) return false;
+      const [bx, by] = polygonCentroid(bOpen);
+
+      for (const vl of verticalLinks) {
+        if (dist([bx, by], vl.position) < 24) {
+          return false;
+        }
+      }
+
+      for (const lmPoly of placedLandmarkPolys) {
+        if (polygonsOverlapStrict(bOpen, lmPoly)) {
+          return false;
+        }
+        // Check tight clearance margin around landmark footprint / courtyard
+        const [lx, ly] = polygonCentroid(lmPoly);
+        if (dist([bx, by], [lx, ly]) < 16) {
+          return false;
+        }
+        for (const v of bOpen) {
+          if (pointInPolygon(v, lmPoly)) return false;
+          if (minDistanceToClosedRing(v, lmPoly) < 4.5) return false;
+        }
+      }
+      return true;
+    });
+  }
+}
+
+function placeTierLandmarksAndPruneBlocks(
+  tier: CityTierSpec,
+  tierLandmarks: readonly CityLandmarkSpec[],
+  layout: StreetLayoutScene,
+  settlements: SettlementEntity[],
+  routes: RouteEntity[],
+  width: number,
+  height: number,
+  rng: Prng,
+  terraceRing: readonly Vec2[] | undefined,
+  verticalLinks: readonly StreetVerticalLink[],
+  radiusRatio: number,
+): RenderedCityLandmark[] {
+  if (tierLandmarks.length === 0) {
+    if (verticalLinks.length > 0) {
+      pruneOverlappingBlockBuildings(layout.blocks, [], verticalLinks);
+    }
+    return [];
+  }
+
+  const sortedSpecs = [...tierLandmarks].sort((a, b) => {
+    const sa =
+      LANDMARK_SIZE_ORDER[
+        a.size ?? CITY_LANDMARK_CATEGORY_META[a.category].defaultSize
+      ];
+    const sb =
+      LANDMARK_SIZE_ORDER[
+        b.size ?? CITY_LANDMARK_CATEGORY_META[b.category].defaultSize
+      ];
+    if (sb !== sa) return sb - sa;
+    // Palace & cathedral claim central spots first
+    const pa = a.category === 'palace' ? 2 : a.category === 'cathedral' ? 1 : 0;
+    const pb = b.category === 'palace' ? 2 : b.category === 'cathedral' ? 1 : 0;
+    if (pb !== pa) return pb - pa;
+    return a.id.localeCompare(b.id);
+  });
+
+  const waterPolys = layout.waterFeatures.map((wf) => wf.polygon);
+  const rendered: RenderedCityLandmark[] = [];
+  const placedRecords: Array<{
+    cx: number;
+    cy: number;
+    radius: number;
+    outerOpen: Vec2[];
+    allOpen: Vec2[][];
+  }> = [];
+
+  const isValidPlacement = (
+    geom: CompositeLandmarkGeom,
+    px: number,
+    py: number,
+    allowCenterPlaza: boolean,
+    wallPad: number,
+    checkRoads: boolean,
+    landmarkSepPad: number,
+  ): boolean => {
+    const pt: Vec2 = [px, py];
+    // Canvas bounds
+    for (const poly of geom.allOpenPolys) {
+      for (const v of poly) {
+        if (v[0] < 34 || v[0] > width - 34 || v[1] < 34 || v[1] > height - 34) {
+          return false;
+        }
+      }
+    }
+
+    // Terrace containment when walled / terraced
+    if (terraceRing && terraceRing.length >= 4 && layout.wall) {
+      if (!pointInPolygon(pt, terraceRing)) return false;
+      for (const v of geom.outerOpenPoly) {
+        if (!pointInPolygon(v, terraceRing)) return false;
+      }
+      if (minDistanceToClosedRing(pt, terraceRing) < wallPad) {
+        return false;
+      }
+    }
+
+    // Keep dry (never overlap water features)
+    for (const wp of waterPolys) {
+      if (pointInPolygon(pt, wp)) return false;
+      if (polygonsOverlapStrict(geom.outerOpenPoly, stripClosingDuplicate(wp))) {
+        return false;
+      }
+    }
+
+    // Keep clear of vertical links (stairs/elevators/ramps/portals)
+    for (const vl of verticalLinks) {
+      if (dist(pt, vl.position) < geom.boundRadius * 0.72 + 22) {
+        return false;
+      }
+    }
+
+    // Keep clear of already placed landmarks (ZERO overlap guarantee!)
+    for (const other of placedRecords) {
+      const minCenterDist = geom.boundRadius * 0.78 + other.radius * 0.78 + landmarkSepPad;
+      if (dist(pt, [other.cx, other.cy]) < minCenterDist) {
+        return false;
+      }
+      if (polygonsOverlapStrict(geom.outerOpenPoly, other.outerOpen)) {
+        return false;
+      }
+      for (const pA of geom.allOpenPolys) {
+        for (const pB of other.allOpen) {
+          if (polygonsOverlapStrict(pA, pB)) return false;
+        }
+      }
+    }
+
+    // Keep clear of major arterial roads unless crowning central plaza
+    if (checkRoads && !allowCenterPlaza) {
+      for (const st of layout.streets) {
+        if (st.kind !== 'arterial' && st.kind !== 'rail') continue;
+        const d = distanceToPolyline(pt, st.points);
+        if (d < st.width * 0.5 + geom.boundRadius * 0.58 + 3) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  };
+
+  const wallThickness = layout.wall?.thickness ?? 10;
+
+  for (const spec of sortedSpecs) {
+    const size: CityLandmarkSize =
+      spec.size ?? CITY_LANDMARK_CATEGORY_META[spec.category].defaultSize;
+    const colors = LANDMARK_VISUAL_PALETTE[spec.category];
+    const candidates = collectLandmarkCandidates(
+      spec,
+      layout,
+      tier,
+      width,
+      height,
+      terraceRing,
+      verticalLinks,
+      rng,
+    );
+
+    let chosen: {
+      pos: Vec2;
+      geom: CompositeLandmarkGeom;
+    } | null = null;
+
+    const passes: Array<{
+      scaleMult: number;
+      wallPad: number;
+      checkRoads: boolean;
+      sepPad: number;
+    }> = [
+      { scaleMult: 1.0, wallPad: wallThickness + 20, checkRoads: true, sepPad: 12 },
+      { scaleMult: 0.94, wallPad: wallThickness + 12, checkRoads: false, sepPad: 8 },
+      { scaleMult: 0.8, wallPad: wallThickness + 6, checkRoads: false, sepPad: 4 },
+    ];
+
+    for (const pass of passes) {
+      if (chosen) break;
+      for (const cand of candidates) {
+        const geom = buildCompositeLandmarkGeometry(
+          cand.x,
+          cand.y,
+          cand.angle,
+          spec.category,
+          size,
+          radiusRatio,
+          pass.scaleMult,
+        );
+        if (
+          isValidPlacement(
+            geom,
+            cand.x,
+            cand.y,
+            cand.allowCenterPlaza === true,
+            pass.wallPad,
+            pass.checkRoads,
+            pass.sepPad,
+          )
+        ) {
+          chosen = { pos: roundPt(cand.x, cand.y), geom };
+          break;
+        }
+      }
+    }
+
+    // Ultimate deterministic safety fallback: place at maximum-clearance spiral point
+    if (!chosen) {
+      let bestSpot = candidates[0] ?? { x: width * 0.5, y: height * 0.5, angle: 0 };
+      let bestClearance = -Infinity;
+      for (const cand of candidates) {
+        if (terraceRing && layout.wall && !pointInPolygon([cand.x, cand.y], terraceRing)) {
+          continue;
+        }
+        if (waterPolys.some((wp) => pointInPolygon([cand.x, cand.y], wp))) {
+          continue;
+        }
+        let minD = Infinity;
+        for (const other of placedRecords) {
+          minD = Math.min(minD, dist([cand.x, cand.y], [other.cx, other.cy]));
+        }
+        for (const vl of verticalLinks) {
+          minD = Math.min(minD, dist([cand.x, cand.y], vl.position));
+        }
+        if (minD > bestClearance) {
+          bestClearance = minD;
+          bestSpot = cand;
+        }
+      }
+      const geom = buildCompositeLandmarkGeometry(
+        bestSpot.x,
+        bestSpot.y,
+        bestSpot.angle,
+        spec.category,
+        size,
+        radiusRatio,
+        0.72,
+      );
+      chosen = { pos: roundPt(bestSpot.x, bestSpot.y), geom };
+    }
+
+    const entityId = `lm_ent_${tier.id}_${spec.id}`;
+    const summary =
+      spec.summary?.trim() || CITY_LANDMARK_CATEGORY_META[spec.category].defaultSummary;
+
+    const renderedLandmark: RenderedCityLandmark = {
+      id: spec.id,
+      entityId,
+      name: spec.name,
+      category: spec.category,
+      size,
+      position: chosen.pos,
+      footprint: chosen.geom.footprint,
+      ...(chosen.geom.courtyard ? { courtyard: chosen.geom.courtyard } : {}),
+      ...(chosen.geom.wings ? { wings: chosen.geom.wings } : {}),
+      accentColor: colors.accentColor,
+      roofColor: colors.roofColor,
+      summary,
+    };
+
+    rendered.push(renderedLandmark);
+    placedRecords.push({
+      cx: chosen.pos[0],
+      cy: chosen.pos[1],
+      radius: chosen.geom.boundRadius,
+      outerOpen: chosen.geom.outerOpenPoly,
+      allOpen: chosen.geom.allOpenPolys,
+    });
+
+    // Replace overlapping generic hub placeholder if a centerpiece landmark sits directly on it
+    for (let sIdx = settlements.length - 1; sIdx >= 0; sIdx -= 1) {
+      const existing = settlements[sIdx];
+      if (
+        existing.id.startsWith('street_hub_') &&
+        dist(existing.position, chosen.pos) < 48
+      ) {
+        const replacedId = existing.id;
+        settlements.splice(sIdx, 1);
+        for (const rt of routes) {
+          if (rt.toId === replacedId) rt.toId = entityId;
+          if (rt.fromId === replacedId) rt.fromId = entityId;
+        }
+      }
+    }
+
+    // Register clickable / draggable / drillable SettlementEntity 1:1 with landmark
+    const importance =
+      size === 'monumental' ? 5 : size === 'large' ? 4 : size === 'medium' ? 3 : 2;
+    settlements.push({
+      id: entityId,
+      name: spec.name,
+      kind: 'landmark',
+      status: 'thriving',
+      position: [chosen.pos[0], chosen.pos[1]],
+      realmId: null,
+      importance,
+      summary,
+      source: 'generated',
+      extensions: {
+        'wms.landmark': {
+          category: spec.category,
+          size,
+          tierId: tier.id,
+          landmarkId: spec.id,
+        },
+      },
+    });
+  }
+
+  // Prune ALL ordinary buildings colliding with landmark footprints / courtyards / wings / vertical links
+  const allLandmarkPolys: Vec2[][] = [];
+  for (const rec of placedRecords) {
+    allLandmarkPolys.push(rec.outerOpen);
+    for (const p of rec.allOpen) {
+      allLandmarkPolys.push(p);
+    }
+  }
+  pruneOverlappingBlockBuildings(layout.blocks, allLandmarkPolys, verticalLinks);
+
+  return rendered;
+}
+
+function bindNamedStreetsToLayout(
+  namedStreets: readonly CityNamedStreetSpec[],
+  layout: StreetLayoutScene,
+  terraceRing: readonly Vec2[] | undefined,
+  width: number,
+  height: number,
+  rng: Prng,
+): void {
+  if (namedStreets.length === 0) return;
+
+  const isCompatibleKind = (
+    target: NonNullable<CityNamedStreetSpec['kind']>,
+    candidate: StreetSegment['kind'],
+  ): number => {
+    if (target === candidate) return 3;
+    if (target === 'arterial' && candidate === 'street') return 2;
+    if (target === 'street' && (candidate === 'arterial' || candidate === 'alley')) return 2;
+    if (target === 'alley' && candidate === 'street') return 2;
+    if (target === 'rail' && candidate === 'arterial') return 2;
+    if (target === 'dirt_path' && (candidate === 'street' || candidate === 'alley')) return 2;
+    return 1;
+  };
+
+  let synthSeq = 1;
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+
+  for (const ns of namedStreets) {
+    const desiredKind = ns.kind ?? 'street';
+    let bestSeg: StreetSegment | null = null;
+    let bestScore = -Infinity;
+
+    for (const seg of layout.streets) {
+      if (seg.name) continue;
+      const len = polylineLength(seg.points);
+      if (len < 30) continue;
+      const compat = isCompatibleKind(desiredKind, seg.kind);
+      // Prefer open segments over closed plaza loops for clean沿街曲线排字
+      const first = seg.points[0];
+      const last = seg.points[seg.points.length - 1];
+      const isClosedLoop = seg.points.length >= 4 && dist(first, last) < 4;
+      const loopPenalty = isClosedLoop ? -60 : 40;
+      const score = compat * 1000 + Math.min(len, 520) + loopPenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSeg = seg;
+      }
+    }
+
+    if (bestSeg) {
+      bestSeg.name = ns.name;
+      bestSeg.isLandmarkStreet = true;
+      if (ns.summary) bestSeg.summary = ns.summary;
+    } else {
+      // Synthesize a clean new street segment inside the terrace so 100% of named streets land on real roads
+      const theta = rng.range(0, Math.PI * 2);
+      const ring = terraceRing && terraceRing.length >= 4 ? terraceRing : undefined;
+      const farPt: Vec2 = [cx + Math.cos(theta) * 2000, cy + Math.sin(theta) * 2000];
+      const hit = ring ? intersectRayWithClosedPolygon([cx, cy], farPt, ring) : null;
+      const endPt: Vec2 = hit
+        ? roundPt(
+            cx + (hit.point[0] - cx) * 0.84,
+            cy + (hit.point[1] - cy) * 0.84,
+          )
+        : roundPt(
+            clamp(cx + Math.cos(theta) * width * 0.28, 70, width - 70),
+            clamp(cy + Math.sin(theta) * height * 0.28, 70, height - 70),
+          );
+      const startPt: Vec2 = roundPt(
+        cx + Math.cos(theta) * 65,
+        cy + Math.sin(theta) * 55,
+      );
+      layout.streets.push({
+        id: `st_named_${synthSeq++}`,
+        kind: desiredKind,
+        points: buildCurvedPath(startPt, endPt, rng.range(-14, 14), width, height, 1),
+        width: desiredKind === 'arterial' ? 12 : desiredKind === 'alley' ? 5.5 : 8,
+        name: ns.name,
+        isLandmarkStreet: true,
+        ...(ns.summary ? { summary: ns.summary } : {}),
+      });
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Elevated Terrace, Stacked Deck & Underworld Tier Layout Builders        */
+/* -------------------------------------------------------------------------- */
+
+function buildElevatedTerraceLayout(
+  tier: CityTierSpec,
+  settlementKind: SettlementKind,
+  title: string,
+  width: number,
+  height: number,
+  baseOuterRing: readonly Vec2[],
+  lowerShadowRing: readonly Vec2[],
+  rng: Prng,
+): BuiltTierBundle {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const center: Vec2 = [cx, cy];
+  const radiusRatio = clamp(tier.radiusRatio ?? 0.65, 0.36, 0.96);
+
+  const terraceOuterRing = shrinkPolygon(baseOuterRing, radiusRatio);
+  const wallThickness = Math.max(8, Math.round(13 * radiusRatio));
+  const [minX, minY, maxX, maxY] = computeBBox(terraceOuterRing);
+  const rx = (maxX - minX) * 0.5;
+  const ry = (maxY - minY) * 0.5;
+
+  // Terrace gates at south main grand stair approach + east/west/north cardinal approaches
+  const gateAngles =
+    radiusRatio >= 0.62
+      ? [Math.PI * 0.5, 0, Math.PI, -Math.PI * 0.5]
+      : [Math.PI * 0.5, -Math.PI * 0.15, -Math.PI * 0.85];
+  const gateLabels = ['南阶梯门', '东台门', '西台门', '北观景门'];
+  const gates: StreetWallGate[] = [];
+
+  for (let i = 0; i < gateAngles.length; i += 1) {
+    const a = gateAngles[i];
+    const farPt: Vec2 = [cx + Math.cos(a) * 2000, cy + Math.sin(a) * 2000];
+    const hit = intersectRayWithClosedPolygon(center, farPt, terraceOuterRing);
+    if (!hit) continue;
+    gates.push({
+      id: `gate_${tier.id}_${i}`,
+      name: `${tier.shortCode} ${gateLabels[i % gateLabels.length]}`,
+      position: hit.point,
+      angle: Math.round(hit.outwardAngle * 1000) / 1000,
+      kind: 'gate',
+    });
+  }
+
+  const wall: StreetWallRing = {
+    outerRing: terraceOuterRing,
+    gates,
+    thickness: wallThickness,
+  };
+
+  // Proportional central plaza
+  const plazaRadius = clamp(72 * radiusRatio, 38, 78);
+  const plazaSides = 8;
+  const plazaOpen: Vec2[] = [];
+  for (let i = 0; i < plazaSides; i += 1) {
+    const th = (i / plazaSides) * Math.PI * 2 + Math.PI / plazaSides;
+    plazaOpen.push(
+      roundPt(
+        cx + Math.cos(th) * plazaRadius,
+        cy + Math.sin(th) * plazaRadius * 0.88,
+      ),
+    );
+  }
+  const plazaPoly = makeClosedCwPolygon(plazaOpen);
+
+  const streets: StreetSegment[] = [];
+  const routes: RouteEntity[] = [];
+  const settlements: SettlementEntity[] = [];
+  const annotations: AnnotationEntity[] = [];
+  let streetSeq = 1;
+
+  const hubId = `street_hub_${tier.id}`;
+  const hubName = `${title} · ${tier.label}`;
+  settlements.push({
+    id: hubId,
+    name: hubName,
+    kind: 'landmark',
+    status: 'thriving',
+    position: roundPt(cx, cy),
+    realmId: null,
+    importance: 4,
+    summary: tier.description ?? `${tier.label}核心广场。`,
+    source: 'generated',
+  });
+
+  // Plaza loop + terrace boulevard ring
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'street',
+    points: plazaPoly,
+    width: Math.max(7.5, 10 * radiusRatio),
+  });
+
+  const ringFactor = radiusRatio >= 0.62 ? 0.6 : 0.72;
+  const innerRingPts = shrinkPolygon(terraceOuterRing, ringFactor);
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'street',
+    points: innerRingPts,
+    width: Math.max(7.5, 10 * radiusRatio),
+  });
+
+  // Radial arterials connecting terrace gates to central plaza
+  const spokeAngles: number[] = [];
+  for (let i = 0; i < gates.length; i += 1) {
+    const g = gates[i];
+    const ang = Math.atan2(g.position[1] - cy, g.position[0] - cx);
+    spokeAngles.push(ang);
+    const plazaHit = intersectRayWithClosedPolygon(center, g.position, plazaPoly);
+    const startPt = roundPt(
+      cx + (g.position[0] - cx) * 0.94,
+      cy + (g.position[1] - cy) * 0.94,
+    );
+    const endPt = plazaHit ? plazaHit.point : center;
+    const pts = buildCurvedPath(startPt, endPt, rng.range(-10, 10), width, height, 1);
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: 'arterial',
+      points: pts,
+      width: Math.max(9.5, 13.5 * radiusRatio),
+    });
+    annotations.push({
+      id: `gate_pin_${tier.id}_${i}`,
+      kind: 'pin',
+      text: g.name,
+      position: [g.position[0], g.position[1]],
+      source: 'generated',
+    });
+  }
+
+  // Secondary cross-streets for spacious middle tiers
+  spokeAngles.sort((a, b) => a - b);
+  const allRays: number[] = [];
+  for (let i = 0; i < spokeAngles.length; i += 1) {
+    const a0 = spokeAngles[i];
+    const a1 =
+      i + 1 < spokeAngles.length ? spokeAngles[i + 1] : spokeAngles[0] + Math.PI * 2;
+    allRays.push(a0);
+    if (a1 - a0 > 1.0) {
+      const midA = (a0 + a1) * 0.5;
+      allRays.push(midA);
+      const farPt: Vec2 = [cx + Math.cos(midA) * 2000, cy + Math.sin(midA) * 2000];
+      const hitPlaza = intersectRayWithClosedPolygon(center, farPt, plazaPoly);
+      const hitWall = intersectRayWithClosedPolygon(center, farPt, terraceOuterRing);
+      if (hitPlaza && hitWall) {
+        const outerPt = roundPt(
+          cx + (hitWall.point[0] - cx) * 0.9,
+          cy + (hitWall.point[1] - cy) * 0.9,
+        );
+        streets.push({
+          id: `st_${tier.id}_${streetSeq++}`,
+          kind: 'street',
+          points: buildCurvedPath(hitPlaza.point, outerPt, rng.range(-6, 6), width, height, 1),
+          width: Math.max(6, 7.5 * radiusRatio),
+        });
+      }
+    }
+  }
+
+  // Pack terraced district blocks strictly inside terraceOuterRing
+  const blocks: StreetBlockZone[] = [];
+  const placed: PlacedFootprintRecord[] = [];
+  let buildingSeq = 1;
+  const maxBuildingsTotal = Math.max(32, Math.round(160 * radiusRatio * radiusRatio));
+
+  const packConstraints: BuildingPackingConstraints = {
+    streets,
+    waterPolygons: [],
+    wallOuterRing: terraceOuterRing,
+    mustStayInsideWall: true,
+    wallClearance: wallThickness + 8,
+    placed,
+    maxBuildingsTotal,
+    nextBuildingSeq: () => buildingSeq++,
+  };
+
+  blocks.push({
+    id: `blk_${tier.id}_plaza`,
+    name: hubName,
+    kind: 'plaza',
+    polygon: plazaPoly,
+    buildings: populateZoneBuildings(plazaPoly, 'plaza', 0, rng, packConstraints, 1),
+  });
+
+  const sortedRays = [...allRays].sort((a, b) => a - b);
+  const sampleRingRay = (ring: readonly Vec2[], angle: number, scale: number): Vec2 => {
+    const farPt: Vec2 = [cx + Math.cos(angle) * 2000, cy + Math.sin(angle) * 2000];
+    const hit = intersectRayWithClosedPolygon(center, farPt, ring);
+    if (!hit) {
+      return roundPt(cx + Math.cos(angle) * rx * scale, cy + Math.sin(angle) * ry * scale);
+    }
+    return roundPt(cx + (hit.point[0] - cx) * scale, cy + (hit.point[1] - cy) * scale);
+  };
+
+  const isCitadel = tier.role === 'citadel' || radiusRatio < 0.58;
+  for (let i = 0; i < sortedRays.length; i += 1) {
+    const a0 = sortedRays[i];
+    const a1 =
+      i + 1 < sortedRays.length ? sortedRays[i + 1] : sortedRays[0] + Math.PI * 2;
+    const span = a1 - a0;
+    if (span < 0.25) continue;
+    const midA = (a0 + a1) * 0.5;
+    const padA = Math.min(0.06, span * 0.12);
+    const r0 = a0 + padA;
+    const r1 = a1 - padA;
+
+    if (isCitadel) {
+      const zonePoly = makeClosedCwPolygon([
+        sampleRingRay(plazaPoly, r0, 1.12),
+        sampleRingRay(terraceOuterRing, r0, 0.9),
+        sampleRingRay(terraceOuterRing, midA, 0.91),
+        sampleRingRay(terraceOuterRing, r1, 0.9),
+        sampleRingRay(plazaPoly, r1, 1.12),
+        sampleRingRay(plazaPoly, midA, 1.12),
+      ]);
+      const kind: StreetBlockKind = i === sortedRays.length - 1 ? 'park' : 'core';
+      blocks.push({
+        id: `blk_${tier.id}_sec_${i}`,
+        name: kind === 'park' ? '王室御苑' : '圣台核心区',
+        kind,
+        polygon: zonePoly,
+        buildings: populateZoneBuildings(
+          zonePoly,
+          kind,
+          midA + Math.PI * 0.5,
+          rng,
+          packConstraints,
+          10,
+        ),
+      });
+    } else {
+      const innerPoly = makeClosedCwPolygon([
+        sampleRingRay(plazaPoly, r0, 1.12),
+        sampleRingRay(terraceOuterRing, r0, ringFactor - 0.04),
+        sampleRingRay(terraceOuterRing, midA, ringFactor - 0.03),
+        sampleRingRay(terraceOuterRing, r1, ringFactor - 0.04),
+        sampleRingRay(plazaPoly, r1, 1.12),
+        sampleRingRay(plazaPoly, midA, 1.12),
+      ]);
+      const innerKind: StreetBlockKind = i % 3 === 0 ? 'core' : 'commercial';
+      blocks.push({
+        id: `blk_${tier.id}_inner_${i}`,
+        name: innerKind === 'core' ? '行会大厅区' : '繁华商贸区',
+        kind: innerKind,
+        polygon: innerPoly,
+        buildings: populateZoneBuildings(
+          innerPoly,
+          innerKind,
+          midA + Math.PI * 0.5,
+          rng,
+          packConstraints,
+          16,
+        ),
+      });
+
+      const outerPoly = makeClosedCwPolygon([
+        sampleRingRay(terraceOuterRing, r0, ringFactor + 0.04),
+        sampleRingRay(terraceOuterRing, r0, 0.91),
+        sampleRingRay(terraceOuterRing, midA, 0.92),
+        sampleRingRay(terraceOuterRing, r1, 0.91),
+        sampleRingRay(terraceOuterRing, r1, ringFactor + 0.04),
+        sampleRingRay(terraceOuterRing, midA, ringFactor + 0.04),
+      ]);
+      const outerKind: StreetBlockKind = i % 2 === 0 ? 'workshop' : 'residential';
+      blocks.push({
+        id: `blk_${tier.id}_outer_${i}`,
+        name: outerKind === 'workshop' ? '工坊与炼金区' : '中层宅邸区',
+        kind: outerKind,
+        polygon: outerPoly,
+        buildings: populateZoneBuildings(
+          outerPoly,
+          outerKind,
+          midA + Math.PI * 0.5,
+          rng,
+          packConstraints,
+          20,
+        ),
+      });
+    }
+  }
+
+  const groundTint =
+    tier.zIndex >= 2 ? '#F1EDE2' : tier.zIndex === 1 ? '#ECE6D6' : '#E9E0CA';
+
+  const tierMeta: StreetTierMeta = {
+    layerId: tier.id,
+    zIndex: tier.zIndex,
+    label: tier.label,
+    shortCode: tier.shortCode,
+    stackMode: 'tiered_citadel',
+    radiusRatio,
+    terraceOuterRing: terraceOuterRing.map((p): Vec2 => [p[0], p[1]]),
+    lowerTierShadowRing: lowerShadowRing.map((p): Vec2 => [p[0], p[1]]),
+    ...(tier.role ? { role: tier.role } : {}),
+  };
+
+  return {
+    tier,
+    streetLayout: {
+      settlementKind,
+      style: 'walled_city',
+      groundTint,
+      wall,
+      waterFeatures: [],
+      streets,
+      blocks,
+      tierMeta,
+      landmarks: [],
+      verticalLinks: [],
+    },
+    settlements,
+    routes,
+    annotations,
+    terraceRing: terraceOuterRing,
+    plazaRadius,
+  };
+}
+
+function buildStackedDeckUpperLayout(
+  tier: CityTierSpec,
+  settlementKind: SettlementKind,
+  title: string,
+  width: number,
+  height: number,
+  baseOuterRing: readonly Vec2[],
+  lowerShadowRing: readonly Vec2[],
+  rng: Prng,
+): BuiltTierBundle {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const center: Vec2 = [cx, cy];
+  const radiusRatio = clamp(tier.radiusRatio ?? 0.96, 0.78, 1.0);
+  const deckRing = shrinkPolygon(baseOuterRing, radiusRatio);
+  const wallThickness = 12;
+
+  const [minX, minY, maxX, maxY] = computeBBox(deckRing);
+  const deckW = maxX - minX;
+  const deckH = maxY - minY;
+
+  // Cardinal sky-deck transit gates
+  const gates: StreetWallGate[] = [];
+  const cardinals: Array<[number, string, StreetWallGate['kind']]> = [
+    [-Math.PI * 0.5, `${tier.shortCode} 北空港口`, 'gate'],
+    [0, `${tier.shortCode} 东高架轨口`, 'rail_gate'],
+    [Math.PI * 0.5, `${tier.shortCode} 南主悬桥`, 'gate'],
+    [Math.PI, `${tier.shortCode} 西高架轨口`, 'rail_gate'],
+  ];
+  for (let i = 0; i < cardinals.length; i += 1) {
+    const [ang, name, kind] = cardinals[i];
+    const farPt: Vec2 = [cx + Math.cos(ang) * 2000, cy + Math.sin(ang) * 2000];
+    const hit = intersectRayWithClosedPolygon(center, farPt, deckRing);
+    if (!hit) continue;
+    gates.push({
+      id: `gate_${tier.id}_${i}`,
+      name,
+      position: hit.point,
+      angle: Math.round(hit.outwardAngle * 1000) / 1000,
+      kind,
+    });
+  }
+
+  const wall: StreetWallRing = {
+    outerRing: deckRing,
+    gates,
+    thickness: wallThickness,
+  };
+
+  const streets: StreetSegment[] = [];
+  const routes: RouteEntity[] = [];
+  const settlements: SettlementEntity[] = [];
+  const annotations: AnnotationEntity[] = [];
+  let streetSeq = 1;
+
+  const hubId = `street_hub_${tier.id}`;
+  const hubName = `${title} · ${tier.label}`;
+  settlements.push({
+    id: hubId,
+    name: hubName,
+    kind: 'landmark',
+    status: 'thriving',
+    position: roundPt(cx, cy),
+    realmId: null,
+    importance: 4,
+    summary: tier.description ?? `${tier.label}中央甲板广场。`,
+    source: 'generated',
+  });
+
+  // Crisp orthogonal megastructure boulevard axes + deck perimeter loop
+  const plazaW = 148;
+  const plazaH = 112;
+  const plazaPoly = makeClosedCwPolygon([
+    [cx - plazaW * 0.5, cy - plazaH * 0.5],
+    [cx + plazaW * 0.5, cy - plazaH * 0.5],
+    [cx + plazaW * 0.5, cy + plazaH * 0.5],
+    [cx - plazaW * 0.5, cy + plazaH * 0.5],
+  ]);
+
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'street',
+    points: plazaPoly,
+    width: 10,
+  });
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'street',
+    points: shrinkPolygon(deckRing, 0.78),
+    width: 9.5,
+  });
+
+  // Main E-W & N-S grand deck boulevards
+  const ewLeft = intersectRayWithClosedPolygon(center, [0, cy], deckRing);
+  const ewRight = intersectRayWithClosedPolygon(center, [width, cy], deckRing);
+  if (ewLeft && ewRight) {
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: 'arterial',
+      points: [
+        roundPt(cx + (ewLeft.point[0] - cx) * 0.94, cy),
+        roundPt(cx, cy),
+        roundPt(cx + (ewRight.point[0] - cx) * 0.94, cy),
+      ],
+      width: 15,
+    });
+  }
+  const nsTop = intersectRayWithClosedPolygon(center, [cx, 0], deckRing);
+  const nsBot = intersectRayWithClosedPolygon(center, [cx, height], deckRing);
+  if (nsTop && nsBot) {
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: 'arterial',
+      points: [
+        roundPt(cx, cy + (nsTop.point[1] - cy) * 0.94),
+        roundPt(cx, cy),
+        roundPt(cx, cy + (nsBot.point[1] - cy) * 0.94),
+      ],
+      width: 14,
+    });
+  }
+
+  // Secondary orthogonal deck avenues
+  for (const xOff of [-deckW * 0.24, deckW * 0.24]) {
+    const x = cx + xOff;
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: 'street',
+      points: [roundPt(x, cy - deckH * 0.34), roundPt(x, cy + deckH * 0.34)],
+      width: 8.5,
+    });
+  }
+  for (const yOff of [-deckH * 0.24, deckH * 0.24]) {
+    const y = cy + yOff;
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: 'street',
+      points: [roundPt(cx - deckW * 0.34, y), roundPt(cx + deckW * 0.34, y)],
+      width: 8.5,
+    });
+  }
+
+  // Orthogonal megastructure district blocks inside deckRing
+  const blocks: StreetBlockZone[] = [];
+  const placed: PlacedFootprintRecord[] = [];
+  let buildingSeq = 1;
+  const packConstraints: BuildingPackingConstraints = {
+    streets,
+    waterPolygons: [],
+    wallOuterRing: deckRing,
+    mustStayInsideWall: true,
+    wallClearance: wallThickness + 10,
+    placed,
+    maxBuildingsTotal: 170,
+    nextBuildingSeq: () => buildingSeq++,
+  };
+
+  blocks.push({
+    id: `blk_${tier.id}_plaza`,
+    name: hubName,
+    kind: 'plaza',
+    polygon: plazaPoly,
+    buildings: populateZoneBuildings(plazaPoly, 'plaza', 0, rng, packConstraints, 1),
+  });
+
+  const quadSpecs: Array<{
+    id: string;
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    kind: StreetBlockKind;
+    name: string;
+  }> = [
+    {
+      id: 'nw_in',
+      x0: cx - deckW * 0.22,
+      y0: cy - deckH * 0.22,
+      x1: cx - 82,
+      y1: cy - 64,
+      kind: 'core',
+      name: '议会行政区',
+    },
+    {
+      id: 'ne_in',
+      x0: cx + 82,
+      y0: cy - deckH * 0.22,
+      x1: cx + deckW * 0.22,
+      y1: cy - 64,
+      kind: 'commercial',
+      name: '上城商贸区',
+    },
+    {
+      id: 'sw_in',
+      x0: cx - deckW * 0.22,
+      y0: cy + 64,
+      x1: cx - 82,
+      y1: cy + deckH * 0.22,
+      kind: 'commercial',
+      name: '云端广场街区',
+    },
+    {
+      id: 'se_in',
+      x0: cx + 82,
+      y0: cy + 64,
+      x1: cx + deckW * 0.22,
+      y1: cy + deckH * 0.22,
+      kind: 'core',
+      name: '学院与公署区',
+    },
+    {
+      id: 'w_out',
+      x0: cx - deckW * 0.41,
+      y0: cy - deckH * 0.22,
+      x1: cx - deckW * 0.26,
+      y1: cy + deckH * 0.22,
+      kind: 'workshop',
+      name: '西翼机枢区',
+    },
+    {
+      id: 'e_out',
+      x0: cx + deckW * 0.26,
+      y0: cy - deckH * 0.22,
+      x1: cx + deckW * 0.41,
+      y1: cy + deckH * 0.22,
+      kind: 'residential',
+      name: '东翼公馆区',
+    },
+    {
+      id: 'n_out',
+      x0: cx - deckW * 0.22,
+      y0: cy - deckH * 0.41,
+      x1: cx + deckW * 0.22,
+      y1: cy - deckH * 0.26,
+      kind: 'residential',
+      name: '北台宅邸区',
+    },
+    {
+      id: 's_out',
+      x0: cx - deckW * 0.22,
+      y0: cy + deckH * 0.26,
+      x1: cx + deckW * 0.22,
+      y1: cy + deckH * 0.41,
+      kind: 'commercial',
+      name: '南翼空港商区',
+    },
+  ];
+
+  for (const qs of quadSpecs) {
+    const poly = makeClosedCwPolygon([
+      [qs.x0, qs.y0],
+      [qs.x1, qs.y0],
+      [qs.x1, qs.y1],
+      [qs.x0, qs.y1],
+    ]);
+    blocks.push({
+      id: `blk_${tier.id}_${qs.id}`,
+      name: qs.name,
+      kind: qs.kind,
+      polygon: poly,
+      buildings: populateZoneBuildings(poly, qs.kind, 0, rng, packConstraints, 22),
+    });
+  }
+
+  for (let i = 0; i < gates.length; i += 1) {
+    annotations.push({
+      id: `gate_pin_${tier.id}_${i}`,
+      kind: 'pin',
+      text: gates[i].name,
+      position: [gates[i].position[0], gates[i].position[1]],
+      source: 'generated',
+    });
+  }
+
+  const tierMeta: StreetTierMeta = {
+    layerId: tier.id,
+    zIndex: tier.zIndex,
+    label: tier.label,
+    shortCode: tier.shortCode,
+    stackMode: 'stacked_decks',
+    radiusRatio,
+    terraceOuterRing: deckRing.map((p): Vec2 => [p[0], p[1]]),
+    lowerTierShadowRing: lowerShadowRing.map((p): Vec2 => [p[0], p[1]]),
+    ...(tier.role ? { role: tier.role } : {}),
+  };
+
+  return {
+    tier,
+    streetLayout: {
+      settlementKind,
+      style: 'walled_city',
+      groundTint: '#ECEAE3',
+      wall,
+      waterFeatures: [],
+      streets,
+      blocks,
+      tierMeta,
+      landmarks: [],
+      verticalLinks: [],
+    },
+    settlements,
+    routes,
+    annotations,
+    terraceRing: deckRing,
+    plazaRadius: 78,
+  };
+}
+
+function buildUnderworldTierLayout(
+  tier: CityTierSpec,
+  stackMode: CityStackMode,
+  settlementKind: SettlementKind,
+  title: string,
+  width: number,
+  height: number,
+  baseOuterRing: readonly Vec2[],
+  rng: Prng,
+): BuiltTierBundle {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const radiusRatio = clamp(tier.radiusRatio ?? 0.86, 0.55, 0.94);
+  const cavernRing = shrinkPolygon(baseOuterRing, radiusRatio);
+
+  // Dark underground sewer canal winding across the undercity
+  const canalRaw: Vec2[] = [
+    roundPt(width * 0.14, height * 0.72),
+    roundPt(width * 0.34, height * 0.62 + rng.range(-25, 25)),
+    roundPt(width * 0.52, height * 0.66 + rng.range(-20, 20)),
+    roundPt(width * 0.72, height * 0.56 + rng.range(-25, 25)),
+    roundPt(width * 0.88, height * 0.64),
+  ];
+  const canalCenterline = chaikinSmoothOpen(canalRaw, 2, width, height).map((p) =>
+    roundPt(p[0], p[1]),
+  );
+  const canalPoly = buildRibbonPolygon(canalCenterline, 18, width, height);
+  const waterFeatures: StreetWaterFeature[] =
+    canalPoly.length >= 4
+      ? [
+          {
+            id: `water_${tier.id}_canal`,
+            kind: 'canal',
+            polygon: canalPoly,
+            centerline: canalCenterline,
+            bridges: [],
+          },
+        ]
+      : [];
+
+  const streets: StreetSegment[] = [];
+  const routes: RouteEntity[] = [];
+  const settlements: SettlementEntity[] = [];
+  const annotations: AnnotationEntity[] = [];
+  let streetSeq = 1;
+
+  const hubId = `street_hub_${tier.id}`;
+  const hubName = `${title} · ${tier.label}`;
+  settlements.push({
+    id: hubId,
+    name: hubName,
+    kind: 'landmark',
+    status: 'thriving',
+    position: roundPt(cx, cy),
+    realmId: null,
+    importance: 3,
+    summary: tier.description ?? '幽暗潮湿的地下暗渠枢纽与秘道交汇厅。',
+    source: 'generated',
+  });
+
+  // Central vaulted cavern ring + subterranean tunnels
+  const vaultPoly = makeClosedCwPolygon(
+    createRegularPolygonOpen(cx, cy, 66, 56, 8, Math.PI / 8),
+  );
+  const innerTunnelLoop = shrinkPolygon(cavernRing, 0.56);
+
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'street',
+    points: vaultPoly,
+    width: 9,
+  });
+  streets.push({
+    id: `st_${tier.id}_${streetSeq++}`,
+    kind: 'alley',
+    points: innerTunnelLoop,
+    width: 7.5,
+  });
+
+  const tunnelCount = 6;
+  for (let i = 0; i < tunnelCount; i += 1) {
+    const th = (i / tunnelCount) * Math.PI * 2 + 0.22;
+    const farPt: Vec2 = [cx + Math.cos(th) * 2000, cy + Math.sin(th) * 2000];
+    const hit = intersectRayWithClosedPolygon([cx, cy], farPt, cavernRing);
+    if (!hit) continue;
+    const endPt = roundPt(
+      cx + (hit.point[0] - cx) * 0.88,
+      cy + (hit.point[1] - cy) * 0.88,
+    );
+    const pts = buildCurvedPath([cx, cy], endPt, rng.range(-18, 18), width, height, 1);
+    streets.push({
+      id: `st_${tier.id}_${streetSeq++}`,
+      kind: i % 2 === 0 ? 'street' : 'alley',
+      points: pts,
+      width: i % 2 === 0 ? 9 : 6,
+    });
+  }
+
+  for (const wf of waterFeatures) {
+    if (wf.centerline) {
+      wf.bridges = findBridgesForWater(wf.centerline, streets, 30);
+    }
+  }
+
+  const blocks: StreetBlockZone[] = [];
+  const placed: PlacedFootprintRecord[] = [];
+  let buildingSeq = 1;
+  const packConstraints: BuildingPackingConstraints = {
+    streets,
+    waterPolygons: waterFeatures.map((w) => w.polygon),
+    wallOuterRing: cavernRing,
+    mustStayInsideWall: true,
+    wallClearance: 18,
+    placed,
+    maxBuildingsTotal: 75,
+    nextBuildingSeq: () => buildingSeq++,
+  };
+
+  blocks.push({
+    id: `blk_${tier.id}_vault`,
+    name: '地下暗厅中枢',
+    kind: 'plaza',
+    polygon: vaultPoly,
+    buildings: [],
+  });
+
+  for (let i = 0; i < tunnelCount; i += 1) {
+    const a0 = (i / tunnelCount) * Math.PI * 2 + 0.3;
+    const a1 = ((i + 1) / tunnelCount) * Math.PI * 2 + 0.14;
+    const midA = (a0 + a1) * 0.5;
+    const far0: Vec2 = [cx + Math.cos(a0) * 2000, cy + Math.sin(a0) * 2000];
+    const far1: Vec2 = [cx + Math.cos(a1) * 2000, cy + Math.sin(a1) * 2000];
+    const farM: Vec2 = [cx + Math.cos(midA) * 2000, cy + Math.sin(midA) * 2000];
+    const h0 = intersectRayWithClosedPolygon([cx, cy], far0, cavernRing);
+    const h1 = intersectRayWithClosedPolygon([cx, cy], far1, cavernRing);
+    const hM = intersectRayWithClosedPolygon([cx, cy], farM, cavernRing);
+    if (!h0 || !h1 || !hM) continue;
+
+    const poly = makeClosedCwPolygon([
+      roundPt(cx + (h0.point[0] - cx) * 0.28, cy + (h0.point[1] - cy) * 0.28),
+      roundPt(cx + (h0.point[0] - cx) * 0.84, cy + (h0.point[1] - cy) * 0.84),
+      roundPt(cx + (hM.point[0] - cx) * 0.86, cy + (hM.point[1] - cy) * 0.86),
+      roundPt(cx + (h1.point[0] - cx) * 0.84, cy + (h1.point[1] - cy) * 0.84),
+      roundPt(cx + (h1.point[0] - cx) * 0.28, cy + (h1.point[1] - cy) * 0.28),
+    ]);
+    const bldgs = populateZoneBuildings(
+      poly,
+      'workshop',
+      midA + Math.PI * 0.5,
+      rng,
+      packConstraints,
+      11,
+    ).map((b) => ({ ...b, roofColor: '#434652' }));
+    blocks.push({
+      id: `blk_${tier.id}_chamber_${i}`,
+      name: i % 2 === 0 ? '暗渠货窖' : '地下石窟区',
+      kind: 'workshop',
+      polygon: poly,
+      buildings: bldgs,
+    });
+  }
+
+  const tierMeta: StreetTierMeta = {
+    layerId: tier.id,
+    zIndex: tier.zIndex,
+    label: tier.label,
+    shortCode: tier.shortCode,
+    stackMode,
+    radiusRatio,
+    terraceOuterRing: cavernRing.map((p): Vec2 => [p[0], p[1]]),
+    lowerTierShadowRing: baseOuterRing.map((p): Vec2 => [p[0], p[1]]),
+    role: 'underworld',
+  };
+
+  return {
+    tier,
+    streetLayout: {
+      settlementKind,
+      style: 'rural_village',
+      groundTint: '#2A2D36',
+      // STRICTLY NO WALL for subterranean undercity!
+      waterFeatures,
+      streets,
+      blocks,
+      tierMeta,
+      landmarks: [],
+      verticalLinks: [],
+    },
+    settlements,
+    routes,
+    annotations,
+    terraceRing: cavernRing,
+    plazaRadius: 64,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 10. Adjacent-Tier Aligned Vertical Links & VerticalPortals                 */
+/* -------------------------------------------------------------------------- */
+
+function mapLinkKindToPortalKind(kind: StreetVerticalLinkKind): VerticalPortalKind {
+  switch (kind) {
+    case 'elevator':
+      return 'elevator';
+    case 'portal':
+      return 'portal';
+    case 'stairway':
+    case 'ramp':
+      return 'stairs';
+  }
+}
+
+function linkKindLabelZh(kind: StreetVerticalLinkKind): string {
+  switch (kind) {
+    case 'stairway':
+      return '宏伟石阶';
+    case 'elevator':
+      return '机械升降梯';
+    case 'ramp':
+      return '车马坡道';
+    case 'portal':
+      return '传送法阵';
+  }
+}
+
+function computeAlignedVerticalLinks(
+  orderedBundles: readonly BuiltTierBundle[],
+  stackMode: CityStackMode,
+  blueprint: CityBlueprintSpec,
+  width: number,
+  height: number,
+): VerticalPortal[] {
+  const portals: VerticalPortal[] = [];
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const center: Vec2 = [cx, cy];
+
+  const hasMagicFacility = blueprint.landmarks.some(
+    (l) =>
+      l.category === 'academy' ||
+      l.category === 'alchemy_guild' ||
+      l.category === 'cathedral',
+  );
+
+  for (let p = 0; p < orderedBundles.length - 1; p += 1) {
+    const lower = orderedBundles[p];
+    const upper = orderedBundles[p + 1];
+
+    // Pick smaller ring so every vertical link sits strictly inside BOTH layers!
+    const lowerArea = polygonArea(stripClosingDuplicate(lower.terraceRing));
+    const upperArea = polygonArea(stripClosingDuplicate(upper.terraceRing));
+    const safeRing = upperArea <= lowerArea ? upper.terraceRing : lower.terraceRing;
+
+    const isUnderworldLink = lower.tier.zIndex < 0;
+    const isTopCitadel =
+      stackMode === 'tiered_citadel' &&
+      upper.tier.zIndex === orderedBundles[orderedBundles.length - 1].tier.zIndex &&
+      (upper.tier.radiusRatio ?? 1) < 0.6;
+
+    // 2-4 aligned links per adjacent pair
+    const linkCount =
+      stackMode === 'stacked_decks'
+        ? 3
+        : isUnderworldLink
+          ? 2
+          : isTopCitadel
+            ? 2
+            : 3;
+
+    // Stagger angle phase per pair so intermediate floors (e.g. 2F) show distinct up/down links
+    const baseAngles =
+      linkCount === 3
+        ? p % 2 === 0
+          ? [Math.PI * 0.5, -Math.PI * 0.14, -Math.PI * 0.86]
+          : [Math.PI * 0.28, Math.PI * 0.72, -Math.PI * 0.5]
+        : p % 2 === 0
+          ? [Math.PI * 0.5, -Math.PI * 0.35]
+          : [Math.PI * 0.65, -Math.PI * 0.2];
+
+    const lowerWater = lower.streetLayout.waterFeatures.map((w) => w.polygon);
+    const upperWater = upper.streetLayout.waterFeatures.map((w) => w.polygon);
+    const existingPositions: Vec2[] = [
+      ...(lower.streetLayout.verticalLinks ?? []).map((v) => v.position),
+      ...(upper.streetLayout.verticalLinks ?? []).map((v) => v.position),
+    ];
+
+    for (let k = 0; k < linkCount; k += 1) {
+      const baseAngle = baseAngles[k % baseAngles.length];
+      let chosenPos: Vec2 | null = null;
+
+      // Try rays near baseAngle at safe inward fraction inside safeRing
+      const angleOffsets = [0, 0.14, -0.14, 0.28, -0.28, 0.45, -0.45, Math.PI * 0.5];
+      for (const dAng of angleOffsets) {
+        if (chosenPos) break;
+        const ang = baseAngle + dAng;
+        const farPt: Vec2 = [cx + Math.cos(ang) * 2000, cy + Math.sin(ang) * 2000];
+        const hit = intersectRayWithClosedPolygon(center, farPt, safeRing);
+        if (!hit) continue;
+
+        for (const frac of [0.74, 0.66, 0.8, 0.56]) {
+          const cand = roundPt(
+            cx + (hit.point[0] - cx) * frac,
+            cy + (hit.point[1] - cy) * frac,
+          );
+          if (!pointInPolygon(cand, lower.terraceRing)) continue;
+          if (!pointInPolygon(cand, upper.terraceRing)) continue;
+          if (minDistanceToClosedRing(cand, safeRing) < 22) continue;
+          if (dist(cand, center) < Math.max(lower.plazaRadius, upper.plazaRadius) + 22) {
+            continue;
+          }
+          if (lowerWater.some((wp) => pointInPolygon(cand, wp))) continue;
+          if (upperWater.some((wp) => pointInPolygon(cand, wp))) continue;
+          if (existingPositions.some((ep) => dist(cand, ep) < 52)) continue;
+          chosenPos = cand;
+          break;
+        }
+      }
+
+      if (!chosenPos) {
+        const farPt: Vec2 = [cx + Math.cos(baseAngle) * 2000, cy + Math.sin(baseAngle) * 2000];
+        const hit = intersectRayWithClosedPolygon(center, farPt, safeRing);
+        chosenPos = hit
+          ? roundPt(cx + (hit.point[0] - cx) * 0.68, cy + (hit.point[1] - cy) * 0.68)
+          : roundPt(cx + Math.cos(baseAngle) * 140, cy + Math.sin(baseAngle) * 110);
+      }
+
+      existingPositions.push(chosenPos);
+
+      let linkKind: StreetVerticalLinkKind;
+      if (stackMode === 'stacked_decks') {
+        linkKind = k === linkCount - 1 ? 'ramp' : 'elevator';
+      } else if (isUnderworldLink) {
+        linkKind = k === 0 ? 'stairway' : 'elevator';
+      } else if (isTopCitadel && k === linkCount - 1 && hasMagicFacility) {
+        linkKind = 'portal';
+      } else {
+        linkKind = k === 1 ? 'ramp' : 'stairway';
+      }
+
+      const kindZh = linkKindLabelZh(linkKind);
+
+      if (!lower.streetLayout.verticalLinks) lower.streetLayout.verticalLinks = [];
+      if (!upper.streetLayout.verticalLinks) upper.streetLayout.verticalLinks = [];
+
+      lower.streetLayout.verticalLinks.push({
+        id: `vl_${p}_${k}_up`,
+        kind: linkKind,
+        label: `▲ 往${upper.tier.shortCode} ${kindZh}`,
+        position: [chosenPos[0], chosenPos[1]],
+        fromLayerId: lower.tier.id,
+        toLayerId: upper.tier.id,
+        direction: 'up',
+      });
+      upper.streetLayout.verticalLinks.push({
+        id: `vl_${p}_${k}_down`,
+        kind: linkKind,
+        label: `▼ 往${lower.tier.shortCode} ${kindZh}`,
+        position: [chosenPos[0], chosenPos[1]],
+        fromLayerId: upper.tier.id,
+        toLayerId: lower.tier.id,
+        direction: 'down',
+      });
+
+      portals.push({
+        id: `vp_${p}_${k}`,
+        label: `${lower.tier.shortCode} ⇄ ${upper.tier.shortCode} · ${kindZh}`,
+        fromZLayerId: lower.tier.id,
+        toZLayerId: upper.tier.id,
+        position: [chosenPos[0], chosenPos[1]],
+        kind: mapLinkKindToPortalKind(linkKind),
+      });
+
+      // Ensure a clean short access street touches the landing if far from roads
+      for (const bundle of [lower, upper]) {
+        let minRoadD = Infinity;
+        for (const st of bundle.streetLayout.streets) {
+          minRoadD = Math.min(minRoadD, distanceToPolyline(chosenPos, st.points));
+        }
+        if (minRoadD > 30) {
+          const towardCenter = roundPt(
+            chosenPos[0] + (cx - chosenPos[0]) * 0.28,
+            chosenPos[1] + (cy - chosenPos[1]) * 0.28,
+          );
+          bundle.streetLayout.streets.push({
+            id: `st_vl_${bundle.tier.id}_${p}_${k}`,
+            kind: 'street',
+            points: [chosenPos, towardCenter],
+            width: 7,
+          });
+        }
+      }
+    }
+  }
+
+  return portals;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 11. Plugin Entry Point                                                     */
 /* -------------------------------------------------------------------------- */
 
 export function generateSettlementStreetMap(
   ctx: MapGeneratorContext,
 ): MapDocumentV1 {
-  const settlementKind: SettlementKind = ctx.settlementKind ?? 'city';
+  const hasBlueprint = ctx.cityBlueprint !== undefined;
+  const rawTitle = ctx.title?.trim() || ctx.cityBlueprint?.title?.trim() || '城镇街道详图';
+  const normalizedBlueprint: CityBlueprintSpec | undefined = hasBlueprint
+    ? normalizeCityBlueprintSpec(ctx.cityBlueprint, {
+        title: rawTitle,
+        settlementKind: ctx.settlementKind,
+      })
+    : undefined;
+
+  const settlementKind: SettlementKind =
+    ctx.settlementKind ?? normalizedBlueprint?.settlementKind ?? 'city';
   const scaleKind: MapScaleKind = ctx.scaleKind ?? 'settlement';
   const width = Math.max(
     400,
@@ -1952,7 +3917,7 @@ export function generateSettlementStreetMap(
     300,
     Math.round(ctx.childBounds?.height ?? DEFAULT_COORDINATE_HEIGHT),
   );
-  const title = ctx.title?.trim() || '城镇街道详图';
+  const title = rawTitle;
 
   // Clean flat land base (0 realms, 0 world settlements, 0 world oceans/mountains)
   const doc = generateDocument(
@@ -1990,11 +3955,6 @@ export function generateSettlementStreetMap(
     zoom: 1,
   };
 
-  const isBuildingScale = scaleKind === 'manor' || scaleKind === 'interior';
-  doc.zLayers = isBuildingScale
-    ? createDefaultBuildingZLayers()
-    : createDefaultWorldZLayers();
-  doc.view.activeZLayerId = isBuildingScale ? 'floor-1f' : 'surface';
   if (ctx.backdrop !== undefined) {
     doc.view.backdrop = ctx.backdrop ? deepClone(ctx.backdrop) : null;
   }
@@ -2006,27 +3966,310 @@ export function generateSettlementStreetMap(
   const placeBaseTitle =
     title.replace(/(?:街道详图|街道图|内部详图|详图)$/, '').trim() || title;
 
-  const built =
-    style === 'walled_city'
-      ? buildWalledCityLayout(settlementKind, placeBaseTitle, width, height, anchors, rng)
-      : style === 'port_city'
-        ? buildPortCityLayout(settlementKind, placeBaseTitle, width, height, anchors, rng)
-        : buildRuralVillageLayout(settlementKind, placeBaseTitle, width, height, anchors, rng);
-
-  doc.layers = {
-    regions: [],
-    realms: [],
-    settlements: built.settlements,
-    routes: built.routes,
-    annotations: built.annotations,
-  };
-
-  // Store structured street layout in reverse-DNS extension `wms.streetLayout`
-  doc.extensions[STREET_LAYOUT_EXTENSION_KEY] =
-    deepClone(built.streetLayout) as unknown as Record<string, unknown>;
-
   const extUsed = new Set<string>(doc.extensionsUsed);
-  extUsed.add(STREET_LAYOUT_EXTENSION_KEY);
+  const isMultiTier =
+    normalizedBlueprint !== undefined &&
+    normalizedBlueprint.stackMode !== 'single' &&
+    normalizedBlueprint.tiers.length >= 2;
+
+  if (!isMultiTier) {
+    // Single-tier mode (100% compatible with Phase 5 + optional blueprint landmarks & named streets)
+    const isBuildingScale = scaleKind === 'manor' || scaleKind === 'interior';
+    doc.zLayers = isBuildingScale
+      ? createDefaultBuildingZLayers()
+      : createDefaultWorldZLayers();
+    doc.view.activeZLayerId = isBuildingScale ? 'floor-1f' : 'surface';
+
+    const built =
+      style === 'walled_city'
+        ? buildWalledCityLayout(settlementKind, placeBaseTitle, width, height, anchors, rng)
+        : style === 'port_city'
+          ? buildPortCityLayout(settlementKind, placeBaseTitle, width, height, anchors, rng)
+          : buildRuralVillageLayout(settlementKind, placeBaseTitle, width, height, anchors, rng);
+
+    if (normalizedBlueprint) {
+      const singleTier = normalizedBlueprint.tiers[0];
+      built.streetLayout.tierMeta = {
+        layerId: singleTier.id,
+        zIndex: singleTier.zIndex,
+        label: singleTier.label,
+        shortCode: singleTier.shortCode,
+        stackMode: 'single',
+        radiusRatio: 1.0,
+        ...(built.streetLayout.wall?.outerRing
+          ? { terraceOuterRing: deepClone(built.streetLayout.wall.outerRing) }
+          : {}),
+        ...(singleTier.role ? { role: singleTier.role } : {}),
+      };
+
+      const lmRng = createPrng(ctx.seed).fork('city-landmarks').fork(singleTier.id);
+      built.streetLayout.landmarks = placeTierLandmarksAndPruneBlocks(
+        singleTier,
+        normalizedBlueprint.landmarks,
+        built.streetLayout,
+        built.settlements,
+        built.routes,
+        width,
+        height,
+        lmRng,
+        built.streetLayout.wall?.outerRing,
+        [],
+        1.0,
+      );
+      bindNamedStreetsToLayout(
+        normalizedBlueprint.namedStreets,
+        built.streetLayout,
+        built.streetLayout.wall?.outerRing,
+        width,
+        height,
+        lmRng,
+      );
+
+      doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] =
+        deepClone(normalizedBlueprint) as unknown as Record<string, unknown>;
+      extUsed.add(CITY_BLUEPRINT_EXTENSION_KEY);
+
+      const layoutsByLayer: Record<string, StreetLayoutScene> = {
+        [doc.view.activeZLayerId]: deepClone(built.streetLayout),
+      };
+      doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] =
+        layoutsByLayer as unknown as Record<string, unknown>;
+      extUsed.add(STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY);
+    }
+
+    doc.layers = {
+      regions: [],
+      realms: [],
+      settlements: built.settlements,
+      routes: built.routes,
+      annotations: built.annotations,
+    };
+
+    doc.extensions[STREET_LAYOUT_EXTENSION_KEY] =
+      deepClone(built.streetLayout) as unknown as Record<string, unknown>;
+    extUsed.add(STREET_LAYOUT_EXTENSION_KEY);
+  } else {
+    // Multi-tier vertical city mode (`tiered_citadel` or `stacked_decks`)
+    const blueprint = normalizedBlueprint;
+    const sortedTiers = [...blueprint.tiers].sort((a, b) => a.zIndex - b.zIndex);
+    const surfaceTiers = sortedTiers.filter((t) => t.zIndex >= 0);
+    const mainTier = surfaceTiers[0] ?? sortedTiers[0];
+    const groundSettlementKind: SettlementKind =
+      settlementKind === 'village' || settlementKind === 'town'
+        ? 'city'
+        : settlementKind;
+
+    // 1. Build ground tier (`mainTier`) with full external boundaryAnchors
+    const groundBuilt = buildWalledCityLayout(
+      groundSettlementKind === 'port' ? 'city' : groundSettlementKind,
+      placeBaseTitle,
+      width,
+      height,
+      anchors,
+      rng,
+    );
+    const baseOuterRing: Vec2[] =
+      groundBuilt.streetLayout.wall?.outerRing ??
+      makeClosedCwPolygon(
+        createRegularPolygonOpen(
+          width * 0.5,
+          height * 0.5,
+          width * 0.34,
+          height * 0.37,
+          12,
+          0,
+        ),
+      );
+
+    const groundRadiusRatio =
+      blueprint.stackMode === 'stacked_decks'
+        ? clamp(mainTier.radiusRatio ?? 0.96, 0.85, 1.0)
+        : 1.0;
+    if (blueprint.stackMode === 'stacked_decks') {
+      groundBuilt.streetLayout.groundTint = '#D8D5CE';
+    }
+    groundBuilt.streetLayout.tierMeta = {
+      layerId: mainTier.id,
+      zIndex: mainTier.zIndex,
+      label: mainTier.label,
+      shortCode: mainTier.shortCode,
+      stackMode: blueprint.stackMode,
+      radiusRatio: groundRadiusRatio,
+      terraceOuterRing: deepClone(baseOuterRing),
+      ...(mainTier.role ? { role: mainTier.role } : {}),
+    };
+    groundBuilt.streetLayout.landmarks = [];
+    groundBuilt.streetLayout.verticalLinks = [];
+
+    const bundleByTierId = new Map<string, BuiltTierBundle>();
+    bundleByTierId.set(mainTier.id, {
+      tier: mainTier,
+      streetLayout: groundBuilt.streetLayout,
+      settlements: groundBuilt.settlements,
+      routes: groundBuilt.routes,
+      annotations: groundBuilt.annotations,
+      terraceRing: baseOuterRing,
+      plazaRadius: groundSettlementKind === 'capital' ? 82 : 70,
+    });
+
+    // 2. Build upper tiers ascending (zIndex > mainTier.zIndex)
+    let prevRing: Vec2[] = baseOuterRing;
+    const upperTiers = sortedTiers.filter((t) => t.zIndex > mainTier.zIndex);
+    for (let u = 0; u < upperTiers.length; u += 1) {
+      const tier = upperTiers[u];
+      const tierWithRatio: CityTierSpec = {
+        ...tier,
+        radiusRatio:
+          tier.radiusRatio ??
+          computeDefaultTierRadiusRatio(
+            blueprint.stackMode,
+            tier.zIndex,
+            surfaceTiers.length,
+          ),
+      };
+      const tierRng = createPrng(ctx.seed).fork('tier').fork(tier.id);
+      const upperBundle =
+        blueprint.stackMode === 'stacked_decks'
+          ? buildStackedDeckUpperLayout(
+              tierWithRatio,
+              groundSettlementKind,
+              placeBaseTitle,
+              width,
+              height,
+              baseOuterRing,
+              prevRing,
+              tierRng,
+            )
+          : buildElevatedTerraceLayout(
+              tierWithRatio,
+              groundSettlementKind,
+              placeBaseTitle,
+              width,
+              height,
+              baseOuterRing,
+              prevRing,
+              tierRng,
+            );
+      bundleByTierId.set(tier.id, upperBundle);
+      prevRing = upperBundle.terraceRing;
+    }
+
+    // 3. Build underground tiers (zIndex < mainTier.zIndex, e.g. B1)
+    const underTiers = sortedTiers.filter((t) => t.zIndex < mainTier.zIndex);
+    for (const tier of underTiers) {
+      const tierRng = createPrng(ctx.seed).fork('underworld').fork(tier.id);
+      const underBundle = buildUnderworldTierLayout(
+        tier,
+        blueprint.stackMode,
+        groundSettlementKind,
+        placeBaseTitle,
+        width,
+        height,
+        baseOuterRing,
+        tierRng,
+      );
+      bundleByTierId.set(tier.id, underBundle);
+    }
+
+    const orderedBundlesAsc = sortedTiers
+      .map((t) => bundleByTierId.get(t.id))
+      .filter((b): b is BuiltTierBundle => b !== undefined);
+
+    // 4. Generate precisely aligned verticalLinks across every adjacent tier pair
+    const verticalPortals = computeAlignedVerticalLinks(
+      orderedBundlesAsc,
+      blueprint.stackMode,
+      blueprint,
+      width,
+      height,
+    );
+
+    // 5. Place composite RPG landmarks (pruning overlapping houses) & bind named streets per tier
+    for (const bundle of orderedBundlesAsc) {
+      const tierLandmarks = blueprint.landmarks.filter(
+        (lm) => lm.tierId === bundle.tier.id,
+      );
+      const tierNamedStreets = blueprint.namedStreets.filter(
+        (ns) => ns.tierId === bundle.tier.id,
+      );
+      const lmRng = createPrng(ctx.seed).fork('city-landmarks').fork(bundle.tier.id);
+
+      bundle.streetLayout.landmarks = placeTierLandmarksAndPruneBlocks(
+        bundle.tier,
+        tierLandmarks,
+        bundle.streetLayout,
+        bundle.settlements,
+        bundle.routes,
+        width,
+        height,
+        lmRng,
+        bundle.terraceRing,
+        bundle.streetLayout.verticalLinks ?? [],
+        bundle.streetLayout.tierMeta?.radiusRatio ?? 1.0,
+      );
+
+      bindNamedStreetsToLayout(
+        tierNamedStreets,
+        bundle.streetLayout,
+        bundle.terraceRing,
+        width,
+        height,
+        lmRng,
+      );
+    }
+
+    // 6. Populate doc.zLayers (highest zIndex -> lowest zIndex), doc.verticalPortals,
+    //    mirror mainTier into doc.layers & wms.streetLayout, and store wms.streetLayoutsByLayer
+    const zLayersDesc: ZLayer[] = [...orderedBundlesAsc]
+      .sort((a, b) => b.tier.zIndex - a.tier.zIndex)
+      .map((bundle) => ({
+        id: bundle.tier.id,
+        kind: 'floor',
+        zIndex: bundle.tier.zIndex,
+        label: bundle.tier.label,
+        enabled: true,
+        settlements: deepClone(bundle.settlements),
+        routes: deepClone(bundle.routes),
+        annotations: deepClone(bundle.annotations),
+        extensions: {
+          'wms.tierMeta': {
+            shortCode: bundle.tier.shortCode,
+            stackMode: blueprint.stackMode,
+            radiusRatio: bundle.streetLayout.tierMeta?.radiusRatio ?? 1.0,
+            ...(bundle.tier.role ? { role: bundle.tier.role } : {}),
+          },
+        },
+      }));
+
+    doc.zLayers = zLayersDesc;
+    doc.verticalPortals = verticalPortals;
+    doc.view.activeZLayerId = mainTier.id;
+
+    const mainBundle = bundleByTierId.get(mainTier.id) ?? orderedBundlesAsc[0];
+    doc.layers = {
+      regions: [],
+      realms: [],
+      settlements: deepClone(mainBundle.settlements),
+      routes: deepClone(mainBundle.routes),
+      annotations: deepClone(mainBundle.annotations),
+    };
+
+    const layoutsByLayer: Record<string, StreetLayoutScene> = {};
+    for (const bundle of orderedBundlesAsc) {
+      layoutsByLayer[bundle.tier.id] = deepClone(bundle.streetLayout);
+    }
+
+    doc.extensions[STREET_LAYOUT_EXTENSION_KEY] =
+      deepClone(mainBundle.streetLayout) as unknown as Record<string, unknown>;
+    doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] =
+      layoutsByLayer as unknown as Record<string, unknown>;
+    doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] =
+      deepClone(blueprint) as unknown as Record<string, unknown>;
+
+    extUsed.add(STREET_LAYOUT_EXTENSION_KEY);
+    extUsed.add(STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY);
+    extUsed.add(CITY_BLUEPRINT_EXTENSION_KEY);
+  }
 
   // Attach atlas metadata if invoked inside Atlas Tree
   const hasAtlasMeta =

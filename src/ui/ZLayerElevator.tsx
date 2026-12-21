@@ -24,7 +24,17 @@ import {
   Waves,
   X,
 } from 'lucide-react';
-import type { ZLayer, ZLayerKind } from '../schema';
+import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+} from '../engine';
+import type {
+  CityBlueprintSpec,
+  MapDocumentV1,
+  RenderScene,
+  ZLayer,
+  ZLayerKind,
+} from '../schema';
 import type { UseMapStudioReturn } from '../state';
 
 interface ZLayerElevatorProps {
@@ -73,9 +83,30 @@ function renderLayerIcon(kind: ZLayerKind, className = 'h-4 w-4 shrink-0') {
   }
 }
 
-function getShortElevatorLabel(layer: ZLayer): string {
+function getShortElevatorLabel(
+  layer: ZLayer,
+  scene: RenderScene,
+  doc: MapDocumentV1,
+  hasZeroFloor: boolean,
+): string {
   if (layer.kind === 'floor') {
-    return layer.label.slice(0, 3);
+    const metaCode = scene.streetLayoutsByLayer?.[layer.id]?.tierMeta?.shortCode?.trim();
+    if (metaCode) return metaCode.slice(0, 4);
+
+    const savedBp = doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+      | unknown
+      | undefined as CityBlueprintSpec | undefined;
+    const bpTierCode = savedBp?.tiers?.find((t) => t.id === layer.id)?.shortCode?.trim();
+    if (bpTierCode) return bpTierCode.slice(0, 4);
+
+    const labelMatch = /\b(B\d+|\d+F)\b/i.exec(layer.label);
+    if (labelMatch) return labelMatch[1].toUpperCase();
+
+    const idMatch = /^floor-(b\d+|\d+f)/i.exec(layer.id);
+    if (idMatch) return idMatch[1].toUpperCase();
+
+    if (layer.zIndex < 0) return `B${Math.abs(layer.zIndex)}`;
+    return hasZeroFloor ? `${layer.zIndex + 1}F` : `${Math.max(1, layer.zIndex)}F`;
   }
   switch (layer.kind) {
     case 'surface':
@@ -95,6 +126,7 @@ export function ZLayerElevator({
 }: ZLayerElevatorProps) {
   const {
     document: doc,
+    scene,
     isEmbed,
     isReadOnly,
     panelsHidden,
@@ -104,6 +136,7 @@ export function ZLayerElevator({
     activeZLayerId,
     activeZLayer,
     enableZLayer,
+    addCustomCityFloor,
     setActiveZLayer,
     onionSkin,
     toggleOnionSkin,
@@ -139,10 +172,24 @@ export function ZLayerElevator({
     };
   }, [addMenuOpen, mobileOpen, onionPopoverOpen]);
 
+  const floorLayers = useMemo(
+    () => zLayers.filter((l) => l.kind === 'floor'),
+    [zLayers],
+  );
+  const hasZeroFloor = useMemo(
+    () => floorLayers.some((l) => l.zIndex === 0),
+    [floorLayers],
+  );
+  const isStreetCityMap = Boolean(
+    scene.streetLayout ||
+      doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ||
+      doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY],
+  );
   const isBuildingScale =
     doc.scaleKind === 'manor' ||
     doc.scaleKind === 'interior' ||
-    zLayers.every((l) => l.kind === 'floor');
+    zLayers.every((l) => l.kind === 'floor') ||
+    floorLayers.length > 1;
 
   const visibleLayers = useMemo(() => {
     const enabled = zLayers.filter((l) => l.enabled);
@@ -159,15 +206,32 @@ export function ZLayerElevator({
   }, [isBuildingScale, zLayers]);
 
   const nextUpperFloorLabel = useMemo(() => {
+    const aboveCount = floorLayers.filter((l) => l.zIndex >= 0).length;
+    if (hasZeroFloor || isStreetCityMap) {
+      return `${Math.max(2, aboveCount + 1)}F`;
+    }
     const maxZ = zLayers.reduce((m, l) => Math.max(m, l.zIndex), 1);
     return `${Math.max(1, maxZ + 1)}F`;
-  }, [zLayers]);
+  }, [floorLayers, hasZeroFloor, isStreetCityMap, zLayers]);
 
   const nextBasementLabel = useMemo(() => {
     const minZ = zLayers.reduce((m, l) => Math.min(m, l.zIndex), 0);
     const nextB = minZ < 0 ? Math.abs(minZ) + 1 : 1;
     return `B${nextB}`;
   }, [zLayers]);
+
+  const onionRefLayerLabel = useMemo(() => {
+    if (!onionSkin.targetZLayerId) return '地表';
+    return zLayers.find((l) => l.id === onionSkin.targetZLayerId)?.label ?? '地表';
+  }, [onionSkin.targetZLayerId, zLayers]);
+
+  const handleAddFloor = (shortLabel: string, underground: boolean) => {
+    if (isStreetCityMap) {
+      addCustomCityFloor(shortLabel, { underground });
+    } else {
+      enableZLayer('floor', shortLabel);
+    }
+  };
 
   if (isEmbed || panelsHidden) {
     return null;
@@ -223,7 +287,7 @@ export function ZLayerElevator({
               >
                 {layer.kind === 'floor' ? (
                   <span className="font-mono text-[11px] font-bold leading-none">
-                    {getShortElevatorLabel(layer)}
+                    {getShortElevatorLabel(layer, scene, doc, hasZeroFloor)}
                   </span>
                 ) : (
                   renderLayerIcon(layer.kind, 'h-4 w-4 shrink-0')
@@ -272,13 +336,13 @@ export function ZLayerElevator({
                       <button
                         type="button"
                         onClick={() => {
-                          enableZLayer('floor', nextUpperFloorLabel);
+                          handleAddFloor(nextUpperFloorLabel, false);
                           setAddMenuOpen(false);
                         }}
-                        aria-label={`新增楼层 ${nextUpperFloorLabel}`}
+                        aria-label={`新增一层 ${nextUpperFloorLabel}`}
                         className="flex items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--wms-surface-hover)]"
                       >
-                        <span className="font-medium">新增地上楼层</span>
+                        <span className="font-medium">+ 新增一层（地上）</span>
                         <span className="font-mono text-[11px] text-[var(--wms-accent)]">
                           {nextUpperFloorLabel}
                         </span>
@@ -286,13 +350,13 @@ export function ZLayerElevator({
                       <button
                         type="button"
                         onClick={() => {
-                          enableZLayer('floor', nextBasementLabel);
+                          handleAddFloor(nextBasementLabel, true);
                           setAddMenuOpen(false);
                         }}
                         aria-label={`新增地下楼层 ${nextBasementLabel}`}
                         className="flex items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--wms-surface-hover)]"
                       >
-                        <span className="font-medium">新增地下楼层</span>
+                        <span className="font-medium">+ 新增地下层</span>
                         <span className="font-mono text-[11px] text-[var(--wms-accent)]">
                           {nextBasementLabel}
                         </span>
@@ -300,6 +364,24 @@ export function ZLayerElevator({
                     </div>
                   ) : (
                     <div className="flex flex-col gap-1">
+                      {isStreetCityMap && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleAddFloor(nextUpperFloorLabel, false);
+                            setAddMenuOpen(false);
+                          }}
+                          aria-label={`新增一层 ${nextUpperFloorLabel}`}
+                          className="flex items-center justify-between rounded-xl border border-[var(--wms-accent)]/40 bg-[var(--wms-accent-soft)]/60 px-2.5 py-2 text-left transition-colors hover:opacity-90"
+                        >
+                          <span className="font-medium text-[var(--wms-accent)]">
+                            + 新增一层（扩为多层城）
+                          </span>
+                          <span className="font-mono text-[11px] font-semibold text-[var(--wms-accent)]">
+                            {nextUpperFloorLabel}
+                          </span>
+                        </button>
+                      )}
                       {disabledWorldTemplates.map((tpl) => (
                         <button
                           key={tpl.kind}
@@ -407,7 +489,7 @@ export function ZLayerElevator({
                   className="wms-range"
                 />
                 <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
-                  参照层仅作对齐透视，已锁定防误点。
+                  参照层：<strong>{onionRefLayerLabel}</strong>（仅作对齐透视，已锁定防误点）。
                 </p>
               </div>
             )}
@@ -464,21 +546,21 @@ export function ZLayerElevator({
                     <>
                       <button
                         type="button"
-                        onClick={() => enableZLayer('floor', nextUpperFloorLabel)}
-                        aria-label={`新增楼层 ${nextUpperFloorLabel}`}
+                        onClick={() => handleAddFloor(nextUpperFloorLabel, false)}
+                        aria-label={`新增一层 ${nextUpperFloorLabel}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px]"
                       >
                         <Plus className="h-3 w-3" />
-                        {nextUpperFloorLabel}
+                        新增 {nextUpperFloorLabel}
                       </button>
                       <button
                         type="button"
-                        onClick={() => enableZLayer('floor', nextBasementLabel)}
+                        onClick={() => handleAddFloor(nextBasementLabel, true)}
                         aria-label={`新增地下楼层 ${nextBasementLabel}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px]"
                       >
                         <Plus className="h-3 w-3" />
-                        {nextBasementLabel}
+                        新增 {nextBasementLabel}
                       </button>
                     </>
                   ) : (
@@ -553,7 +635,7 @@ export function ZLayerElevator({
           >
             {activeZLayer.kind === 'floor' ? (
               <span className="font-mono text-[11px] font-bold">
-                {getShortElevatorLabel(activeZLayer)}
+                {getShortElevatorLabel(activeZLayer, scene, doc, hasZeroFloor)}
               </span>
             ) : (
               renderLayerIcon(activeZLayer.kind, 'h-4 w-4 shrink-0')

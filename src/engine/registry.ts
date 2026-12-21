@@ -19,6 +19,7 @@ import {
   type MapScaleKind,
   type ZLayerKind,
 } from '../schema/atlas';
+import type { CityBlueprintSpec } from '../schema/engine-contract';
 import {
   DEFAULT_COORDINATE_HEIGHT,
   DEFAULT_COORDINATE_WIDTH,
@@ -57,6 +58,8 @@ export interface MapGeneratorContext {
   childBounds?: { width: number; height: number };
   /** Parent settlement kind used by `'settlement-street'` to choose walled_city / port_city / rural_village. */
   settlementKind?: SettlementKind;
+  /** Optional multi-tier city blueprint controlling vertical tiers, RPG landmarks, and named streets. */
+  cityBlueprint?: CityBlueprintSpec;
 }
 
 export interface MapGeneratorPlugin {

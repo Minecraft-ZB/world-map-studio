@@ -203,6 +203,7 @@
     },
     "ExtensionMap": {
       "type": "object",
+      "description": "Reverse-DNS extension map supporting camelCase namespaces such as wms.atlas, wms.streetLayout, wms.streetLayoutsByLayer, wms.cityBlueprint, and wms.landmark.",
       "patternProperties": {
         "^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$": { "type": "object" }
       },

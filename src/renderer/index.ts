@@ -82,6 +82,7 @@ export {
   drawExportLegend,
   formatBoundaryAnchorText,
   drawBoundaryAnchors,
+  type DrawBoundaryAnchorsOptions,
   type DrawFeatureSymbolsOptions,
   type RiverLabelPlacement,
   type DrawRiverLabelsOptions,
@@ -100,13 +101,22 @@ export {
 } from './backdropRenderer';
 
 export {
+  isUnderworldStreetLayout,
+  isUpperTieredCitadel,
   getStreetLayoutPalette,
+  getStreetLayoutBackdropColor,
   computeFarmFurrows,
   splitWallRingByGates,
+  normalizeUprightAngleRad,
+  computeStreetLabelPlacements,
   renderStreetLayoutToContext,
+  renderStreetLayoutOnionSkinToContext,
   buildStreetLayoutSvg,
   type StreetLayoutPalette,
+  type StreetLabelPlacement,
   type RenderStreetLayoutOptions,
+  type RenderStreetLayoutOnionSkinOptions,
+  type BuildStreetLayoutSvgOptions,
 } from './drawStreetLayout';
 
 export {
@@ -114,6 +124,7 @@ export {
   extractContourSegments,
   resolveCellBathymetryZone,
   getBathymetryZonePalette,
+  resolveOnionSkinStreetLayout,
   renderGeographyBaseToContext,
   renderRealmsToContext,
   renderProvincesToContext,

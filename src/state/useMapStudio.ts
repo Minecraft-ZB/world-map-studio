@@ -51,7 +51,11 @@ import {
   type WorldMapLocationQuery,
 } from '../bridge';
 import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
+  CITY_LANDMARK_CATEGORY_META,
   REALM_COLOR_PALETTE,
+  STREET_LAYOUT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   applyMutation,
   buildRenderScene,
   createAtlasManifest,
@@ -68,6 +72,7 @@ import {
   hasUnsavedChangesComparedToActiveSnapshot,
   listMaterializedNodes,
   materializeChildNode,
+  normalizeCityBlueprintSpec,
   planSmartRoadNetwork,
   switchSnapshot,
   updateSnapshot,
@@ -110,6 +115,10 @@ import {
   type AtlasManifest,
   type BBox,
   type BackdropImageConfig,
+  type CityBlueprintSpec,
+  type CityLandmarkCategory,
+  type CityStackMode,
+  type CityTierSpec,
   type CreateSnapshotInput,
   type EraPresetId,
   type ExportGeoJsonOptions,
@@ -130,15 +139,19 @@ import {
   type OnionSkinConfig,
   type ProvinceEntity,
   type RenderScene,
+  type RenderedCityLandmark,
   type RouteEntity,
   type ScaleUpdateMutation,
   type SettlementEntity,
   type SettlementKind,
   type SingleWorldMutation,
+  type StreetLayoutScene,
+  type StreetVerticalLink,
   type ThemeId,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
+  type VerticalPortal,
   type ViewportTransform,
   type WorldMutation,
   type ZLayer,
@@ -150,6 +163,8 @@ import type {
   AiAutoExtractionState,
   BackdropImportMode,
   BackdropImportState,
+  CityBlueprintModalMode,
+  CityBlueprintModalState,
   EntitySelection,
   ImportExportTab,
   LeftPanelTab,
@@ -369,6 +384,248 @@ function resolveActiveBackdrop(
   return activeLayer.id === 'surface' ? (doc.view.backdrop ?? null) : (activeLayer.backdrop ?? null);
 }
 
+/**
+ * Resolves the smartest Onion Skin reference Z-layer ID for the active layer:
+ * - Multi-tier / floor layers: prefers the immediately lower floor (e.g. 3F->2F, 2F->1F),
+ *   for underground floors (B1) prefers 1F (closest floor above), and for 1F prefers B1 or 2F.
+ * - World/region Z-layers: defaults to `'surface'`.
+ */
+function resolveSmartOnionSkinTargetId(
+  layers: readonly ZLayer[],
+  activeLayer: ZLayer,
+): string {
+  if (activeLayer.kind !== 'floor') {
+    return 'surface';
+  }
+  const candidates = layers.filter((l) => l.enabled && l.id !== activeLayer.id);
+  if (candidates.length === 0) {
+    return 'surface';
+  }
+  if (activeLayer.zIndex < 0) {
+    // Underground (e.g. B1 -> 1F, B2 -> B1/1F): pick closest floor above
+    const above = candidates
+      .filter((l) => l.zIndex > activeLayer.zIndex)
+      .sort((a, b) => a.zIndex - b.zIndex);
+    if (above.length > 0) return above[0].id;
+  } else if (activeLayer.zIndex > 0) {
+    // Upper floor (e.g. 3F -> 2F, 2F -> 1F): pick immediately lower floor
+    const below = candidates
+      .filter((l) => l.zIndex < activeLayer.zIndex)
+      .sort((a, b) => b.zIndex - a.zIndex);
+    if (below.length > 0) return below[0].id;
+  } else {
+    // Ground floor (1F at zIndex 0): prefer B1 if present, else 2F
+    const below = candidates
+      .filter((l) => l.zIndex < 0)
+      .sort((a, b) => b.zIndex - a.zIndex);
+    if (below.length > 0) return below[0].id;
+    const above = candidates
+      .filter((l) => l.zIndex > 0)
+      .sort((a, b) => a.zIndex - b.zIndex);
+    if (above.length > 0) return above[0].id;
+  }
+  return candidates[0].id;
+}
+
+function translateRingPoints(pts: readonly Vec2[], dx: number, dy: number): Vec2[] {
+  return pts.map((p): Vec2 => [
+    Math.round((p[0] + dx) * 100) / 100,
+    Math.round((p[1] + dy) * 100) / 100,
+  ]);
+}
+
+function syncLandmarkArrayWithSettlement(
+  landmarks: RenderedCityLandmark[] | undefined,
+  settlement: SettlementEntity,
+): boolean {
+  if (!Array.isArray(landmarks)) return false;
+  let touched = false;
+  for (const lm of landmarks) {
+    if (lm.entityId !== settlement.id) continue;
+    const dx = settlement.position[0] - lm.position[0];
+    const dy = settlement.position[1] - lm.position[1];
+    lm.name = settlement.name;
+    lm.summary = settlement.summary;
+    lm.position = [settlement.position[0], settlement.position[1]];
+    if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+      lm.footprint = translateRingPoints(lm.footprint, dx, dy);
+      if (lm.courtyard) {
+        lm.courtyard = translateRingPoints(lm.courtyard, dx, dy);
+      }
+      if (lm.wings) {
+        lm.wings = lm.wings.map((wing) => translateRingPoints(wing, dx, dy));
+      }
+    }
+    const extMeta = settlement.extensions?.['wms.landmark'] as
+      | { category?: CityLandmarkCategory }
+      | undefined;
+    if (extMeta?.category) {
+      lm.category = extMeta.category;
+    }
+    touched = true;
+  }
+  return touched;
+}
+
+function syncStreetLandmarkWithSettlement(
+  doc: MapDocumentV1,
+  layerId: string,
+  settlement: SettlementEntity,
+): boolean {
+  let touched = false;
+  const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
+    | Record<string, StreetLayoutScene>
+    | undefined;
+  if (byLayer && byLayer[layerId]) {
+    if (syncLandmarkArrayWithSettlement(byLayer[layerId].landmarks, settlement)) {
+      touched = true;
+    }
+  }
+  const primary = doc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
+    | unknown
+    | undefined as StreetLayoutScene | undefined;
+  if (primary && syncLandmarkArrayWithSettlement(primary.landmarks, settlement)) {
+    touched = true;
+  }
+  const mirrorIdx = doc.layers.settlements.findIndex((s) => s.id === settlement.id);
+  if (mirrorIdx >= 0) {
+    doc.layers.settlements[mirrorIdx] = deepClone(settlement);
+    touched = true;
+  }
+  return touched;
+}
+
+function removeStreetLandmarkByEntityId(
+  doc: MapDocumentV1,
+  layerId: string,
+  entityId: string,
+): boolean {
+  let touched = false;
+  const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
+    | Record<string, StreetLayoutScene>
+    | undefined;
+  if (byLayer && byLayer[layerId] && Array.isArray(byLayer[layerId].landmarks)) {
+    const before = byLayer[layerId].landmarks!.length;
+    byLayer[layerId].landmarks = byLayer[layerId].landmarks!.filter(
+      (lm) => lm.entityId !== entityId,
+    );
+    if (byLayer[layerId].landmarks!.length !== before) touched = true;
+  }
+  const primary = doc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
+    | unknown
+    | undefined as StreetLayoutScene | undefined;
+  if (primary && Array.isArray(primary.landmarks)) {
+    const before = primary.landmarks.length;
+    primary.landmarks = primary.landmarks.filter((lm) => lm.entityId !== entityId);
+    if (primary.landmarks.length !== before) touched = true;
+  }
+  const beforeMirror = doc.layers.settlements.length;
+  doc.layers.settlements = doc.layers.settlements.filter((s) => s.id !== entityId);
+  if (doc.layers.settlements.length !== beforeMirror) touched = true;
+  return touched;
+}
+
+function buildRegularPolygonRing(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  sides = 24,
+): Vec2[] {
+  const ring: Vec2[] = [];
+  for (let i = 0; i < sides; i += 1) {
+    const angle = (i / sides) * Math.PI * 2;
+    ring.push([
+      Math.round((cx + Math.cos(angle) * rx) * 100) / 100,
+      Math.round((cy + Math.sin(angle) * ry) * 100) / 100,
+    ]);
+  }
+  if (ring.length > 0) {
+    ring.push([ring[0][0], ring[0][1]]);
+  }
+  return ring;
+}
+
+function buildLocalFloorLandmarkBriefing(
+  doc: MapDocumentV1,
+  scene: RenderScene,
+  activeLayer: ZLayer,
+  stl: SettlementEntity,
+): string {
+  const lines: string[] = [];
+  const extLandmark = stl.extensions?.['wms.landmark'] as
+    | { category?: CityLandmarkCategory; size?: string }
+    | undefined;
+  const matchedRendered = scene.streetLayout?.landmarks?.find(
+    (lm) => lm.entityId === stl.id,
+  );
+  const category = extLandmark?.category ?? matchedRendered?.category;
+  const categoryLabel =
+    category && CITY_LANDMARK_CATEGORY_META[category]
+      ? CITY_LANDMARK_CATEGORY_META[category].labelZh
+      : '城内建筑地标';
+
+  lines.push(
+    `【${stl.name}】位于「${doc.meta.title}」的 ${activeLayer.label}，属于「${categoryLabel}」类重要地标。`,
+  );
+
+  const summary = stl.summary?.trim() || matchedRendered?.summary?.trim();
+  if (summary) {
+    lines.push(`场景风貌：${summary}`);
+  }
+
+  // Nearby landmarks on the same floor
+  const others = (activeLayer.settlements ?? [])
+    .filter((s) => s.id !== stl.id)
+    .map((s) => ({
+      name: s.name,
+      dist: Math.hypot(s.position[0] - stl.position[0], s.position[1] - stl.position[1]),
+    }))
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 3);
+  if (others.length > 0) {
+    const unit = doc.coordinateSystem.scale.units;
+    const upl = doc.coordinateSystem.scale.unitsPerLogicalUnit;
+    const formatted = others
+      .map((o) => {
+        const real = Math.max(1, Math.round(o.dist * upl));
+        return `${o.name}（约 ${real} ${unit}）`;
+      })
+      .join('、');
+    lines.push(`同层邻近地标：${formatted}。`);
+  }
+
+  // Named streets on this floor
+  const namedStreets = (scene.streetLayout?.streets ?? [])
+    .filter((st) => Boolean(st.name?.trim()))
+    .map((st) => st.name!.trim());
+  const uniqueStreets = Array.from(new Set(namedStreets)).slice(0, 3);
+  if (uniqueStreets.length > 0) {
+    lines.push(`周边地标街道：${uniqueStreets.join('、')}。`);
+  }
+
+  // Nearest vertical access (stairs / elevator / ramp / portal)
+  const links = scene.streetLayout?.verticalLinks ?? [];
+  if (links.length > 0) {
+    const nearest = [...links]
+      .map((link) => ({
+        link,
+        dist: Math.hypot(
+          link.position[0] - stl.position[0],
+          link.position[1] - stl.position[1],
+        ),
+      }))
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 2);
+    const linkDesc = nearest
+      .map(({ link }) => link.label || '垂直阶梯')
+      .join('、');
+    lines.push(`最近垂直连通设施：${linkDesc}（可直通相邻楼层）。`);
+  }
+
+  return lines.join('\n');
+}
+
 async function decodeBlobToCanvasSource(
   blob: Blob,
 ): Promise<ImageBitmap | HTMLImageElement | null> {
@@ -497,12 +754,27 @@ export interface UseMapStudioReturn {
       scaleKind?: MapScaleKind;
       generatorId?: string;
       backdropFile?: File;
+      cityBlueprint?: CityBlueprintSpec;
     },
   ) => Promise<void>;
   enterChildNode: (nodeId: string) => void;
   navigateToAtlasNode: (nodeId: string) => void;
   navigateToParentNode: () => void;
   rerollStreetLayout: () => boolean;
+  cityBlueprintModalState: CityBlueprintModalState;
+  openCityBlueprintModal: (opts: {
+    mode: CityBlueprintModalMode;
+    targetSettlementId?: string | null;
+  }) => void;
+  closeCityBlueprintModal: () => void;
+  generateCityFromBlueprint: (
+    blueprint: CityBlueprintSpec,
+    options?: { seed?: string },
+  ) => Promise<boolean>;
+  addCustomCityFloor: (
+    label?: string,
+    options?: { underground?: boolean },
+  ) => string | null;
 
   // Smart Road Completion & Scale Calibration / Two-Point Calibration
   smartCompleteRoadNetwork: () => { created: number; skipped: number };
@@ -826,6 +1098,12 @@ export function useMapStudio(): UseMapStudioReturn {
   }));
   const [aiAutoChunkLogs, setAiAutoChunkLogs] = useState<AiAutoChunkLogEntry[]>([]);
   const [backdropAiHintDismissed, setBackdropAiHintDismissed] = useState<boolean>(false);
+  const [cityBlueprintModalState, setCityBlueprintModalState] =
+    useState<CityBlueprintModalState>({
+      open: false,
+      targetSettlementId: null,
+      mode: 'create-child',
+    });
 
   // Desktop director's desk: both drawers closed by default so map canvas >= 85%
   const [generateDrawerOpen, setGenerateDrawerOpen] = useState<boolean>(false);
@@ -992,14 +1270,26 @@ export function useMapStudio(): UseMapStudioReturn {
     [activeZLayer, document],
   );
   const eraPreset: EraPresetId = document.view.eraPreset ?? 'fantasy';
-  const onionSkin = useMemo<OnionSkinConfig>(
-    () => ({
-      enabled: document.view.onionSkin?.enabled ?? false,
-      targetZLayerId: document.view.onionSkin?.targetZLayerId ?? 'surface',
-      opacity: document.view.onionSkin?.opacity ?? 0.25,
-    }),
-    [document.view.onionSkin],
-  );
+  const onionSkin = useMemo<OnionSkinConfig>(() => {
+    const raw = document.view.onionSkin;
+    const isFloor = activeZLayer.kind === 'floor';
+    const defaultOpacity = isFloor ? 0.3 : 0.25;
+    let targetId = raw?.targetZLayerId;
+    if (
+      isFloor &&
+      (!targetId ||
+        targetId === 'surface' ||
+        targetId === activeZLayer.id ||
+        !zLayers.some((l) => l.id === targetId))
+    ) {
+      targetId = resolveSmartOnionSkinTargetId(zLayers, activeZLayer);
+    }
+    return {
+      enabled: raw?.enabled ?? false,
+      targetZLayerId: targetId ?? 'surface',
+      opacity: raw?.opacity ?? defaultOpacity,
+    };
+  }, [activeZLayer, document.view.onionSkin, zLayers]);
 
   const atlasBreadcrumb = useMemo(
     () => getNodeBreadcrumb(atlasManifest, activeNodeId),
@@ -1358,6 +1648,45 @@ export function useMapStudio(): UseMapStudioReturn {
         }
       } else {
         bounds = findEntityBounds(docRef.current, sceneRef.current, layer, entityId);
+        if (!bounds) {
+          const curLayer = resolveActiveZLayer(docRef.current);
+          if (layer === 'settlements') {
+            const zStl = (curLayer.settlements ?? []).find((s) => s.id === entityId);
+            if (zStl) {
+              bounds = [
+                zStl.position[0] - 45,
+                zStl.position[1] - 45,
+                zStl.position[0] + 45,
+                zStl.position[1] + 45,
+              ];
+            }
+          } else if (layer === 'annotations') {
+            const zAnn = (curLayer.annotations ?? []).find((a) => a.id === entityId);
+            if (zAnn) {
+              bounds = [
+                zAnn.position[0] - 40,
+                zAnn.position[1] - 40,
+                zAnn.position[0] + 40,
+                zAnn.position[1] + 40,
+              ];
+            }
+          } else if (layer === 'routes') {
+            const zRte = (curLayer.routes ?? []).find((r) => r.id === entityId);
+            if (zRte && zRte.waypoints.length > 0) {
+              let minX = Infinity;
+              let minY = Infinity;
+              let maxX = -Infinity;
+              let maxY = -Infinity;
+              for (const [x, y] of zRte.waypoints) {
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+              }
+              bounds = [minX - 20, minY - 20, maxX + 20, maxY + 20];
+            }
+          }
+        }
       }
       if (!bounds) {
         return { focused: false };
@@ -1537,19 +1866,44 @@ export function useMapStudio(): UseMapStudioReturn {
       setTimelinePlaying(false);
       const result = applyMutation(docRef.current, mutation, options);
 
-      docRef.current = result.document;
-      sceneRef.current = result.scene;
+      // Keep single-layer street landmark visuals synchronized when editing/removing surface settlements
+      let finalDoc = result.document;
+      let finalScene = result.scene;
+      if (
+        (mutation.type === 'settlement:update' || mutation.type === 'settlement:remove') &&
+        (finalDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] ||
+          finalDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY])
+      ) {
+        const syncedDoc = deepClone(finalDoc);
+        const curLayerId = syncedDoc.view.activeZLayerId ?? 'surface';
+        let synced = false;
+        if (mutation.type === 'settlement:update') {
+          const updatedStl = syncedDoc.layers.settlements.find((s) => s.id === mutation.id);
+          if (updatedStl) {
+            synced = syncStreetLandmarkWithSettlement(syncedDoc, curLayerId, updatedStl);
+          }
+        } else {
+          synced = removeStreetLandmarkByEntityId(syncedDoc, curLayerId, mutation.id);
+        }
+        if (synced) {
+          finalDoc = syncedDoc;
+          finalScene = buildRenderScene(syncedDoc);
+        }
+      }
+
+      docRef.current = finalDoc;
+      sceneRef.current = finalScene;
       revisionRef.current += 1;
       const nextRev = revisionRef.current;
 
-      undoManagerRef.current.push(result.document);
+      undoManagerRef.current.push(finalDoc);
       syncUndoFlags();
 
-      setDocument(result.document);
-      setScene(result.scene);
+      setDocument(finalDoc);
+      setScene(finalScene);
       setRevision(nextRev);
-      syncRealmBrushDefault(result.document);
-      scheduleAutoSave(result.document);
+      syncRealmBrushDefault(finalDoc);
+      scheduleAutoSave(finalDoc);
 
       bridgeRef.current?.emit('world:mutated', {
         mapId: result.document.meta.id,
@@ -3336,12 +3690,26 @@ export function useMapStudio(): UseMapStudioReturn {
       if ((curDoc.view.activeZLayerId ?? 'surface') === layerId) return;
 
       hasUserActedRef.current = true;
+      const updatedLayers = layers.map((l) =>
+        l.id === layerId ? { ...l, enabled: true } : l,
+      );
+      const nextOnion = curDoc.view.onionSkin
+        ? {
+            ...curDoc.view.onionSkin,
+            targetZLayerId:
+              target.kind === 'floor'
+                ? resolveSmartOnionSkinTargetId(updatedLayers, target)
+                : 'surface',
+          }
+        : undefined;
+
       const nextDoc: MapDocumentV1 = {
         ...curDoc,
-        zLayers: layers.map((l) => (l.id === layerId ? { ...l, enabled: true } : l)),
+        zLayers: updatedLayers,
         view: {
           ...curDoc.view,
           activeZLayerId: layerId,
+          ...(nextOnion ? { onionSkin: nextOnion } : {}),
         },
       };
       const nextScene = buildRenderScene(nextDoc);
@@ -3359,16 +3727,25 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const toggleOnionSkin = useCallback(() => {
     hasUserActedRef.current = true;
-    const cur = docRef.current.view.onionSkin;
+    const curDoc = docRef.current;
+    const layers = ensureDocZLayers(curDoc);
+    const activeLayer = resolveActiveZLayer(curDoc);
+    const cur = curDoc.view.onionSkin;
+    const isFloor = activeLayer.kind === 'floor';
+    const nextEnabled = !(cur?.enabled ?? false);
+    const smartTarget = isFloor
+      ? resolveSmartOnionSkinTargetId(layers, activeLayer)
+      : (cur?.targetZLayerId ?? 'surface');
+    const defaultOpacity = isFloor ? 0.3 : 0.25;
     const nextOnion: OnionSkinConfig = {
-      enabled: !(cur?.enabled ?? false),
-      targetZLayerId: cur?.targetZLayerId ?? 'surface',
-      opacity: Math.max(0, Math.min(0.6, cur?.opacity ?? 0.25)),
+      enabled: nextEnabled,
+      targetZLayerId: smartTarget,
+      opacity: Math.max(0, Math.min(0.6, cur?.opacity ?? defaultOpacity)),
     };
     const nextDoc: MapDocumentV1 = {
-      ...docRef.current,
+      ...curDoc,
       view: {
-        ...docRef.current.view,
+        ...curDoc.view,
         onionSkin: nextOnion,
       },
     };
@@ -3380,17 +3757,28 @@ export function useMapStudio(): UseMapStudioReturn {
   const setOnionSkinOpacity = useCallback(
     (opacity: number) => {
       hasUserActedRef.current = true;
-      const clamped = Math.max(0, Math.min(0.6, Number.isFinite(opacity) ? opacity : 0.25));
-      const cur = docRef.current.view.onionSkin;
+      const curDoc = docRef.current;
+      const layers = ensureDocZLayers(curDoc);
+      const activeLayer = resolveActiveZLayer(curDoc);
+      const isFloor = activeLayer.kind === 'floor';
+      const defaultOpacity = isFloor ? 0.3 : 0.25;
+      const clamped = Math.max(
+        0,
+        Math.min(0.6, Number.isFinite(opacity) ? opacity : defaultOpacity),
+      );
+      const cur = curDoc.view.onionSkin;
+      const smartTarget = isFloor
+        ? resolveSmartOnionSkinTargetId(layers, activeLayer)
+        : (cur?.targetZLayerId ?? 'surface');
       const nextOnion: OnionSkinConfig = {
         enabled: cur?.enabled ?? true,
-        targetZLayerId: cur?.targetZLayerId ?? 'surface',
+        targetZLayerId: smartTarget,
         opacity: clamped,
       };
       const nextDoc: MapDocumentV1 = {
-        ...docRef.current,
+        ...curDoc,
         view: {
-          ...docRef.current.view,
+          ...curDoc.view,
           onionSkin: nextOnion,
         },
       };
@@ -3402,22 +3790,25 @@ export function useMapStudio(): UseMapStudioReturn {
   );
 
   const mutateActiveZLayer = useCallback(
-    (updater: (layer: ZLayer) => void) => {
+    (updater: (layer: ZLayer, doc: MapDocumentV1) => void) => {
       hasUserActedRef.current = true;
       const nextDoc = deepClone(docRef.current);
       const layers = ensureDocZLayers(nextDoc);
       const activeId = nextDoc.view.activeZLayerId ?? 'surface';
       const target = layers.find((l) => l.id === activeId);
       if (!target) return;
-      updater(target);
+      updater(target, nextDoc);
       nextDoc.zLayers = layers;
       nextDoc.meta.updatedAt = new Date().toISOString();
 
+      const nextScene = buildRenderScene(nextDoc);
       docRef.current = nextDoc;
+      sceneRef.current = nextScene;
       revisionRef.current += 1;
       undoManagerRef.current.push(nextDoc);
       syncUndoFlags();
       setDocument(nextDoc);
+      setScene(nextScene);
       setRevision(revisionRef.current);
       scheduleAutoSave(nextDoc);
     },
@@ -3454,13 +3845,14 @@ export function useMapStudio(): UseMapStudioReturn {
     (settlement: Omit<SettlementEntity, 'id'> & { id?: string }): string | null => {
       const id =
         settlement.id?.trim() || `zstl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      mutateActiveZLayer((layer) => {
+      mutateActiveZLayer((layer, nextDoc) => {
         const list = layer.settlements ? [...layer.settlements] : [];
         const full: SettlementEntity = { ...settlement, id };
         const idx = list.findIndex((s) => s.id === id);
         if (idx >= 0) list[idx] = full;
         else list.push(full);
         layer.settlements = list;
+        syncStreetLandmarkWithSettlement(nextDoc, layer.id, full);
       });
       return id;
     },
@@ -3469,11 +3861,309 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const removeActiveZLayerSettlement = useCallback(
     (id: string) => {
-      mutateActiveZLayer((layer) => {
+      mutateActiveZLayer((layer, nextDoc) => {
         layer.settlements = (layer.settlements ?? []).filter((s) => s.id !== id);
+        removeStreetLandmarkByEntityId(nextDoc, layer.id, id);
       });
     },
     [mutateActiveZLayer],
+  );
+
+  const addCustomCityFloor = useCallback(
+    (label?: string, options?: { underground?: boolean }): string | null => {
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+
+      const nextDoc = deepClone(docRef.current);
+      const layers = ensureDocZLayers(nextDoc);
+      const rawLabel = label?.trim() ?? '';
+      const isBasement =
+        options?.underground === true || /^B\d+/i.test(rawLabel);
+
+      const existingFloors = layers.filter((l) => l.kind === 'floor');
+      const hasZeroFloor = existingFloors.some((l) => l.zIndex === 0);
+      const isStreetCity = Boolean(
+        nextDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ||
+          nextDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] ||
+          nextDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY],
+      );
+
+      // Promote single-layer street map seamlessly to floor-1f if adding a second floor
+      if (isStreetCity && existingFloors.length === 0) {
+        const existingPrimary = nextDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
+          | unknown
+          | undefined as StreetLayoutScene | undefined;
+        const mainFloor: ZLayer = {
+          id: 'floor-1f',
+          kind: 'floor',
+          zIndex: 0,
+          label: '一层·主城 (1F)',
+          enabled: true,
+          annotations: deepClone(nextDoc.layers.annotations),
+          settlements: deepClone(nextDoc.layers.settlements),
+          routes: deepClone(nextDoc.layers.routes),
+        };
+        nextDoc.zLayers = [mainFloor];
+        if (existingPrimary) {
+          const mapByLayer: Record<string, StreetLayoutScene> = {
+            'floor-1f': {
+              ...deepClone(existingPrimary),
+              tierMeta: existingPrimary.tierMeta ?? {
+                layerId: 'floor-1f',
+                zIndex: 0,
+                label: mainFloor.label,
+                shortCode: '1F',
+                stackMode: 'tiered_citadel',
+                radiusRatio: 1,
+                role: 'outer',
+              },
+            },
+          };
+          nextDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] = mapByLayer;
+          if (!nextDoc.extensionsUsed.includes(STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY)) {
+            nextDoc.extensionsUsed = [
+              ...nextDoc.extensionsUsed,
+              STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+            ].sort((a, b) => a.localeCompare(b));
+          }
+        }
+      }
+
+      const workingLayers = ensureDocZLayers(nextDoc);
+      const floorOnly = workingLayers.filter((l) => l.kind === 'floor');
+      const minZ = floorOnly.reduce((m, l) => Math.min(m, l.zIndex), 0);
+      const maxZ = floorOnly.reduce((m, l) => Math.max(m, l.zIndex), hasZeroFloor || isStreetCity ? 0 : 1);
+
+      const newZIndex = isBasement ? (minZ < 0 ? minZ - 1 : -1) : maxZ + 1;
+      const aboveCount = floorOnly.filter((l) => l.zIndex >= 0).length;
+      const defaultShortCode = isBasement
+        ? `B${Math.abs(newZIndex)}`
+        : `${hasZeroFloor || isStreetCity ? aboveCount + 1 : Math.max(2, newZIndex)}F`;
+      const floorLabel =
+        rawLabel ||
+        (isBasement
+          ? `地下${Math.abs(newZIndex)}层·暗区 (${defaultShortCode})`
+          : `第${hasZeroFloor || isStreetCity ? aboveCount + 1 : newZIndex}层 (${defaultShortCode})`);
+
+      const baseId = `floor-${defaultShortCode.toLowerCase()}`;
+      let newLayerId = baseId;
+      let suffix = 2;
+      while (workingLayers.some((l) => l.id === newLayerId)) {
+        newLayerId = `${baseId}-${suffix}`;
+        suffix += 1;
+      }
+
+      const newLayer: ZLayer = {
+        id: newLayerId,
+        kind: 'floor',
+        zIndex: newZIndex,
+        label: floorLabel,
+        enabled: true,
+        annotations: [],
+        settlements: [],
+        routes: [],
+      };
+      workingLayers.push(newLayer);
+      nextDoc.zLayers = workingLayers;
+
+      // Attach lightweight street deck & aligned vertical links when inside a street city
+      const layoutsByLayer = nextDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
+        | Record<string, StreetLayoutScene>
+        | undefined;
+      if (isStreetCity && layoutsByLayer) {
+        const adjacentLayer = isBasement
+          ? [...floorOnly]
+              .filter((l) => l.zIndex > newZIndex)
+              .sort((a, b) => a.zIndex - b.zIndex)[0]
+          : [...floorOnly]
+              .filter((l) => l.zIndex < newZIndex)
+              .sort((a, b) => b.zIndex - a.zIndex)[0];
+        const adjLayout = adjacentLayer ? layoutsByLayer[adjacentLayer.id] : undefined;
+
+        const w = nextDoc.coordinateSystem.width;
+        const h = nextDoc.coordinateSystem.height;
+        const cx = w * 0.5;
+        const cy = h * 0.5;
+        const stackMode: CityStackMode =
+          adjLayout?.tierMeta?.stackMode ?? 'tiered_citadel';
+        const prevRadiusRatio = adjLayout?.tierMeta?.radiusRatio ?? 0.85;
+        const radiusRatio = isBasement
+          ? 0.84
+          : stackMode === 'stacked_decks'
+            ? 0.96
+            : Math.max(0.36, Math.round(prevRadiusRatio * 0.82 * 100) / 100);
+        const rx = w * 0.39 * radiusRatio;
+        const ry = h * 0.39 * radiusRatio;
+        const terraceOuterRing = buildRegularPolygonRing(cx, cy, rx, ry, 28);
+        const lowerTierShadowRing = !isBasement
+          ? deepClone(
+              adjLayout?.tierMeta?.terraceOuterRing ??
+                adjLayout?.wall?.outerRing ??
+                buildRegularPolygonRing(cx, cy, w * 0.39 * prevRadiusRatio, h * 0.39 * prevRadiusRatio, 28),
+            )
+          : undefined;
+
+        const linkPositions: Vec2[] = [
+          [Math.round(cx * 10) / 10, Math.round((cy + ry * 0.34) * 10) / 10],
+          [Math.round((cx - rx * 0.28) * 10) / 10, Math.round((cy - ry * 0.22) * 10) / 10],
+        ];
+        const linkKind = isBasement
+          ? 'stairway'
+          : stackMode === 'stacked_decks'
+            ? 'elevator'
+            : 'stairway';
+        const portalKind = linkKind === 'elevator' ? 'elevator' : 'stairs';
+        const adjShort =
+          adjLayout?.tierMeta?.shortCode ??
+          adjacentLayer?.label.slice(0, 3) ??
+          '1F';
+
+        const newFloorLinks: StreetVerticalLink[] = [];
+        if (adjacentLayer && adjLayout) {
+          if (!Array.isArray(adjLayout.verticalLinks)) {
+            adjLayout.verticalLinks = [];
+          }
+          const existingPortals: VerticalPortal[] = Array.isArray(nextDoc.verticalPortals)
+            ? [...nextDoc.verticalPortals]
+            : [];
+
+          linkPositions.forEach((pos, idx) => {
+            const linkId = `vlink_${newLayerId}_${idx + 1}`;
+            const labelOnNew = isBasement
+              ? `▲ 往${adjShort}`
+              : `▼ 往${adjShort}`;
+            const labelOnAdj = isBasement
+              ? `▼ 往${defaultShortCode}`
+              : `▲ 往${defaultShortCode}`;
+            newFloorLinks.push({
+              id: `${linkId}_to_adj`,
+              kind: linkKind,
+              label: labelOnNew,
+              position: pos,
+              fromLayerId: newLayerId,
+              toLayerId: adjacentLayer.id,
+              direction: isBasement ? 'up' : 'down',
+            });
+            adjLayout.verticalLinks!.push({
+              id: `${linkId}_to_new`,
+              kind: linkKind,
+              label: labelOnAdj,
+              position: pos,
+              fromLayerId: adjacentLayer.id,
+              toLayerId: newLayerId,
+              direction: isBasement ? 'down' : 'up',
+            });
+            existingPortals.push({
+              id: `portal_${linkId}`,
+              label: `${defaultShortCode} ↔ ${adjShort}`,
+              fromZLayerId: adjacentLayer.id,
+              toZLayerId: newLayerId,
+              position: pos,
+              kind: portalKind,
+            });
+          });
+          nextDoc.verticalPortals = existingPortals;
+        }
+
+        const deckLayout: StreetLayoutScene = {
+          settlementKind: adjLayout?.settlementKind ?? 'city',
+          style: adjLayout?.style ?? 'walled_city',
+          groundTint: isBasement ? '#222631' : adjLayout?.groundTint,
+          waterFeatures: [],
+          streets: [
+            {
+              id: `st_${newLayerId}_ns`,
+              kind: 'arterial',
+              points: [
+                [cx, Math.round((cy - ry * 0.78) * 10) / 10],
+                [cx, Math.round((cy + ry * 0.78) * 10) / 10],
+              ],
+              width: 8,
+            },
+            {
+              id: `st_${newLayerId}_ew`,
+              kind: 'street',
+              points: [
+                [Math.round((cx - rx * 0.78) * 10) / 10, cy],
+                [Math.round((cx + rx * 0.78) * 10) / 10, cy],
+              ],
+              width: 6,
+            },
+          ],
+          blocks: [],
+          tierMeta: {
+            layerId: newLayerId,
+            zIndex: newZIndex,
+            label: floorLabel,
+            shortCode: defaultShortCode,
+            stackMode,
+            radiusRatio,
+            terraceOuterRing,
+            lowerTierShadowRing,
+            role: isBasement ? 'underworld' : stackMode === 'stacked_decks' ? 'deck' : 'citadel',
+          },
+          landmarks: [],
+          verticalLinks: newFloorLinks,
+        };
+
+        layoutsByLayer[newLayerId] = deckLayout;
+        nextDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] = layoutsByLayer;
+
+        // Keep saved CityBlueprintSpec synchronized so re-opening the modal shows this new floor
+        const existingBp = nextDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+          | unknown
+          | undefined as CityBlueprintSpec | undefined;
+        if (existingBp && Array.isArray(existingBp.tiers)) {
+          const newTierSpec: CityTierSpec = {
+            id: newLayerId,
+            zIndex: newZIndex,
+            label: floorLabel,
+            shortCode: defaultShortCode,
+            role: isBasement ? 'underworld' : stackMode === 'stacked_decks' ? 'deck' : 'citadel',
+            radiusRatio,
+          };
+          nextDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] = {
+            ...existingBp,
+            stackMode: existingBp.stackMode === 'single' ? 'tiered_citadel' : existingBp.stackMode,
+            tiers: [...existingBp.tiers, newTierSpec].sort((a, b) => a.zIndex - b.zIndex),
+          };
+        }
+      }
+
+      const nextOnion = nextDoc.view.onionSkin
+        ? {
+            ...nextDoc.view.onionSkin,
+            targetZLayerId: resolveSmartOnionSkinTargetId(workingLayers, newLayer),
+          }
+        : undefined;
+      nextDoc.view = {
+        ...nextDoc.view,
+        activeZLayerId: newLayerId,
+        ...(nextOnion ? { onionSkin: nextOnion } : {}),
+      };
+      nextDoc.meta.updatedAt = new Date().toISOString();
+
+      const nextScene = buildRenderScene(nextDoc);
+      docRef.current = nextDoc;
+      sceneRef.current = nextScene;
+      revisionRef.current += 1;
+      undoManagerRef.current.push(nextDoc);
+      syncUndoFlags();
+      setDocument(nextDoc);
+      setScene(nextScene);
+      setRevision(revisionRef.current);
+      setSelection(null);
+      setRouteDraft(null);
+      hydrateBackdropForDoc(nextDoc);
+      scheduleAutoSave(nextDoc);
+
+      showToast(
+        `已新增楼层「${floorLabel}」并附带对齐垂直通道（可按 Ctrl+Z 撤销）`,
+        'success',
+      );
+      return newLayerId;
+    },
+    [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncUndoFlags],
   );
 
   const upsertActiveZLayerRoute = useCallback(
@@ -3711,6 +4401,7 @@ export function useMapStudio(): UseMapStudioReturn {
         scaleKind?: MapScaleKind;
         generatorId?: string;
         backdropFile?: File;
+        cityBlueprint?: CityBlueprintSpec;
       },
     ) => {
       hasUserActedRef.current = true;
@@ -3869,6 +4560,8 @@ export function useMapStudio(): UseMapStudioReturn {
             scaleKind: options?.scaleKind,
             themeId: ingestedBackdrop ? 'tracing-overlay' : parentDoc.view.themeId,
             backdrop: ingestedBackdrop,
+            cityBlueprint: options?.cityBlueprint,
+            settlementKind: options?.cityBlueprint?.settlementKind,
             activate: true,
           },
         );
@@ -4046,6 +4739,10 @@ export function useMapStudio(): UseMapStudioReturn {
         ? 'parchment-fantasy'
         : curDoc.view.themeId;
 
+    const curBlueprint = curDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+      | unknown
+      | undefined as CityBlueprintSpec | undefined;
+
     const regenerated = streetPlugin.generate({
       seed: newSeed,
       title: curDoc.meta.title,
@@ -4058,6 +4755,7 @@ export function useMapStudio(): UseMapStudioReturn {
       worldKey: curStub?.worldKey ?? 'main',
       atlasId: curManifest.atlasId,
       settlementKind,
+      ...(curBlueprint ? { cityBlueprint: deepClone(curBlueprint) } : {}),
       childBounds: {
         width: curDoc.coordinateSystem.width,
         height: curDoc.coordinateSystem.height,
@@ -4143,6 +4841,226 @@ export function useMapStudio(): UseMapStudioReturn {
     syncRealmBrushDefault,
     syncUndoFlags,
   ]);
+
+  const openCityBlueprintModal = useCallback(
+    (opts: { mode: CityBlueprintModalMode; targetSettlementId?: string | null }) => {
+      setScalePopoverOpen(false);
+      setCityBlueprintModalState({
+        open: true,
+        mode: opts.mode,
+        targetSettlementId: opts.targetSettlementId ?? null,
+      });
+    },
+    [],
+  );
+
+  const closeCityBlueprintModal = useCallback(() => {
+    setCityBlueprintModalState((prev) =>
+      prev.open ? { ...prev, open: false } : prev,
+    );
+  }, []);
+
+  const generateCityFromBlueprint = useCallback(
+    async (
+      blueprint: CityBlueprintSpec,
+      options?: { seed?: string },
+    ): Promise<boolean> => {
+      const modalState = cityBlueprintModalState;
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+      const curNodeId = activeNodeIdRef.current;
+      const curManifest = atlasManifestRef.current;
+      const curStub = curManifest.nodes[curNodeId];
+
+      const cleanBlueprint = normalizeCityBlueprintSpec(blueprint, {
+        title: blueprint.title?.trim() || curDoc.meta.title,
+        settlementKind: blueprint.settlementKind,
+      });
+
+      if (modalState.mode === 'create-child') {
+        const targetId =
+          modalState.targetSettlementId ??
+          (selection?.layer === 'settlements' ? selection.entityId : null);
+        const curLayer = resolveActiveZLayer(curDoc);
+        const targetSettlement =
+          (targetId
+            ? curDoc.layers.settlements.find((s) => s.id === targetId) ??
+              (curLayer.settlements ?? []).find((s) => s.id === targetId)
+            : undefined) ?? curDoc.layers.settlements[0];
+
+        if (!targetSettlement) {
+          showToast('未找到目标城镇，请先在地图上选中一座城镇再定制生成城池', 'warning');
+          return false;
+        }
+
+        const finalBp = normalizeCityBlueprintSpec(cleanBlueprint, {
+          title: cleanBlueprint.title?.trim() || targetSettlement.name,
+          settlementKind: cleanBlueprint.settlementKind ?? targetSettlement.kind,
+        });
+
+        setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
+        await createAndEnterChildNode(
+          {
+            entityId: targetSettlement.id,
+            layer: 'settlements',
+            position: [targetSettlement.position[0], targetSettlement.position[1]],
+          },
+          {
+            title: finalBp.title?.trim() || `${targetSettlement.name}城池图`,
+            generatorId: 'settlement-street',
+            cityBlueprint: finalBp,
+          },
+        );
+        return true;
+      }
+
+      // `mode === 'reshape-current'`: rebuild current city street map in-place as a single Undo checkpoint
+      const streetPlugin = getMapGenerator('settlement-street');
+      if (!streetPlugin) {
+        showToast('街道生成器卡带尚未注册', 'error');
+        return false;
+      }
+
+      const parentDoc = curStub?.parentNodeId
+        ? nodesByIdRef.current[curStub.parentNodeId]
+        : undefined;
+      const parentSettlement =
+        parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
+          ? parentDoc.layers.settlements.find(
+              (s) => s.id === curStub.parentAnchorRef?.entityId,
+            )
+          : undefined;
+
+      const settlementKind: SettlementKind =
+        cleanBlueprint.settlementKind ??
+        curScene.streetLayout?.settlementKind ??
+        parentSettlement?.kind ??
+        'city';
+
+      const atlasExt = curDoc.extensions['wms.atlas'] as
+        | { boundaryAnchors?: typeof curScene.boundaryAnchors }
+        | undefined;
+      const boundaryAnchors = deepClone(
+        curScene.boundaryAnchors ??
+          curStub?.boundaryAnchors ??
+          atlasExt?.boundaryAnchors ??
+          [],
+      );
+
+      const nextSeed = options?.seed?.trim() || generateRandomSeed();
+      const resolvedTheme =
+        curDoc.view.themeId === 'tracing-overlay'
+          ? 'parchment-fantasy'
+          : curDoc.view.themeId;
+
+      const regenerated = streetPlugin.generate({
+        seed: nextSeed,
+        title: cleanBlueprint.title?.trim() || curDoc.meta.title,
+        themeId: resolvedTheme,
+        scaleKind: curDoc.scaleKind ?? curStub?.scaleKind ?? 'settlement',
+        boundaryAnchors,
+        parentNodeId: curStub?.parentNodeId ?? null,
+        parentAnchorRef: curStub?.parentAnchorRef,
+        nodeId: curNodeId,
+        worldKey: curStub?.worldKey ?? 'main',
+        atlasId: curManifest.atlasId,
+        settlementKind,
+        cityBlueprint: cleanBlueprint,
+        childBounds: {
+          width: curDoc.coordinateSystem.width,
+          height: curDoc.coordinateSystem.height,
+        },
+      });
+
+      // Preserve document id & atlas linkage losslessly
+      regenerated.meta.id = curDoc.meta.id;
+      const existingAtlasMeta = (curDoc.extensions['wms.atlas'] ?? {}) as Record<
+        string,
+        unknown
+      >;
+      regenerated.extensions['wms.atlas'] = {
+        ...existingAtlasMeta,
+        atlasId: curManifest.atlasId,
+        nodeId: curNodeId,
+        worldKey: curStub?.worldKey ?? 'main',
+        parentNodeId: curStub?.parentNodeId ?? null,
+        ...(curStub?.parentAnchorRef
+          ? { parentAnchorRef: deepClone(curStub.parentAnchorRef) }
+          : {}),
+        boundaryAnchors: deepClone(boundaryAnchors),
+      };
+      if (!regenerated.extensionsUsed.includes('wms.atlas')) {
+        regenerated.extensionsUsed = [...regenerated.extensionsUsed, 'wms.atlas'].sort(
+          (a, b) => a.localeCompare(b),
+        );
+      }
+
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+
+      const nextScene = buildRenderScene(regenerated);
+      docRef.current = regenerated;
+      sceneRef.current = nextScene;
+      revisionRef.current += 1;
+
+      // Single Undo checkpoint: 1x Ctrl+Z restores the complete pre-reshape multi-tier city
+      undoManagerRef.current.push(regenerated);
+      syncUndoFlags();
+
+      if (curStub) {
+        const now = new Date().toISOString();
+        const updatedManifest: AtlasManifest = {
+          ...curManifest,
+          updatedAt: now,
+          nodes: {
+            ...curManifest.nodes,
+            [curNodeId]: {
+              ...curStub,
+              title: regenerated.meta.title,
+              seed: nextSeed,
+              generatorId: 'settlement-street',
+              zLayerIds: regenerated.zLayers?.map((z) => z.id) ?? curStub.zLayerIds,
+              metersPerUnit: inferMetersPerUnitFromScale(
+                regenerated.coordinateSystem.scale,
+              ),
+              updatedAt: now,
+            },
+          },
+        };
+        atlasManifestRef.current = updatedManifest;
+        setAtlasManifest(updatedManifest);
+      }
+
+      clearLiveBackdropReference();
+      setBackdropOverviewSafely(null);
+      setBackdropImportState({ stage: 'idle', percent: 0 });
+      setDocument(regenerated);
+      setScene(nextScene);
+      setRevision(revisionRef.current);
+      setSelection(null);
+      setRouteDraft(null);
+      syncRealmBrushDefault(regenerated);
+      scheduleAutoSave(regenerated);
+      setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
+
+      showToast(
+        `已按蓝图重塑「${regenerated.meta.title}」（${cleanBlueprint.tiers.length} 层 · ${cleanBlueprint.landmarks.length} 处地标，按 Ctrl+Z 可一键还原）`,
+        'success',
+      );
+      return true;
+    },
+    [
+      cityBlueprintModalState,
+      clearLiveBackdropReference,
+      createAndEnterChildNode,
+      scheduleAutoSave,
+      selection,
+      setBackdropOverviewSafely,
+      showToast,
+      syncRealmBrushDefault,
+      syncUndoFlags,
+    ],
+  );
 
   const toggleLayerVisibility = useCallback(
     (layerId: LayerId, value?: boolean) => {
@@ -4907,8 +5825,20 @@ export function useMapStudio(): UseMapStudioReturn {
 
       let locationQuery: WorldMapLocationQuery | null = null;
       if (query.layer === 'settlements') {
-        const stl = curDoc.layers.settlements.find((s) => s.id === query.entityId);
+        const activeLayer = resolveActiveZLayer(curDoc);
+        const zStl =
+          activeLayer.id !== 'surface'
+            ? (activeLayer.settlements ?? []).find((s) => s.id === query.entityId)
+            : undefined;
+        const stl = zStl ?? curDoc.layers.settlements.find((s) => s.id === query.entityId);
         if (!stl) return null;
+        if (
+          zStl &&
+          (curScene.streetLayout ||
+            !curDoc.layers.settlements.some((s) => s.id === query.entityId))
+        ) {
+          return buildLocalFloorLandmarkBriefing(curDoc, curScene, activeLayer, zStl);
+        }
         locationQuery = {
           placeId: stl.id,
           coord: [stl.position[0], stl.position[1]],
@@ -5781,6 +6711,10 @@ export function useMapStudio(): UseMapStudioReturn {
           setAiExtractOpen(false);
           return;
         }
+        if (cityBlueprintModalState.open) {
+          setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
+          return;
+        }
         if (pendingSnapshotSwitch) {
           setPendingSnapshotSwitch(null);
           return;
@@ -5886,6 +6820,7 @@ export function useMapStudio(): UseMapStudioReturn {
         !e.metaKey &&
         !e.altKey &&
         !aiExtractOpen &&
+        !cityBlueprintModalState.open &&
         !importExportOpen &&
         !pendingRegenerate &&
         !pendingSnapshotSwitch
@@ -5938,6 +6873,7 @@ export function useMapStudio(): UseMapStudioReturn {
     aiExtractOpen,
     cancelAiCropSelection,
     cancelTwoPointCalibration,
+    cityBlueprintModalState.open,
     commitPolygonDraft,
     fitToScreen,
     generateDrawerOpen,
@@ -6013,6 +6949,11 @@ export function useMapStudio(): UseMapStudioReturn {
     navigateToAtlasNode,
     navigateToParentNode,
     rerollStreetLayout,
+    cityBlueprintModalState,
+    openCityBlueprintModal,
+    closeCityBlueprintModal,
+    generateCityFromBlueprint,
+    addCustomCityFloor,
     smartCompleteRoadNetwork,
     scalePopoverOpen,
     openScalePopover,
