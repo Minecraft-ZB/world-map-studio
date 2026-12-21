@@ -237,6 +237,90 @@ export function screenToWorld(
   return [(point[0] - viewport.tx) / scale, (point[1] - viewport.ty) / scale];
 }
 
+export interface CityFitViewportOptions {
+  /** Optional world-space bounding box of primary urban content (e.g. outer wall ring). */
+  contentBounds?: BBox;
+  /** Minimum CSS px clearance at top (below floating TopBar / breadcrumb). */
+  topInset?: number;
+  /** Minimum CSS px clearance at bottom. */
+  bottomInset?: number;
+  /** Minimum CSS px clearance on left & right edges. */
+  sideInset?: number;
+}
+
+/**
+ * Fits a procedural city street-layout scene cleanly inside the viewport with generous
+ * asymmetric north/south breathing margins so the northernmost wall, plaques, and district
+ * labels clear the top floating toolbar while landing in the ideal `~88%–94%` framing band
+ * on standard 1440×900 displays and scaling responsively on smaller screens (e.g. 1280×720).
+ */
+export function fitCitySceneToViewport(
+  sceneWidth: number,
+  sceneHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  options?: CityFitViewportOptions,
+): ViewportTransform {
+  const sw = safePositive(sceneWidth, 1600);
+  const sh = safePositive(sceneHeight, 1000);
+  const vw = safePositive(viewportWidth, sw);
+  const vh = safePositive(viewportHeight, sh);
+
+  const defaultTopInset = clamp(vh * 0.105, 74, 98);
+  const defaultBottomInset = clamp(vh * 0.038, 22, 36);
+  const defaultSideInset = clamp(vw * 0.035, 24, 56);
+
+  const topInset =
+    options?.topInset !== undefined && Number.isFinite(options.topInset)
+      ? clamp(options.topInset, 0, vh * 0.35)
+      : defaultTopInset;
+  const bottomInset =
+    options?.bottomInset !== undefined && Number.isFinite(options.bottomInset)
+      ? clamp(options.bottomInset, 0, vh * 0.25)
+      : defaultBottomInset;
+  const sideInset =
+    options?.sideInset !== undefined && Number.isFinite(options.sideInset)
+      ? clamp(options.sideInset, 0, vw * 0.3)
+      : defaultSideInset;
+
+  const availW = Math.max(1, vw - sideInset * 2);
+  const availH = Math.max(1, vh - topInset - bottomInset);
+
+  const rawBounds = options?.contentBounds;
+  const hasValidBounds =
+    rawBounds !== undefined &&
+    rawBounds.length === 4 &&
+    rawBounds.every((v) => Number.isFinite(v)) &&
+    Math.max(rawBounds[0], rawBounds[2]) - Math.min(rawBounds[0], rawBounds[2]) > 1e-3 &&
+    Math.max(rawBounds[1], rawBounds[3]) - Math.min(rawBounds[1], rawBounds[3]) > 1e-3;
+
+  const minX = hasValidBounds ? Math.min(rawBounds![0], rawBounds![2]) : sw * 0.075;
+  const maxX = hasValidBounds ? Math.max(rawBounds![0], rawBounds![2]) : sw * 0.925;
+  const minY = hasValidBounds ? Math.min(rawBounds![1], rawBounds![3]) : sh * 0.11;
+  const maxY = hasValidBounds ? Math.max(rawBounds![1], rawBounds![3]) : sh * 0.89;
+
+  const bw = Math.max(1, maxX - minX);
+  const bh = Math.max(1, maxY - minY);
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+
+  const rawSceneScale = Math.min(vw / sw, vh / sh);
+  const breathingCeiling = rawSceneScale * 1.022;
+  const fitBoundsScale = Math.min(availW / bw, availH / bh);
+  const scale = Math.max(DEFAULT_MIN_SCALE, Math.min(fitBoundsScale, breathingCeiling));
+
+  const availCenterX = sideInset + availW * 0.5;
+  const availCenterY = topInset + availH * 0.5;
+
+  return {
+    tx: availCenterX - cx * scale,
+    ty: availCenterY - cy * scale,
+    scale,
+    viewportWidth: vw,
+    viewportHeight: vh,
+  };
+}
+
 /**
  * Fits the entire logical scene cleanly inside the target viewport with optional padding.
  */

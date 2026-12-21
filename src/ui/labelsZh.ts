@@ -51,6 +51,7 @@ export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
 export const OPTIONAL_GEO_LAYER_DEFAULTS: Record<OptionalLayerId, boolean> = {
   contours: false,
   hypsometric: false,
+  reliefStamps: true,
   vegetation: true,
   farmland: true,
 };
@@ -62,6 +63,7 @@ export const OPTIONAL_GEO_LAYER_LABELS: Array<{
 }> = [
   { id: 'contours', label: '等高线与海拔', defaultEnabled: false },
   { id: 'hypsometric', label: '分层设色地形', defaultEnabled: false },
+  { id: 'reliefStamps', label: '手绘地形图章', defaultEnabled: true },
   { id: 'vegetation', label: '山川林木符号', defaultEnabled: true },
   { id: 'farmland', label: '农田耕作带', defaultEnabled: true },
 ];

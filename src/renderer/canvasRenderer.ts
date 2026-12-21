@@ -60,7 +60,6 @@ import {
   drawAnnotationMarker,
   drawBoundaryAnchors,
   drawCompassRose,
-  drawFeatureSymbols,
   drawMapFrameAndVignette,
   drawOverlayPin,
   drawRiverLabels,
@@ -71,6 +70,11 @@ import {
   resolveRealmPaletteColor,
   selectContourElevationLabels,
 } from './drawSymbols';
+import {
+  buildReliefStampLayout,
+  drawReliefStampsCanvas,
+  shouldRenderReliefStamps,
+} from './reliefStamps';
 import {
   getLabelLetterSpacing,
   layoutVisibleLabels,
@@ -204,6 +208,8 @@ function computeGeoLayerMask(vis: LayerVisibility): number {
   if (vis.hypsometric === true) mask |= 1 << 5;
   if (vis.vegetation !== false) mask |= 1 << 6;
   if (vis.farmland !== false) mask |= 1 << 7;
+  if (vis.reliefStamps === true) mask |= 1 << 8;
+  if (vis.reliefStamps === false) mask |= 1 << 9;
   return mask;
 }
 
@@ -3292,14 +3298,16 @@ export function renderBaseLayersToContext(
   );
 
   if (
-    !scene.streetLayout &&
-    visibility.terrain &&
-    visibility.vegetation !== false &&
-    scene.featureSymbols.length > 0
+    shouldRenderReliefStamps(visibility, {
+      hasBackdrop: false,
+      themeId: theme.id,
+      hasStreetLayout: Boolean(scene.streetLayout),
+    })
   ) {
-    drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
+    drawReliefStampsCanvas(ctx, buildReliefStampLayout(scene), theme, {
       lodTier: options.lodTier,
       visibleWorldBounds: options.clipBounds,
+      includeVegetation: visibility.vegetation !== false,
     });
   }
 }
@@ -4146,8 +4154,22 @@ export class MapCanvasRenderer {
         );
       }
 
-      // Phase 10 Contract ③: Never draw cartoon procedural featureSymbols (triangle peaks,
-      // stick trees, dune icons) over user hand-drawn artwork on tracing-overlay backdrops.
+      // Phase 10 Contract ③ + Phase 16 RED LINE: Strictly 0 relief stamps over user artwork
+      // backdrops by default; draw ONLY when user explicitly opts in via `visibility.reliefStamps === true`.
+      if (
+        shouldRenderReliefStamps(visibility, {
+          hasBackdrop: true,
+          themeId: theme.id,
+          hasStreetLayout: Boolean(scene.streetLayout),
+        })
+      ) {
+        drawReliefStampsCanvas(ctx, buildReliefStampLayout(scene), theme, {
+          viewportScale: options.viewport.scale,
+          lodTier: options.disableLodFiltering ? undefined : lodTier,
+          visibleWorldBounds: visibleBounds,
+          includeVegetation: visibility.vegetation !== false,
+        });
+      }
 
       if (visibility.realms) {
         drawRealmHighlights(
@@ -4491,17 +4513,20 @@ export class MapCanvasRenderer {
         { drawCoastlines: !scene.streetLayout && (!hasBackdrop || Boolean(scene.hasSculptedTerrain)) },
       );
 
-      // LOD-filtered & frustum-culled terrain vegetation/relief symbols (respects `visibility.vegetation !== false`)
+      // Hand-drawn Azgaar/copperplate relief stamps (strictly OFF by default over any backdrop artwork,
+      // even when `hasSculptedTerrain` is true; ON by default for procedural overworlds).
       if (
-        !scene.streetLayout &&
-        visibility.terrain &&
-        visibility.vegetation !== false &&
-        scene.featureSymbols.length > 0 &&
-        (!hasBackdrop || Boolean(scene.hasSculptedTerrain))
+        shouldRenderReliefStamps(visibility, {
+          hasBackdrop,
+          themeId: theme.id,
+          hasStreetLayout: Boolean(scene.streetLayout),
+        })
       ) {
-        drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
+        drawReliefStampsCanvas(ctx, buildReliefStampLayout(scene), theme, {
+          viewportScale: options.viewport.scale,
           lodTier: options.disableLodFiltering ? undefined : lodTier,
           visibleWorldBounds: visibleBounds,
+          includeVegetation: visibility.vegetation !== false,
         });
       }
 
@@ -4975,7 +5000,20 @@ export function renderSceneToContext(
         drawCoastlines: false,
       });
     }
-    // Phase 10 Contract ③: Never draw cartoon procedural featureSymbols over tracing-overlay backdrops.
+    // Phase 10 Contract ③ + Phase 16 RED LINE: Strictly 0 relief stamps over user artwork
+    // backdrops by default; render only on explicit manual opt-in (`visibility.reliefStamps === true`).
+    if (
+      shouldRenderReliefStamps(visibility, {
+        hasBackdrop: true,
+        themeId: theme.id,
+        hasStreetLayout: Boolean(scene.streetLayout),
+      })
+    ) {
+      drawReliefStampsCanvas(ctx, buildReliefStampLayout(scene), theme, {
+        viewportScale: options.viewport.scale,
+        includeVegetation: visibility.vegetation !== false,
+      });
+    }
     if (visibility.realms) {
       drawRealmHighlights(
         ctx,
@@ -5078,13 +5116,16 @@ export function renderSceneToContext(
       drawCoastlines: !scene.streetLayout && (!hasBackdrop || Boolean(scene.hasSculptedTerrain)),
     });
     if (
-      !scene.streetLayout &&
-      visibility.terrain &&
-      visibility.vegetation !== false &&
-      scene.featureSymbols.length > 0 &&
-      (!hasBackdrop || Boolean(scene.hasSculptedTerrain))
+      shouldRenderReliefStamps(visibility, {
+        hasBackdrop,
+        themeId: theme.id,
+        hasStreetLayout: Boolean(scene.streetLayout),
+      })
     ) {
-      drawFeatureSymbols(ctx, scene.featureSymbols, theme);
+      drawReliefStampsCanvas(ctx, buildReliefStampLayout(scene), theme, {
+        viewportScale: options.viewport.scale,
+        includeVegetation: visibility.vegetation !== false,
+      });
     }
     if (visibility.realms) {
       drawRealmHighlights(

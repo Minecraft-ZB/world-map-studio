@@ -3,47 +3,47 @@
 > 唯一进度账本 · 最后更新：2026-12-22
 
 ## 当前阶段
-- **状态**：**Phase 15（真大尺度百万人口巨都 × 6 大一眼可辨城市形态分区 × 3 级缩放制图综合 LOD × 极简减法铜版画美学 × 60fps 流畅缩放 × 4 席独立一票否决审图委员会全票通过）**历经三轮开发与零妥协审查已全部完成，通过 `npm run check`（**31 套件 / 326 项单测 326/326 全绿**，含 **`phase15` `27/27`、`phase14a` `31/31`、`phase13` `33/33`**、`eslint --max-warnings=0`、`hygiene` `154` 文件 `0` 违规、`src/bridge/` 与 `package.json` 严格 `0` 字节改动、`0 evenodd`、`0 React`）、以及 **全部 5 座城市 / 16 张 Round 3 真机 Chrome CDP `1440×900`（`85%–97%` LOD 1 / `253%–255%` LOD 2 / `476%–513%` LOD 3）截图**与实时 60fps 帧率审计，获 **4 席只读专职审图委员会全票签发 `[PASS]`**，待用户亲手试玩确认（`driver-accepted`）
+- **状态**：**Phase 16（左移 Shift-Left 3 门禁工程流：Gate 0 先写 17 项冻结红灯契约 + 四席前置预审 → Gate 1 城池 5 处微瑕清零 + 大世界 Azgaar 级手绘浮雕图章 + 进阶地形雕刻画笔与一键重算水系 → Gate 2 23 张真机 Chrome CDP `1440×900` 实拍与 4 席只读审图委员会 Round 2 全票 `[PASS]`）** 已全部完成，通过 `npm run check`（**32 套件 / 343 项单测 343/343 全绿**，含 Gate 0 冻结契约 **`phase16-shiftleft-contracts.test.ts` `17/17` 全绿且 SHA-256 `2D3D603825339574` 零字节篡改**、`eslint --max-warnings=0`、`hygiene` `156` 文件 `0` 违规、`src/bridge/` 与 `package.json` 严格 `0` 字节改动、`0 evenodd`、`0 React`），待用户亲手试玩确认（`driver-accepted`）
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
 
-## 核心架构与美学换代摘要（Phase 15）
-1. **真大尺度百万人口巨都与 6 大肉眼形态分区**（`src/schema/engine-contract.ts`、`src/generators/organicCityEngine.ts`、`src/adapters/worldbookGeoIndexer.ts`、`src/generators/cityBlueprintParser.ts`、`src/renderer/viewport.ts`）
-   - 在 `engine-contract.ts` 增量导出 `CityUrbanZoneArchetype`（`slum_tenement` / `noble_wealthy` / `commercial_bustling` / `royal_civic` / `workshop_harbor` / `residential_middle`）及可选 `zoneArchetype`、`districtZones`、`sandbars`、`riverWidths`、`clusterId`，并放宽 `DEFAULT_CITY_MAX_SCALE` 至 **`20`（`2000%` 街巷逛街）**；
-   - **真物理大尺度（彻底告别玩具小城）**：巨都跨度 `5–8 km`，街块扩容至 **`480–596` 个**、四向纵深达 **`10–17` 层**（三重城墙 `N=12/S=12/E=11/W=17`、东方方城 `N=10/S=10/E=11/W=12`），建筑严格按真实物理米制分化（贫民棚屋 `~11.3 m` / 0 绿树、中产民居 `~18.3 m`、繁华商铺 `~21–24 m`、工坊仓库 `~32–44 m`、贵族庄园大宅 `~38–52 m` + 簇状私家园林），全 5 城街块填充中位数 **`57.4%–67.5%`**（彻底根治空壳牙签框与条形码排布）；
-   - **世界书城区精准语义绑定与防外镇串入**：`worldbookGeoIndexer.ts` 自动从兄弟独立聚落条目与 `*镇`/`*村` 过滤外镇串入（`0` 外镇）；`cityBlueprintParser.ts` 上下文感知连词切分保留含 `和`/`与` 的单个区名，无损回传 `districtZones`；`buildCityZonePlan` 通过 16 轮互斥分散种子，使区名与脚下分区形态 `85%–100%` 精准一致；
-   - **彻底拆除棒棒糖正圆转盘**：全部 5 城改为融入街网的开放梯形/矩形石板礼仪广场与错位 T/Y 汇流；商业广场内置双通道规整暖色摊棚阵列（每城 `~95` 座可读摊棚）；
-   - **自然宽窄弯曲河道 + 22 顶点不规则沙洲 + 齐平驳岸栈桥 + 双模奇观拱桥**：城内河段真 S 弯与 `>= 1.25×`–`2.0×` 宽窄起伏 + 拖尾沙洲；弯月港都全部木栈桥收束于真实海岸城墙端点内侧并齐平驳岸（`0.4–0.6u` 误差）；支持跨河与同岸高架奇观拱桥气派连通起终点（`0` 压屋顶、`0` 叠普通桥）；全城 100% 泊松盘簇状树彻底消除行列对齐军训树；
-   - **零穿模几何加固**：全城建筑退让计入渲染外边线与微抖动（`arterial +1.85u` / `local +1.05u`）、清除孤立横杠与锐角 V 楔碎巷、全部墙端止于水门塔楼（`<= 14u` 贴岸）、护城河桥 100% 满跨 `moatInner -> moatOuter`、`0` 孤立胶囊路与圆头断头香肠。
-2. **3 级缩放制图综合 LOD × 极简减法铜版画美学 × 73× 渲染提速**（`src/renderer/drawStreetLayout.ts`、`src/renderer/streetLayoutGeometry.ts`、`src/renderer/exportSvg.ts`、`src/ui/MapViewport.tsx`）
-   - **3 级 LOD（Canvas 2D + SVG 1:1 同步）**：LOD 1（`< 135%`）无粗黑框温润分区实色建筑群 + 柔淡东南投影；LOD 2（`135%–300%`）淡入 `0.35–0.6px` 暖褐细墨线；LOD 3（`>= 300%`）完整呈现双坡/四坡屋脊明暗面、手绘微抖动、临街门廊刻度与条石砌筑驳岸+系船柱；
-   - **73× Blink Canvas2D 性能根治**：全渲染路径建筑与树簇采用 **`CANVAS_PATH_CHUNK = 128`** 分批 `beginPath() -> fill/stroke()`，彻底消除 Chromium `closePath()` `O(N²)` 缺陷，将 `607 ms` 缩放卡顿拉至 **60fps 锁死**（热缩放 `avg=16.7–18.0ms`，`over100ms=0`）；
-   - **5 大丑元素连根拔起**：① 做旧暖褐石细线多边形城垣（`0` 刺眼大红呼啦圈）且城门通道彻底挖空描边；② 低饱和灰蓝水彩河道 + 统一无缝合并运河交叉水面（`0` 跨水黑岸线）+ 暖砂点彩沙洲；③ 全部 16 类地标重绘为**多翼坡屋顶、回廊中庭、拉丁十字教堂、H 形柱廊宫殿、八角炼金穹顶与退台建筑群**（`208/208` 色值 `min L = 0.356 >= 0.35`，`0` 黑灰/猪肝色麻将铁块，清除多余广场同心细圆）；④ 低饱和灰绿水彩簇状手绘树冠；⑤ 宽边柔和羊皮纸底衬古典衬线字（`0` 工程引线框），强制城市区名留于外城墙内且禁止地标跨水漂移；
-   - **轻量分区交互**：城图右上角新增可折叠 6 分区图例与悬停分区类型提示胶囊（`city-zone-legend-pill`），不遮挡画布、顶栏或左下角 `ToastBanner`。
-3. **测试门禁**（`tests/engine/phase15-megacity-lod-zoning.test.ts` + 既有测试真尺度同步）
-   - 新增 **`27/27`** 项 Phase 15 专项量化测试，完整覆盖真大尺度与四向层数、6 大分区量化对比与世界书映射、外镇自动过滤、`和`/`与` 连词保留、0 棒棒糖圆环、0 军训网格树、不规则沙洲与城内弯河、海岸城墙端点栈桥约束、满跨护城河桥、渲染外边线退让防切屋顶、区名墙内约束与防跨渠漂移、3 级 LOD 与去黑块亮度门禁、冷生成 `< 300ms` 预算；100% 保留 `phase13`（`33/33`）与 `phase14a`（`31/31`）零穿模死刑测试。
+## 左移（Shift-Left）3 门禁执行回执（Phase 16）
+1. **Gate 0 · 编码前契约冻结与真红灯实证（`git diff -- src/ = 0 B`）**
+   - 编写并冻结 `tests/engine/phase16-shiftleft-contracts.test.ts`（100% 通用虚构夹具，17 项精确到几何/像素/渲染集成的红线断言）；
+   - 四席只读审图官前置预审共揪出并封堵 **14 处潜在漏洞与边界死角**（含 `preRealms` 死锁风险、14K 底图叠加地形雕刻防污染兜底、运河平移作弊防线、北门外牌防侵城墙、全主题低饱和色素与 SVG 图层 Z-order 守护等）；
+   - 在完全未改动 `src/` 业务代码的前提下实跑 **`17/17` 全部真红灯失败（Red Proof）**，锁定文件哈希 `SHA-256 = 2D3D603825339574A24C3CBE0D525B1EAF137E9EB949098C51F96EA55401D815`，4 席全票签发 `[GATE-0 PASS]` 后才解锁 Gate 1。
+2. **Gate 1 · 3 大目标并行实现与门禁全绿（冻结契约 0 字节改动）**
+   - **目标 1 · 城池 5 处微瑕彻底清零**（`src/generators/organicCityEngine.ts`、`src/renderer/drawStreetLayout.ts`、`src/renderer/streetLayoutGeometry.ts`、`src/renderer/exportSvg.ts`、`src/renderer/viewport.ts`、`src/state/useMapStudio.ts`）：
+     - ① 东方方城 `西市百工锻造坊` 彻底打破百叶窗横条重复，混入 L 形锻造坊、南北向仓库翼楼、紧凑窑院与露天货场；`太极紫宸殿` 南侧 `东西长安大道` 东西两半严格拉齐（`0.00u` 纵差）且全城内部主干道严格正交；
+     - ② 全部城内地标（含西南角 `百炼铁匠坊`、`河畔货栈码头`）9 点标注框强制锁在 `outerWall.outerRing` 内（`0` 飘出农田、`0` 静默丢标）；`星穹大图书馆` 东北留白梯形块补足绿园与密集街坊；彻底根除西门/内城墙外孤立短岔桩、`0` 连通浮岛与 `帝国凯旋大道` 西端平切断头；
+     - ③ 运河水城（`river-island-canal-venice`）打散南北运河近镜像对称，新增平滑弯曲的威尼斯斜向支渠与独立石桥（`0` 夹缝碎岛），并补齐东南外城墙水门与墙内约束（`0` 城外农田漏屋）；
+     - ④ 奇观拱桥半圆观景挑台精确计算弧线外框并避让邻近细街转角（`>= 1.0u` 净距，保持真实挑台尺度）；
+     - ⑤ 抽取 Canvas + SVG 共用的 `solveStreetLayoutBoundaryAnchorPlaques`，全 5 城东南北外部铭牌严格避开顶栏、右上角 `分区图例`、底部 `TimelineBar` 与 `1440×900` 视口边缘（`0` 裁切、`0` 互撞、`0` 侵墙）；新增 `fitCitySceneToViewport`，无论首次进城还是点击「重塑城池」均自动落在 **`92%`** 呼吸留白视角（`1280×720` 自适应）。
+   - **目标 2 · 大世界 Azgaar 级复古手绘浮雕图章（Canvas 2D + SVG 1:1 同步）**（新增纯 TS `src/renderer/reliefStamps.ts`，接入 `src/schema/types.ts`、`src/schema/validate.ts`、`schemas/map-document.v1.schema.json`、`src/renderer/canvasRenderer.ts`、`src/renderer/exportSvg.ts`、`src/ui/LeftPanel.tsx`、`src/ui/labelsZh.ts`）：
+     - 在 `ALL_OPTIONAL_LAYER_IDS` 新增可选图层 `'reliefStamps'`（`手绘地形图章`），零外部资源、0 `'evenodd'`、WeakMap 按 `RenderScene` 缓存、Canvas 2D 采用 `CANVAS_PATH_CHUNK = 128` 锁死 60fps；
+     - 提供 8 类手绘铜版画矢量图章（4 套不同形态的扫弧凹面高山雪峰/峻岭、柔和丘陵、针叶/阔叶/热带簇状林木、新月沙丘、湿地芦苇），山脉严格对齐真实山地高程阈值并按由北向南逐峰遮挡绘制（**`0` 平原误刷、`0` X 光穿线、`0` 海洋湖泊误刷、`0` 聚落压字、`0` 军训网格**），自动适配羊皮纸/地图册/深色战术三套低饱和配色，SVG 严格排在 `layer-biomes` 后、`layer-settlements` 与 `layer-labels` 前；
+     - **原画底图保护红线**：`shouldRenderReliefStamps` 在存在导入图片底图（含已叠加地形雕刻 `hasSculptedTerrain: true`）或 `tracing-overlay` 透明描图主题下默认严格返回 **`false`（`0` 污染用户原画）**，仅在用户主动打开 `手绘地形图章` 开关后按需叠加。
+   - **目标 3 · 进阶地形雕刻画笔与一键重算水系/生态**（`src/schema/types.ts`、`src/schema/validate.ts`、`schemas/map-document.v1.schema.json`、`src/engine/mutations.ts`、`src/state/types.ts`、`src/state/useMapStudio.ts`、`src/ui/ToolDock.tsx`、`src/ui/MapViewport.tsx`）：
+     - 新增 **`平滑地形（柔和过渡）`**（`mode: 'smooth'`，邻域均值守恒拉普拉斯平滑，平顶高原 `0` 漂移、远端 `0` 污染）与 **`边缘柔锐衰减`** 滑杆（`falloffSharpness ∈ [0, 1]`，覆盖 `raise`/`lower`/`jagged`，整笔拖拽合并为 **1 步原子 `Ctrl+Z` 撤销**）；
+     - 新增 **`一键重算水系与生态`** 指令（`{ type: 'terrain:recomputeHydrology', recomputeBiomes?: boolean }`），按雕刻后高程重算严格下坡自然河网（`0` 上坡倒流）与气候生态，**100% 保留手绘河湖（`wms.geography`）、聚落、自定义势力几何与全部势力元数据、行省及路线**，支持单步 `Ctrl+Z` 秒级还原；严格保持 `src/bridge/` `0 B` 改动。
+3. **Gate 2 · 真实 Chrome CDP 全景/微距实拍与四席终审**
+   - Round 1 实测中第 2 席与第 3 席精准拦下大世界山脉阈值偏低导致的平原误刷/X 光穿线、威尼斯侧渠贴边夹缝与东南墙外漏屋、东/南路牌边缘裁切及三重城西端断头路；Round 2 全部根治并重拍 **23 张 `1440×900` 真机截图**，最终获 **4 席全票 `[PASS]`**。
 
-## 《4 席专职审图委员会逐项签字报告》（Phase 15 · Round 3 全票 `[PASS]`）
+## 《4 席专职审图委员会逐项签字报告》（Phase 16 · Gate 0 + Gate 2 Round 2 全票 `[PASS]`）
 
-| 席位 | 审查范围 | Round 1 | Round 2 | Round 3 | 终审独立核验要点与证据 |
+| 席位 | 审查范围 | Gate 0 预审 | Gate 2 R1 | Gate 2 R2 | 终审独立核验要点与证据 |
 | --- | --- | :---: | :---: | :---: | --- |
-| **Seat 1 · `auditor-p15-aesthetics`** | 第一眼整体颜值（红牌 A/B/C）、大尺度、6 分区与 LOD 3 | `[REJECT]` | `[PASS]` | **`[PASS]`** | 全部 5 城 16 张实拍图：四向 `10–17` 层街块、真实 `8–22m` 民居尺度；`0` 红墙/棒棒糖/胶带河/黑块麻将地标/军训树/黑糊华夫饼/空壳牙签框；6 分区不看字一眼可辨；多翼铜版画地标与 `500%` 屋脊/门廊/条石驳岸精湛 |
-| **Seat 2 · `auditor-p15-topo`** | 5 城 `100%/250%/500%` 零穿模拓扑 | `[REJECT]` | `[REJECT]` | **`[PASS]`** | 16 张实拍图 + 局部放大：City 3 全部 5 座木栈桥收束于真实海岸城墙端点内且齐平驳岸；City 4 `490%` 剪刀大道沿线 `0` 切屋顶、`0` 断头巷与 V 楔碎巷；City 1/2/5 零回退，8 项拓扑零穿模全通过 |
-| **Seat 3 · `auditor-p15-macro`** | 大地图零回归、世界书分区对齐与奇观拱桥 | `[REJECT]` | `[PASS]` | **`[PASS]`** | `31/31` 套件 **`326/326`** 全绿；大地图/水系/底图文件 `0 B` 改动；世界书主王都单层 `1F`、`0` 假总览地标、`0` 外镇、`0` 区名出墙、`和`/`与` 6/6 无损、双模奇观桥 `9/9` `0` 压屋顶、`32/32` 内置区名方向自洽 |
-| **Seat 4 · `auditor-p15-gate`** | 工程红线、60fps 性能与开源隐私防火墙 | `[REJECT]` | `[PASS]` | **`[PASS]`** | `src/bridge`=`0 B`、`package.json`=`0 B`；`npm run check` exit `0`（`hygiene 154/0`）；`0 'evenodd'`、`0 React`（`dist/world-map-runtime.mjs` `751.24 kB`）、`0 alert/confirm/prompt`、`0` 外部 CDN；179 份仓库与 `dist/` 文件隐私扫描 `0` 命中；5 城冷生成 `45.5–223.8ms`，真实 Chromium `54% → 2000%` 缩放 `avg=17.1–18.6ms / over100ms=0`、`0` JS 报错、`ToastBanner` 居左下角无遮挡 |
-
-## Round 3 实测截图覆盖（脱敏索引 · `1440×900` · 全程 `0` JS 报错）
-- **City 1（本地 303 条大型世界书主王都，临时夹具已清理）**：`97%` LOD 1、`255%` LOD 2、`513%` LOD 3（`p15_r3_city1_{100,250,500}.png`）
-- **City 2（三重城墙大帝都预设）**：`97%` LOD 1、`255%` 核心与分区特写、`513%` LOD 3（`p15_r3_city2_{100,250_core,250_zones,500}.png`）
-- **City 3（弯月海湾贸易港都预设）**：`85%` LOD 1（5 栈桥全在海岸城墙端点内）、`253%` LOD 2、`477%` LOD 3（`p15_r3_city3_{100,250,500}.png`）
-- **City 4（河心岛运河水城预设）**：`97%` LOD 1（无缝合并运河水面）、`255%` LOD 2、`490%` LOD 3 零切屋顶特写（`p15_r3_city4_{100,250,500}.png`）
-- **City 5（东方棋盘皇城预设）**：`97%` LOD 1（四向 `10–12` 层真四合院 + 满跨护城河桥）、`255%` LOD 2、`476%` LOD 3（`p15_r3_city5_{100,250,500}.png`）
+| **Seat 1 · `auditor-p16-macro`** | 大世界浮雕图章、原画保护红线、地形雕刻与重算水系 | `[GATE-0 PASS]` | `[PASS]` | **`[PASS]`** | 3 主题大世界 `100%` 生态纯度（`0` 平原误刷山、`0` X 光穿线、`0` 入水、`0` 撞城）；`tracing-overlay` 原画底图默认 `0` 图章且支持手动开启；抬山+平滑+一键重算水系实拍见效且单步 `Ctrl+Z` 还原；5 城零回归 |
+| **Seat 2 · `auditor-p16-aesthetics`** | 复古铜版画质感、去百叶窗/去贴纸感与全视口排版 | `[GATE-0 PASS]` | `[REJECT]` | **`[PASS]`** | Round 2 铜版画 4 型凹面山脊与林木/丘陵质感脱胎换骨；`西市百工锻造坊` `0` 百叶窗重复；`东西长安大道` 笔直贯通；5 城东南北路牌 `100%` 未裁切且避开全部 HUD；威尼斯侧渠与东南城垣自然雅致 |
+| **Seat 3 · `auditor-p16-topo`** | 5 城零穿模拓扑、路牌/城墙/运河/奇观拱桥净距 | `[GATE-0 PASS]` | `[REJECT]` | **`[PASS]`** | 15 张城图实拍（`92%` / `240%–261%` / `480%–495%`）：`帝国凯旋大道` 西端平切断头清零；西南地标 100% 墙内；`星穹大图书馆` 东北补齐；威尼斯侧渠 `0` 夹缝且东南 `0` 墙外漏屋；奇观拱桥双挑台清澈避让细街 |
+| **Seat 4 · `auditor-p16-gate`** | Gate 0 防篡改、工程红线、60fps 帧率与隐私防火墙 | `[GATE-0 PASS]` | `[PASS]` | **`[PASS]`** | `phase16-shiftleft-contracts.test.ts` SHA-256 `2D3D603825339574` **0 字节改动且 17/17 全绿**；`src/bridge`=`0 B`、`package.json`=`0 B`；`32/32` 套件 `343/343` 全绿；`hygiene 156/0`、`dist` 隐私扫描 `0` 命中、`0 'evenodd'`、`0 React`；真实 Chromium 独立实测大世界（开浮雕图章）`140` 帧 `avg=16.8ms / max=33.4ms / over100=0`、巨都 `134` 帧 `avg=17.3ms / max=83.7ms / over100=0`、`0` JS 报错、`ToastBanner` 无遮挡 |
 
 ## 实测证据汇总与未验证项
 - **`git diff -- src/bridge`**：严格 **0 字节改动**；**`git diff -- package.json`**：严格 **0 字节改动**
-- **`npm run check`（最终构建退出码 `0`）**：`tsc --noEmit` `0` errors、`eslint .` `0` errors / `0` warnings、`vitest run` **`31/31` 套件 / `326/326` 用例全绿**、`hygiene` 扫描 `154` 文件 `0` 违规
-- **核心产物与洁净度**：`dist/world-map-runtime.mjs` **`751.24 kB`（gzip `195.11 kB`，`0` React 引用）**；`src/renderer` 与 `src/runtime` **`0` 处 `'evenodd'`**；本地临时 `.local-fixtures/`、临时截图目录与上传副本已全部清除
+- **Gate 0 冻结契约防篡改核验**：`tests/engine/phase16-shiftleft-contracts.test.ts` SHA-256 `2D3D603825339574A24C3CBE0D525B1EAF137E9EB949098C51F96EA55401D815` 与 Gate 0 冻结版本 100% 一致（`17/17` PASSED）；`tests/` 中仅同步更新 1 处既有 Phase 8 `ALL_OPTIONAL_LAYER_IDS` 枚举断言
+- **`npm run check`（最终构建退出码 `0`）**：`tsc --noEmit` `0` errors、`eslint .` `0` errors / `0` warnings、`vitest run` **`32/32` 套件 / `343/343` 用例全绿**、`hygiene` 扫描 `156` 文件 `0` 违规
+- **核心产物与洁净度**：`dist/world-map-runtime.mjs` **`760.83 kB`（gzip `197.67 kB`，`0` React 引用）**；全仓 `src/` 与 `dist/` **`0` 处 `'evenodd'`**；本地临时 `.local-fixtures/` 已彻底清除（`0` 私有路径/作品名/地名残留）
 - **未验证边界**：本轮未在真实浏览器使用付费公网视觉 API Key 复测外部 AI 识图直连；未执行 `git push` 或公网部署；`driver-accepted` 需由用户亲自打开 `http://127.0.0.1:4173/` 试玩确认。
 
 ## 下一道门（Next Gate）
-- **当前停止点**：等待用户打开 `http://127.0.0.1:4173/`（及 `/examples/worldloom-bridge-demo.html`），亲手从 `60%` 全景丝滑一路放大到 `1600%+` 体验 Phase 15 真大尺度 6 分区巨都与 3 级 LOD 铜版画美学，确认 `driver-accepted` 或提出后续需求。
+- **当前停止点**：等待用户打开 `http://127.0.0.1:4173/`（及 `/examples/worldloom-bridge-demo.html`），亲手体验大世界手绘浮雕图章（三主题切换 + 导入底图防污染）、地形平滑/锐度画笔与一键重算水系（含 `Ctrl+Z` 单步还原）以及 5 座精修城池，确认 `driver-accepted` 或提出后续需求。
 - **约束**：未收到用户明确指令前，不推进后续规划，不执行 `git push` 或公网部署。

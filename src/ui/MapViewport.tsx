@@ -67,13 +67,14 @@ import {
   type OverlayRouteHandle,
   type OverlaySettlementNode,
 } from '../renderer';
-import type {
-  BBox,
-  CityUrbanZoneArchetype,
-  MapScaleUnit,
-  TerrainPointSample,
-  Vec2,
-  ViewportTransform,
+import {
+  createTerrainSmoothMutation,
+  type BBox,
+  type CityUrbanZoneArchetype,
+  type MapScaleUnit,
+  type TerrainPointSample,
+  type Vec2,
+  type ViewportTransform,
 } from '../schema';
 import {
   collectOtherOverworldSettlementNames,
@@ -1206,6 +1207,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const jagged = toolSettings.terrainBrushJagged
           ? toolSettings.terrainBrushJaggedStrength
           : 0;
+        const sharpness = toolSettings.terrainBrushSharpness;
         const seaLevel = doc.generator.params.seaLevel ?? 0.45;
         if (toolSettings.terrainBrushMode === 'set_biome') {
           applyBrushStep(
@@ -1221,6 +1223,19 @@ export function MapViewport({ studio }: MapViewportProps) {
             },
             '绘制生物群系',
           );
+        } else if (toolSettings.terrainBrushMode === 'smooth') {
+          applyBrushStep(
+            createTerrainSmoothMutation({
+              center: worldPt,
+              radius,
+              delta: 0.5,
+              falloff: 'smooth',
+              falloffSharpness: sharpness,
+              jagged,
+              skipHydrology: true,
+            }),
+            '笔刷平滑地形',
+          );
         } else if (toolSettings.terrainBrushMode === 'hill') {
           applyBrushStep(
             {
@@ -1230,6 +1245,7 @@ export function MapViewport({ studio }: MapViewportProps) {
               radius,
               elevation: Math.min(0.84, seaLevel + 0.24),
               falloff: 'smooth',
+              falloffSharpness: sharpness,
               jagged,
               skipHydrology: true,
             },
@@ -1244,6 +1260,7 @@ export function MapViewport({ studio }: MapViewportProps) {
               radius,
               elevation: Math.min(0.68, seaLevel + 0.09),
               falloff: 'smooth',
+              falloffSharpness: sharpness,
               jagged,
               skipHydrology: true,
             },
@@ -1261,6 +1278,7 @@ export function MapViewport({ studio }: MapViewportProps) {
               radius,
               delta: 0.16,
               falloff: 'smooth',
+              falloffSharpness: sharpness,
               jagged,
               skipHydrology: true,
             },

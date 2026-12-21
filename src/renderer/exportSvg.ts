@@ -19,7 +19,6 @@ import {
   type LayerVisibility,
   type MapDocumentV1,
   type RenderScene,
-  type RenderedFeatureSymbol,
   type RenderedRiver,
   type RouteEntity,
   type SettlementEntity,
@@ -54,7 +53,15 @@ import {
   filterStreetLayoutBoundaryAnchors,
   filterStreetLayoutRoutes,
 } from './overlayModel';
-import { CLASSICAL_SERIF_FONT } from './streetLayoutGeometry';
+import {
+  CLASSICAL_SERIF_FONT,
+  solveStreetLayoutBoundaryAnchorPlaques,
+} from './streetLayoutGeometry';
+import {
+  buildReliefStampLayout,
+  buildReliefStampsSvg,
+  shouldRenderReliefStamps,
+} from './reliefStamps';
 import {
   buildStarPolygon,
   collectFarmlandFurrows,
@@ -194,115 +201,6 @@ function polylineToPath(
 /* -------------------------------------------------------------------------- */
 /* Layer Builders                                                             */
 /* -------------------------------------------------------------------------- */
-
-function buildFeatureSymbolSvg(
-  sym: RenderedFeatureSymbol,
-  theme: ThemeTokens,
-  fmt: (n: number) => string,
-): string {
-  const [x, y] = sym.position;
-  const baseSize = Math.max(6, Math.min(26, 12 * (sym.scale || 1)));
-  const mtStroke = sanitizeColor(theme.features.mountainStroke, '#5c422c');
-  const mtFill = sanitizeColor(theme.features.mountainFill, '#cbb99a');
-  const mtSnow = sanitizeColor(theme.features.mountainSnow, '#f7f3e9');
-  const trStroke = sanitizeColor(theme.features.treeStroke, '#485c3e');
-  const trFill = sanitizeColor(theme.features.treeFill, '#95a87a');
-
-  if (sym.kind === 'mountain' || sym.kind === 'volcano') {
-    const s = baseSize * (sym.kind === 'volcano' ? 1.2 : 1.12);
-    const w = s * (1.28 + (sym.variant % 2) * 0.12);
-    const h = s * (0.94 + ((sym.variant + 1) % 3) * 0.1);
-    const px = x + (sym.variant % 2 === 0 ? -0.05 : 0.05) * w;
-    const py = y - h;
-    const lx = x - w * 0.55;
-    const rx = x + w * 0.57;
-    const by = y + h * 0.18;
-    const sw = fmt(Math.max(0.85, s * 0.09));
-
-    const parts: string[] = [];
-    if (sym.kind === 'volcano') {
-      const cL = px - w * 0.1;
-      const cR = px + w * 0.1;
-      const cY = py + h * 0.12;
-      parts.push(
-        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(cL)},${fmt(cY)}L${fmt(cR)},${fmt(cY)}L${fmt(rx)},${fmt(by)}Z" fill="${mtFill}" fill-opacity="0.82" stroke="${mtStroke}" stroke-width="${sw}" stroke-linejoin="round"/>`,
-      );
-      parts.push(
-        `<line x1="${fmt(cL)}" y1="${fmt(cY)}" x2="${fmt(cR)}" y2="${fmt(cY)}" stroke="${sanitizeColor(theme.settlements.damagedColor, '#c84729')}" stroke-width="${fmt(Math.max(1.1, s * 0.11))}" stroke-linecap="round"/>`,
-      );
-    } else {
-      parts.push(
-        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(px)},${fmt(py)}L${fmt(rx)},${fmt(by)}Z" fill="${mtFill}" fill-opacity="0.82"/>`,
-      );
-      // Shaded eastern facet
-      parts.push(
-        `<path d="M${fmt(px)},${fmt(py)}L${fmt(px + w * 0.06)},${fmt(y - h * 0.3)}L${fmt(px - w * 0.02)},${fmt(by)}L${fmt(rx)},${fmt(by)}Z" fill="${mtStroke}" fill-opacity="0.24"/>`,
-      );
-      if (s >= 11) {
-        parts.push(
-          `<path d="M${fmt(px)},${fmt(py)}L${fmt(px - w * 0.18)},${fmt(py + h * 0.34)}L${fmt(px)},${fmt(py + h * 0.28)}L${fmt(px + w * 0.17)},${fmt(py + h * 0.32)}Z" fill="${mtSnow}" fill-opacity="${theme.isDark ? '0.5' : '0.84'}"/>`,
-        );
-      }
-      parts.push(
-        `<path d="M${fmt(lx)},${fmt(by)}L${fmt(px)},${fmt(py)}L${fmt(rx)},${fmt(by)}M${fmt(px)},${fmt(py)}Q${fmt(px + w * 0.08)},${fmt(y - h * 0.34)} ${fmt(px - w * 0.02)},${fmt(by)}" fill="none" stroke="${mtStroke}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>`,
-      );
-    }
-    return parts.join('');
-  }
-
-  if (sym.kind === 'hill') {
-    const w = baseSize * 1.05;
-    const h = baseSize * 0.4;
-    return `<path d="M${fmt(x - w * 0.6)},${fmt(y + h * 0.25)}Q${fmt(x - w * 0.08)},${fmt(y - h)} ${fmt(x + w * 0.5)},${fmt(y + h * 0.25)}" fill="none" stroke="${mtStroke}" stroke-opacity="0.7" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/>`;
-  }
-
-  if (sym.kind === 'pine_tree') {
-    const th = baseSize * 0.88;
-    const tw = baseSize * 0.38;
-    const sw = fmt(Math.max(0.7, baseSize * 0.07));
-    const dMain = `M${fmt(x)},${fmt(y - th)}L${fmt(x - tw)},${fmt(y - th * 0.15)}L${fmt(x - tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x - tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw)},${fmt(y - th * 0.15)}Z`;
-    const dShade = `M${fmt(x)},${fmt(y - th)}L${fmt(x + tw)},${fmt(y - th * 0.15)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x)},${fmt(y + th * 0.24)}Z`;
-    const sx2 = x - baseSize * 0.34;
-    const sy2 = y + baseSize * 0.08;
-    const th2 = th * 0.74;
-    const tw2 = tw * 0.74;
-    const dSide = `M${fmt(sx2)},${fmt(sy2 - th2)}L${fmt(sx2 - tw2)},${fmt(sy2 - th2 * 0.15)}L${fmt(sx2 - tw2 * 1.04)},${fmt(sy2 + th2 * 0.24)}L${fmt(sx2 + tw2 * 1.04)},${fmt(sy2 + th2 * 0.24)}L${fmt(sx2 + tw2)},${fmt(sy2 - th2 * 0.15)}Z`;
-    return `<g><path d="${dSide}" fill="${trFill}" fill-opacity="0.72" stroke="${trStroke}" stroke-width="${sw}" stroke-linejoin="round"/><path d="${dMain}" fill="${trFill}" fill-opacity="0.78" stroke="${trStroke}" stroke-width="${sw}" stroke-linejoin="round"/><path d="${dShade}" fill="${trStroke}" fill-opacity="0.18"/></g>`;
-  }
-
-  if (sym.kind === 'deciduous_tree') {
-    const r = baseSize * 0.32;
-    const sw = fmt(Math.max(0.7, baseSize * 0.07));
-    const sx2 = x + baseSize * 0.32;
-    const sy2 = y + baseSize * 0.08;
-    const r2 = r * 0.76;
-    return `<g><line x1="${fmt(sx2)}" y1="${fmt(sy2)}" x2="${fmt(sx2)}" y2="${fmt(sy2 + r2 * 1.05)}" stroke="${trStroke}" stroke-width="${sw}" stroke-linecap="round"/><circle cx="${fmt(sx2)}" cy="${fmt(sy2 - r2 * 0.35)}" r="${fmt(r2 * 0.8)}" fill="${trFill}" fill-opacity="0.74" stroke="${trStroke}" stroke-width="${sw}"/><line x1="${fmt(x)}" y1="${fmt(y)}" x2="${fmt(x)}" y2="${fmt(y + r * 1.12)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><circle cx="${fmt(x - r * 0.5)}" cy="${fmt(y - r * 0.1)}" r="${fmt(r * 0.68)}" fill="${trFill}" fill-opacity="0.78"/><circle cx="${fmt(x + r * 0.48)}" cy="${fmt(y - r * 0.05)}" r="${fmt(r * 0.64)}" fill="${trFill}" fill-opacity="0.78"/><circle cx="${fmt(x)}" cy="${fmt(y - r * 0.48)}" r="${fmt(r * 0.8)}" fill="${trFill}" fill-opacity="0.84" stroke="${trStroke}" stroke-width="${sw}"/></g>`;
-  }
-
-  if (sym.kind === 'palm_tree') {
-    const tx = x + baseSize * 0.2;
-    const ty = y - baseSize * 0.58;
-    const r = baseSize * 0.44;
-    const px2 = x - baseSize * 0.3;
-    const py2 = y + baseSize * 0.1;
-    const tx2 = px2 - baseSize * 0.14;
-    const ty2 = py2 - baseSize * 0.42;
-    const r2 = r * 0.72;
-    return `<g><path d="M${fmt(px2)},${fmt(py2 + baseSize * 0.16)}Q${fmt(px2 - baseSize * 0.04)},${fmt(py2 - baseSize * 0.14)} ${fmt(tx2)},${fmt(ty2)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 - r2)},${fmt(ty2 - r2 * 0.28)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 + r2)},${fmt(ty2 - r2 * 0.2)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 - r2 * 0.55)},${fmt(ty2 + r2 * 0.34)}" fill="none" stroke="${trStroke}" stroke-opacity="0.82" stroke-width="${fmt(Math.max(0.75, baseSize * 0.07))}" stroke-linecap="round"/><path d="M${fmt(x)},${fmt(y + baseSize * 0.22)}Q${fmt(x + baseSize * 0.05)},${fmt(y - baseSize * 0.2)} ${fmt(tx)},${fmt(ty)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r)},${fmt(ty - r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r)},${fmt(ty - r * 0.25)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r * 0.6)},${fmt(ty + r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r * 0.7)},${fmt(ty + r * 0.4)}" fill="none" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.85, baseSize * 0.08))}" stroke-linecap="round"/></g>`;
-  }
-
-  if (sym.kind === 'dune') {
-    const w = baseSize * 1.02;
-    const h = baseSize * 0.34;
-    const duneColor = sanitizeColor(theme.features.duneStroke, '#9c7d4e');
-    return `<g><path d="M${fmt(x - w * 0.6)},${fmt(y + h * 0.32)}Q${fmt(x - w * 0.06)},${fmt(y - h * 0.88)} ${fmt(x + w * 0.55)},${fmt(y + h * 0.18)}" fill="none" stroke="${duneColor}" stroke-opacity="0.78" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.26)},${fmt(y + h * 0.7)}Q${fmt(x + w * 0.18)},${fmt(y + h * 0.08)} ${fmt(x + w * 0.64)},${fmt(y + h * 0.6)}" fill="none" stroke="${duneColor}" stroke-opacity="0.48" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}" stroke-linecap="round"/></g>`;
-  }
-
-  // marsh
-  const w = baseSize * 0.84;
-  const riverColor = sanitizeColor(theme.water.riverStroke, '#598291');
-  return `<g><path d="M${fmt(x - w * 0.54)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.54)},${fmt(y + baseSize * 0.12)}M${fmt(x - w * 0.32)},${fmt(y + baseSize * 0.32)}L${fmt(x + w * 0.38)},${fmt(y + baseSize * 0.32)}" stroke="${riverColor}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.2)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.28)},${fmt(y - baseSize * 0.26)}M${fmt(x - w * 0.02)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.04)},${fmt(y - baseSize * 0.36)}M${fmt(x + w * 0.14)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.2)},${fmt(y - baseSize * 0.28)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.75, baseSize * 0.075))}" stroke-linecap="round"/></g>`;
-}
 
 function buildRiverSvg(
   river: RenderedRiver,
@@ -1417,21 +1315,22 @@ export function exportToSvg(
         }
       }
     }
-
-    if (
-      !isBackdropTracingSvg &&
-      visibility.terrain &&
-      visibility.vegetation !== false &&
-      scene.featureSymbols.length > 0
-    ) {
-      const sortedSymbols = [...scene.featureSymbols].sort(
-        (a, b) => a.position[1] - b.position[1],
-      );
-      for (const sym of sortedSymbols) {
-        terrainParts.push(buildFeatureSymbolSvg(sym, activeTheme, fmt));
-      }
-    }
   }
+
+  // Hand-drawn Azgaar/copperplate relief stamps are emitted cleanly as `<g id="layer-relief-stamps">`
+  // right after water & coastlines and strictly before routes, settlements, and labels.
+  const reliefStampsActive = shouldRenderReliefStamps(visibility, {
+    hasBackdrop: hasBackdropMeta,
+    themeId: activeTheme.id,
+    hasStreetLayout,
+  });
+  const reliefStampsSvg = reliefStampsActive
+    ? buildReliefStampsSvg(buildReliefStampLayout(scene), activeTheme, {
+        precision: options.precision ?? 2,
+        includeVegetation: visibility.vegetation !== false,
+        clipPathAttr: hasBackdropMeta ? 'clip-path="url(#wms-backdrop-clip)"' : undefined,
+      })
+    : '';
 
   /* ---------------------------------------------------------------------- */
   /* 4. layer-realms (territory watercolor fills + border segments)         */
@@ -1815,81 +1714,93 @@ export function exportToSvg(
     const pillBg = activeTheme.isDark ? '#0d1522' : '#f4ead2';
     const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#29180b');
     const anchorShapes: string[] = [];
-    for (const anchor of filteredAnchors) {
-      const label = formatBoundaryAnchorText(anchor);
-      const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
-      const pillH = 22;
-      const edgeInset = 18;
-      const northEdgeInset = Math.min(Math.max(82, height * 0.082), height * 0.22);
-      const rawX = Number.isFinite(anchor.position[0]) ? anchor.position[0] : anchor.edgeOffset * width;
-      const rawY = Number.isFinite(anchor.position[1]) ? anchor.position[1] : anchor.edgeOffset * height;
-
-      let cx = rawX;
-      let cy = rawY;
-      let edgePtX = cx;
-      let edgePtY = cy;
-      let stubEndX = cx;
-      let stubEndY = cy;
-      if (anchor.edge === 'north') {
-        cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
-        cy = northEdgeInset + pillH * 0.5;
-        edgePtX = cx;
-        edgePtY = 0;
-        stubEndX = cx;
-        stubEndY = northEdgeInset + pillH + 26;
-      } else if (anchor.edge === 'south') {
-        cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
-        cy = height - edgeInset - pillH * 0.5;
-        edgePtX = cx;
-        edgePtY = height;
-        stubEndX = cx;
-        stubEndY = height - edgeInset - pillH - 26;
-      } else if (anchor.edge === 'west') {
-        cx = edgeInset + pillW * 0.5;
-        cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
-        edgePtX = 0;
-        edgePtY = cy;
-        stubEndX = edgeInset + pillW + 26;
-        stubEndY = cy;
-      } else {
-        cx = width - edgeInset - pillW * 0.5;
-        cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
-        edgePtX = width;
-        edgePtY = cy;
-        stubEndX = width - edgeInset - pillW - 26;
-        stubEndY = cy;
-      }
-
-      const anchorStroke = sanitizeColor(
-        anchor.kind === 'air_lane'
-          ? '#4d6f80'
-          : anchor.kind === 'sea_lane'
-            ? activeTheme.routes.seaLaneColor
-            : anchor.kind === 'railway'
-              ? activeTheme.routes.railwayColor
-              : anchor.kind === 'river'
-                ? activeTheme.water.riverStroke
-                : activeTheme.routes.roadColor,
-        '#4b3420',
+    if (hasStreetLayout && scene.streetLayout) {
+      const plaqueBg = activeTheme.isDark ? '#141a26' : '#f1e8d4';
+      const plaqueBorder = activeTheme.isDark ? '#c8a566' : '#6c5035';
+      const anchorFont =
+        activeTheme.id !== 'modern-atlas'
+          ? CLASSICAL_SERIF_FONT
+          : activeTheme.typography.sansFamily;
+      const solvedPlaques = solveStreetLayoutBoundaryAnchorPlaques(
+        filteredAnchors,
+        scene.streetLayout,
+        width,
+        height,
       );
-      const anchorFont = hasStreetLayout && activeTheme.id !== 'modern-atlas'
-        ? CLASSICAL_SERIF_FONT
-        : activeTheme.typography.sansFamily;
-      if (hasStreetLayout) {
-        const plaqueBg = activeTheme.isDark ? '#141a26' : '#f1e8d4';
-        const plaqueBorder = activeTheme.isDark ? '#c8a566' : '#6c5035';
+      for (const pl of solvedPlaques) {
         anchorShapes.push(
-          `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="4" fill="${plaqueBg}" fill-opacity="0.92" stroke="${plaqueBorder}" stroke-width="1.1"/>`,
+          `<rect x="${fmt(pl.x0)}" y="${fmt(pl.y0)}" width="${fmt(pl.pillW)}" height="${fmt(pl.pillH)}" rx="4" fill="${plaqueBg}" fill-opacity="0.92" stroke="${plaqueBorder}" stroke-width="1.1"/>`,
         );
-      } else {
+        decorationTextParts.push(
+          `<text id="label-anchor-${sanitizeId(pl.anchor.id)}" x="${fmt(pl.cx)}" y="${fmt(pl.cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(anchorFont)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(pl.text)}</text>`,
+        );
+      }
+    } else {
+      for (const anchor of filteredAnchors) {
+        const label = formatBoundaryAnchorText(anchor);
+        const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
+        const pillH = 22;
+        const edgeInset = 18;
+        const northEdgeInset = Math.min(Math.max(82, height * 0.082), height * 0.22);
+        const rawX = Number.isFinite(anchor.position[0]) ? anchor.position[0] : anchor.edgeOffset * width;
+        const rawY = Number.isFinite(anchor.position[1]) ? anchor.position[1] : anchor.edgeOffset * height;
+
+        let cx = rawX;
+        let cy = rawY;
+        let edgePtX = cx;
+        let edgePtY = cy;
+        let stubEndX = cx;
+        let stubEndY = cy;
+        if (anchor.edge === 'north') {
+          cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
+          cy = northEdgeInset + pillH * 0.5;
+          edgePtX = cx;
+          edgePtY = 0;
+          stubEndX = cx;
+          stubEndY = northEdgeInset + pillH + 26;
+        } else if (anchor.edge === 'south') {
+          cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
+          cy = height - edgeInset - pillH * 0.5;
+          edgePtX = cx;
+          edgePtY = height;
+          stubEndX = cx;
+          stubEndY = height - edgeInset - pillH - 26;
+        } else if (anchor.edge === 'west') {
+          cx = edgeInset + pillW * 0.5;
+          cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+          edgePtX = 0;
+          edgePtY = cy;
+          stubEndX = edgeInset + pillW + 26;
+          stubEndY = cy;
+        } else {
+          cx = width - edgeInset - pillW * 0.5;
+          cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+          edgePtX = width;
+          edgePtY = cy;
+          stubEndX = width - edgeInset - pillW - 26;
+          stubEndY = cy;
+        }
+
+        const anchorStroke = sanitizeColor(
+          anchor.kind === 'air_lane'
+            ? '#4d6f80'
+            : anchor.kind === 'sea_lane'
+              ? activeTheme.routes.seaLaneColor
+              : anchor.kind === 'railway'
+                ? activeTheme.routes.railwayColor
+                : anchor.kind === 'river'
+                  ? activeTheme.water.riverStroke
+                  : activeTheme.routes.roadColor,
+          '#4b3420',
+        );
         anchorShapes.push(
           `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${anchorStroke}" stroke-opacity="0.58" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>`,
           `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.92" stroke="${anchorStroke}" stroke-width="1.2"/>`,
         );
+        decorationTextParts.push(
+          `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
+        );
       }
-      decorationTextParts.push(
-        `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(anchorFont)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
-      );
     }
     if (anchorShapes.length > 0) {
       decorationParts.push(`<g id="decoration-boundary-anchors">${anchorShapes.join('')}</g>`);
@@ -2046,6 +1957,7 @@ export function exportToSvg(
     `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}${backdropClipAttr}>${realmParts.join('')}</g>`,
     `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}${backdropClipAttr}>${provinceParts.join('')}</g>`,
     `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}${backdropClipAttr}>${waterParts.join('')}</g>`,
+    ...(reliefStampsSvg ? [`  ${reliefStampsSvg}`] : []),
     `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,
     `  <g id="layer-settlements"${visibility.settlements ? '' : ' display="none"'}>${settlementParts.join('')}</g>`,
     `  <g id="layer-annotations"${visibility.annotations || options.includeOverlays ? '' : ' display="none"'}>${annotationParts.join('')}</g>`,

@@ -318,7 +318,13 @@ describe('Phase 8 ②: Farmland biome, all 4 themes, wms.geography mutations & c
   it('supports farmland biome across schema, procedural generation, Zod validation, and all 4 themes', () => {
     expect(ALL_BIOME_IDS).toContain('farmland');
     expect(ALL_BIOME_IDS).toHaveLength(14);
-    expect(ALL_OPTIONAL_LAYER_IDS).toEqual(['contours', 'hypsometric', 'vegetation', 'farmland']);
+    expect(ALL_OPTIONAL_LAYER_IDS).toEqual([
+      'contours',
+      'hypsometric',
+      'vegetation',
+      'farmland',
+      'reliefStamps',
+    ]);
 
     for (const themeId of ALL_THEME_IDS) {
       const tokens = getThemeTokens(themeId);

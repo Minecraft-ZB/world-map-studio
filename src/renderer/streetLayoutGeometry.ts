@@ -8,6 +8,7 @@
 
 import type {
   BBox,
+  BoundaryAnchor,
   CityLandmarkRingHint,
   CityLandmarkSize,
   CityUrbanZoneArchetype,
@@ -1606,7 +1607,7 @@ export function solveMegacityLabels(
     return hits;
   };
 
-  // Outermost closed city wall ring used to strictly contain urban district labels inside the city
+  // Outermost closed city wall ring used to strictly contain urban landmark & district labels inside the city
   const wallRings = resolveStreetWallRings(layout);
   let outerWallRing: Vec2[] | null = null;
   let outerWallArea = 0;
@@ -1619,6 +1620,7 @@ export function solveMegacityLabels(
       outerWallRing = cleaned;
     }
   }
+  const outerWallCenter: Vec2 | null = outerWallRing ? computeAreaCentroid(outerWallRing) : null;
 
   // Collect major arterial & rail segments as soft avoidance obstacles
   const arterialSegs: Array<[Vec2, Vec2]> = [];
@@ -1684,6 +1686,26 @@ export function solveMegacityLabels(
       Math.min(72, Math.max(0, center[0] - fpMinX)) + halfW + eaveGap,
     );
 
+    const enforceLmOuterWall =
+      outerWallRing !== null && pointInRing(center, outerWallRing);
+
+    const isLmBoxInsideOuterWall = (pt: Vec2, b: BBox): boolean => {
+      if (!enforceLmOuterWall || !outerWallRing) return true;
+      const mx = (b[0] + b[2]) * 0.5;
+      const my = (b[1] + b[3]) * 0.5;
+      return (
+        pointInRing(pt, outerWallRing) &&
+        pointInRing([b[0], b[1]], outerWallRing) &&
+        pointInRing([mx, b[1]], outerWallRing) &&
+        pointInRing([b[2], b[1]], outerWallRing) &&
+        pointInRing([b[2], my], outerWallRing) &&
+        pointInRing([b[2], b[3]], outerWallRing) &&
+        pointInRing([mx, b[3]], outerWallRing) &&
+        pointInRing([b[0], b[3]], outerWallRing) &&
+        pointInRing([b[0], my], outerWallRing)
+      );
+    };
+
     const evaluateCandidate = (
       cand: Vec2,
       slotBias: number,
@@ -1697,6 +1719,9 @@ export function solveMegacityLabels(
       // Enforce 2px breathing gutter against already-placed labels so text pills never touch
       const gutterBox = inflateBox(box, 1.8 * scaleComp);
       let hardOverlap = 0;
+      if (enforceLmOuterWall && !isLmBoxInsideOuterWall(cand, box)) {
+        hardOverlap += 12000;
+      }
       for (let b = 0; b < placedLabelBoxes.length; b += 1) {
         hardOverlap += boxOverlapAreaBBox(gutterBox, placedLabelBoxes[b]);
       }
@@ -1791,6 +1816,22 @@ export function solveMegacityLabels(
       { pos: [center[0] - 14 * scaleComp, center[1] - northLift * 1.15], bias: 24 },
       { pos: [center[0] + 14 * scaleComp, center[1] - northLift * 1.15], bias: 25 },
     ];
+    if (enforceLmOuterWall && outerWallCenter) {
+      const inDx = outerWallCenter[0] - center[0];
+      const inDy = outerWallCenter[1] - center[1];
+      const inLen = Math.hypot(inDx, inDy);
+      if (inLen > 1e-3) {
+        const iux = inDx / inLen;
+        const iuy = inDy / inLen;
+        const baseStep = Math.max(southDrop, eastShift * 0.72);
+        for (const mult of [1.0, 1.45, 1.95]) {
+          closeCandidates.push({
+            pos: [center[0] + iux * baseStep * mult, center[1] + iuy * baseStep * mult],
+            bias: 12 + mult * 6,
+          });
+        }
+      }
+    }
 
     let chosenPos: Vec2 = closeCandidates[0].pos;
     let chosenBox: BBox = [
@@ -1892,6 +1933,40 @@ export function solveMegacityLabels(
           foundZeroOverlap = true;
           break;
         }
+      }
+    }
+
+    // Strict outer-wall containment rescue: NEVER allow an urban landmark title to float outside outerWall.outerRing!
+    if (enforceLmOuterWall && outerWallCenter && !isLmBoxInsideOuterWall(chosenPos, chosenBox)) {
+      const inAng = Math.atan2(outerWallCenter[1] - center[1], outerWallCenter[0] - center[0]);
+      let rescueOverlap = Infinity;
+      let rescuePenalty = Infinity;
+      let rescuePos: Vec2 | null = null;
+      let rescueBox: BBox | null = null;
+      for (const rad of [24, 38, 54, 72, 92, 116, 144, 178, 220]) {
+        for (let s = 0; s < 24; s += 1) {
+          const offsetIdx = s % 2 === 0 ? s * 0.5 : -(s + 1) * 0.5;
+          const ang = inAng + (offsetIdx / 24) * Math.PI * 2;
+          const pos: Vec2 = [center[0] + Math.cos(ang) * rad, center[1] + Math.sin(ang) * rad];
+          const box: BBox = [pos[0] - halfW, pos[1] - halfH, pos[0] + halfW, pos[1] + halfH];
+          if (!isLmBoxInsideOuterWall(pos, box)) continue;
+          const evalRes = evaluateCandidate(pos, 28 + rad * 0.35);
+          if (
+            evalRes.hardOverlap < rescueOverlap - 0.01 ||
+            (Math.abs(evalRes.hardOverlap - rescueOverlap) <= 0.01 && evalRes.softPenalty < rescuePenalty)
+          ) {
+            rescueOverlap = evalRes.hardOverlap;
+            rescuePenalty = evalRes.softPenalty;
+            rescuePos = pos;
+            rescueBox = evalRes.box;
+          }
+        }
+        if (rescuePos && rescueOverlap <= 0.001) break;
+      }
+      if (rescuePos && rescueBox) {
+        chosenPos = rescuePos;
+        chosenBox = rescueBox;
+        chosenNeedsLeader = Math.hypot(rescuePos[0] - center[0], rescuePos[1] - center[1]) > Math.max(eastShift, southDrop) * 1.05;
       }
     }
 
@@ -3215,4 +3290,412 @@ export function computeFarmFurrowControl(
   const bow = Math.min(len * 0.07, Math.max(0.6, 2.4 * Math.max(0.5, unitScale)));
   const amt = bow * blockSign * (0.55 + 0.45 * wave);
   return [(p0[0] + p1[0]) * 0.5 + nx * amt, (p0[1] + p1[1]) * 0.5 + ny * amt];
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 16 External Direction Plaque Safe-Zone Solver (Canvas 2D == SVG)     */
+/* -------------------------------------------------------------------------- */
+
+export interface SolvedBoundaryAnchorPlaque {
+  anchor: BoundaryAnchor;
+  text: string;
+  cx: number;
+  cy: number;
+  pillW: number;
+  pillH: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface SolveBoundaryAnchorPlaquesOptions {
+  invScale?: number;
+  measureTextWidth?: (text: string) => number;
+}
+
+function formatStreetBoundaryAnchorText(anchor: BoundaryAnchor): string {
+  const arrow =
+    anchor.edge === 'north'
+      ? '↑ '
+      : anchor.edge === 'south'
+        ? '↓ '
+        : anchor.edge === 'west'
+          ? '← '
+          : '→ ';
+  const raw = (anchor.label || '').trim();
+  const cleaned = raw.replace(/^[↑↓←→]\s*/, '');
+  return `${arrow}${cleaned || '外道'}`;
+}
+
+/**
+ * Pure headless placement solver for child-map external direction plaques shared 1:1
+ * between Canvas 2D (`drawStreetLayoutBoundaryAnchors`) and True-Vector SVG (`exportToSvg`).
+ *
+ * Guarantees for every plaque:
+ * - Strictly inside canvas `[0..width, 0..height]`;
+ * - Strictly clear of the top floating toolbar band (`y0 >= 104`, `cy >= 115`);
+ * - Strictly clear of the top-right `分区图例` safe zone (`!(x1 > width - 170 && y0 < 170)`);
+ * - Strictly outside `outerWall.outerRing` (all corners, midpoints & center);
+ * - Zero pairwise plaque-vs-plaque overlap.
+ */
+export function solveStreetLayoutBoundaryAnchorPlaques(
+  anchors: readonly BoundaryAnchor[],
+  layout: StreetLayoutScene,
+  width: number,
+  height: number,
+  options: SolveBoundaryAnchorPlaquesOptions = {},
+): SolvedBoundaryAnchorPlaque[] {
+  if (!anchors.length) return [];
+
+  const inv =
+    typeof options.invScale === 'number' && Number.isFinite(options.invScale) && options.invScale > 0
+      ? options.invScale
+      : 1;
+  const fontSize = Math.max(9.2, Math.min(12.2, 10.6 * inv));
+  const padX = 8.5 * inv;
+  const pillH = Math.max(18, 21 * inv);
+  const hh = pillH * 0.5;
+  const margin = Math.max(6, Math.min(14, 10 * inv));
+  // Clear 48px left ToolDock + right framing margin AND bottom TimelineBar/compass/zoom HUD at ~90%-92% fit zoom
+  const preferredHorizInset = Math.min(width * 0.14, Math.max(104, 104 * inv));
+  const preferredBottomInset = Math.min(height * 0.12, Math.max(102, 102 * inv));
+  const topToolbarMinY0 = 104.5;
+  const topToolbarMinCy = Math.max(115.5, topToolbarMinY0 + hh);
+  const legendMinX = width - 174;
+  const legendMaxY = 174;
+  const timelineMinX = width * 0.255;
+  const timelineMaxX = width * 0.745;
+  const timelineMinY = height - 165;
+  const compassMaxX = Math.min(width * 0.18, 275);
+  const compassMinY = height - 180;
+  const zoomPillMinX = width - Math.min(width * 0.18, 260);
+  const zoomPillMinY = height - 165;
+
+  const wallRings = resolveStreetWallRings(layout);
+  let outerWallRing: Vec2[] | null = null;
+  let outerWallArea = 0;
+  let wMinX = width * 0.25;
+  let wMaxX = width * 0.75;
+  let wMaxY = height * 0.8;
+  let hasWall = false;
+  for (let wi = 0; wi < wallRings.length; wi += 1) {
+    const cleaned = cleanOpenRing(wallRings[wi].outerRing);
+    if (cleaned.length < 3) continue;
+    const area = Math.abs(signedRingAreaScreenYDown(cleaned));
+    if (area > outerWallArea) {
+      outerWallArea = area;
+      outerWallRing = cleaned;
+      const bb = computeRingBBox(cleaned);
+      wMinX = bb[0];
+      wMaxX = bb[2];
+      wMaxY = bb[3];
+      hasWall = true;
+    }
+  }
+
+  const boxClearsWall = (cx: number, cy: number, hw: number, pad: number): boolean => {
+    if (!outerWallRing) return true;
+    const x0 = cx - hw - pad;
+    const y0 = cy - hh - pad;
+    const x1 = cx + hw + pad;
+    const y1 = cy + hh + pad;
+    const q1x = x0 + (x1 - x0) * 0.25;
+    const q3x = x0 + (x1 - x0) * 0.75;
+    const probes: Vec2[] = [
+      [cx, cy],
+      [x0, y0],
+      [q1x, y0],
+      [cx, y0],
+      [q3x, y0],
+      [x1, y0],
+      [x1, cy],
+      [x1, y1],
+      [q3x, y1],
+      [cx, y1],
+      [q1x, y1],
+      [x0, y1],
+      [x0, cy],
+    ];
+    for (let i = 0; i < probes.length; i += 1) {
+      if (pointInRing(probes[i], outerWallRing)) return false;
+    }
+    return true;
+  };
+
+  const placedBoxes: BBox[] = [];
+  const results: SolvedBoundaryAnchorPlaque[] = [];
+
+  for (let i = 0; i < anchors.length; i += 1) {
+    const a = anchors[i];
+    const text = formatStreetBoundaryAnchorText(a);
+    const measuredW = options.measureTextWidth
+      ? options.measureTextWidth(text)
+      : estimateTextWidth(text, fontSize, false, 0.25);
+    const pillW = Math.min(width * 0.3, Math.max(70 * inv, measuredW + padX * 2));
+    const hw = pillW * 0.5;
+
+    const rawX = Number.isFinite(a.position[0])
+      ? a.position[0]
+      : a.edge === 'west'
+        ? 0
+        : a.edge === 'east'
+          ? width
+          : a.edgeOffset * width;
+    const rawY = Number.isFinite(a.position[1])
+      ? a.position[1]
+      : a.edge === 'north'
+        ? 0
+        : a.edge === 'south'
+          ? height
+          : a.edgeOffset * height;
+
+    const minCx = preferredHorizInset + hw;
+    const maxCx = width - preferredHorizInset - hw;
+    const minCy = topToolbarMinCy;
+    const maxCy = height - preferredBottomInset - hh;
+    const clampX = (v: number): number => (v < minCx ? minCx : v > maxCx ? maxCx : v);
+    const clampY = (v: number): number => (v < minCy ? minCy : v > maxCy ? maxCy : v);
+    const clampLooseX = (v: number): number =>
+      v < margin + hw ? margin + hw : v > width - margin - hw ? width - margin - hw : v;
+    const clampLooseY = (v: number): number =>
+      v < minCy ? minCy : v > height - margin - hh ? height - margin - hh : v;
+
+    const effectiveTimelineMinY =
+      hasWall && wMaxY < 740 ? Math.min(timelineMinY, wMaxY + pillH + 46) : timelineMinY;
+    const idealWestX = hasWall ? Math.max(minCx, Math.min(wMinX - hw - 36, width * 0.24)) : minCx;
+    const idealEastX = hasWall ? Math.min(maxCx, Math.max(wMaxX + hw + 36, width * 0.76)) : maxCx;
+    const refX =
+      a.edge === 'west'
+        ? clampX(idealWestX)
+        : a.edge === 'east'
+          ? clampX(idealEastX)
+          : clampX(rawX);
+    const refY =
+      a.edge === 'south'
+        ? clampY(Math.min(effectiveTimelineMinY - hh - 4, hasWall ? wMaxY + hh + 24 : effectiveTimelineMinY - hh - 4))
+        : clampY(rawY);
+
+    const isValid = (
+      cx: number,
+      cy: number,
+      wallPad: number,
+      gutter: number,
+      hInset: number,
+      bInset: number,
+      avoidBottomHud: boolean,
+    ): boolean => {
+      const x0 = cx - hw;
+      const y0 = cy - hh;
+      const x1 = cx + hw;
+      const y1 = cy + hh;
+      if (
+        x0 < hInset - 0.5 ||
+        x1 > width - hInset + 0.5 ||
+        y0 < topToolbarMinY0 ||
+        cy < topToolbarMinCy ||
+        y1 > height - bInset + 0.5
+      ) {
+        return false;
+      }
+      if (x1 > legendMinX && y0 < legendMaxY) {
+        return false;
+      }
+      if (avoidBottomHud) {
+        // Stay clear of bottom TimelineBar, bottom-left compass/scale bar, and bottom-right zoom pill
+        if (x1 > timelineMinX && x0 < timelineMaxX && y1 > effectiveTimelineMinY) return false;
+        if (hasWall && wMaxY < 740 && y1 > effectiveTimelineMinY + 26) return false;
+        if (x0 < compassMaxX && y1 > compassMinY) return false;
+        if (x1 > zoomPillMinX && y1 > zoomPillMinY) return false;
+      }
+      if (!boxClearsWall(cx, cy, hw, wallPad)) {
+        return false;
+      }
+      const box: BBox = [x0 - gutter, y0 - gutter, x1 + gutter, y1 + gutter];
+      for (let p = 0; p < placedBoxes.length; p += 1) {
+        if (boxesOverlapBBox(box, placedBoxes[p])) return false;
+      }
+      return true;
+    };
+
+    const candidates: Array<{ cx: number; cy: number; bias: number }> = [];
+    const pushCand = (cx: number, cy: number, bias: number, loose = false): void => {
+      candidates.push({
+        cx: loose ? clampLooseX(cx) : clampX(cx),
+        cy: loose ? clampLooseY(cy) : clampY(cy),
+        bias,
+      });
+    };
+
+    if (a.edge === 'north') {
+      const topYs = [
+        minCy,
+        minCy + 14,
+        minCy + 30,
+        minCy + 48,
+        minCy + 68,
+        Math.max(legendMaxY + hh + 2, minCy + 80),
+        Math.max(legendMaxY + hh + 34, minCy + 112),
+      ];
+      const leftShoulderX = clampX(Math.min(hasWall ? wMinX - hw - 10 : minCx, minCx + 12));
+      const rightShoulderX = clampX(Math.min(legendMinX - hw - 2, hasWall ? Math.max(wMaxX + hw + 10, width * 0.78) : maxCx));
+      for (let yi = 0; yi < topYs.length; yi += 1) {
+        const cy = topYs[yi];
+        const yBias = yi * 18;
+        pushCand(refX, cy, yBias);
+        pushCand(Math.min(refX, legendMinX - hw - 2), cy, yBias + 4);
+        pushCand(leftShoulderX, cy, yBias + 8);
+        pushCand(rightShoulderX, cy, yBias + 8);
+        for (let step = 1; step <= 18; step += 1) {
+          const dx = step * 32;
+          pushCand(refX - dx, cy, yBias + step * 3);
+          pushCand(refX + dx, cy, yBias + step * 3);
+        }
+      }
+    } else if (a.edge === 'south') {
+      const aboveTimelineY = effectiveTimelineMinY - hh - 4;
+      const idealSouthY = hasWall
+        ? Math.min(aboveTimelineY, Math.max(wMaxY + hh + 16, Math.min(aboveTimelineY, wMaxY + hh + 36)))
+        : aboveTimelineY;
+      const swShoulderX = clampX((compassMaxX + timelineMinX) * 0.5);
+      const seShoulderX = clampX((timelineMaxX + zoomPillMinX) * 0.5);
+      const botYs = [
+        clampY(idealSouthY),
+        clampY(aboveTimelineY),
+        clampY(height - 140),
+        clampY(height - 118),
+        clampY(maxCy),
+        clampY(aboveTimelineY - 28),
+        clampY(aboveTimelineY - 56),
+        clampLooseY(height - margin - hh),
+      ];
+      for (let yi = 0; yi < botYs.length; yi += 1) {
+        const cy = botYs[yi];
+        const yBias = yi * 14;
+        const isLoose = yi >= 7;
+        pushCand(refX, cy, yBias, isLoose);
+        // Probe clean SW and SE farmland shoulders flanking the bottom TimelineBar
+        pushCand(swShoulderX, cy, yBias + 6, isLoose);
+        pushCand(seShoulderX, cy, yBias + 6, isLoose);
+        pushCand(timelineMinX - hw - 6, cy, yBias + 10, isLoose);
+        pushCand(timelineMaxX + hw + 6, cy, yBias + 10, isLoose);
+        for (let step = 1; step <= 20; step += 1) {
+          const dx = step * 30;
+          pushCand(refX - dx, cy, yBias + step * 2.5, isLoose);
+          pushCand(refX + dx, cy, yBias + step * 2.5, isLoose);
+        }
+      }
+    } else if (a.edge === 'west') {
+      // Anchor naturally outside the West Wall (closer to the West Gate AND well clear of the 48px left ToolDock!)
+      const westXs = [clampX(idealWestX), clampX(idealWestX - 28), minCx, minCx + 24, minCx + 52];
+      for (let xi = 0; xi < westXs.length; xi += 1) {
+        const cx = westXs[xi];
+        const xBias = xi * 20;
+        pushCand(cx, refY, xBias);
+        for (let step = 1; step <= 24; step += 1) {
+          const dy = step * 22;
+          pushCand(cx, refY + dy, xBias + step * 2.5);
+          pushCand(cx, refY - dy, xBias + step * 2.5);
+        }
+      }
+    } else {
+      // Anchor naturally outside the East Wall (closer to the East Gate AND well clear of right edge & legend!)
+      const eastXs = [
+        clampX(idealEastX),
+        clampX(idealEastX + 28),
+        maxCx,
+        maxCx - 24,
+        maxCx - 52,
+        Math.min(maxCx, legendMinX - hw - 2),
+      ];
+      const startY = rawY < legendMaxY + hh ? legendMaxY + hh + 2 : refY;
+      for (let xi = 0; xi < eastXs.length; xi += 1) {
+        const cx = eastXs[xi];
+        const xBias = xi * 22;
+        pushCand(cx, startY, xBias);
+        for (let step = 1; step <= 24; step += 1) {
+          const dy = step * 22;
+          pushCand(cx, startY + dy, xBias + step * 2.5);
+          pushCand(cx, startY - dy, xBias + step * 2.5);
+        }
+      }
+    }
+
+    // Perimeter exterior fallback sweep (covers both strict 92%-fit safe zone AND outer fallback margin)
+    const fallbackYs = [
+      minCy,
+      minCy + 28,
+      legendMaxY + hh + 2,
+      legendMaxY + hh + 34,
+      height * 0.5,
+      timelineMinY - hh - 6,
+      height - 135,
+      height - 110,
+      maxCy,
+    ];
+    for (let yi = 0; yi < fallbackYs.length; yi += 1) {
+      const cy = clampY(fallbackYs[yi]);
+      for (let x = minCx; x <= maxCx + 1; x += 34) {
+        pushCand(Math.min(x, maxCx), cy, 110);
+      }
+    }
+    for (let y = minCy; y <= maxCy + 1; y += 24) {
+      pushCand(minCx, Math.min(y, maxCy), 100);
+      pushCand(maxCx, Math.min(y, maxCy), 100);
+      pushCand(margin + hw, Math.min(y, maxCy), 180, true);
+      pushCand(width - margin - hw, Math.min(y, maxCy), 180, true);
+    }
+
+    let chosenCx = refX;
+    let chosenCy = refY;
+    let found = false;
+
+    const passes: ReadonlyArray<[number, number, number, number, boolean]> = [
+      [3.0, 4.0, preferredHorizInset, preferredBottomInset, true],
+      [1.0, 2.5, preferredHorizInset, preferredBottomInset, true],
+      [0.5, 1.5, Math.min(preferredHorizInset, 64), Math.min(preferredBottomInset, 44), true],
+      [0.2, 1.0, Math.min(preferredHorizInset, 36), margin, false],
+      [0.2, 1.0, margin, margin, false],
+    ];
+    for (const [wallPad, gutter, hInset, bInset, avoidBottomHud] of passes) {
+      let bestScore = Infinity;
+      for (let ci = 0; ci < candidates.length; ci += 1) {
+        const c = candidates[ci];
+        if (!isValid(c.cx, c.cy, wallPad, gutter, hInset, bInset, avoidBottomHud)) continue;
+        const score = Math.hypot(c.cx - refX, c.cy - refY) + c.bias;
+        if (score < bestScore) {
+          bestScore = score;
+          chosenCx = c.cx;
+          chosenCy = c.cy;
+          found = true;
+        }
+      }
+      if (found) break;
+    }
+
+    const rCx = Math.round(chosenCx * 10) / 10;
+    const rCy = Math.round(chosenCy * 10) / 10;
+    const rW = Math.round(pillW * 10) / 10;
+    const rH = Math.round(pillH * 10) / 10;
+    const x0 = Math.round((rCx - rW * 0.5) * 10) / 10;
+    const y0 = Math.round((rCy - rH * 0.5) * 10) / 10;
+    const x1 = Math.round((x0 + rW) * 10) / 10;
+    const y1 = Math.round((y0 + rH) * 10) / 10;
+
+    placedBoxes.push([x0, y0, x1, y1]);
+    results.push({
+      anchor: a,
+      text,
+      cx: rCx,
+      cy: rCy,
+      pillW: rW,
+      pillH: rH,
+      x0,
+      y0,
+      x1,
+      y1,
+    });
+  }
+
+  return results;
 }

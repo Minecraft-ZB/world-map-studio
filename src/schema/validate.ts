@@ -477,6 +477,7 @@ const layerVisibilitySchema = z
     hypsometric: z.boolean().optional(),
     vegetation: z.boolean().optional(),
     farmland: z.boolean().optional(),
+    reliefStamps: z.boolean().optional(),
   })
   .passthrough();
 
@@ -646,7 +647,7 @@ const atlasManifestSchema = z
 const singleWorldMutationSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('terrain:modify'),
-    mode: z.enum(['raise', 'lower', 'set_elevation', 'set_biome']),
+    mode: z.enum(['raise', 'lower', 'smooth', 'set_elevation', 'set_biome']),
     center: vec2Schema.optional(),
     radius: finiteNumber.positive().optional(),
     cellIds: z.array(z.number().int().nonnegative()).optional(),
@@ -654,8 +655,14 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
     elevation: finiteNumber.min(0).max(1).optional(),
     biome: biomeIdSchema.optional(),
     falloff: z.enum(['smooth', 'flat']).optional(),
+    falloffSharpness: finiteNumber.min(0).max(1).optional(),
     jagged: finiteNumber.min(0).max(1).optional(),
     skipHydrology: z.boolean().optional(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('terrain:recomputeHydrology'),
+    recomputeBiomes: z.boolean().optional(),
     reason: z.string().optional(),
   }),
   z.object({
@@ -1233,7 +1240,7 @@ export function validateDocument(input: unknown): DocumentValidationResult {
 
   const data = parsed.data;
   const timeline: WorldTimeline =
-    data.timeline ??
+    (data.timeline as WorldTimeline | undefined) ??
     buildDefaultTimeline(data.overrides, data.layers, data.meta.createdAt);
 
   const document: MapDocumentV1 = {

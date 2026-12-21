@@ -115,6 +115,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     undo,
     redo,
     runMutation,
+    recomputeTerrainHydrology,
     createNewProvince,
     smartCompleteRoadNetwork,
     rebuildRoadNetworkFromTerrain,
@@ -540,6 +541,19 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              aria-label="平滑地形笔刷"
+              aria-pressed={toolSettings.terrainBrushMode === 'smooth'}
+              onClick={() => updateToolSettings({ terrainBrushMode: 'smooth' })}
+              className={`w-full whitespace-nowrap rounded-lg border px-2 py-1 text-[11.5px] transition-colors ${
+                toolSettings.terrainBrushMode === 'smooth'
+                  ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                  : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+              }`}
+            >
+              平滑地形（柔和过渡）
+            </button>
           </div>
 
           {/* 2. Quick Ecology & Biome Brushes */}
@@ -719,6 +733,29 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                 </span>
               </div>
 
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">边缘</span>
+                <input
+                  type="range"
+                  aria-label="地形笔刷柔锐衰减"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={toolSettings.terrainBrushSharpness}
+                  onChange={(e) =>
+                    updateToolSettings({ terrainBrushSharpness: Number(e.target.value) })
+                  }
+                  className="wms-range flex-1"
+                />
+                <span className="min-w-[26px] shrink-0 text-right font-mono text-[11px] text-[var(--wms-text-muted)]">
+                  {toolSettings.terrainBrushSharpness <= 0.3
+                    ? '柔'
+                    : toolSettings.terrainBrushSharpness >= 0.75
+                      ? '锐'
+                      : '中'}
+                </span>
+              </div>
+
               <button
                 type="button"
                 aria-label="开关自然海岸锯齿笔刷"
@@ -741,6 +778,17 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                 <span className="font-mono text-[11px]">
                   {toolSettings.terrainBrushJagged ? '开' : '关'}
                 </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => recomputeTerrainHydrology(true)}
+                aria-label="一键重算水系与生态"
+                title="基于当前地形高程重算自然河道与气候生态，100% 保留手绘河湖、城镇、势力与路线（单步 Ctrl+Z 可撤销）"
+                className="inline-flex min-h-[32px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-accent)]/55 bg-[var(--wms-accent-soft)] px-2 py-1 text-[11.5px] font-semibold text-[var(--wms-accent)] transition-opacity hover:opacity-90"
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                <span>一键重算水系与生态</span>
               </button>
 
               {!isDesktop && (
@@ -1246,7 +1294,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
 
         {/* Slim Contextual Parameter Strip docked to the right of the vertical toolbar */}
         {activeTool !== 'select' && (
-          <div className="wms-glass-elevated pointer-events-auto flex w-[224px] flex-col gap-2 rounded-2xl p-3 text-[12px] text-[var(--wms-text)]">
+          <div className="wms-glass-elevated wms-scroll pointer-events-auto flex max-h-[calc(100vh-144px)] w-[224px] flex-col gap-2 overflow-y-auto rounded-2xl p-3 text-[12px] text-[var(--wms-text)]">
             <div className="flex items-center justify-between gap-2 border-b border-[var(--wms-border)] pb-1.5">
               <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-text)]">
                 <ActiveToolIcon className="h-3.5 w-3.5 text-[var(--wms-accent)]" />

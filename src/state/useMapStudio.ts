@@ -101,11 +101,13 @@ import {
   computeDynamicMaxZoom,
   exportToPng,
   exportToSvg,
+  fitCitySceneToViewport,
   fitSceneToViewport,
   focusBoundsInViewport,
   focusPointInViewport,
   getVisibleWorldBounds,
   resolveBackdropBounds,
+  shouldRenderReliefStamps,
   viewportTransformToState,
   zoomAtPoint,
 } from '../renderer';
@@ -944,9 +946,53 @@ const ROAD_DENSITY_TOAST_LABELS: Record<RoadDensityTier, string> = {
 const OPTIONAL_LAYER_DEFAULTS: Record<OptionalLayerId, boolean> = {
   contours: false,
   hypsometric: false,
+  reliefStamps: true,
   vegetation: true,
   farmland: true,
 };
+
+function computeSceneFitViewport(
+  scene: RenderScene,
+  viewportWidth: number,
+  viewportHeight: number,
+  worldPadding = 24,
+): ViewportTransform {
+  if (scene.streetLayout) {
+    const outerRing =
+      scene.streetLayout.walls?.[0]?.outerRing ?? scene.streetLayout.wall?.outerRing;
+    let contentBounds: BBox | undefined;
+    if (outerRing && outerRing.length >= 3) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let i = 0; i < outerRing.length; i += 1) {
+        const [x, y] = outerRing[i];
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+      if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+        contentBounds = [minX, minY, maxX, maxY];
+      }
+    }
+    return fitCitySceneToViewport(
+      scene.width,
+      scene.height,
+      viewportWidth,
+      viewportHeight,
+      contentBounds ? { contentBounds } : undefined,
+    );
+  }
+  return fitSceneToViewport(
+    scene.width,
+    scene.height,
+    viewportWidth,
+    viewportHeight,
+    worldPadding,
+  );
+}
 
 const ERA_TOAST_LABELS: Record<EraPresetId, string> = {
   fantasy: '奇幻古典',
@@ -1303,6 +1349,7 @@ export interface UseMapStudioReturn {
     mutation: WorldMutation,
     options?: ApplyMutationOptions,
   ) => MutationResult;
+  recomputeTerrainHydrology: (recomputeBiomes?: boolean) => void;
   beginBrushStroke: () => void;
   applyBrushStep: (mutation: WorldMutation, summary: string) => void;
   endBrushStroke: () => void;
@@ -1453,9 +1500,8 @@ export function useMapStudio(): UseMapStudioReturn {
   const [savedDrafts, setSavedDrafts] = useState<MapSummary[]>([]);
 
   const [viewport, setViewport] = useState<ViewportTransform>(() =>
-    fitSceneToViewport(
-      initialBundle.scene.width,
-      initialBundle.scene.height,
+    computeSceneFitViewport(
+      initialBundle.scene,
       typeof window !== 'undefined' ? window.innerWidth : 1280,
       typeof window !== 'undefined' ? window.innerHeight : 720,
       28,
@@ -1472,6 +1518,7 @@ export function useMapStudio(): UseMapStudioReturn {
     terrainBrushMode: 'raise',
     terrainBrushBiome: 'temperate_forest',
     terrainBrushRadius: 56,
+    terrainBrushSharpness: 0.35,
     terrainBrushJagged: true,
     terrainBrushJaggedStrength: 0.65,
     riverBrushWidth: 2.4,
@@ -1945,9 +1992,8 @@ export function useMapStudio(): UseMapStudioReturn {
     (animate = true) => {
       const vp = viewportRef.current;
       const sc = sceneRef.current;
-      const target = fitSceneToViewport(
-        sc.width,
-        sc.height,
+      const target = computeSceneFitViewport(
+        sc,
         vp.viewportWidth,
         vp.viewportHeight,
         24,
@@ -2114,7 +2160,7 @@ export function useMapStudio(): UseMapStudioReturn {
       if (!hasViewportMeasuredRef.current) {
         hasViewportMeasuredRef.current = true;
         const sc = sceneRef.current;
-        const fitted = fitSceneToViewport(sc.width, sc.height, width, height, 24);
+        const fitted = computeSceneFitViewport(sc, width, height, 24);
         commitViewport(fitted, false);
 
         // Apply optional URL ?focus=entityId once viewport has real dimensions
@@ -2207,9 +2253,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
       if (options?.fitViewport) {
         const vp = viewportRef.current;
-        const fitted = fitSceneToViewport(
-          nextScene.width,
-          nextScene.height,
+        const fitted = computeSceneFitViewport(
+          nextScene,
           vp.viewportWidth,
           vp.viewportHeight,
           24,
@@ -2304,6 +2349,28 @@ export function useMapStudio(): UseMapStudioReturn {
       return result;
     },
     [scheduleAutoSave, syncRealmBrushDefault, syncUndoFlags],
+  );
+
+  const recomputeTerrainHydrology = useCallback(
+    (recomputeBiomes = true) => {
+      runMutation(
+        {
+          type: 'terrain:recomputeHydrology',
+          recomputeBiomes,
+        },
+        {
+          actor: 'user',
+          summary: recomputeBiomes ? '一键重算水系与生态' : '一键重算自然水系',
+        },
+      );
+      showToast(
+        recomputeBiomes
+          ? '已重算自然水系与气候生态（保留全部手绘河湖、城邦与路线，按 Ctrl+Z 可撤销）'
+          : '已重算自然水系（保留手绘河湖与生态涂抹，按 Ctrl+Z 可撤销）',
+        'success',
+      );
+    },
+    [runMutation, showToast],
   );
 
   const beginBrushStroke = useCallback(() => {
@@ -2832,9 +2899,8 @@ export function useMapStudio(): UseMapStudioReturn {
             setHighlightColors(new Map());
             const vp = viewportRef.current;
             if (vp.viewportWidth > 0 && vp.viewportHeight > 0) {
-              const fitted = fitSceneToViewport(
-                nextScene.width,
-                nextScene.height,
+              const fitted = computeSceneFitViewport(
+                nextScene,
                 vp.viewportWidth,
                 vp.viewportHeight,
                 24,
@@ -5538,9 +5604,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
       // Reset viewport cleanly to fit target node
       const vp = viewportRef.current;
-      const fitted = fitSceneToViewport(
-        nextScene.width,
-        nextScene.height,
+      const fitted = computeSceneFitViewport(
+        nextScene,
         vp.viewportWidth,
         vp.viewportHeight,
         24,
@@ -5850,9 +5915,8 @@ export function useMapStudio(): UseMapStudioReturn {
         }
 
         const vp = viewportRef.current;
-        const fitted = fitSceneToViewport(
-          childScene.width,
-          childScene.height,
+        const fitted = computeSceneFitViewport(
+          childScene,
           vp.viewportWidth,
           vp.viewportHeight,
           24,
@@ -6128,11 +6192,10 @@ export function useMapStudio(): UseMapStudioReturn {
       syncUndoFlags();
       syncRealmBrushDefault(regenerated);
 
-      if (!isActiveTarget) {
+      if (!isActiveTarget || !opts.isReroll) {
         const vp = viewportRef.current;
-        const fitted = fitSceneToViewport(
-          nextScene.width,
-          nextScene.height,
+        const fitted = computeSceneFitViewport(
+          nextScene,
           vp.viewportWidth,
           vp.viewportHeight,
           24,
@@ -6362,11 +6425,21 @@ export function useMapStudio(): UseMapStudioReturn {
     (layerId: LayerToggleId, value?: boolean) => {
       hasUserActedRef.current = true;
       const cur = docRef.current.view.layerVisibility;
+      const activeBackdropNow = resolveActiveBackdrop(
+        docRef.current,
+        resolveActiveZLayer(docRef.current),
+      );
       const currentVal =
-        layerId in OPTIONAL_LAYER_DEFAULTS
-          ? (cur[layerId as OptionalLayerId] ??
-              OPTIONAL_LAYER_DEFAULTS[layerId as OptionalLayerId])
-          : cur[layerId as LayerId] !== false;
+        layerId === 'reliefStamps'
+          ? shouldRenderReliefStamps(cur, {
+              hasBackdrop: Boolean(activeBackdropNow),
+              themeId: docRef.current.view.themeId,
+              hasStreetLayout: Boolean(sceneRef.current.streetLayout),
+            })
+          : layerId in OPTIONAL_LAYER_DEFAULTS
+            ? (cur[layerId as OptionalLayerId] ??
+                OPTIONAL_LAYER_DEFAULTS[layerId as OptionalLayerId])
+            : cur[layerId as LayerId] !== false;
       const nextVal = value !== undefined ? value : !currentVal;
       const nextVis: LayerVisibility = { ...cur, [layerId]: nextVal };
       if (
@@ -7613,9 +7686,8 @@ export function useMapStudio(): UseMapStudioReturn {
         const vp = viewportRef.current;
         if (vp.viewportWidth > 0 && vp.viewportHeight > 0) {
           commitViewport(
-            fitSceneToViewport(
-              rebuilt.width,
-              rebuilt.height,
+            computeSceneFitViewport(
+              rebuilt,
               vp.viewportWidth,
               vp.viewportHeight,
               24,
@@ -7752,9 +7824,8 @@ export function useMapStudio(): UseMapStudioReturn {
           let target: ViewportTransform;
 
           if (payload.fitAll) {
-            target = fitSceneToViewport(
-              sc.width,
-              sc.height,
+            target = computeSceneFitViewport(
+              sc,
               vp.viewportWidth,
               vp.viewportHeight,
               24,
@@ -8474,6 +8545,7 @@ export function useMapStudio(): UseMapStudioReturn {
     allOverlays,
     clearOverlayNamespace,
     runMutation,
+    recomputeTerrainHydrology,
     beginBrushStroke,
     applyBrushStep,
     endBrushStroke,

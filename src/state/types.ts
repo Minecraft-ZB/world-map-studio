@@ -33,6 +33,7 @@ export type TerrainBrushMode =
   | 'hill'
   | 'plain'
   | 'lower'
+  | 'smooth'
   | 'set_biome'
   | 'river'
   | 'lake';
@@ -133,6 +134,8 @@ export interface ToolSettings {
   terrainBrushMode: TerrainBrushMode;
   terrainBrushBiome: BiomeId;
   terrainBrushRadius: number;
+  /** Brush falloff sharpness in [0, 1]: 0 = soft Gaussian dome, 1 = crisp sharp plateau. */
+  terrainBrushSharpness: number;
   terrainBrushJagged: boolean;
   terrainBrushJaggedStrength: number;
   riverBrushWidth: number;

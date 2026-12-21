@@ -39,6 +39,7 @@ import {
   type SettlementEntity,
   type SettlementKind,
   type SingleWorldMutation,
+  type TerrainModifyMode,
   type Vec2,
   type WorldEventLogEntry,
   type WorldMutation,
@@ -84,6 +85,31 @@ import { createPrng } from './prng';
 import { darkenHexColor, deepClone } from './utils';
 
 const jaggedNoiseCache = new Map<string, SimplexNoise2D>();
+const GAUSSIAN_FALLOFF_EDGE = Math.exp(-4.5);
+
+/**
+ * Computes a finite, strictly non-negative radial brush weight in [0, 1] at
+ * normalized distance `t` in [0, 1]:
+ * - `falloff === 'flat'`: constant `1`.
+ * - `falloffSharpness === undefined`: classic cosine bell `0.5 * (1 + cos(PI * t))`.
+ * - `falloffSharpness` in `[0, 1]`: blends smoothly from a soft Gaussian dome (`0`)
+ *   to a crisp flat-topped plateau with clean shoulder taper (`1`).
+ */
+function computeBrushFalloffWeight(
+  t: number,
+  falloff: 'smooth' | 'flat',
+  falloffSharpness?: number,
+): number {
+  if (falloff === 'flat') return 1;
+  const u = clamp01(t);
+  if (falloffSharpness === undefined || !Number.isFinite(falloffSharpness)) {
+    return 0.5 * (1 + Math.cos(Math.PI * u));
+  }
+  const s = clamp01(falloffSharpness);
+  const softGaussian = (Math.exp(-4.5 * u * u) - GAUSSIAN_FALLOFF_EDGE) / (1 - GAUSSIAN_FALLOFF_EDGE);
+  const crispPlateau = Math.pow(Math.max(0, 1 - Math.pow(u, 4.5)), 1.6);
+  return clamp01((1 - s) * softGaussian + s * crispPlateau);
+}
 
 function getJaggedBrushNoise(seed: string): SimplexNoise2D {
   let noise = jaggedNoiseCache.get(seed);
@@ -250,15 +276,25 @@ function areMultiPolygonsEqual(
 function summarizeMutation(mutation: WorldMutation): string {
   switch (mutation.type) {
     case 'terrain:modify': {
+      const brushMode = mutation.mode as TerrainModifyMode;
       const verb =
-        mutation.mode === 'raise'
+        brushMode === 'raise'
           ? '抬升地形'
-          : mutation.mode === 'lower'
+          : brushMode === 'lower'
             ? '沉降地形'
-            : mutation.mode === 'set_elevation'
-              ? '设定高程'
-              : `绘制生物群系(${mutation.biome ?? '重置'})`;
+            : brushMode === 'smooth'
+              ? '平滑地形'
+              : brushMode === 'set_elevation'
+                ? '设定高程'
+                : `绘制生物群系(${mutation.biome ?? '重置'})`;
       return mutation.reason ? `${verb}：${mutation.reason}` : verb;
+    }
+    case 'terrain:recomputeHydrology': {
+      const base =
+        mutation.recomputeBiomes === false
+          ? '重算自然水系'
+          : '重算自然水系与生态';
+      return mutation.reason ? `${base}：${mutation.reason}` : base;
     }
     case 'settlement:create':
       return `新建聚落「${mutation.settlement.name}」`;
@@ -454,7 +490,7 @@ function executeSingleMutation(
                   ? isIsletSpur
                     ? 0.65
                     : 1
-                  : 0.5 * (1 + Math.cos(Math.PI * t));
+                  : computeBrushFalloffWeight(t, falloff, mutation.falloffSharpness);
               const reliefMod = clamp(1 + jagged * 0.16 * nFine, 0.2, 1.15);
               const w = clamp01(baseW * (isIsletSpur ? 0.55 : reliefMod));
               const prev = targetWeights.get(i) ?? 0;
@@ -471,10 +507,11 @@ function executeSingleMutation(
             const d2 = dx * dx + dy * dy;
             if (d2 <= rSq) {
               const d = Math.sqrt(d2);
-              const w =
-                falloff === 'flat'
-                  ? 1
-                  : 0.5 * (1 + Math.cos(Math.PI * clamp01(d / radius)));
+              const w = computeBrushFalloffWeight(
+                clamp01(d / radius),
+                falloff,
+                mutation.falloffSharpness,
+              );
               const prev = targetWeights.get(i) ?? 0;
               if (w > prev) {
                 targetWeights.set(i, w);
@@ -486,48 +523,93 @@ function executeSingleMutation(
 
       if (targetWeights.size === 0) return;
 
-      const stepMag = Math.abs(mutation.delta ?? 0.14);
+      const brushMode = mutation.mode as TerrainModifyMode;
+      const stepMag = Math.abs(mutation.delta ?? (brushMode === 'smooth' ? 0.5 : 0.14));
 
-      for (const [cid, weight] of targetWeights.entries()) {
-        if (weight <= 1e-4) continue;
-        const key = String(cid);
-        const current: CellOverride = doc.overrides.cells[key]
-          ? { ...doc.overrides.cells[key] }
-          : {};
+      if (brushMode === 'smooth') {
+        // Mean-preserving weighted Laplacian smoothing over Voronoi 1-ring neighbors (2 Jacobi passes).
+        // Already-flat plateaus have nbMean === curElev so they experience strictly 0 drift.
+        const hydro = getOrBuildHydrologyStage(doc, { skipHydrology: true });
+        const strength = clamp(stepMag, 0.05, 1);
+        const working = new Float64Array(hydro.elevation);
+        const passUpdates = new Map<number, number>();
 
-        if (mutation.mode === 'raise' || mutation.mode === 'lower') {
-          const signed = (mutation.mode === 'raise' ? 1 : -1) * stepMag * weight;
-          if (current.elevation !== undefined) {
-            current.elevation = clamp01(current.elevation + signed);
-          } else {
-            const prevDelta = current.elevationDelta ?? 0;
-            current.elevationDelta = clamp(prevDelta + signed, -1, 1);
+        for (let pass = 0; pass < 2; pass += 1) {
+          passUpdates.clear();
+          for (const [cid, weight] of targetWeights.entries()) {
+            if (weight <= 1e-4) continue;
+            const nbs = mesh.cellNeighbors[cid];
+            if (!nbs || nbs.length === 0) continue;
+            let nbSum = 0;
+            for (let j = 0; j < nbs.length; j += 1) {
+              nbSum += working[nbs[j]];
+            }
+            const nbMean = nbSum / nbs.length;
+            const cur = working[cid];
+            const diff = nbMean - cur;
+            if (Math.abs(diff) <= 1e-9) continue;
+            const blend = clamp01(strength * Math.pow(weight, 0.75) * 0.86);
+            passUpdates.set(cid, clamp01(cur + diff * blend));
           }
-        } else if (mutation.mode === 'set_elevation') {
-          if (mutation.elevation !== undefined) {
-            current.elevation = clamp01(mutation.elevation);
-            delete current.elevationDelta;
-          } else {
-            // Reset elevation override when elevation is omitted
-            delete current.elevation;
-            delete current.elevationDelta;
-          }
-        } else if (mutation.mode === 'set_biome') {
-          if (mutation.biome !== undefined) {
-            current.biome = mutation.biome;
-          } else {
-            delete current.biome;
+          for (const [cid, nextVal] of passUpdates.entries()) {
+            working[cid] = nextVal;
           }
         }
 
-        if (
-          current.elevation === undefined &&
-          current.elevationDelta === undefined &&
-          current.biome === undefined
-        ) {
-          delete doc.overrides.cells[key];
-        } else {
+        for (const [cid, weight] of targetWeights.entries()) {
+          if (weight <= 1e-4) continue;
+          const smoothed = working[cid];
+          if (Math.abs(smoothed - hydro.elevation[cid]) <= 1e-7) continue;
+          const key = String(cid);
+          const current: CellOverride = doc.overrides.cells[key]
+            ? { ...doc.overrides.cells[key] }
+            : {};
+          current.elevation = clamp01(smoothed);
+          delete current.elevationDelta;
           doc.overrides.cells[key] = current;
+        }
+      } else {
+        for (const [cid, weight] of targetWeights.entries()) {
+          if (weight <= 1e-4) continue;
+          const key = String(cid);
+          const current: CellOverride = doc.overrides.cells[key]
+            ? { ...doc.overrides.cells[key] }
+            : {};
+
+          if (brushMode === 'raise' || brushMode === 'lower') {
+            const signed = (brushMode === 'raise' ? 1 : -1) * stepMag * weight;
+            if (current.elevation !== undefined) {
+              current.elevation = clamp01(current.elevation + signed);
+            } else {
+              const prevDelta = current.elevationDelta ?? 0;
+              current.elevationDelta = clamp(prevDelta + signed, -1, 1);
+            }
+          } else if (brushMode === 'set_elevation') {
+            if (mutation.elevation !== undefined) {
+              current.elevation = clamp01(mutation.elevation);
+              delete current.elevationDelta;
+            } else {
+              // Reset elevation override when elevation is omitted
+              delete current.elevation;
+              delete current.elevationDelta;
+            }
+          } else if (brushMode === 'set_biome') {
+            if (mutation.biome !== undefined) {
+              current.biome = mutation.biome;
+            } else {
+              delete current.biome;
+            }
+          }
+
+          if (
+            current.elevation === undefined &&
+            current.elevationDelta === undefined &&
+            current.biome === undefined
+          ) {
+            delete doc.overrides.cells[key];
+          } else {
+            doc.overrides.cells[key] = current;
+          }
         }
       }
 
@@ -542,6 +624,32 @@ function executeSingleMutation(
         }
       }
       ctx.needsRealmMaterialize = true;
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'terrain:recomputeHydrology': {
+      // Recomputes full downhill hydrology (Priority-Flood rivers & drainage) and optionally
+      // refreshes biomes from sculpted elevations while 100% preserving user wms.geography
+      // rivers/lakes, custom realm geometry & metadata, settlements, provinces, and routes.
+      if (mutation.recomputeBiomes !== false) {
+        for (const key of Object.keys(doc.overrides.cells)) {
+          const ov = doc.overrides.cells[key];
+          if (!ov || ov.biome === undefined) continue;
+          const nextOv: CellOverride = { ...ov };
+          delete nextOv.biome;
+          if (nextOv.elevation === undefined && nextOv.elevationDelta === undefined) {
+            delete doc.overrides.cells[key];
+          } else {
+            doc.overrides.cells[key] = nextOv;
+          }
+        }
+      }
+
+      changedLayers.add('terrain');
+      changedLayers.add('biomes');
+      changedLayers.add('water');
+      changedLayers.add('labels');
       invalidateScene(ctx);
       return;
     }
@@ -2336,7 +2444,8 @@ export function applyMutation(
     mutation.type === 'terrain:modify'
       ? mutation.skipHydrology === true
       : mutation.type === 'world:batch'
-        ? mutation.mutations.some((m) => m.type === 'terrain:modify') &&
+        ? !mutation.mutations.some((m) => m.type === 'terrain:recomputeHydrology') &&
+          mutation.mutations.some((m) => m.type === 'terrain:modify') &&
           mutation.mutations.every(
             (m) => m.type !== 'terrain:modify' || m.skipHydrology === true,
           )

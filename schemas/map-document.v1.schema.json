@@ -123,7 +123,8 @@
             "contours": { "type": "boolean" },
             "hypsometric": { "type": "boolean" },
             "vegetation": { "type": "boolean" },
-            "farmland": { "type": "boolean" }
+            "farmland": { "type": "boolean" },
+            "reliefStamps": { "type": "boolean" }
           }
         },
         "viewport": {
@@ -508,6 +509,7 @@
             "type": {
               "enum": [
                 "terrain:modify",
+                "terrain:recomputeHydrology",
                 "settlement:create",
                 "settlement:update",
                 "settlement:remove",
@@ -540,6 +542,14 @@
             }
           },
           "allOf": [
+            {
+              "if": { "properties": { "type": { "const": "terrain:modify" } } },
+              "then": { "$ref": "#/$defs/TerrainModifyMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "terrain:recomputeHydrology" } } },
+              "then": { "$ref": "#/$defs/TerrainRecomputeHydrologyMutation" }
+            },
             {
               "if": { "properties": { "type": { "const": "geography:add_river" } } },
               "then": { "$ref": "#/$defs/GeographyAddRiverMutation" }
@@ -596,6 +606,37 @@
           ]
         },
         "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "TerrainModifyMutation": {
+      "type": "object",
+      "required": ["type", "mode"],
+      "properties": {
+        "type": { "const": "terrain:modify" },
+        "mode": { "enum": ["raise", "lower", "smooth", "set_elevation", "set_biome"] },
+        "center": { "$ref": "#/$defs/Vec2" },
+        "radius": { "type": "number", "exclusiveMinimum": 0 },
+        "cellIds": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "delta": { "type": "number", "minimum": -1, "maximum": 1 },
+        "elevation": { "type": "number", "minimum": 0, "maximum": 1 },
+        "biome": { "$ref": "#/$defs/BiomeId" },
+        "falloff": { "enum": ["smooth", "flat"] },
+        "falloffSharpness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "jagged": { "type": "number", "minimum": 0, "maximum": 1 },
+        "skipHydrology": { "type": "boolean" },
+        "reason": { "type": "string" }
+      }
+    },
+    "TerrainRecomputeHydrologyMutation": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "terrain:recomputeHydrology" },
+        "recomputeBiomes": { "type": "boolean" },
+        "reason": { "type": "string" }
       }
     },
     "RealmAddPolygonMutation": {

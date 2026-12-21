@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { queryWorldbookForCity } from '../adapters';
 import { computeTotalMapMetrics } from '../engine';
+import { shouldRenderReliefStamps } from '../renderer';
 import {
   ALL_CONTINENT_TEMPLATES,
   ALL_ERA_PRESET_IDS,
@@ -1477,8 +1478,13 @@ function SliderField({
 }
 
 export function LayersTabContent({ studio }: { studio: UseMapStudioReturn }) {
-  const { document: doc, toggleLayerVisibility } = studio;
+  const { document: doc, scene, activeBackdrop, toggleLayerVisibility } = studio;
   const vis = doc.view.layerVisibility;
+  const reliefStampEffective = shouldRenderReliefStamps(vis, {
+    hasBackdrop: Boolean(activeBackdrop),
+    themeId: doc.view.themeId,
+    hasStreetLayout: Boolean(scene.streetLayout),
+  });
 
   return (
     <div className="flex flex-col gap-2.5 text-[12px]">
@@ -1523,7 +1529,9 @@ export function LayersTabContent({ studio }: { studio: UseMapStudioReturn }) {
         <div className="grid grid-cols-2 gap-1">
           {OPTIONAL_GEO_LAYER_LABELS.map((item) => {
             const enabled =
-              vis[item.id] ?? OPTIONAL_GEO_LAYER_DEFAULTS[item.id];
+              item.id === 'reliefStamps'
+                ? reliefStampEffective
+                : (vis[item.id] ?? OPTIONAL_GEO_LAYER_DEFAULTS[item.id]);
             return (
               <button
                 key={item.id}
@@ -1696,6 +1704,8 @@ export function LayersAndSearchContent({
 }) {
   const {
     document: doc,
+    scene,
+    activeBackdrop,
     zLayers,
     activeZLayerId,
     setActiveZLayer,
@@ -1840,13 +1850,21 @@ export function LayersAndSearchContent({
     const coreCount = LAYER_LABELS.filter(
       (l) => doc.view.layerVisibility[l.id] !== false,
     ).length;
-    const optCount = OPTIONAL_GEO_LAYER_LABELS.filter(
-      (l) =>
+    const optCount = OPTIONAL_GEO_LAYER_LABELS.filter((l) => {
+      if (l.id === 'reliefStamps') {
+        return shouldRenderReliefStamps(doc.view.layerVisibility, {
+          hasBackdrop: Boolean(activeBackdrop),
+          themeId: doc.view.themeId,
+          hasStreetLayout: Boolean(scene.streetLayout),
+        });
+      }
+      return (
         (doc.view.layerVisibility[l.id] ?? OPTIONAL_GEO_LAYER_DEFAULTS[l.id]) ===
-        true,
-    ).length;
+        true
+      );
+    }).length;
     return coreCount + optCount;
-  }, [doc.view.layerVisibility]);
+  }, [activeBackdrop, doc.view.layerVisibility, doc.view.themeId, scene.streetLayout]);
   const totalLayerCount = LAYER_LABELS.length + OPTIONAL_GEO_LAYER_LABELS.length;
 
   const handlePickEntry = (entry: QuickSearchEntry) => {

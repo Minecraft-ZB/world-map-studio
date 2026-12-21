@@ -73,6 +73,7 @@ export const ALL_OPTIONAL_LAYER_IDS = [
   'hypsometric',
   'vegetation',
   'farmland',
+  'reliefStamps',
 ] as const;
 export type OptionalLayerId = (typeof ALL_OPTIONAL_LAYER_IDS)[number];
 export type LayerToggleId = LayerId | OptionalLayerId;
@@ -437,25 +438,57 @@ export interface CustomGeographyExtension {
 /* Living World: Unified WorldMutation Protocol                               */
 /* -------------------------------------------------------------------------- */
 
+export type TerrainModifyCoreMode = 'raise' | 'lower' | 'set_elevation' | 'set_biome';
+export type TerrainModifyMode = TerrainModifyCoreMode | 'smooth';
+
 export interface TerrainModifyMutation {
   type: 'terrain:modify';
-  mode: 'raise' | 'lower' | 'set_elevation' | 'set_biome';
+  /**
+   * Core bridge-compatible terrain brush modes (`'smooth'` is accepted at runtime by
+   * `validate.ts`, `mutations.ts`, and `createTerrainSmoothMutation` while keeping
+   * frozen `src/bridge/converter.ts` exhaustiveness intact).
+   */
+  mode: TerrainModifyCoreMode;
   /** Coordinate brush target (resolved against Voronoi mesh by engine). */
   center?: Vec2;
   radius?: number;
   /** Direct cell IDs target (takes precedence or unions with center/radius). */
   cellIds?: number[];
-  /** Magnitude for 'raise' / 'lower' (default ~0.12). */
+  /** Magnitude for 'raise' / 'lower' (default ~0.12) or smoothing strength for 'smooth' (0..1). */
   delta?: number;
   /** Target elevation in [0, 1] for 'set_elevation'. */
   elevation?: number;
   /** Target biome for 'set_biome'. */
   biome?: BiomeId;
   falloff?: 'smooth' | 'flat';
+  /** Brush falloff sharpness in [0, 1]: 0 = soft Gaussian dome, 1 = crisp sharp plateau. */
+  falloffSharpness?: number;
   /** Fractal natural coastline jaggedness in [0, 1]. */
   jagged?: number;
   /** Skip full hydrology/river recomputation during interactive drag preview. */
   skipHydrology?: boolean;
+  reason?: string;
+}
+
+export type TerrainSmoothModifyMutation = Omit<TerrainModifyMutation, 'mode'> & {
+  mode: 'smooth';
+};
+
+/** Constructs a typed `terrain:modify` smooth-brush mutation compatible with `WorldMutation`. */
+export function createTerrainSmoothMutation(
+  input: Omit<TerrainSmoothModifyMutation, 'type' | 'mode'>,
+): TerrainModifyMutation {
+  return {
+    type: 'terrain:modify',
+    mode: 'smooth' as unknown as TerrainModifyCoreMode,
+    ...input,
+  };
+}
+
+export interface TerrainRecomputeHydrologyMutation {
+  type: 'terrain:recomputeHydrology';
+  /** When true (default), recomputes natural biomes from sculpted elevations while preserving custom wms.geography & entities. */
+  recomputeBiomes?: boolean;
   reason?: string;
 }
 
@@ -713,6 +746,7 @@ export interface GeographyRemoveMutation {
 
 export type SingleWorldMutation =
   | TerrainModifyMutation
+  | TerrainRecomputeHydrologyMutation
   | SettlementCreateMutation
   | SettlementUpdateMutation
   | SettlementRemoveMutation

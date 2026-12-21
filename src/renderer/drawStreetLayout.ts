@@ -83,6 +83,7 @@ import {
   resolveStreetZoomLod,
   resolveWallRingRole,
   solveMegacityLabels,
+  solveStreetLayoutBoundaryAnchorPlaques,
   type DockedSailboat,
   type LabelObstacleField,
   type OrchardTreeDot,
@@ -6717,57 +6718,13 @@ export function drawStreetLayoutBoundaryAnchors(
   if (!anchors.length) return;
   const safeScale = Math.max(0.35, Number.isFinite(viewportScale) ? viewportScale : 1);
   const inv = 1 / Math.pow(safeScale, 0.55);
-
   const fontSize = Math.max(9.2, Math.min(12.2, 10.6 * inv));
-  const padX = 8.5 * inv;
-  const pillH = Math.max(18, 21 * inv);
-  const margin = 12 * inv;
-
-  // Measure outer city wall bounding box so edge signposts stay cleanly OUTSIDE the fortification ring!
-  const wallRings = resolveStreetWallRings(layout);
-  let wMinX = sceneWidth * 0.25;
-  let wMinY = sceneHeight * 0.2;
-  let wMaxX = sceneWidth * 0.75;
-  let wMaxY = sceneHeight * 0.8;
-  let hasWallBBox = false;
-  if (wallRings.length > 0) {
-    let bx0 = Infinity;
-    let by0 = Infinity;
-    let bx1 = -Infinity;
-    let by1 = -Infinity;
-    for (let wi = 0; wi < wallRings.length; wi += 1) {
-      const ring = wallRings[wi].outerRing;
-      for (let i = 0; i < ring.length; i += 1) {
-        const x = ring[i][0];
-        const y = ring[i][1];
-        if (x < bx0) bx0 = x;
-        if (y < by0) by0 = y;
-        if (x > bx1) bx1 = x;
-        if (y > by1) by1 = y;
-      }
-    }
-    if (Number.isFinite(bx0) && bx1 > bx0 && by1 > by0) {
-      wMinX = bx0;
-      wMinY = by0;
-      wMaxX = bx1;
-      wMaxY = by1;
-      hasWallBBox = true;
-    }
-  }
 
   const isDark = theme.isDark || isUnderworldStreetLayout(layout);
   const pillBg = isDark ? 'rgba(20, 26, 38, 0.9)' : 'rgba(244, 234, 210, 0.93)';
   const pillBorder = isDark ? '#c8a566' : '#6c5035';
   const textFill = isDark ? '#f2e5c6' : '#2f1e10';
   const family = theme.id === 'modern-atlas' ? theme.typography.sansFamily : CLASSICAL_SERIF_FONT;
-
-  const formatText = (a: BoundaryAnchor): string => {
-    const arrow =
-      a.edge === 'north' ? '↑ ' : a.edge === 'south' ? '↓ ' : a.edge === 'west' ? '← ' : '→ ';
-    const raw = (a.label || '').trim();
-    const cleaned = raw.replace(/^[↑↓←→]\s*/, '');
-    return `${arrow}${cleaned || '外道'}`;
-  };
 
   ctx.save();
   ctx.font = `600 ${fontSize}px ${family}`;
@@ -6776,63 +6733,19 @@ export function drawStreetLayoutBoundaryAnchors(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  const placed: BBox[] = [];
+  const plaques = solveStreetLayoutBoundaryAnchorPlaques(
+    anchors,
+    layout,
+    sceneWidth,
+    sceneHeight,
+    {
+      invScale: inv,
+      measureTextWidth: (label) => ctx.measureText(label).width,
+    },
+  );
 
-  for (let i = 0; i < anchors.length; i += 1) {
-    const a = anchors[i];
-    const label = formatText(a);
-    const textW = ctx.measureText(label).width;
-    const pillW = Math.min(sceneWidth * 0.3, Math.max(70 * inv, textW + padX * 2));
-    const hw = pillW * 0.5;
-    const hh = pillH * 0.5;
-
-    const rawX = Number.isFinite(a.position[0])
-      ? a.position[0]
-      : a.edge === 'west'
-        ? 0
-        : a.edge === 'east'
-          ? sceneWidth
-          : a.edgeOffset * sceneWidth;
-    const rawY = Number.isFinite(a.position[1])
-      ? a.position[1]
-      : a.edge === 'north'
-        ? 0
-        : a.edge === 'south'
-          ? sceneHeight
-          : a.edgeOffset * sceneHeight;
-
-    let cx = clampVal(rawX, margin + hw, sceneWidth - margin - hw);
-    let cy = clampVal(rawY, margin + hh, sceneHeight - margin - hh);
-
-    if (a.edge === 'north') {
-      // Stay cleanly in outer parchment band strictly ABOVE the north wall ring
-      const idealOutside = hasWallBBox ? wMinY - hh - 10 * inv : margin + hh;
-      cy = clampVal(Math.min(idealOutside, margin + hh + 12 * inv), margin + hh, Math.max(margin + hh, sceneHeight * 0.14));
-    } else if (a.edge === 'south') {
-      const idealOutside = hasWallBBox ? wMaxY + hh + 10 * inv : sceneHeight - margin - hh;
-      cy = clampVal(Math.max(idealOutside, sceneHeight - margin - hh - 12 * inv), sceneHeight * 0.84, sceneHeight - margin - hh);
-    } else if (a.edge === 'west') {
-      const idealOutside = hasWallBBox ? wMinX - hw - 10 * inv : margin + hw;
-      cx = clampVal(Math.min(idealOutside, margin + hw + 10 * inv), margin + hw, Math.max(margin + hw, sceneWidth * 0.16));
-    } else {
-      const idealOutside = hasWallBBox ? wMaxX + hw + 10 * inv : sceneWidth - margin - hw;
-      cx = clampVal(Math.max(idealOutside, sceneWidth - margin - hw - 10 * inv), sceneWidth * 0.84, sceneWidth - margin - hw);
-    }
-
-    // Nudge lightly along edge tangent if overlapping another signpost on the same edge
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const box: BBox = [cx - hw - 3, cy - hh - 3, cx + hw + 3, cy + hh + 3];
-      const hit = placed.some((b) => boxesOverlap(box, b));
-      if (!hit) {
-        placed.push(box);
-        break;
-      }
-      if (a.edge === 'north' || a.edge === 'south') {
-        cx = clampVal(cx + (attempt % 2 === 0 ? 1 : -1) * (pillW + 8), margin + hw, sceneWidth - margin - hw);
-      } else {
-        cy = clampVal(cy + (attempt % 2 === 0 ? 1 : -1) * (pillH + 8), margin + hh, sceneHeight - margin - hh);
-      }
-    }
+  for (let i = 0; i < plaques.length; i += 1) {
+    const p = plaques[i];
 
     // Delicate parchment plaque with sepia border (never modern plastic pill!)
     ctx.fillStyle = pillBg;
@@ -6840,9 +6753,9 @@ export function drawStreetLayoutBoundaryAnchors(
     ctx.lineWidth = Math.max(0.75, 1.15 * inv);
     ctx.beginPath();
     if (typeof ctx.roundRect === 'function') {
-      ctx.roundRect(cx - hw, cy - hh, pillW, pillH, 4 * inv);
+      ctx.roundRect(p.x0, p.y0, p.pillW, p.pillH, 4 * inv);
     } else {
-      ctx.rect(cx - hw, cy - hh, pillW, pillH);
+      ctx.rect(p.x0, p.y0, p.pillW, p.pillH);
     }
     ctx.fill();
     ctx.stroke();
@@ -6851,11 +6764,16 @@ export function drawStreetLayoutBoundaryAnchors(
     ctx.strokeStyle = pillBorder;
     ctx.globalAlpha = 0.32;
     ctx.lineWidth = Math.max(0.35, 0.55 * inv);
-    ctx.strokeRect(cx - hw + 2.2 * inv, cy - hh + 2.2 * inv, pillW - 4.4 * inv, pillH - 4.4 * inv);
+    ctx.strokeRect(
+      p.x0 + 2.2 * inv,
+      p.y0 + 2.2 * inv,
+      p.pillW - 4.4 * inv,
+      p.pillH - 4.4 * inv,
+    );
     ctx.globalAlpha = 1;
 
     ctx.fillStyle = textFill;
-    ctx.fillText(label, cx, cy + 0.3 * inv);
+    ctx.fillText(p.text, p.cx, p.cy + 0.3 * inv);
   }
 
   ctx.restore();

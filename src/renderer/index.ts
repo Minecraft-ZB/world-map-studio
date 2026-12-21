@@ -20,6 +20,7 @@ export {
   worldToScreen,
   screenToWorld,
   fitSceneToViewport,
+  fitCitySceneToViewport,
   zoomAtPoint,
   panViewport,
   getVisibleWorldBounds,
@@ -33,6 +34,7 @@ export {
   formatScaleArea,
   computeScaleBarMetrics,
   type BackdropZoomDescriptor,
+  type CityFitViewportOptions,
   type ScaleBarMetrics,
   type ZoomLodTier,
 } from './viewport';
@@ -154,6 +156,7 @@ export {
   resolveWallRingRole,
   computeDockedSailboats,
   solveMegacityLabels,
+  solveStreetLayoutBoundaryAnchorPlaques,
   type BridgeDrawDimensions,
   type MonumentalPierStation,
   type MonumentalBridgeGeometry,
@@ -167,7 +170,21 @@ export {
   type PlacedDistrictLabelItem,
   type MegacityLabelSolution,
   type SolveMegacityLabelsOptions,
+  type SolvedBoundaryAnchorPlaque,
 } from './streetLayoutGeometry';
+
+export {
+  shouldRenderReliefStamps,
+  buildReliefStampLayout,
+  drawReliefStampsCanvas,
+  buildReliefStampsSvg,
+  type ReliefStampKind,
+  type ReliefStampItem,
+  type ReliefStampLayout,
+  type ReliefStampRenderContext,
+  type DrawReliefStampsCanvasOptions,
+  type BuildReliefStampsSvgOptions,
+} from './reliefStamps';
 
 export {
   MapCanvasRenderer,
