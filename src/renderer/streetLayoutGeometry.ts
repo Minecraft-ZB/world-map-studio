@@ -14,6 +14,7 @@ import type {
   StreetBuildingFootprint,
   StreetDistrictLabel,
   StreetLayoutScene,
+  StreetSegment,
   StreetVerticalLink,
   StreetWallRing,
   StreetWaterFeature,
@@ -1367,9 +1368,32 @@ export function resolveDistrictLabelTracking(name: string, scaleComp: number): n
   return base * scaleComp;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Warm Varied Atlas Roof Palette Modulation                                  */
+/* -------------------------------------------------------------------------- */
+
+const PARCHMENT_ROOF_SWATCHES = {
+  palace: ['#a86248', '#b06d50', '#9f5944', '#b87654'] as const,
+  inner: ['#8f6a56', '#7b7c82', '#9c6e54', '#867568', '#a37252'] as const,
+  middle: ['#b8734d', '#c28358', '#aa6b48', '#bc8b5e', '#c67d52', '#9e7558'] as const,
+  outer: ['#c88f64', '#be7d54', '#cf9c6f', '#b58460', '#c97e56', '#a88766'] as const,
+  workshop: ['#8e7663', '#80756e', '#9a7e68', '#787878'] as const,
+  dock: ['#8f7760', '#7e7d78', '#a08162', '#877668'] as const,
+} as const;
+
+const MODERN_ROOF_SWATCHES = {
+  palace: ['#b06c55', '#a6604d', '#bc785d', '#9e5d4a'] as const,
+  inner: ['#7b8693', '#8f7b6d', '#6e7e8f', '#9c7862', '#84868c'] as const,
+  middle: ['#c47d58', '#cf9066', '#b67350', '#c9986d', '#b88363', '#8b929a'] as const,
+  outer: ['#d19b72', '#c7875e', '#d6a67a', '#be8f68', '#c88c62', '#989fa6'] as const,
+  workshop: ['#919aa5', '#8d837a', '#9c938a', '#85909c'] as const,
+  dock: ['#9c8773', '#88949e', '#a99178', '#908c84'] as const,
+} as const;
+
 /**
  * Helper to resolve building ring-aware roof base color across all 4 themes
- * while keeping refined harmony and respecting custom `building.roofColor`.
+ * while keeping warm varied terracotta / ochre / muted slate harmony and
+ * respecting explicit custom `building.roofColor` (lightly warmed if overly muddy dark).
  */
 export function resolveRingAwareRoofColor(
   building: StreetBuildingFootprint,
@@ -1383,11 +1407,12 @@ export function resolveRingAwareRoofColor(
   safeColorFn: (c: string | undefined, fb: string) => string,
 ): string {
   const ring = building.ringRole;
+  const h = hashText(building.id || `${ring ?? 'r'}_${building.kind}`);
 
   if (theme.id === 'tracing-overlay' && !isUnderworld) {
-    if (ring === 'palace') return '#c2cbd6';
-    if (ring === 'inner') return '#d0d8e2';
-    if (ring === 'middle') return '#dce3ec';
+    if (ring === 'palace') return h % 2 === 0 ? '#c7cfd9' : '#d0c7bf';
+    if (ring === 'inner') return h % 2 === 0 ? '#d2dae4' : '#dcd5cd';
+    if (ring === 'middle') return h % 2 === 0 ? '#dde4ec' : '#e4ddd5';
     if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
     if (building.kind === 'dock') return fallbackPalette.roofDock;
     const tier = building.heightTier ?? 1;
@@ -1397,11 +1422,11 @@ export function resolveRingAwareRoofColor(
   if (isUnderworld || theme.id === 'dark-tactical') {
     let base: string;
     if (ring === 'palace') {
-      base = isUnderworld ? '#6b4540' : '#7a4d45';
+      base = isUnderworld ? '#7a4b40' : '#8b5548';
     } else if (ring === 'inner') {
-      base = isUnderworld ? '#463d58' : '#405670';
+      base = isUnderworld ? '#4f425e' : '#4a5f78';
     } else if (ring === 'middle') {
-      base = isUnderworld ? '#3e364c' : '#364a62';
+      base = isUnderworld ? '#483b52' : '#42566e';
     } else if (building.kind === 'workshop') {
       base = fallbackPalette.roofWorkshop;
     } else if (building.kind === 'dock') {
@@ -1410,37 +1435,254 @@ export function resolveRingAwareRoofColor(
       const tier = building.heightTier ?? 1;
       base = fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
     }
-    // Gently blend custom roofColor into dark-tactical luminance so ring character stays legible
     if (building.roofColor) {
       const safe = safeColorFn(building.roofColor, '');
       if (safe && parseCssHexRgb(safe)) {
-        return blendHexColors(base, safe, isUnderworld ? 0.24 : 0.28);
+        return blendHexColors(base, safe, isUnderworld ? 0.28 : 0.34);
       }
     }
-    return base;
+    // Subtle deterministic hue warmth variance so nocturnal roofs don't flatten into clones
+    return blendHexColors(
+      base,
+      h % 3 === 0 ? '#9c6a4a' : h % 3 === 1 ? '#5c728a' : '#8c7258',
+      0.16,
+    );
   }
 
-  // Light cartographic themes (`parchment-fantasy`, `modern-atlas`)
+  // Light cartographic themes (`parchment-fantasy`, `modern-atlas`):
+  // Warm varied terracotta / ochre / muted slate tiles — never dead dark-gray/black boxes!
+  const swatches = theme.id === 'modern-atlas' ? MODERN_ROOF_SWATCHES : PARCHMENT_ROOF_SWATCHES;
+  let warmTarget: string;
+  if (ring === 'palace') {
+    warmTarget = swatches.palace[h % swatches.palace.length];
+  } else if (building.kind === 'workshop') {
+    warmTarget = swatches.workshop[h % swatches.workshop.length];
+  } else if (building.kind === 'dock') {
+    warmTarget = swatches.dock[h % swatches.dock.length];
+  } else if (ring === 'inner') {
+    warmTarget = swatches.inner[h % swatches.inner.length];
+  } else if (ring === 'middle') {
+    warmTarget = swatches.middle[h % swatches.middle.length];
+  } else if (ring === 'outer') {
+    warmTarget = swatches.outer[h % swatches.outer.length];
+  } else if (building.kind === 'commercial' || building.kind === 'core') {
+    warmTarget = swatches.middle[h % swatches.middle.length];
+  } else {
+    warmTarget = swatches.outer[h % swatches.outer.length];
+  }
+
   if (building.roofColor) {
     const safe = safeColorFn(building.roofColor, '');
-    if (safe) return safe;
+    if (safe) {
+      const rgb = parseCssHexRgb(safe);
+      if (rgb) {
+        const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+        // Rescue overly muddy/dark-gray boxes into sunlit atlas terracotta/ochre/slate
+        if (lum < 92) {
+          return blendHexColors(warmTarget, safe, 0.22);
+        }
+        return blendHexColors(safe, warmTarget, 0.34);
+      }
+      return safe;
+    }
   }
 
-  if (ring === 'palace') {
-    return theme.id === 'modern-atlas' ? '#9c6252' : '#9f5d4b';
+  return warmTarget;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Monumental Bridges / Viaducts / Grand Avenues Geometry & Hit-Testing       */
+/* -------------------------------------------------------------------------- */
+
+export const MONUMENTAL_STREET_SELECTION_PREFIX = 'wms-street:';
+
+export function isMonumentalStreet(
+  seg: Pick<StreetSegment, 'style'> | null | undefined,
+): boolean {
+  if (!seg) return false;
+  return (
+    seg.style === 'monumental_bridge' ||
+    seg.style === 'viaduct' ||
+    seg.style === 'grand_avenue'
+  );
+}
+
+/**
+ * Returns true only for genuinely elevated spans (`elevated === true`, `monumental_bridge`,
+ * or `viaduct`) that must draw above rivers, roofs, and walls. Ground-level `grand_avenue`
+ * stays on the normal road tier beneath roofs and bridges while remaining clickable/inspectable.
+ */
+export function isElevatedMonumentalStreet(
+  seg: Pick<StreetSegment, 'style' | 'elevated'> | null | undefined,
+): boolean {
+  if (!seg) return false;
+  return Boolean(
+    seg.elevated === true ||
+      seg.style === 'monumental_bridge' ||
+      seg.style === 'viaduct',
+  );
+}
+
+export interface MonumentalPierStation {
+  point: Vec2;
+  normal: Vec2;
+  tangent: Vec2;
+  isMidOverlook: boolean;
+}
+
+export interface MonumentalBridgeGeometry {
+  midpoint: Vec2;
+  tangent: Vec2;
+  normal: Vec2;
+  angleRad: number;
+  overlookRadius: number;
+  halfWidth: number;
+  piers: MonumentalPierStation[];
+  totalLength: number;
+}
+
+function polylineLength(pts: readonly Vec2[]): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
   }
-  if (ring === 'inner') {
-    return theme.id === 'modern-atlas' ? '#6d7f92' : '#707b86';
+  return len;
+}
+
+function samplePointAndTangent(
+  pts: readonly Vec2[],
+  dist: number,
+): { point: Vec2; tangent: Vec2; normal: Vec2 } {
+  if (pts.length === 0) {
+    return { point: [0, 0], tangent: [1, 0], normal: [0, 1] };
   }
-  if (ring === 'middle') {
-    return theme.id === 'modern-atlas' ? '#b88868' : '#b27f5c';
+  if (pts.length === 1) {
+    return { point: [pts[0][0], pts[0][1]], tangent: [1, 0], normal: [0, 1] };
   }
-  if (ring === 'outer') {
-    return theme.id === 'modern-atlas' ? '#caa07c' : '#c39772';
+  let acc = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 1e-6) continue;
+    if (acc + segLen >= dist || i === pts.length - 1) {
+      const t = Math.max(0, Math.min(1, (dist - acc) / segLen));
+      const tx = dx / segLen;
+      const ty = dy / segLen;
+      return {
+        point: [a[0] + dx * t, a[1] + dy * t],
+        tangent: [tx, ty],
+        normal: [-ty, tx],
+      };
+    }
+    acc += segLen;
+  }
+  const last = pts[pts.length - 1];
+  const prev = pts[pts.length - 2];
+  const ddx = last[0] - prev[0];
+  const ddy = last[1] - prev[1];
+  const l = Math.max(1e-6, Math.hypot(ddx, ddy));
+  return {
+    point: [last[0], last[1]],
+    tangent: [ddx / l, ddy / l],
+    normal: [-ddy / l, ddx / l],
+  };
+}
+
+/**
+ * Computes shared Canvas/SVG geometry for monumental bridges, viaducts, and grand
+ * avenues: symmetric mid-span semicircular overlook balconies plus rhythmic bridge
+ * pier/baluster stations spaced cleanly along the smoothed centerline.
+ */
+export function computeMonumentalBridgeGeometry(
+  smoothedPoints: readonly Vec2[],
+  width: number,
+  unitScale = 1,
+): MonumentalBridgeGeometry {
+  const totalLength = polylineLength(smoothedPoints);
+  const halfWidth = Math.max(2.6, width * 0.5);
+  const midSample = samplePointAndTangent(smoothedPoints, totalLength * 0.5);
+  const overlookRadius = Math.max(halfWidth * 0.56, Math.min(halfWidth * 1.15, 7.5 * unitScale + halfWidth * 0.45));
+  const pierSpacing = Math.max(halfWidth * 1.9, Math.min(34, Math.max(14, totalLength / 7)));
+  const piers: MonumentalPierStation[] = [];
+
+  if (totalLength >= pierSpacing * 1.4) {
+    for (let s = pierSpacing * 0.7; s < totalLength - pierSpacing * 0.45; s += pierSpacing) {
+      const sample = samplePointAndTangent(smoothedPoints, s);
+      const isMidOverlook = Math.abs(s - totalLength * 0.5) < pierSpacing * 0.48;
+      piers.push({
+        point: sample.point,
+        normal: sample.normal,
+        tangent: sample.tangent,
+        isMidOverlook,
+      });
+    }
   }
 
-  if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
-  if (building.kind === 'dock') return fallbackPalette.roofDock;
-  const tier = building.heightTier ?? 1;
-  return fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
+  return {
+    midpoint: midSample.point,
+    tangent: midSample.tangent,
+    normal: midSample.normal,
+    angleRad: Math.atan2(midSample.tangent[1], midSample.tangent[0]),
+    overlookRadius,
+    halfWidth,
+    piers,
+    totalLength,
+  };
+}
+
+function pointToSegmentDist(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-8) return Math.hypot(p[0] - a[0], p[1] - a[1]);
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lenSq));
+  return Math.hypot(p[0] - (a[0] + dx * t), p[1] - (a[1] + dy * t));
+}
+
+/**
+ * Pure headless hit-test helper for elevated monumental bridges, viaducts, and
+ * grand avenues inside a `StreetLayoutScene`. Prioritizes elevated spans first
+ * and returns the closest matching `StreetSegment` within `max(tolerance, width * 0.65)`.
+ */
+export function hitTestMonumentalStreet(
+  layout: StreetLayoutScene | undefined | null,
+  worldPoint: Vec2,
+  tolerance = 8,
+): StreetSegment | null {
+  if (!layout || !Array.isArray(layout.streets) || layout.streets.length === 0) {
+    return null;
+  }
+  const safeTol = Number.isFinite(tolerance) && tolerance >= 0 ? tolerance : 8;
+  let bestSeg: StreetSegment | null = null;
+  let bestDist = Infinity;
+  let bestElevated = false;
+
+  for (let i = 0; i < layout.streets.length; i += 1) {
+    const seg = layout.streets[i];
+    if (!isMonumentalStreet(seg) || seg.points.length < 2) continue;
+    const hitRadius = Math.max(safeTol, (Number.isFinite(seg.width) ? seg.width : 8) * 0.65);
+
+    let minDist = Infinity;
+    for (let k = 1; k < seg.points.length; k += 1) {
+      const d = pointToSegmentDist(worldPoint, seg.points[k - 1], seg.points[k]);
+      if (d < minDist) minDist = d;
+    }
+    if (minDist > hitRadius) continue;
+
+    const isElev = Boolean(seg.elevated || seg.style === 'monumental_bridge' || seg.style === 'viaduct');
+    if (
+      !bestSeg ||
+      (isElev && !bestElevated) ||
+      (isElev === bestElevated && minDist < bestDist)
+    ) {
+      bestSeg = seg;
+      bestDist = minDist;
+      bestElevated = isElev;
+    }
+  }
+
+  return bestSeg;
 }

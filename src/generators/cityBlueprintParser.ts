@@ -32,6 +32,7 @@ import {
   type CityTierSpec,
   type CityWallRingCount,
   type CityWaterFeatureMode,
+  type MonumentalStreetStyle,
 } from '../schema/engine-contract';
 import { ALL_SETTLEMENT_KINDS, type SettlementKind } from '../schema/types';
 
@@ -1009,6 +1010,12 @@ const VALID_DISTRICT_HINTS = new Set<CityLandmarkDistrictHint>([
 const VALID_STREET_KINDS = new Set<
   NonNullable<CityNamedStreetSpec['kind']>
 >(['arterial', 'street', 'alley', 'rail', 'dirt_path']);
+const VALID_MONUMENTAL_STREET_STYLES = new Set<MonumentalStreetStyle>([
+  'normal',
+  'monumental_bridge',
+  'viaduct',
+  'grand_avenue',
+]);
 const VALID_TIER_ROLES = new Set<NonNullable<CityTierSpec['role']>>([
   'outer',
   'commercial',
@@ -1471,7 +1478,7 @@ function parseChineseOrArabicCount(token: string): number {
 }
 
 const LEADING_STOP_WORDS_REGEX =
-  /^(?:这里|这层|该层|此层|其中|并且|而且|以及|还有|外加|附带|配有|设有|建有|坐落着|矗立着|分布着|包括|包含|拥有|有着|带有|沿着|穿过|一条|一座|一家|一间|一处|一栋|一个|几家|几座|若干|著名|古老|繁华|热闹|隐秘|宏伟|大型|小型|主要|带|的|有|含|是|在|和|与|及|、|，|,|：|:|\s)+/;
+  /^(?:这里|这层|该层|此层|其中|并且|而且|以及|还有|另有|另设|另建|外加|附带|配有|设有|建有|坐落着|矗立着|分布着|包括|包含|拥有|有着|带有|沿着|穿过|一条|一座|一家|一间|一处|一栋|一个|几家|几座|若干|著名|古老|繁华|热闹|隐秘|宏伟|大型|小型|主要|带|的|有|含|是|在|和|与|及|、|，|,|：|:|\s)+/;
 
 function cleanExtractedName(raw: string, maxLen = 14): string {
   let s = raw.trim();
@@ -1541,59 +1548,128 @@ function detectTierPlan(
   text: string,
   preferredStackMode?: CityStackMode,
 ): DetectedTierPlan {
-  // Guard horizontal ring-wall wording ("两层城墙" / "双层城墙" / "三层城墙" / "同心三重城墙")
-  // so horizontal wall rings never falsely trigger vertical stacked tiers.
+  // Single-tier default iron rule:
+  // Strip ALL negative-guard phrases that frequently appear in single-plane capitals
+  // so they NEVER falsely trigger vertical multi-tier stacking.
   const textForVertical = text
-    .replace(/(?:双|两|二|三|2|3)\s*层\s*城墙/g, '')
-    .replace(/同心\s*(?:双|两|二|三|2|3)?\s*(?:重|道|环|圈)?\s*城墙/g, '');
+    // 1) Horizontal concentric walls / rings ("三层城墙", "三重城郭", "三道城墙", "双层环墙")
+    .replace(
+      /(?:双|两|二|三|四|五|多|2|3|4|5)\s*(?:层|重|道|环|圈)\s*(?:同心)?\s*(?:城墙|城郭|环墙|外墙|内墙|宫墙|石墙|墙垣|防线|防御|围墙)/g,
+      ' ',
+    )
+    .replace(
+      /同心\s*(?:双|两|二|三|四|五|多|2|3|4|5)?\s*(?:重|道|环|圈|层)?\s*(?:城墙|城郭|环墙|外墙|内墙|宫墙|石墙)/g,
+      ' ',
+    )
+    // 2) Building stories ("三层楼", "三层客栈", "高层塔楼", "两层木屋", "五层宝塔")
+    .replace(
+      /(?:(?:第)?[一二两三四五六七八九十百\d]+|多|高|低)\s*层\s*(?:高?楼阁?|楼房|大楼|楼|客栈|旅店|旅馆|酒馆|酒楼|茶楼|木屋|石屋|屋舍|房屋|建筑|民居|宅邸|宝塔|高塔|塔楼|塔|殿宇|大殿|大厅|商铺|铺面|店铺|仓库|货栈|住宅|公寓|阁楼|回廊|拱桥|桥|钟楼|剧场|书院|馆|堂|府|宫|院)/g,
+      ' ',
+    )
+    // 3) Social classes / strata ("上层贵族", "中层市民", "底层贫民", "下层奴隶")
+    .replace(
+      /(?:上|中|下|底|高|低)\s*层\s*(?:贵族|王公|皇族|显贵|权贵|阶层|阶级|社会|人士|人群|市民|商人|工匠|平民|贫民|民众|百姓|奴隶|居民|工人|苦力|游民|流浪者|治安|生态|文化|圈子|生活|官僚|精英)/g,
+      ' ',
+    )
+    // 4) Single elevated terrain / steps ("阶梯起伏", "阶梯地形", "阶梯高地", "石阶", "高台")
+    .replace(/(?:阶梯(?:状|式)?(?:起伏|地形|地势|高地|台地|广场|步道)?|台地高地|高台|石阶)/g, ' ');
 
-  // Check explicit layer count phrases
+  const CITY_NOUN =
+    '(?:城市|都城|王都|帝都|首都|城池|古城|巨都|主城|大城|全城|整座城|城邦|都市|塔城|白城|山城|浮空城|天空城|叠层城|城|都)';
+
+  // Explicit whole-city vertical stacking count detection
   let surfaceCount = 0;
-  const countPatterns: Array<[RegExp, number]> = [
-    [/(?:分|共|有|设|建)?(?:七|7)\s*(?:层|-?tier)/i, 7],
-    [/(?:分|共|有|设|建)?(?:六|6)\s*(?:层|-?tier)/i, 6],
-    [/(?:分|共|有|设|建)?(?:五|5)\s*(?:层|-?tier)/i, 5],
-    [/(?:分|共|有|设|建)?(?:四|4)\s*(?:层|-?tier)/i, 4],
-    [/(?:分|共|有|设|建)?(?:三|3)\s*(?:层|-?tier)/i, 3],
-    [/(?:分|共|有|设|建)?(?:双|两|二|2)\s*(?:层|-?tier)/i, 2],
+  let hasExplicitCityVerticalSignal = false;
+
+  const parseLayerNum = (tok: string): number => {
+    const t = tok.trim();
+    if (/^\d+$/.test(t)) return Math.min(7, Math.max(2, Number(t)));
+    if (t === '双' || t === '两' || t === '二' || t === '俩') return 2;
+    const val = CHINESE_NUMERALS[t];
+    if (val !== undefined) return Math.min(7, Math.max(2, val));
+    return 0;
+  };
+
+  const citySplitPatterns: RegExp[] = [
+    new RegExp(
+      `${CITY_NOUN}\\s*(?:共|被)?\\s*(?:分|分为|划分|划分为|分成|呈|设|建|由)\\s*(?:成|为)?\\s*([二两双三四五六七2-7])\\s*层`,
+      'g',
+    ),
+    /(?:垂直|立体|浮空|悬空|叠层|阶梯立体|逐层抬升)\s*(?:的)?\s*([二两双三四五六七2-7])\s*层\s*(?:城市|都城|王都|帝都|首都|城池|都市|城邦|巨构|甲板|城层|城|都)/g,
+    new RegExp(
+      `(?:分|分为|划分|划分为|分成)\\s*([二两双三四五六七2-7])\\s*层\\s*(?:的)?[^。；;!?！？\\r\\n]{0,10}${CITY_NOUN}`,
+      'g',
+    ),
+    /([二两双三四五六七2-7])\s*层\s*(?:垂直|立体|叠层|浮空|悬空|阶梯式?|塔式)\s*(?:城市|都城|王都|帝都|首都|城池|都市|城邦|甲板|城区|城层|城|都)/g,
+    /([2-7])\s*-?\s*tier\s*(?:city|capital|citadel|metropolis|deck)/gi,
   ];
-  for (const [rx, n] of countPatterns) {
-    if (rx.test(textForVertical)) {
-      surfaceCount = Math.max(surfaceCount, n);
+  for (const rx of citySplitPatterns) {
+    rx.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(textForVertical)) !== null) {
+      const n = parseLayerNum(m[1]);
+      if (n >= 2) {
+        surfaceCount = Math.max(surfaceCount, n);
+        hasExplicitCityVerticalSignal = true;
+      }
     }
   }
 
-  // Check explicit highest floor mentions (e.g. 4F, 三层, 中层, 顶层, 上城+下城)
-  if (/7F|七楼|第七层|7层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 7);
-  else if (/6F|六楼|第六层|6层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 6);
-  else if (/5F|五楼|第五层|5层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 5);
-  else if (/4F|四楼|第四层|4层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 4);
-  else if (/3F|三楼|第三层|3层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 3);
-  else if (/中层/.test(textForVertical) && /顶层|上层|底层/.test(textForVertical)) {
-    surfaceCount = Math.max(surfaceCount, 3);
-  } else if (/2F|二楼|第二层|2层/i.test(textForVertical)) {
-    surfaceCount = Math.max(surfaceCount, 2);
-  } else if (
-    (/上城|上层|顶层/.test(textForVertical) && /下城|下层|底层/.test(textForVertical)) ||
-    /上下城|上下双层|双层甲板/.test(textForVertical)
-  ) {
-    surfaceCount = Math.max(surfaceCount, 2);
+  // Explicit stacked-deck / floating-city vertical phrases
+  const hasDeckSignal =
+    /(?:浮空|悬空|天空|巨型|垂直|全城|整座城|城市|都城|王都|叠层)[^。；;\r\n]{0,8}(?:上下双层|上下两层|双层甲板|上下层甲板)/.test(
+      textForVertical,
+    ) ||
+    /(?:上下双层|双层|浮空)甲板/.test(textForVertical) ||
+    /上城(?:区)?\s*(?:悬于|悬浮于|架于|凌驾于|悬空于)\s*下城(?:区)?\s*之上/.test(
+      textForVertical,
+    ) ||
+    /(?:全城|整座城|城市|都城|王都)\s*(?:分|分为|划分为)\s*(?:上\s*下|上下双)\s*层/.test(
+      textForVertical,
+    ) ||
+    /(?:全城|整座城|城市|都城|王都)\s*(?:分|分为|划分为)\s*上\s*中\s*下\s*(?:三)?\s*层/.test(
+      textForVertical,
+    ) ||
+    /浮空层|双穹|上下层甲板/.test(textForVertical);
+  if (hasDeckSignal) {
+    hasExplicitCityVerticalSignal = true;
+    surfaceCount = Math.max(surfaceCount, /上\s*中\s*下/.test(textForVertical) ? 3 : 2);
   }
 
-  // Check explicit underground tier (avoid false positive on standalone "地下黑市" inside 1F/down-deck!)
-  const hasUndergroundTier =
-    /\bB1\b/i.test(textForVertical) ||
-    /地下层|地底层|地下暗渠|地下城|下水道层|暗渠层|负一层/.test(textForVertical) ||
-    /(?:^|[。；;，,\n\s])地下(?:有|设|建|分布|包含|是|区|通道|水道|暗河|迷宫)/.test(
+  // Explicit whole-city multi-floor clause headers (requires >= 2 distinct floor headers with verb/colon)
+  const hasFloor1Header =
+    /(?:^|[。；;：:，,\r\n\s])(?:底层|最底层|下层甲板|下城层|1F)\s*(?:是|为|有|设|建|：|:)/i.test(
       textForVertical,
     );
+  const hasFloor2Header =
+    /(?:^|[。；;：:，,\r\n\s])(?:中层|中间层|2F)\s*(?:是|为|有|设|建|：|:)/i.test(
+      textForVertical,
+    );
+  const hasFloor3Header =
+    /(?:^|[。；;：:，,\r\n\s])(?:顶层|最高层|上层甲板|上城层|3F)\s*(?:是|为|有|设|建|：|:)/i.test(
+      textForVertical,
+    );
+  if (hasFloor1Header && (hasFloor2Header || hasFloor3Header)) {
+    hasExplicitCityVerticalSignal = true;
+    surfaceCount = Math.max(surfaceCount, hasFloor2Header && hasFloor3Header ? 3 : 2);
+  }
+
+  // Explicit whole-city underground layer (NEVER trigger on standalone "地下黑市" or "暗渠")
+  const explicitUndergroundOnly =
+    /\bB1\b/i.test(textForVertical) ||
+    /(?:地下层|地底层|地下暗渠层|下水道层|暗渠层|负一层|地下城层)/.test(textForVertical);
+  const undergroundClauseWithVerticalCity =
+    hasExplicitCityVerticalSignal &&
+    /(?:^|[。；;，,\r\n\s])地下\s*(?:有|设|建|分布|包含|是|为)/.test(textForVertical);
+  const hasUndergroundTier = explicitUndergroundOnly || undergroundClauseWithVerticalCity;
 
   const explicitSingle =
-    /(?:单层|平铺|一层平铺)/.test(textForVertical) && surfaceCount <= 1 && !hasUndergroundTier;
-  const hasDeckSignal =
-    /上下城|上下双层|双层甲板|叠层|甲板|赛博|浮空层|双穹|上下层甲板/.test(textForVertical);
-  const hasCitadelSignal =
-    /阶梯|塔城|白城|拾级|多层|逐层|山城|高台/.test(textForVertical);
+    /(?:单层|平铺|一层平铺)/.test(textForVertical) &&
+    !hasExplicitCityVerticalSignal &&
+    !hasUndergroundTier;
+
+  const hasExplicitMultiPreferred =
+    preferredStackMode === 'tiered_citadel' || preferredStackMode === 'stacked_decks';
 
   let stackMode: CityStackMode;
   if (explicitSingle) {
@@ -1602,25 +1678,20 @@ function detectTierPlan(
   } else if (hasDeckSignal) {
     stackMode = 'stacked_decks';
     surfaceCount = Math.max(2, surfaceCount);
-  } else if (hasCitadelSignal || surfaceCount >= 3) {
-    stackMode = 'tiered_citadel';
-    surfaceCount = Math.max(surfaceCount >= 2 ? surfaceCount : 3, 2);
-  } else if (surfaceCount >= 2) {
+  } else if (hasExplicitCityVerticalSignal) {
     stackMode =
       preferredStackMode === 'stacked_decks' ? 'stacked_decks' : 'tiered_citadel';
+    surfaceCount = Math.max(2, surfaceCount);
   } else if (hasUndergroundTier) {
     stackMode =
       preferredStackMode === 'stacked_decks' ? 'stacked_decks' : 'tiered_citadel';
-    surfaceCount = 1;
-  } else if (preferredStackMode && VALID_STACK_MODE_SET.has(preferredStackMode)) {
+    surfaceCount = Math.max(1, surfaceCount);
+  } else if (hasExplicitMultiPreferred) {
+    // Respect explicit user UI toggle to multi-tier
     stackMode = preferredStackMode;
-    surfaceCount =
-      stackMode === 'tiered_citadel'
-        ? 3
-        : stackMode === 'stacked_decks'
-          ? 2
-          : 1;
+    surfaceCount = stackMode === 'tiered_citadel' ? 3 : 2;
   } else {
+    // Iron rule: ordinary single-plane capitals default strictly to 1F 'single'
     stackMode = 'single';
     surfaceCount = 1;
   }
@@ -2110,18 +2181,92 @@ function defaultTierIdForCategoryWhenUnspecified(
   return bottom.id;
 }
 
+const LINEAR_WONDER_SUFFIX_RE =
+  /(?:拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|栈道|天廊|空中长廊|长廊|回廊|运河|水渠|奇观大道|大道|御道|大街|长街|大路)$/;
+
+function inferMonumentalStreetStyleFromName(name: string): MonumentalStreetStyle {
+  const clean = name.trim();
+  if (/(?:高架桥|空中长廊|天廊|栈道|水渠)$/.test(clean)) return 'viaduct';
+  if (/(?:拱桥|大桥|长桥|虹桥|天桥|浮桥|栈桥)$/.test(clean)) return 'monumental_bridge';
+  if (/(?:奇观大道|大道|御道)$/.test(clean)) return 'grand_avenue';
+  return 'normal';
+}
+
+function inferStreetWidthMetersFromStyle(
+  name: string,
+  style: MonumentalStreetStyle,
+): number | undefined {
+  if (style === 'monumental_bridge') {
+    if (/(?:大桥|虹桥)$/.test(name)) return 28;
+    if (/(?:浮桥|栈桥|天桥)$/.test(name)) return 24;
+    return 26;
+  }
+  if (style === 'viaduct') {
+    return /(?:高架桥|空中长廊|天廊)$/.test(name) ? 24 : 22;
+  }
+  if (style === 'grand_avenue') {
+    return /(?:奇观大道|御道)$/.test(name) ? 22 : 20;
+  }
+  return undefined;
+}
+
+function cleanStreetEndpointName(raw: string): string | undefined {
+  const s = raw
+    .trim()
+    .replace(/^[「『“"'`《【[\s]+/, '')
+    .replace(/^(?:横跨|跨过|穿过|位于|坐落于|紧邻|毗邻|从|自|由|将|把|北起|南起|东起|西起)+/, '')
+    .replace(/[，,。；;！？!?（(【[].*$/, '')
+    .replace(/的(?:魔法奇观|宏伟建筑|宏伟通道|古老石桥|石砌大桥|交通枢纽|重要通道|奇观|桥梁|大道|建筑|区域|一带|地区|两侧|两岸).*$/, '')
+    .replace(/(?:之间|两岸|两侧|一带|附近|周边|等处|等地|等等)$/, '')
+    .replace(/^[的之\s]+|[的之\s」』”"'`》】\]]+$/g, '')
+    .trim();
+  const maxLen = /^[A-Za-z0-9' -]+$/.test(s) ? 28 : 16;
+  if (s.length < 2 || s.length > maxLen) return undefined;
+  if (/^(?:两侧|两岸|两地|两区|双方|彼此|这里|那里|东西|南北)$/.test(s)) return undefined;
+  return s;
+}
+
+function extractStreetEndpointsFromText(
+  text: string,
+): { connectsFrom?: string; connectsTo?: string } {
+  if (!text) return {};
+  const patterns: RegExp[] = [
+    /(?:连接|连通|衔接|沟通|贯通)\s*([^与和及至到，,。；;\r\n]{2,20}?)\s*(?:与|和|及|至|到)\s*([^，,。；;！？!?\r\n）)]{2,24})/,
+    /(?:北起|南起|东起|西起|起自|自)\s*([^，,。；;至到抵\r\n]{2,18}?)[，,\s]*(?:北至|南至|东至|西至|直抵|直通|通往|至|到|抵)\s*([^，,。；;！？!?\r\n）)]{2,22})/,
+    /\b(?:connects?|connecting|links?|linking)\s+([A-Za-z0-9' -]{2,28}?)\s+(?:and|to|with)\s+([A-Za-z0-9' -]{2,28}?)(?=[.,;!?\r\n)]|$)/i,
+  ];
+  for (const rx of patterns) {
+    const m = rx.exec(text);
+    if (!m) continue;
+    const from = cleanStreetEndpointName(m[1]);
+    const to = cleanStreetEndpointName(m[2]);
+    if (from && to && from !== to) {
+      return { connectsFrom: from, connectsTo: to };
+    }
+  }
+  return {};
+}
+
 function inferStreetKindFromName(
   name: string,
 ): NonNullable<CityNamedStreetSpec['kind']> {
   if (/铁道|轨道|铁路|轻轨/.test(name)) return 'rail';
   if (/暗巷|巷|弄|胡同/.test(name)) return 'alley';
   if (/小路|土路|林道|乡道/.test(name)) return 'dirt_path';
-  if (/大道|大街|主街|礼仪|通衢|长街/.test(name)) return 'arterial';
+  if (
+    LINEAR_WONDER_SUFFIX_RE.test(name) &&
+    /(?:拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|空中长廊|天廊|奇观大道|大道|御道|大街|长街|大路)$/.test(
+      name,
+    )
+  ) {
+    return 'arterial';
+  }
+  if (/大道|大街|主街|礼仪|通衢|长街|御道/.test(name)) return 'arterial';
   return 'street';
 }
 
 const STREET_NAME_PATTERN =
-  /([\u4e00-\u9fa5A-Za-z0-9]{1,10}(?:商业大道|商业街|酒馆街|大道|大街|主街|商街|长街|暗巷|走廊|街|巷|广场|码头))/g;
+  /([\u4e00-\u9fa5A-Za-z0-9]{1,12}(?:空中长廊|奇观大道|商业大道|商业街|酒馆街|高架桥|拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|栈道|天廊|长廊|回廊|运河|水渠|大道|御道|大街|主街|商街|长街|大路|暗巷|走廊|街|巷|广场|码头))/g;
 
 /* -------------------------------------------------------------------------- */
 /* 4. Public Parser: parseCityBlueprintPrompt                                 */
@@ -2249,29 +2394,68 @@ export function parseCityBlueprintPrompt(
         STREET_NAME_PATTERN.lastIndex = 0;
         let streetMatch: RegExpExecArray | null;
         while ((streetMatch = STREET_NAME_PATTERN.exec(rawToken)) !== null) {
-          const candidateStreet = cleanExtractedName(streetMatch[1], 12);
+          const candidateStreet = cleanExtractedName(streetMatch[1], 16);
           if (candidateStreet.length < 2) continue;
-          // Skip generic non-street phrases like "城门广场" only if empty prefix
-          if (/^(?:街|巷|大道|大街|广场|码头|走廊)$/.test(candidateStreet)) continue;
+          // Skip generic bare suffix words
+          if (
+            /^(?:街|巷|大道|大街|长街|大路|御道|广场|码头|走廊|长廊|回廊|天廊|拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|栈道|运河|水渠)$/.test(
+              candidateStreet,
+            )
+          ) {
+            continue;
+          }
           const streetTierId =
             activeTierId ??
             (tiers.find((t) => t.zIndex === 0)?.id ?? tiers[0].id);
+          const stStyle = inferMonumentalStreetStyleFromName(candidateStreet);
+          const stWidthMeters = inferStreetWidthMetersFromStyle(candidateStreet, stStyle);
+          const stKind = inferStreetKindFromName(candidateStreet);
+          // Look up endpoint clues in the surrounding sentence so splitting on "与" never loses "连接A与B"
+          const localCtxIdx = rawPrompt.indexOf(candidateStreet);
+          const localCtx =
+            localCtxIdx >= 0
+              ? rawPrompt.slice(localCtxIdx, localCtxIdx + candidateStreet.length + 72).split(/[。；;\r\n]/)[0] ?? ''
+              : clause;
+          const endpoints = extractStreetEndpointsFromText(localCtx);
           const key = `${streetTierId}::${candidateStreet}`;
           if (!usedStreetKeys.has(key)) {
             usedStreetKeys.add(key);
-            const stKind = inferStreetKindFromName(candidateStreet);
             namedStreets.push({
               id: `nst_${stSeq++}`,
               name: candidateStreet,
               tierId: streetTierId,
               kind: stKind,
-              summary: `${candidateStreet}，城内人流如织的标志性街道。`,
+              ...(stStyle !== 'normal' ? { style: stStyle } : {}),
+              ...(endpoints.connectsFrom ? { connectsFrom: endpoints.connectsFrom } : {}),
+              ...(endpoints.connectsTo ? { connectsTo: endpoints.connectsTo } : {}),
+              ...(stWidthMeters !== undefined ? { widthMeters: stWidthMeters } : {}),
+              summary:
+                stStyle === 'monumental_bridge'
+                  ? `${candidateStreet}，横跨城内水道的标志性宏伟石桥。`
+                  : stStyle === 'viaduct'
+                    ? `${candidateStreet}，连通高低片区的架空奇观长廊。`
+                    : stStyle === 'grand_avenue'
+                      ? `${candidateStreet}，宽阔庄重的城内仪仗大道。`
+                      : `${candidateStreet}，城内人流如织的标志性街道。`,
             });
+          } else if (endpoints.connectsFrom || endpoints.connectsTo) {
+            const existing = namedStreets.find(
+              (s) => s.tierId === streetTierId && s.name === candidateStreet,
+            );
+            if (existing) {
+              if (!existing.connectsFrom && endpoints.connectsFrom) {
+                existing.connectsFrom = endpoints.connectsFrom;
+              }
+              if (!existing.connectsTo && endpoints.connectsTo) {
+                existing.connectsTo = endpoints.connectsTo;
+              }
+            }
           }
-          // If the entire token was just this street (e.g. "老酒馆街", "白银商业大道"), don't also create a tavern building
+          // If the token is a street/linear wonder, don't also create a building landmark
           if (
-            rawToken.endsWith(streetMatch[1]) &&
-            !/[一二两三四五六七八九十\d]+\s*(?:家|座|间|栋|所|个)/.test(rawToken)
+            LINEAR_WONDER_SUFFIX_RE.test(candidateStreet) ||
+            (rawToken.endsWith(streetMatch[1]) &&
+              !/[一二两三四五六七八九十\d]+\s*(?:家|座|间|栋|所|个)/.test(rawToken))
           ) {
             matchedAsStreet = true;
           }
@@ -2756,6 +2940,28 @@ export function normalizeCityBlueprintSpec(
       )
         ? (item.kind as NonNullable<CityNamedStreetSpec['kind']>)
         : inferStreetKindFromName(name);
+    const inferredStyle = inferMonumentalStreetStyleFromName(name);
+    const style: MonumentalStreetStyle | undefined =
+      typeof item.style === 'string' &&
+      VALID_MONUMENTAL_STREET_STYLES.has(item.style as MonumentalStreetStyle)
+        ? (item.style as MonumentalStreetStyle)
+        : inferredStyle !== 'normal'
+          ? inferredStyle
+          : undefined;
+    const connectsFrom =
+      typeof item.connectsFrom === 'string' && item.connectsFrom.trim().length > 0
+        ? item.connectsFrom.trim().slice(0, 32)
+        : undefined;
+    const connectsTo =
+      typeof item.connectsTo === 'string' && item.connectsTo.trim().length > 0
+        ? item.connectsTo.trim().slice(0, 32)
+        : undefined;
+    const widthMeters =
+      typeof item.widthMeters === 'number' && Number.isFinite(item.widthMeters)
+        ? Math.round(Math.max(4, Math.min(60, item.widthMeters)) * 10) / 10
+        : style && style !== 'normal'
+          ? inferStreetWidthMetersFromStyle(name, style)
+          : undefined;
     const summary =
       typeof item.summary === 'string' && item.summary.trim().length > 0
         ? item.summary.trim().slice(0, 240)
@@ -2766,6 +2972,10 @@ export function normalizeCityBlueprintSpec(
       name,
       tierId,
       kind,
+      ...(style !== undefined ? { style } : {}),
+      ...(connectsFrom !== undefined ? { connectsFrom } : {}),
+      ...(connectsTo !== undefined ? { connectsTo } : {}),
+      ...(widthMeters !== undefined ? { widthMeters } : {}),
       ...(summary !== undefined ? { summary } : {}),
     });
   }

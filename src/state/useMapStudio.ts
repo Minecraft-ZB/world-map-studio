@@ -817,17 +817,38 @@ export function buildCityBlueprintFromWorldbookQuery(
     (parsed.tiers.find((t) => t.zIndex === 0) ?? parsed.tiers[0])?.id ?? 'floor-1f';
   let stSeq = 1;
 
-  for (const stName of queryRes.streets) {
-    const clean = stName.trim();
-    const key = clean.toLowerCase();
-    if (!clean || seenStreetKeys.has(key)) continue;
-    seenStreetKeys.add(key);
-    realStreets.push({
-      id: `wb_st_${stSeq++}`,
-      name: clean,
-      tierId: groundTierId,
-      kind: realStreets.length === 0 ? 'arterial' : 'street',
-    });
+  if (queryRes.namedStreetHints && queryRes.namedStreetHints.length > 0) {
+    for (const stHint of queryRes.namedStreetHints) {
+      const clean = stHint.name.trim();
+      const key = clean.toLowerCase();
+      if (!clean || seenStreetKeys.has(key)) continue;
+      seenStreetKeys.add(key);
+      const stStyle = stHint.style && stHint.style !== 'normal' ? stHint.style : undefined;
+      realStreets.push({
+        id: `wb_st_${stSeq++}`,
+        name: clean,
+        tierId: groundTierId,
+        kind: stHint.kind ?? (realStreets.length === 0 || stStyle ? 'arterial' : 'street'),
+        ...(stStyle ? { style: stStyle } : {}),
+        ...(stHint.connectsFrom ? { connectsFrom: stHint.connectsFrom } : {}),
+        ...(stHint.connectsTo ? { connectsTo: stHint.connectsTo } : {}),
+        ...(stHint.widthMeters !== undefined ? { widthMeters: stHint.widthMeters } : {}),
+        ...(stHint.summary ? { summary: stHint.summary } : {}),
+      });
+    }
+  } else {
+    for (const stName of queryRes.streets) {
+      const clean = stName.trim();
+      const key = clean.toLowerCase();
+      if (!clean || seenStreetKeys.has(key)) continue;
+      seenStreetKeys.add(key);
+      realStreets.push({
+        id: `wb_st_${stSeq++}`,
+        name: clean,
+        tierId: groundTierId,
+        kind: realStreets.length === 0 ? 'arterial' : 'street',
+      });
+    }
   }
 
   const normalized = normalizeCityBlueprintSpec(
@@ -856,6 +877,41 @@ export function buildCityBlueprintFromWorldbookQuery(
   );
   delete normalized.presetId;
   return normalized;
+}
+
+export function collectOtherOverworldSettlementNames(
+  parentDoc: MapDocumentV1 | null | undefined,
+  excludeSettlementId?: string | null,
+  excludeCityTitle?: string | null,
+): string[] {
+  if (!parentDoc) return [];
+  const activeKeys = new Set<string>();
+  if (excludeCityTitle) {
+    const stripped = stripCityMapSuffixes(excludeCityTitle).trim().toLowerCase();
+    if (stripped) activeKeys.add(stripped);
+    const raw = excludeCityTitle.trim().toLowerCase();
+    if (raw) activeKeys.add(raw);
+  }
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string, name: string) => {
+    if (excludeSettlementId && id === excludeSettlementId) return;
+    const clean = name.trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (activeKeys.has(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    names.push(clean);
+  };
+  for (const s of parentDoc.layers.settlements) {
+    push(s.id, s.name);
+  }
+  for (const zl of parentDoc.zLayers ?? []) {
+    for (const s of zl.settlements ?? []) {
+      push(s.id, s.name);
+    }
+  }
+  return names;
 }
 
 function resolveParentSettlementNameForNode(
@@ -5692,10 +5748,18 @@ export function useMapStudio(): UseMapStudioReturn {
               : undefined;
           const queryTargetTitle = options?.title?.trim() || anchorSettlement?.name || '';
           if (queryTargetTitle || anchorSettlement?.name) {
+            const excludeSettlementNames = collectOtherOverworldSettlementNames(
+              parentDoc,
+              anchorSettlement?.id ?? (anchorRef.layer === 'settlements' ? anchorRef.entityId : null),
+              queryTargetTitle || anchorSettlement?.name || null,
+            );
             const wbCity = queryWorldbookForCity(
               mountedWorldbookRef.current,
               queryTargetTitle || anchorSettlement!.name,
-              { parentSettlementName: anchorSettlement?.name },
+              {
+                parentSettlementName: anchorSettlement?.name,
+                excludeSettlementNames,
+              },
             );
             if (wbCity.totalMatchedCount > 0) {
               resolvedCityBlueprint = buildCityBlueprintFromWorldbookQuery(wbCity, {
@@ -6129,8 +6193,21 @@ export function useMapStudio(): UseMapStudioReturn {
       nodesByIdRef.current,
     );
 
+    const curStub = atlasManifestRef.current.nodes[curNodeId];
+    const parentDoc = curStub?.parentNodeId
+      ? nodesByIdRef.current[curStub.parentNodeId]
+      : undefined;
+    const excludeSettlementNames = collectOtherOverworldSettlementNames(
+      parentDoc,
+      curStub?.parentAnchorRef?.layer === 'settlements'
+        ? curStub.parentAnchorRef.entityId
+        : null,
+      curDoc.meta.title,
+    );
+
     const queryRes = queryWorldbookForCity(wb, curDoc.meta.title, {
       parentSettlementName: parentSettlementName ?? undefined,
+      excludeSettlementNames,
     });
     if (queryRes.totalMatchedCount === 0) {
       showToast(
@@ -6140,10 +6217,6 @@ export function useMapStudio(): UseMapStudioReturn {
       return false;
     }
 
-    const curStub = atlasManifestRef.current.nodes[curNodeId];
-    const parentDoc = curStub?.parentNodeId
-      ? nodesByIdRef.current[curStub.parentNodeId]
-      : undefined;
     const parentSettlement =
       parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
         ? parentDoc.layers.settlements.find((s) => s.id === curStub.parentAnchorRef?.entityId)

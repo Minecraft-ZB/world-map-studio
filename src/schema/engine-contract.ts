@@ -229,6 +229,10 @@ export interface StreetBlockZone {
   kind: StreetBlockKind;
   polygon: Vec2[];
   buildings: StreetBuildingFootprint[];
+  /** Optional open interior courtyard / garden polygon carved out by perimeter-block layout. */
+  courtyard?: Vec2[];
+  /** True when the interior courtyard should render lush green lawn / garden shading. */
+  hasCourtyardGarden?: boolean;
 }
 
 export interface StreetWallGate {
@@ -250,6 +254,10 @@ export interface StreetWallRing {
   moatOuterRing?: Vec2[];
   moatInnerRing?: Vec2[];
   bastions?: Vec2[];
+  /** Optional riverbank-terminated wall polylines so walls never spike across rivers. */
+  segments?: Vec2[][];
+  /** Optional twin watergate towers rendered where wall segments meet a river/canal bank. */
+  watergateTowers?: Vec2[];
 }
 
 export interface StreetDistrictLabel {
@@ -356,11 +364,21 @@ export interface CityLandmarkSpec {
   summary?: string;
 }
 
+export type MonumentalStreetStyle =
+  | 'normal'
+  | 'monumental_bridge'
+  | 'viaduct'
+  | 'grand_avenue';
+
 export interface CityNamedStreetSpec {
   id: string;
   name: string;
   tierId: string;
   kind?: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
+  style?: MonumentalStreetStyle;
+  connectsFrom?: string;
+  connectsTo?: string;
+  widthMeters?: number;
   summary?: string;
 }
 
@@ -434,6 +452,10 @@ export interface StreetSegment {
   width: number;
   name?: string;
   isLandmarkStreet?: boolean;
+  style?: MonumentalStreetStyle;
+  connectsFrom?: string;
+  connectsTo?: string;
+  elevated?: boolean;
   summary?: string;
 }
 

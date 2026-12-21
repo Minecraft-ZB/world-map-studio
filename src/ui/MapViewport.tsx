@@ -46,6 +46,7 @@ import {
   subtractRealmOverlap,
 } from '../engine';
 import {
+  MONUMENTAL_STREET_SELECTION_PREFIX,
   MapCanvasRenderer,
   ZOOM_LOD_LABELS_ZH,
   buildInteractiveOverlayModel,
@@ -54,6 +55,7 @@ import {
   computeDynamicMaxZoom,
   computeNative1to1Scale,
   getZoomLodTier,
+  hitTestMonumentalStreet,
   panViewport,
   resolveBackdropBounds,
   screenToWorld,
@@ -72,7 +74,11 @@ import type {
   Vec2,
   ViewportTransform,
 } from '../schema';
-import type { BathymetryHoverInfo, UseMapStudioReturn } from '../state';
+import {
+  collectOtherOverworldSettlementNames,
+  type BathymetryHoverInfo,
+  type UseMapStudioReturn,
+} from '../state';
 import {
   BATHYMETRY_ZONE_LABELS,
   ROUTE_KIND_LABELS,
@@ -569,6 +575,10 @@ export function MapViewport({ studio }: MapViewportProps) {
     mode,
     isEmbed,
     controls,
+    atlasManifest,
+    activeNodeId,
+    nodesById,
+    getNodeDocument,
     atlasBreadcrumb,
     activeParentSettlementName,
     generateDrawerOpen,
@@ -1288,6 +1298,14 @@ export function MapViewport({ studio }: MapViewportProps) {
             setSelection({ layer: 'annotations', entityId: zAnn.id });
             return;
           }
+          const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, worldTolerance);
+          if (hitStreet) {
+            setSelection({
+              layer: 'routes',
+              entityId: `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}`,
+            });
+            return;
+          }
           // Reference layer under onion skin is strictly locked against accidental clicks
           if (activeZLayer.kind !== 'bathymetry') {
             setSelection(null);
@@ -1299,6 +1317,22 @@ export function MapViewport({ studio }: MapViewportProps) {
           layerVisibility: doc.view.layerVisibility,
           includeRegions: true,
         });
+        if (
+          scene.streetLayout &&
+          hit.kind !== 'overlay' &&
+          hit.kind !== 'settlement' &&
+          hit.kind !== 'annotation' &&
+          hit.kind !== 'route'
+        ) {
+          const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, worldTolerance);
+          if (hitStreet) {
+            setSelection({
+              layer: 'routes',
+              entityId: `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}`,
+            });
+            return;
+          }
+        }
         notifyMapClick(hit, screenPt, modifiers);
         return;
       }
@@ -2529,11 +2563,32 @@ export function MapViewport({ studio }: MapViewportProps) {
 
   const streetWorldbookMatch = useMemo(() => {
     if (!showStreetQuickBar || !mountedWorldbook) return null;
+    const activeStub = atlasManifest.nodes[activeNodeId];
+    const parentDoc = activeStub?.parentNodeId
+      ? getNodeDocument(activeStub.parentNodeId) ?? nodesById[activeStub.parentNodeId] ?? null
+      : null;
+    const excludeSettlementNames = collectOtherOverworldSettlementNames(
+      parentDoc,
+      activeStub?.parentAnchorRef?.layer === 'settlements'
+        ? activeStub.parentAnchorRef.entityId
+        : null,
+      doc.meta.title,
+    );
     const res = queryWorldbookForCity(mountedWorldbook, doc.meta.title, {
       parentSettlementName: activeParentSettlementName ?? undefined,
+      excludeSettlementNames,
     });
     return res.totalMatchedCount > 0 ? res : null;
-  }, [activeParentSettlementName, doc.meta.title, mountedWorldbook, showStreetQuickBar]);
+  }, [
+    activeNodeId,
+    activeParentSettlementName,
+    atlasManifest.nodes,
+    doc.meta.title,
+    getNodeDocument,
+    mountedWorldbook,
+    nodesById,
+    showStreetQuickBar,
+  ]);
 
   const showElevationLegend =
     !isEmbed &&

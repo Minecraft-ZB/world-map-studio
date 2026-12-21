@@ -51,9 +51,11 @@ import { estimateTextWidth } from './labels';
 import {
   computeBridgeDimensions,
   computeDockedSailboats,
+  computeMonumentalBridgeGeometry,
   computePitchedRoofFacets,
   computeTreeCanopyLobes,
   derivePitchedRoofColors,
+  isElevatedMonumentalStreet,
   orientRingForNonZero,
   resolveDistrictLabelTracking,
   resolveRingAwareRoofColor,
@@ -1373,6 +1375,246 @@ export function splitWallRingByGates(
   return polylines;
 }
 
+function splitPolylineByGates(
+  polyline: readonly Vec2[],
+  gates: readonly StreetWallGate[],
+  thickness: number,
+): Vec2[][] {
+  if (polyline.length < 2) return [];
+  if (!gates || gates.length === 0) {
+    return [polyline.map((p) => [p[0], p[1]] as Vec2)];
+  }
+
+  const gapRadius = Math.max(3.6, thickness * 1.55);
+  const gapRadiusSq = gapRadius * gapRadius;
+  const polylines: Vec2[][] = [];
+  let current: Vec2[] = [];
+
+  const flushCurrent = (): void => {
+    if (current.length >= 2) {
+      polylines.push(current);
+    }
+    current = [];
+  };
+
+  for (let i = 0; i + 1 < polyline.length; i += 1) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const segLenSq = dx * dx + dy * dy;
+    if (segLenSq < 1e-4) continue;
+
+    const blocked: Array<[number, number]> = [];
+    for (let g = 0; g < gates.length; g += 1) {
+      const [gx, gy] = gates[g].position;
+      const fx = a[0] - gx;
+      const fy = a[1] - gy;
+      const B = 2 * (fx * dx + fy * dy);
+      const C = fx * fx + fy * fy - gapRadiusSq;
+      const disc = B * B - 4 * segLenSq * C;
+      if (disc <= 0) continue;
+      const sqrtD = Math.sqrt(disc);
+      const t0 = Math.max(0, (-B - sqrtD) / (2 * segLenSq));
+      const t1 = Math.min(1, (-B + sqrtD) / (2 * segLenSq));
+      if (t1 - t0 > 1e-4) {
+        blocked.push([t0, t1]);
+      }
+    }
+
+    if (blocked.length === 0) {
+      if (current.length === 0) {
+        current.push([a[0], a[1]], [b[0], b[1]]);
+      } else {
+        current.push([b[0], b[1]]);
+      }
+      continue;
+    }
+
+    blocked.sort((u, v) => u[0] - v[0]);
+    const merged: Array<[number, number]> = [blocked[0]];
+    for (let k = 1; k < blocked.length; k += 1) {
+      const prev = merged[merged.length - 1];
+      if (blocked[k][0] <= prev[1] + 1e-4) {
+        prev[1] = Math.max(prev[1], blocked[k][1]);
+      } else {
+        merged.push(blocked[k]);
+      }
+    }
+
+    let cursor = 0;
+    for (let k = 0; k < merged.length; k += 1) {
+      const [b0, b1] = merged[k];
+      if (b0 > cursor + 1e-4) {
+        const p0: Vec2 = [a[0] + dx * cursor, a[1] + dy * cursor];
+        const p1: Vec2 = [a[0] + dx * b0, a[1] + dy * b0];
+        if (current.length === 0) {
+          current.push(p0, p1);
+        } else {
+          const prev = current[current.length - 1];
+          if (Math.hypot(prev[0] - p0[0], prev[1] - p0[1]) > 0.5) {
+            current.push(p0);
+          }
+          current.push(p1);
+        }
+      }
+      flushCurrent();
+      cursor = Math.max(cursor, b1);
+    }
+
+    if (cursor < 1 - 1e-4) {
+      const p0: Vec2 = [a[0] + dx * cursor, a[1] + dy * cursor];
+      const p1: Vec2 = [b[0], b[1]];
+      current.push(p0, p1);
+    }
+  }
+  flushCurrent();
+  return polylines;
+}
+
+function resolveWallDrawSegments(
+  wall: StreetWallRing,
+  thickness: number,
+): Vec2[][] {
+  if (Array.isArray(wall.segments) && wall.segments.length > 0) {
+    const out: Vec2[][] = [];
+    for (let i = 0; i < wall.segments.length; i += 1) {
+      const seg = wall.segments[i];
+      if (!Array.isArray(seg) || seg.length < 2) continue;
+      const split = splitPolylineByGates(seg, wall.gates, thickness);
+      for (let k = 0; k < split.length; k += 1) {
+        if (split[k].length >= 2) out.push(split[k]);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  return splitWallRingByGates(wall.outerRing, wall.gates, thickness);
+}
+
+interface WallCourtyardThemeColors {
+  stoneFill: string;
+  stoneStroke: string;
+  gardenFill: string;
+  gardenStroke: string;
+  gardenPath: string;
+  shrubFill: string;
+  embankmentShadow: string;
+  embankmentStone: string;
+  embankmentRim: string;
+  monumentalDeck: string;
+  monumentalDeckSeam: string;
+  monumentalParapet: string;
+  monumentalShadow: string;
+  monumentalPier: string;
+  monumentalLabelFill: string;
+  monumentalLabelHalo: string;
+}
+
+function resolvePhase11SurfacePalette(
+  theme: ThemeTokens,
+  isUnderworld: boolean,
+): WallCourtyardThemeColors {
+  if (isUnderworld) {
+    return {
+      stoneFill: '#30293d',
+      stoneStroke: 'rgba(217, 163, 102, 0.28)',
+      gardenFill: '#1d3631',
+      gardenStroke: 'rgba(94, 234, 212, 0.28)',
+      gardenPath: 'rgba(217, 163, 102, 0.26)',
+      shrubFill: '#2f6359',
+      embankmentShadow: 'rgba(3, 2, 8, 0.65)',
+      embankmentStone: '#53475e',
+      embankmentRim: '#d4a36a',
+      monumentalDeck: '#5b4f68',
+      monumentalDeckSeam: 'rgba(253, 230, 138, 0.35)',
+      monumentalParapet: '#e5a95c',
+      monumentalShadow: 'rgba(3, 2, 8, 0.62)',
+      monumentalPier: '#7c6b8c',
+      monumentalLabelFill: '#fef3c7',
+      monumentalLabelHalo: 'rgba(22, 16, 30, 0.94)',
+    };
+  }
+  if (theme.id === 'dark-tactical') {
+    return {
+      stoneFill: '#223045',
+      stoneStroke: 'rgba(148, 163, 184, 0.28)',
+      gardenFill: '#1b3a30',
+      gardenStroke: 'rgba(74, 222, 128, 0.3)',
+      gardenPath: 'rgba(203, 213, 225, 0.24)',
+      shrubFill: '#2e6850',
+      embankmentShadow: 'rgba(2, 6, 23, 0.56)',
+      embankmentStone: '#4b5b70',
+      embankmentRim: '#94a3b8',
+      monumentalDeck: '#d6dee8',
+      monumentalDeckSeam: 'rgba(71, 85, 105, 0.34)',
+      monumentalParapet: '#475569',
+      monumentalShadow: 'rgba(2, 6, 23, 0.52)',
+      monumentalPier: '#94a3b8',
+      monumentalLabelFill: '#0f172a',
+      monumentalLabelHalo: 'rgba(241, 245, 249, 0.95)',
+    };
+  }
+  if (theme.id === 'tracing-overlay') {
+    return {
+      stoneFill: '#f1f3f5',
+      stoneStroke: 'rgba(71, 85, 105, 0.28)',
+      gardenFill: '#e1ede0',
+      gardenStroke: 'rgba(71, 85, 105, 0.3)',
+      gardenPath: 'rgba(100, 116, 139, 0.25)',
+      shrubFill: '#b8d4b7',
+      embankmentShadow: 'rgba(15, 23, 42, 0.14)',
+      embankmentStone: '#cbd5e1',
+      embankmentRim: '#475569',
+      monumentalDeck: '#ffffff',
+      monumentalDeckSeam: 'rgba(71, 85, 105, 0.32)',
+      monumentalParapet: '#334155',
+      monumentalShadow: 'rgba(15, 23, 42, 0.18)',
+      monumentalPier: '#94a3b8',
+      monumentalLabelFill: '#0f172a',
+      monumentalLabelHalo: 'rgba(255, 255, 255, 0.96)',
+    };
+  }
+  if (theme.id === 'modern-atlas') {
+    return {
+      stoneFill: '#efeae0',
+      stoneStroke: 'rgba(100, 116, 139, 0.26)',
+      gardenFill: '#c9e2be',
+      gardenStroke: 'rgba(69, 112, 72, 0.32)',
+      gardenPath: 'rgba(235, 229, 214, 0.8)',
+      shrubFill: '#7cb176',
+      embankmentShadow: 'rgba(15, 23, 42, 0.2)',
+      embankmentStone: '#cbc3b4',
+      embankmentRim: '#64748b',
+      monumentalDeck: '#f5f6f8',
+      monumentalDeckSeam: 'rgba(100, 116, 139, 0.3)',
+      monumentalParapet: '#475569',
+      monumentalShadow: 'rgba(15, 23, 42, 0.26)',
+      monumentalPier: '#cbd5e1',
+      monumentalLabelFill: '#1e293b',
+      monumentalLabelHalo: 'rgba(255, 255, 255, 0.95)',
+    };
+  }
+  // Parchment-fantasy (Paris 1572 / Nördlingen warm atlas look)
+  return {
+    stoneFill: '#ece1c8',
+    stoneStroke: 'rgba(118, 92, 58, 0.28)',
+    gardenFill: '#c8d6a8',
+    gardenStroke: 'rgba(79, 106, 62, 0.34)',
+    gardenPath: 'rgba(241, 232, 206, 0.82)',
+    shrubFill: '#8ca36a',
+    embankmentShadow: 'rgba(62, 42, 22, 0.24)',
+    embankmentStone: '#cbbba0',
+    embankmentRim: '#6b5137',
+    monumentalDeck: '#f4ede0',
+    monumentalDeckSeam: 'rgba(112, 86, 56, 0.28)',
+    monumentalParapet: '#5c432b',
+    monumentalShadow: 'rgba(46, 30, 16, 0.34)',
+    monumentalPier: '#d6c8b0',
+    monumentalLabelFill: '#2f1e10',
+    monumentalLabelHalo: 'rgba(252, 248, 238, 0.96)',
+  };
+}
+
 /**
  * Selects spaced corner bastion tower positions along the city wall ring,
  * keeping clear of gate openings.
@@ -1808,7 +2050,11 @@ export function computeStreetLabelPlacements(
   scaleComp = 1,
 ): StreetLabelPlacement[] {
   const named = streets.filter(
-    (s) => typeof s.name === 'string' && s.name.trim().length > 0 && s.points.length >= 2,
+    (s) =>
+      typeof s.name === 'string' &&
+      s.name.trim().length > 0 &&
+      s.points.length >= 2 &&
+      !isElevatedMonumentalStreet(s),
   );
   if (named.length === 0) return [];
 
@@ -2669,11 +2915,14 @@ function drawWallRingCanvas(
 ): void {
   const style = resolveWallRoleStyle(role, palette);
   const thickness = Math.max(1.8 * unitScale + 1.1, (wall.thickness || 7) * style.thicknessMult);
-  const segments = splitWallRingByGates(wall.outerRing, wall.gates, thickness);
+  const hasRiverSegments = Array.isArray(wall.segments) && wall.segments.some((s) => s.length >= 2);
+  const segments = resolveWallDrawSegments(wall, thickness);
   const bastions =
     wall.bastions && wall.bastions.length > 0
       ? wall.bastions
-      : selectWallBastionPoints(wall.outerRing, wall.gates, thickness, unitScale);
+      : hasRiverSegments
+        ? []
+        : selectWallBastionPoints(wall.outerRing, wall.gates, thickness, unitScale);
   const shX = 2.4 * unitScale;
   const shY = 2.9 * unitScale;
   const strokeFactor = Math.min(unitScale, scaleComp);
@@ -2776,6 +3025,50 @@ function drawWallRingCanvas(
     }
   }
 
+  // 5b. Distinctive twin watergate towers at riverbank wall terminations (Paris 1572 style!)
+  if (Array.isArray(wall.watergateTowers) && wall.watergateTowers.length > 0) {
+    const wtR = Math.max(2.2, thickness * 0.95);
+    for (let i = 0; i < wall.watergateTowers.length; i += 1) {
+      const [wx, wy] = wall.watergateTowers[i];
+      // Ground shadow
+      ctx.fillStyle = palette.wallShadow;
+      ctx.beginPath();
+      ctx.arc(wx + bShX * 1.15, wy + bShY * 1.15, wtR * 1.06, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Outer stone turret plinth & crenellated rim
+      ctx.fillStyle = style.towerFill;
+      ctx.strokeStyle = style.towerStroke;
+      ctx.lineWidth = Math.max(0.42, 1.45 * strokeFactor);
+      ctx.beginPath();
+      ctx.arc(wx, wy, wtR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Conical slate/copper cap accent ring
+      ctx.fillStyle = palette.harborGateAccent;
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      ctx.arc(wx, wy, wtR * 0.56, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      ctx.strokeStyle = '#fef3c7';
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = Math.max(0.28, 0.85 * strokeFactor);
+      ctx.beginPath();
+      ctx.arc(wx, wy, wtR * 0.56, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // Finial highlight dot
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath();
+      ctx.arc(wx - wtR * 0.14, wy - wtR * 0.14, Math.max(0.55, wtR * 0.2), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
   // 6. Twin-tower barbican gatehouses at every gate opening
   for (let i = 0; i < wall.gates.length; i += 1) {
     drawGateCanvas(ctx, wall.gates[i], thickness, palette, scaleComp, style, unitScale);
@@ -2837,8 +3130,335 @@ function drawDistrictLabelsCanvas(
 }
 
 /**
- * Draws category-differentiated architectural roof ornamentation inside a landmark's
- * main footprint on Canvas 2D.
+ * Renders elevated monumental bridges, viaducts, and grand avenues in a dedicated
+ * top-of-geometry pass on Canvas 2D: soft drop shadow onto river/roofs, wide pale
+ * marble/platinum stone deck, stone balustrades + rhythmic piers, symmetric
+ * semicircular mid-span overlook balconies, and bold tangent-aligned deck title.
+ */
+function drawMonumentalStreetsCanvas(
+  ctx: CanvasRenderingContext2D,
+  streets: readonly StreetSegment[],
+  palette: StreetLayoutPalette,
+  p11: WallCourtyardThemeColors,
+  theme: ThemeTokens,
+  scaleComp: number,
+  unitScale = 1,
+): void {
+  const monumental = streets.filter(
+    (s) => isElevatedMonumentalStreet(s) && s.points.length >= 2,
+  );
+  if (monumental.length === 0) return;
+
+  const streetFamily =
+    theme.id === 'parchment-fantasy'
+      ? theme.typography.serifFamily
+      : theme.typography.sansFamily;
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'butt';
+
+  for (let i = 0; i < monumental.length; i += 1) {
+    const seg = monumental[i];
+    const smoothed = smoothRoutePolyline(seg.points, 5);
+    if (smoothed.length < 2) continue;
+
+    const isElevated =
+      Boolean(seg.elevated) || seg.style === 'monumental_bridge' || seg.style === 'viaduct';
+    const deckW = Math.max(isElevated ? 6.5 : 5.5, seg.width);
+    const geom = computeMonumentalBridgeGeometry(smoothed, deckW, unitScale);
+    const parapetOff = geom.halfWidth + Math.max(0.55, 0.95 * unitScale);
+    const shX = isElevated ? Math.max(2.6, 5.2 * unitScale) : Math.max(1.2, 2.2 * unitScale);
+    const shY = isElevated ? Math.max(3.2, 6.4 * unitScale) : Math.max(1.5, 2.8 * unitScale);
+    const leftEdge = offsetPolyline(smoothed, parapetOff);
+    const rightEdge = offsetPolyline(smoothed, -parapetOff);
+
+    // 1. Soft elevated drop shadow cast onto underlying river / streets / roofs
+    ctx.save();
+    ctx.strokeStyle = p11.monumentalShadow;
+    ctx.fillStyle = p11.monumentalShadow;
+    ctx.globalAlpha = isElevated ? 0.56 : 0.3;
+    ctx.lineWidth = deckW + Math.max(1.6, 3.2 * unitScale);
+    ctx.beginPath();
+    traceLine(
+      ctx,
+      smoothed.map((p) => [p[0] + shX, p[1] + shY] as Vec2),
+    );
+    ctx.stroke();
+    if (isElevated && geom.totalLength >= deckW * 2.2) {
+      for (const side of [-1, 1] as const) {
+        const ocx = geom.midpoint[0] + geom.normal[0] * geom.halfWidth * side + shX;
+        const ocy = geom.midpoint[1] + geom.normal[1] * geom.halfWidth * side + shY;
+        ctx.beginPath();
+        ctx.arc(ocx, ocy, geom.overlookRadius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // 2. Outer parapet stone casing
+    ctx.strokeStyle = p11.monumentalParapet;
+    ctx.lineWidth = deckW + Math.max(1.4, 2.8 * unitScale);
+    ctx.beginPath();
+    traceLine(ctx, smoothed);
+    ctx.stroke();
+
+    // 3. Symmetric semicircular mid-span overlook balconies (filled beneath inner deck blend)
+    if (isElevated && geom.totalLength >= deckW * 2.2) {
+      for (const side of [-1, 1] as const) {
+        const ocx = geom.midpoint[0] + geom.normal[0] * geom.halfWidth * side;
+        const ocy = geom.midpoint[1] + geom.normal[1] * geom.halfWidth * side;
+        ctx.fillStyle = p11.monumentalDeck;
+        ctx.strokeStyle = p11.monumentalParapet;
+        ctx.lineWidth = Math.max(0.75, 1.55 * unitScale);
+        ctx.beginPath();
+        ctx.arc(ocx, ocy, geom.overlookRadius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Delicate stone balustrade inner trim ring on overlook balcony
+        ctx.strokeStyle = p11.monumentalDeckSeam;
+        ctx.lineWidth = Math.max(0.35, 0.72 * unitScale);
+        ctx.beginPath();
+        ctx.arc(ocx, ocy, Math.max(1.2, geom.overlookRadius * 0.72), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // 4. Wide pale platinum / warm marble stone deck
+    ctx.strokeStyle = p11.monumentalDeck;
+    ctx.lineWidth = deckW;
+    ctx.beginPath();
+    traceLine(ctx, smoothed);
+    ctx.stroke();
+
+    // 5. Subtle center ceremonial stone seam / paving bands
+    ctx.strokeStyle = p11.monumentalDeckSeam;
+    ctx.lineWidth = Math.max(0.35, 0.8 * unitScale);
+    ctx.setLineDash([Math.max(2.4, 6.2 * unitScale), Math.max(1.8, 4.4 * unitScale)]);
+    ctx.beginPath();
+    traceLine(ctx, smoothed);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 6. Crisp stone balustrades / parapets along both edges
+    ctx.strokeStyle = p11.monumentalParapet;
+    ctx.lineWidth = Math.max(0.55, 1.15 * unitScale);
+    ctx.beginPath();
+    traceLine(ctx, leftEdge);
+    traceLine(ctx, rightEdge);
+    ctx.stroke();
+
+    // 7. Rhythmic bridge piers / stone balusters spaced cleanly along deck
+    if (geom.piers.length > 0) {
+      const pierR = Math.max(0.75, Math.min(2.8, deckW * 0.16));
+      for (let pi = 0; pi < geom.piers.length; pi += 1) {
+        const pier = geom.piers[pi];
+        if (pier.isMidOverlook && isElevated) continue;
+        for (const side of [-1, 1] as const) {
+          const px = pier.point[0] + pier.normal[0] * parapetOff * side;
+          const py = pier.point[1] + pier.normal[1] * parapetOff * side;
+          ctx.fillStyle = p11.monumentalPier;
+          ctx.strokeStyle = p11.monumentalParapet;
+          ctx.lineWidth = Math.max(0.32, 0.72 * unitScale);
+          ctx.beginPath();
+          ctx.arc(px, py, pierR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 8. End abutment stone plazas / pylons framing bridge approaches
+    if (isElevated) {
+      for (const endIdx of [0, smoothed.length - 1] as const) {
+        const endPt = smoothed[endIdx];
+        const nextPt = endIdx === 0 ? smoothed[1] : smoothed[smoothed.length - 2];
+        const dx = endPt[0] - nextPt[0];
+        const dy = endPt[1] - nextPt[1];
+        const len = Math.max(1e-6, Math.hypot(dx, dy));
+        const nx = -dy / len;
+        const ny = dx / len;
+        const pylonR = Math.max(1.1, Math.min(3.2, deckW * 0.2));
+        for (const side of [-1, 1] as const) {
+          const px = endPt[0] + nx * parapetOff * side;
+          const py = endPt[1] + ny * parapetOff * side;
+          ctx.fillStyle = palette.palaceTowerFill;
+          ctx.strokeStyle = p11.monumentalParapet;
+          ctx.lineWidth = Math.max(0.4, 0.9 * unitScale);
+          ctx.fillRect(px - pylonR, py - pylonR, pylonR * 2, pylonR * 2);
+          ctx.strokeRect(px - pylonR, py - pylonR, pylonR * 2, pylonR * 2);
+        }
+      }
+    }
+
+    // 9. Smooth tangent-aligned monumental street / bridge name along deck centerline
+    const cleanName = (seg.name ?? '').trim();
+    if (cleanName && geom.totalLength >= 24) {
+      const angleRad = normalizeUprightAngleRad(geom.angleRad);
+      const fontSize = Math.max(2.0, Math.min(13.5 * scaleComp, Math.max(9.8 * scaleComp, deckW * 0.72)));
+      ctx.save();
+      ctx.translate(geom.midpoint[0], geom.midpoint[1]);
+      ctx.rotate(angleRad);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `700 ${fontSize}px ${streetFamily}`;
+      ctx.strokeStyle = p11.monumentalLabelHalo;
+      ctx.lineWidth = Math.max(0.9, 3.8 * scaleComp);
+      ctx.strokeText(cleanName, 0, 0);
+      ctx.fillStyle = p11.monumentalLabelFill;
+      ctx.fillText(cleanName, 0, 0);
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+}
+
+function buildMonumentalStreetsSvg(
+  streets: readonly StreetSegment[],
+  palette: StreetLayoutPalette,
+  p11: WallCourtyardThemeColors,
+  theme: ThemeTokens,
+  fmt: (n: number) => string,
+  unitScale = 1,
+): string {
+  const monumental = streets.filter(
+    (s) => isElevatedMonumentalStreet(s) && s.points.length >= 2,
+  );
+  if (monumental.length === 0) return '';
+
+  const streetFamily = escapeXmlAttr(
+    theme.id === 'parchment-fantasy'
+      ? theme.typography.serifFamily
+      : theme.typography.sansFamily,
+  );
+  const items: string[] = [];
+
+  for (let i = 0; i < monumental.length; i += 1) {
+    const seg = monumental[i];
+    const smoothed = smoothRoutePolyline(seg.points, 5);
+    if (smoothed.length < 2) continue;
+
+    const isElevated =
+      Boolean(seg.elevated) || seg.style === 'monumental_bridge' || seg.style === 'viaduct';
+    const deckW = Math.max(isElevated ? 6.5 : 5.5, seg.width);
+    const geom = computeMonumentalBridgeGeometry(smoothed, deckW, unitScale);
+    const parapetOff = geom.halfWidth + Math.max(0.55, 0.95 * unitScale);
+    const shX = isElevated ? Math.max(2.6, 5.2 * unitScale) : Math.max(1.2, 2.2 * unitScale);
+    const shY = isElevated ? Math.max(3.2, 6.4 * unitScale) : Math.max(1.5, 2.8 * unitScale);
+    const centerD = linePathSvg(smoothed, fmt);
+    const shadowD = linePathSvg(
+      smoothed.map((p) => [p[0] + shX, p[1] + shY] as Vec2),
+      fmt,
+    );
+    const leftD = linePathSvg(offsetPolyline(smoothed, parapetOff), fmt);
+    const rightD = linePathSvg(offsetPolyline(smoothed, -parapetOff), fmt);
+
+    const pieces: string[] = [];
+    const shColor = safeColor(p11.monumentalShadow, 'rgba(46,30,16,0.34)');
+    const deckColor = safeColor(p11.monumentalDeck, '#f4ede0');
+    const seamColor = safeColor(p11.monumentalDeckSeam, 'rgba(112,86,56,0.28)');
+    const parapetColor = safeColor(p11.monumentalParapet, '#5c432b');
+    const pierColor = safeColor(p11.monumentalPier, '#d6c8b0');
+
+    // Drop shadow
+    pieces.push(
+      `<path d="${shadowD}" fill="none" stroke="${shColor}" stroke-opacity="${isElevated ? '0.56' : '0.3'}" stroke-width="${fmt(deckW + Math.max(1.6, 3.2 * unitScale))}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+    );
+    if (isElevated && geom.totalLength >= deckW * 2.2) {
+      for (const side of [-1, 1] as const) {
+        const ocx = geom.midpoint[0] + geom.normal[0] * geom.halfWidth * side + shX;
+        const ocy = geom.midpoint[1] + geom.normal[1] * geom.halfWidth * side + shY;
+        pieces.push(
+          `<circle cx="${fmt(ocx)}" cy="${fmt(ocy)}" r="${fmt(geom.overlookRadius)}" fill="${shColor}" fill-opacity="0.52"/>`,
+        );
+      }
+    }
+
+    // Outer parapet casing
+    pieces.push(
+      `<path d="${centerD}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(deckW + Math.max(1.4, 2.8 * unitScale))}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+    );
+
+    // Semicircular mid-span overlook balconies
+    if (isElevated && geom.totalLength >= deckW * 2.2) {
+      for (const side of [-1, 1] as const) {
+        const ocx = geom.midpoint[0] + geom.normal[0] * geom.halfWidth * side;
+        const ocy = geom.midpoint[1] + geom.normal[1] * geom.halfWidth * side;
+        pieces.push(
+          `<circle data-bridge-overlook="true" cx="${fmt(ocx)}" cy="${fmt(ocy)}" r="${fmt(geom.overlookRadius)}" fill="${deckColor}" stroke="${parapetColor}" stroke-width="${fmt(Math.max(0.75, 1.55 * unitScale))}"/>`,
+          `<circle cx="${fmt(ocx)}" cy="${fmt(ocy)}" r="${fmt(Math.max(1.2, geom.overlookRadius * 0.72))}" fill="none" stroke="${seamColor}" stroke-width="${fmt(Math.max(0.35, 0.72 * unitScale))}"/>`,
+        );
+      }
+    }
+
+    // Wide marble/platinum stone deck + ceremonial seam + crisp stone balustrades
+    pieces.push(
+      `<path data-monumental-deck="true" d="${centerD}" fill="none" stroke="${deckColor}" stroke-width="${fmt(deckW)}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+      `<path d="${centerD}" fill="none" stroke="${seamColor}" stroke-width="${fmt(Math.max(0.35, 0.8 * unitScale))}" stroke-dasharray="${fmt(Math.max(2.4, 6.2 * unitScale))} ${fmt(Math.max(1.8, 4.4 * unitScale))}"/>`,
+      `<path data-monumental-balustrade="true" d="${leftD}${rightD}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(Math.max(0.55, 1.15 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+
+    // Rhythmic stone bridge piers
+    if (geom.piers.length > 0) {
+      const pierR = Math.max(0.75, Math.min(2.8, deckW * 0.16));
+      for (const pier of geom.piers) {
+        if (pier.isMidOverlook && isElevated) continue;
+        for (const side of [-1, 1] as const) {
+          const px = pier.point[0] + pier.normal[0] * parapetOff * side;
+          const py = pier.point[1] + pier.normal[1] * parapetOff * side;
+          pieces.push(
+            `<circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(pierR)}" fill="${pierColor}" stroke="${parapetColor}" stroke-width="${fmt(Math.max(0.32, 0.72 * unitScale))}"/>`,
+          );
+        }
+      }
+    }
+
+    // End abutment pylons
+    if (isElevated) {
+      const towerFill = safeColor(palette.palaceTowerFill, '#a67462');
+      for (const endIdx of [0, smoothed.length - 1] as const) {
+        const endPt = smoothed[endIdx];
+        const nextPt = endIdx === 0 ? smoothed[1] : smoothed[smoothed.length - 2];
+        const dx = endPt[0] - nextPt[0];
+        const dy = endPt[1] - nextPt[1];
+        const len = Math.max(1e-6, Math.hypot(dx, dy));
+        const nx = -dy / len;
+        const ny = dx / len;
+        const pylonR = Math.max(1.1, Math.min(3.2, deckW * 0.2));
+        for (const side of [-1, 1] as const) {
+          const px = endPt[0] + nx * parapetOff * side;
+          const py = endPt[1] + ny * parapetOff * side;
+          pieces.push(
+            `<rect x="${fmt(px - pylonR)}" y="${fmt(py - pylonR)}" width="${fmt(pylonR * 2)}" height="${fmt(pylonR * 2)}" fill="${towerFill}" stroke="${parapetColor}" stroke-width="${fmt(Math.max(0.4, 0.9 * unitScale))}"/>`,
+          );
+        }
+      }
+    }
+
+    // Tangent-aligned monumental street/bridge name
+    const cleanName = (seg.name ?? '').trim();
+    if (cleanName && geom.totalLength >= 24) {
+      const angleDeg = (normalizeUprightAngleRad(geom.angleRad) * 180) / Math.PI;
+      const fs = Math.max(9.8, Math.min(13.5, deckW * 0.72));
+      pieces.push(
+        `<text data-monumental-label="true" data-landmark-street="${seg.isLandmarkStreet ? 'true' : 'false'}" transform="translate(${fmt(geom.midpoint[0])},${fmt(geom.midpoint[1])}) rotate(${fmt(angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${streetFamily}" font-size="${fmt(fs)}" font-weight="700" fill="${safeColor(p11.monumentalLabelFill, '#2f1e10')}" stroke="${safeColor(p11.monumentalLabelHalo, '#fcf8ee')}" stroke-width="3.6" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(cleanName)}</text>`,
+      );
+    }
+
+    items.push(
+      `<g id="street-monumental-${sanitizeSvgId(seg.id)}" data-street-id="${escapeXmlAttr(seg.id)}" data-street-style="${escapeXmlAttr(seg.style ?? 'monumental_bridge')}" data-elevated="${isElevated ? 'true' : 'false'}">${pieces.join('')}</g>`,
+    );
+  }
+
+  return `<g id="street-monumental-spans">${items.join('')}</g>`;
+}
+
+/**
+ * Draws category-differentiated architectural roof ornamentation & top-down plan
+ * silhouettes (Latin-cross cathedral, H/U palace with forecourt & gardens, cloistered
+ * academy quadrangle, bazaar canopies, keep turrets, train shed, etc.) on Canvas 2D.
  */
 function drawLandmarkRoofDetailCanvas(
   ctx: CanvasRenderingContext2D,
@@ -2868,165 +3488,247 @@ function drawLandmarkRoofDetailCanvas(
 
   switch (lm.category) {
     case 'palace': {
-      // Golden royal double ridge spine + symmetrical colonnade wings + central gilded cupola
-      ctx.strokeStyle = '#fbbf24';
-      ctx.lineWidth = Math.max(0.65, 1.8 * strokeUnit);
+      // Symmetrical H-plan grand palace with formal forecourt plaza, twin imperial garden beds & gilded central cupola
+      const wingW = halfL * 0.42;
+      const wingH = halfS * 1.12;
+      ctx.fillStyle = palette.landmarkCourtyardFill;
+      ctx.strokeStyle = palette.landmarkCourtyardStroke;
+      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
+      // Forecourt entry apron + twin parterre garden beds
+      ctx.fillRect(-halfL * 0.92, -halfS * 1.15, halfL * 1.84, halfS * 0.34);
+      ctx.fillStyle = palette.treeCanopyMid;
+      ctx.globalAlpha = 0.58;
+      ctx.fillRect(-halfL * 0.62, -halfS * 1.08, halfL * 0.46, halfS * 0.22);
+      ctx.fillRect(halfL * 0.16, -halfS * 1.08, halfL * 0.46, halfS * 0.22);
+      ctx.globalAlpha = 1;
+
+      // Flanking H-wings
+      ctx.fillStyle = colors.wingRoof;
+      ctx.strokeStyle = colors.accent;
+      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
+      ctx.fillRect(-halfL * 0.96, -wingH * 0.72, wingW, wingH * 1.44);
+      ctx.strokeRect(-halfL * 0.96, -wingH * 0.72, wingW, wingH * 1.44);
+      ctx.fillRect(halfL * 0.96 - wingW, -wingH * 0.72, wingW, wingH * 1.44);
+      ctx.strokeRect(halfL * 0.96 - wingW, -wingH * 0.72, wingW, wingH * 1.44);
+
+      // Muted royal gold double ridge spine + central domed pavilion
+      ctx.strokeStyle = '#d4af5f';
+      ctx.lineWidth = Math.max(0.55, 1.45 * strokeUnit);
       ctx.beginPath();
-      ctx.moveTo(-halfL, 0);
-      ctx.lineTo(halfL, 0);
-      ctx.moveTo(0, -halfS);
-      ctx.lineTo(0, halfS);
+      ctx.moveTo(-halfL * 0.9, 0);
+      ctx.lineTo(halfL * 0.9, 0);
+      ctx.moveTo(0, -halfS * 0.75);
+      ctx.lineTo(0, halfS * 0.75);
       ctx.stroke();
 
-      ctx.strokeStyle = 'rgba(254, 243, 199, 0.72)';
-      ctx.lineWidth = Math.max(0.42, 1.0 * strokeUnit);
-      ctx.strokeRect(-halfL * 0.78, -halfS * 0.65, halfL * 1.56, halfS * 1.3);
-
-      ctx.fillStyle = '#fde68a';
-      ctx.strokeStyle = '#b45309';
-      ctx.lineWidth = Math.max(0.48, 1.2 * strokeUnit);
+      ctx.fillStyle = '#e5cf94';
+      ctx.strokeStyle = '#8c6930';
+      ctx.lineWidth = Math.max(0.45, 1.1 * strokeUnit);
       ctx.beginPath();
-      ctx.arc(0, 0, Math.max(2.0, r * 0.56), 0, Math.PI * 2);
+      ctx.arc(0, 0, Math.max(1.8, r * 0.48), 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       break;
     }
     case 'alchemy_guild': {
-      // Arcane teal-violet central dome + twin distillation alembic towers
-      const domeR = Math.max(2.0, r * 0.58);
-      ctx.fillStyle = colors.accent;
-      ctx.globalAlpha = 0.34;
-      ctx.beginPath();
-      ctx.arc(0, 0, domeR * 1.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-
+      // Hexagonal observatory dome + twin curved retort annex towers
+      const hexR = Math.max(2.0, r * 0.62);
+      ctx.fillStyle = palette.isUnderworld ? '#31254a' : '#d8d2ea';
       ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.5, 1.5 * strokeUnit);
+      ctx.lineWidth = Math.max(0.5, 1.35 * strokeUnit);
       ctx.beginPath();
-      ctx.arc(0, 0, domeR, 0, Math.PI * 2);
+      for (let k = 0; k < 6; k += 1) {
+        const th = (k / 6) * Math.PI * 2;
+        const hx = Math.cos(th) * hexR;
+        const hy = Math.sin(th) * hexR;
+        if (k === 0) ctx.moveTo(hx, hy);
+        else ctx.lineTo(hx, hy);
+      }
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
 
       for (const side of [-1, 1] as const) {
-        ctx.fillStyle = palette.isUnderworld ? '#31254a' : '#e2d9f3';
+        ctx.fillStyle = colors.wingRoof;
         ctx.strokeStyle = colors.accent;
-        ctx.lineWidth = Math.max(0.42, 1.1 * strokeUnit);
+        ctx.lineWidth = Math.max(0.42, 1.05 * strokeUnit);
         ctx.beginPath();
-        ctx.arc(side * halfL * 0.65, 0, Math.max(1.2, domeR * 0.44), 0, Math.PI * 2);
+        ctx.arc(side * halfL * 0.72, 0, Math.max(1.2, hexR * 0.46), 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
       break;
     }
     case 'adventurer_guild': {
-      // Heavy timber-and-stone cross-gabled great hall beams
-      ctx.strokeStyle = 'rgba(254, 243, 199, 0.68)';
-      ctx.lineWidth = Math.max(0.5, 1.5 * strokeUnit);
+      // U-shaped guildhall framing a cobbled muster yard + ridge timbers
+      ctx.fillStyle = palette.landmarkCourtyardFill;
+      ctx.strokeStyle = palette.buildingStroke;
+      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
+      ctx.fillRect(-halfL * 0.48, halfS * 0.05, halfL * 0.96, halfS * 0.85);
+      ctx.strokeRect(-halfL * 0.48, halfS * 0.05, halfL * 0.96, halfS * 0.85);
+
+      ctx.strokeStyle = 'rgba(254, 243, 199, 0.72)';
+      ctx.lineWidth = Math.max(0.5, 1.4 * strokeUnit);
       ctx.beginPath();
-      ctx.moveTo(-halfL, 0);
-      ctx.lineTo(halfL, 0);
-      ctx.moveTo(-halfL * 0.45, -halfS);
-      ctx.lineTo(-halfL * 0.45, halfS);
-      ctx.moveTo(halfL * 0.45, -halfS);
-      ctx.lineTo(halfL * 0.45, halfS);
+      ctx.moveTo(-halfL * 0.85, -halfS * 0.35);
+      ctx.lineTo(halfL * 0.85, -halfS * 0.35);
+      ctx.moveTo(-halfL * 0.7, -halfS * 0.35);
+      ctx.lineTo(-halfL * 0.7, halfS * 0.8);
+      ctx.moveTo(halfL * 0.7, -halfS * 0.35);
+      ctx.lineTo(halfL * 0.7, halfS * 0.8);
       ctx.stroke();
       break;
     }
     case 'cathedral': {
-      // Sacred cruciform nave & transept ridge + luminous central rose window
-      ctx.strokeStyle = '#fef3c7';
-      ctx.lineWidth = Math.max(0.7, 2.0 * strokeUnit);
+      // Latin-cross cathedral: long nave + protruding transept arms + semicircular apse + paved western forecourt + crossing cupola
+      const apseR = Math.max(1.8, halfS * 0.48);
+      ctx.fillStyle = colors.wingRoof;
+      ctx.strokeStyle = palette.buildingStroke;
+      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
+      // Transept crossbars
+      ctx.fillRect(-halfL * 0.28, -halfS * 1.48, halfL * 0.54, halfS * 2.96);
+      ctx.strokeRect(-halfL * 0.28, -halfS * 1.48, halfL * 0.54, halfS * 2.96);
+      // Semicircular apse at east end
       ctx.beginPath();
-      ctx.moveTo(-halfL, 0);
-      ctx.lineTo(halfL, 0);
-      ctx.moveTo(-halfL * 0.15, -halfS * 1.15);
-      ctx.lineTo(-halfL * 0.15, halfS * 1.15);
+      ctx.arc(halfL * 0.92, 0, apseR, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
 
-      const roseR = Math.max(2.0, r * 0.54);
-      ctx.fillStyle = 'rgba(253, 224, 71, 0.32)';
-      ctx.strokeStyle = '#fde047';
-      ctx.lineWidth = Math.max(0.48, 1.2 * strokeUnit);
+      // Western paved plaza hint
+      ctx.fillStyle = palette.landmarkCourtyardFill;
+      ctx.fillRect(-halfL * 1.32, -halfS * 0.8, halfL * 0.34, halfS * 1.6);
+
+      // Nave & transept slate ridges + crossing lantern cupola
+      ctx.strokeStyle = '#f5eedc';
+      ctx.lineWidth = Math.max(0.6, 1.7 * strokeUnit);
       ctx.beginPath();
-      ctx.arc(-halfL * 0.15, 0, roseR, 0, Math.PI * 2);
+      ctx.moveTo(-halfL * 0.92, 0);
+      ctx.lineTo(halfL * 0.92 + apseR * 0.6, 0);
+      ctx.moveTo(-halfL * 0.01, -halfS * 1.38);
+      ctx.lineTo(-halfL * 0.01, halfS * 1.38);
+      ctx.stroke();
+
+      ctx.fillStyle = '#e5d3a3';
+      ctx.strokeStyle = '#735a2b';
+      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
+      ctx.beginPath();
+      ctx.arc(-halfL * 0.01, 0, Math.max(1.8, r * 0.44), 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       break;
     }
-    case 'academy': {
-      // Octagonal mage-tower cupola + concentric astrolabe rings
-      const octR = Math.max(2.2, r * 0.68);
+    case 'academy':
+    case 'library': {
+      // Cloistered rectangular quadrangle surrounding an open manicured courtyard + slender corner tower
+      const quadW = halfL * 1.12;
+      const quadH = halfS * 0.94;
+      ctx.fillStyle = lm.category === 'academy' ? palette.treeCanopyLight : palette.landmarkCourtyardFill;
+      ctx.strokeStyle = palette.landmarkCourtyardStroke;
+      ctx.lineWidth = Math.max(0.42, 1.1 * strokeUnit);
+      ctx.fillRect(-quadW * 0.5, -quadH * 0.5, quadW, quadH);
+      ctx.strokeRect(-quadW * 0.5, -quadH * 0.5, quadW, quadH);
+
+      // Inner stone cloister cross-walk
+      ctx.strokeStyle = 'rgba(255, 250, 238, 0.72)';
+      ctx.lineWidth = Math.max(0.32, 0.85 * strokeUnit);
       ctx.beginPath();
-      for (let k = 0; k < 8; k += 1) {
-        const th = (k / 8) * Math.PI * 2 + Math.PI / 8;
-        const ox = Math.cos(th) * octR;
-        const oy = Math.sin(th) * octR;
-        if (k === 0) ctx.moveTo(ox, oy);
-        else ctx.lineTo(ox, oy);
-      }
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(147, 197, 253, 0.25)';
-      ctx.fill();
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.5, 1.45 * strokeUnit);
+      ctx.moveTo(-quadW * 0.5, 0);
+      ctx.lineTo(quadW * 0.5, 0);
+      ctx.moveTo(0, -quadH * 0.5);
+      ctx.lineTo(0, quadH * 0.5);
       ctx.stroke();
 
+      // Slender corner observatory / bell tower
+      ctx.fillStyle = colors.accent;
+      ctx.strokeStyle = palette.buildingStroke;
+      ctx.lineWidth = Math.max(0.4, 1.0 * strokeUnit);
       ctx.beginPath();
-      ctx.arc(0, 0, octR * 0.48, 0, Math.PI * 2);
+      ctx.arc(halfL * 0.78, -halfS * 0.64, Math.max(1.6, r * 0.36), 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
       break;
     }
     case 'market': {
-      // Striped colorful bazaar awning canopies
-      const stripeColors = ['#dc2626', '#f59e0b', '#0d9488', '#e11d48'];
-      const cols = 4;
-      const bandW = (halfL * 1.5) / cols;
-      for (let c = 0; c < cols; c += 1) {
-        ctx.fillStyle = stripeColors[c % stripeColors.length];
-        ctx.globalAlpha = 0.62;
-        ctx.fillRect(-halfL * 0.75 + c * bandW, -halfS * 0.62, bandW * 0.82, halfS * 1.24);
+      // Open stone plaza bordered by 6 striped market stall canopies around a central fountain
+      ctx.fillStyle = palette.landmarkCourtyardFill;
+      ctx.strokeStyle = palette.landmarkCourtyardStroke;
+      ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
+      ctx.fillRect(-halfL * 0.98, -halfS * 0.92, halfL * 1.96, halfS * 1.84);
+      ctx.strokeRect(-halfL * 0.98, -halfS * 0.92, halfL * 1.96, halfS * 1.84);
+
+      const stripeColors = ['#c24b3a', '#d99326', '#2b7a78', '#b85042'];
+      const cols = 3;
+      const bandW = (halfL * 1.56) / cols;
+      for (const row of [-1, 1] as const) {
+        const sy = row < 0 ? -halfS * 0.76 : halfS * 0.32;
+        for (let c = 0; c < cols; c += 1) {
+          const sx = -halfL * 0.78 + c * bandW;
+          ctx.fillStyle = stripeColors[(c + (row > 0 ? 1 : 0)) % stripeColors.length];
+          ctx.fillRect(sx, sy, bandW * 0.82, halfS * 0.44);
+          ctx.fillStyle = 'rgba(255, 250, 238, 0.78)';
+          ctx.fillRect(sx + bandW * 0.28, sy, bandW * 0.24, halfS * 0.44);
+        }
       }
-      ctx.globalAlpha = 1;
+      // Central stone fountain basin
+      ctx.fillStyle = palette.waterFill;
+      ctx.strokeStyle = palette.landmarkCourtyardStroke;
+      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(1.2, r * 0.24), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
       break;
     }
     case 'smith': {
-      // Dark forge hearth ridge + glowing ember furnace chimney
-      ctx.strokeStyle = 'rgba(252, 165, 165, 0.45)';
-      ctx.lineWidth = Math.max(0.45, 1.3 * strokeUnit);
+      // Dark slate forge hall + brick chimney stack + glowing ember hearth vent
+      ctx.strokeStyle = 'rgba(252, 165, 165, 0.42)';
+      ctx.lineWidth = Math.max(0.42, 1.15 * strokeUnit);
       ctx.beginPath();
-      ctx.moveTo(-halfL * 0.85, 0);
-      ctx.lineTo(halfL * 0.85, 0);
+      ctx.moveTo(-halfL * 0.88, -halfS * 0.16);
+      ctx.lineTo(halfL * 0.88, -halfS * 0.16);
       ctx.stroke();
 
-      ctx.fillStyle = '#f97316';
-      ctx.strokeStyle = '#fef08a';
-      ctx.lineWidth = Math.max(0.4, 1.1 * strokeUnit);
+      ctx.fillStyle = '#47332e';
+      ctx.strokeStyle = palette.buildingStroke;
+      ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
+      ctx.fillRect(halfL * 0.34, -halfS * 0.62, halfL * 0.42, halfS * 0.56);
+      ctx.strokeRect(halfL * 0.34, -halfS * 0.62, halfL * 0.42, halfS * 0.56);
+
+      ctx.fillStyle = '#ea580c';
+      ctx.strokeStyle = '#fde68a';
+      ctx.lineWidth = Math.max(0.36, 0.9 * strokeUnit);
       ctx.beginPath();
-      ctx.arc(halfL * 0.4, -halfS * 0.25, Math.max(1.2, r * 0.34), 0, Math.PI * 2);
+      ctx.arc(halfL * 0.55, -halfS * 0.34, Math.max(1.0, r * 0.24), 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       break;
     }
     case 'black_market': {
-      // Clandestine inner violet sanctum outline
+      // Clandestine dashed-rim sunken inner court
+      ctx.fillStyle = palette.landmarkCourtyardFill;
       ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.45, 1.3 * strokeUnit);
-      ctx.setLineDash([Math.max(1.2, 3.5 * strokeUnit), Math.max(1.0, 3 * strokeUnit)]);
-      ctx.strokeRect(-halfL * 0.7, -halfS * 0.62, halfL * 1.4, halfS * 1.24);
+      ctx.lineWidth = Math.max(0.45, 1.2 * strokeUnit);
+      ctx.setLineDash([Math.max(1.2, 3.2 * strokeUnit), Math.max(1.0, 2.6 * strokeUnit)]);
+      ctx.fillRect(-halfL * 0.52, -halfS * 0.46, halfL * 1.04, halfS * 0.92);
+      ctx.strokeRect(-halfL * 0.52, -halfS * 0.46, halfL * 1.04, halfS * 0.92);
       ctx.setLineDash([]);
       break;
     }
     case 'guardhouse': {
-      // Fortified square keep with 4 corner crenellation turrets
-      const kx = halfL * 0.65;
-      const ky = halfS * 0.65;
+      // Fortified square keep with 4 corner round turrets + central parade yard
+      ctx.fillStyle = palette.landmarkCourtyardFill;
+      ctx.fillRect(-halfL * 0.42, -halfS * 0.42, halfL * 0.84, halfS * 0.84);
+
+      const kx = halfL * 0.72;
+      const ky = halfS * 0.72;
       ctx.fillStyle = palette.towerFill;
       ctx.strokeStyle = palette.towerStroke;
       ctx.lineWidth = Math.max(0.38, 1.05 * strokeUnit);
       for (const sx of [-1, 1] as const) {
         for (const sy of [-1, 1] as const) {
           ctx.beginPath();
-          ctx.arc(sx * kx, sy * ky, Math.max(1.0, r * 0.26), 0, Math.PI * 2);
+          ctx.arc(sx * kx, sy * ky, Math.max(1.1, r * 0.28), 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
@@ -3034,22 +3736,28 @@ function drawLandmarkRoofDetailCanvas(
       break;
     }
     case 'station': {
-      // Parallel steel arch shed ribs
-      ctx.strokeStyle = 'rgba(224, 242, 254, 0.65)';
-      ctx.lineWidth = Math.max(0.42, 1.2 * strokeUnit);
+      // Vaulted arched train shed with parallel truss ribs + entry hall
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.72)';
+      ctx.lineWidth = Math.max(0.42, 1.15 * strokeUnit);
       ctx.beginPath();
-      for (let t = -0.65; t <= 0.66; t += 0.325) {
-        ctx.moveTo(halfL * t, -halfS * 0.85);
-        ctx.lineTo(halfL * t, halfS * 0.85);
+      for (let t = -0.7; t <= 0.72; t += 0.28) {
+        ctx.moveTo(halfL * t, -halfS * 0.88);
+        ctx.lineTo(halfL * t, halfS * 0.88);
       }
+      ctx.stroke();
+      ctx.strokeStyle = colors.accent;
+      ctx.lineWidth = Math.max(0.45, 1.1 * strokeUnit);
+      ctx.beginPath();
+      ctx.moveTo(-halfL * 0.92, 0);
+      ctx.lineTo(halfL * 0.92, 0);
       ctx.stroke();
       break;
     }
     case 'hospital': {
-      // Clean sanctuary cross on ivory roof
-      const arm = Math.max(1.8, r * 0.52);
+      // Greek-cross sanctuary pavilion with serene garden corners
+      const arm = Math.max(1.8, r * 0.56);
       ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.8, 2.6 * strokeUnit);
+      ctx.lineWidth = Math.max(0.8, 2.5 * strokeUnit);
       ctx.beginPath();
       ctx.moveTo(-arm, 0);
       ctx.lineTo(arm, 0);
@@ -3059,35 +3767,47 @@ function drawLandmarkRoofDetailCanvas(
       break;
     }
     case 'harbor': {
-      // Timber warehouse gable ribs + quay ridge
-      ctx.strokeStyle = 'rgba(255, 248, 232, 0.52)';
-      ctx.lineWidth = Math.max(0.45, 1.3 * strokeUnit);
+      // Waterfront double-gable warehouse + quay crane arm
+      ctx.strokeStyle = 'rgba(255, 248, 232, 0.56)';
+      ctx.lineWidth = Math.max(0.45, 1.2 * strokeUnit);
       ctx.beginPath();
-      ctx.moveTo(-halfL * 0.85, -halfS * 0.3);
-      ctx.lineTo(halfL * 0.85, -halfS * 0.3);
-      ctx.moveTo(-halfL * 0.85, halfS * 0.3);
-      ctx.lineTo(halfL * 0.85, halfS * 0.3);
+      ctx.moveTo(-halfL * 0.85, -halfS * 0.34);
+      ctx.lineTo(halfL * 0.85, -halfS * 0.34);
+      ctx.moveTo(-halfL * 0.85, halfS * 0.34);
+      ctx.lineTo(halfL * 0.85, halfS * 0.34);
+      ctx.stroke();
+
+      // Timber dockside derrick crane mark
+      ctx.strokeStyle = palette.pierStroke;
+      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
+      ctx.beginPath();
+      ctx.moveTo(halfL * 0.72, halfS * 0.65);
+      ctx.lineTo(halfL * 1.15, halfS * 0.95);
       ctx.stroke();
       break;
     }
     default: {
-      // inn, tavern, library, custom: crisp pitched roof ridge + side dormer highlights
-      ctx.strokeStyle = 'rgba(255, 250, 238, 0.6)';
-      ctx.lineWidth = Math.max(0.45, 1.4 * strokeUnit);
+      // inn, tavern, custom: cozy L-yard inn with warm hearth glow or gabled civic portico
+      ctx.strokeStyle = 'rgba(255, 250, 238, 0.65)';
+      ctx.lineWidth = Math.max(0.45, 1.3 * strokeUnit);
       ctx.beginPath();
-      ctx.moveTo(-halfL * 0.82, 0);
-      ctx.lineTo(halfL * 0.82, 0);
+      ctx.moveTo(-halfL * 0.84, 0);
+      ctx.lineTo(halfL * 0.84, 0);
       ctx.stroke();
 
       if (lm.category === 'inn' || lm.category === 'tavern') {
-        ctx.fillStyle = '#fde047';
+        ctx.fillStyle = palette.landmarkCourtyardFill;
+        ctx.fillRect(-halfL * 0.65, halfS * 0.28, halfL * 0.56, halfS * 0.58);
+        ctx.fillStyle = '#fbbf24';
         ctx.beginPath();
-        ctx.arc(halfL * 0.45, -halfS * 0.35, Math.max(0.9, r * 0.2), 0, Math.PI * 2);
+        ctx.arc(halfL * 0.48, -halfS * 0.32, Math.max(0.95, r * 0.22), 0, Math.PI * 2);
         ctx.fill();
-      } else if (lm.category === 'library') {
-        ctx.strokeStyle = 'rgba(209, 250, 229, 0.52)';
-        ctx.lineWidth = Math.max(0.38, 1.0 * strokeUnit);
-        ctx.strokeRect(-halfL * 0.55, -halfS * 0.48, halfL * 1.1, halfS * 0.96);
+      } else {
+        ctx.strokeStyle = colors.accent;
+        ctx.globalAlpha = 0.65;
+        ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
+        ctx.strokeRect(-halfL * 0.6, -halfS * 0.55, halfL * 1.2, halfS * 1.1);
+        ctx.globalAlpha = 1;
       }
       break;
     }
@@ -3864,6 +4584,7 @@ export function renderStreetLayoutToContext(
   const wallRings = resolveStreetWallRings(layout);
   const suburbZones = layout.suburbZones ?? [];
   const hasExplicitTrees = Array.isArray(layout.trees) && layout.trees.length > 0;
+  const p11 = resolvePhase11SurfacePalette(theme, isUnderworld);
 
   // 0. Subtle city micro-terrain contour lines drawn underneath farm parcels, blocks & roads
   if (layout.microContours && layout.microContours.length > 0) {
@@ -3976,6 +4697,45 @@ export function renderStreetLayoutToContext(
         ctx.arc(px, py, innerR, 0, Math.PI * 2);
         ctx.stroke();
       }
+
+      // Open interior courtyard / garden center carved out by perimeter-block layout
+      if (blk.courtyard && blk.courtyard.length >= 3) {
+        const isGarden = Boolean(blk.hasCourtyardGarden);
+        ctx.beginPath();
+        tracePoly(ctx, blk.courtyard);
+        ctx.fillStyle = isGarden ? p11.gardenFill : p11.stoneFill;
+        ctx.fill('nonzero');
+        ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
+        ctx.lineWidth = Math.max(0.28, 0.85 * Math.min(unitScale, scaleComp));
+        ctx.stroke();
+
+        if (isGarden) {
+          const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
+          const [gMinX, gMinY, gMaxX, gMaxY] = computePolygonBounds(blk.courtyard);
+          const gW = gMaxX - gMinX;
+          const gH = gMaxY - gMinY;
+          if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
+            ctx.strokeStyle = p11.gardenPath;
+            ctx.lineWidth = Math.max(0.42, 1.3 * Math.min(unitScale, scaleComp));
+            ctx.beginPath();
+            ctx.moveTo(gcx - gW * 0.28, gcy);
+            ctx.lineTo(gcx + gW * 0.28, gcy);
+            ctx.moveTo(gcx, gcy - gH * 0.28);
+            ctx.lineTo(gcx, gcy + gH * 0.28);
+            ctx.stroke();
+
+            ctx.fillStyle = p11.shrubFill;
+            const sr = Math.max(1.1, Math.min(3.2, Math.min(gW, gH) * 0.09));
+            for (const sx of [-1, 1] as const) {
+              for (const sy of [-1, 1] as const) {
+                ctx.beginPath();
+                ctx.arc(gcx + sx * gW * 0.16, gcy + sy * gH * 0.16, sr, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+          }
+        }
+      }
     }
     ctx.restore();
   }
@@ -3995,6 +4755,25 @@ export function renderStreetLayoutToContext(
     for (let i = 0; i < layout.waterFeatures.length; i += 1) {
       const wf = layout.waterFeatures[i];
       if (wf.polygon.length >= 3) {
+        // Cut-stone river embankment masonry edging (Paris 1572 quay walls)
+        if (wf.kind === 'river' || wf.kind === 'canal') {
+          ctx.beginPath();
+          tracePoly(ctx, wf.polygon);
+          ctx.strokeStyle = p11.embankmentShadow;
+          ctx.lineWidth = Math.max(2.8, 8.6 * unitScale);
+          ctx.stroke();
+
+          ctx.strokeStyle = p11.embankmentStone;
+          ctx.lineWidth = Math.max(2.1, 6.2 * unitScale);
+          ctx.stroke();
+
+          ctx.strokeStyle = p11.embankmentRim;
+          ctx.lineWidth = Math.max(0.5, 1.5 * waterStrokeFactor);
+          ctx.setLineDash([Math.max(2.2, 5.5 * unitScale), Math.max(1.6, 4.0 * unitScale)]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
         ctx.beginPath();
         tracePoly(ctx, wf.polygon);
         ctx.strokeStyle = palette.waterShallow;
@@ -4063,13 +4842,15 @@ export function renderStreetLayoutToContext(
     }
   }
 
-  // 4. Streets hierarchy (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
+  // 4. Flat ground-level street hierarchy (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
+  //    Only genuinely elevated spans (`monumental_bridge` / `viaduct`) render later above water & roofs!
   if (layout.streets.length > 0) {
-    const dirtPaths = layout.streets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
-    const alleys = layout.streets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
-    const streets = layout.streets.filter((s) => s.kind === 'street' && s.points.length >= 2);
-    const arterials = layout.streets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
-    const rails = layout.streets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
+    const flatStreets = layout.streets.filter((s) => !isElevatedMonumentalStreet(s));
+    const dirtPaths = flatStreets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
+    const alleys = flatStreets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
+    const streets = flatStreets.filter((s) => s.kind === 'street' && s.points.length >= 2);
+    const arterials = flatStreets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
+    const rails = flatStreets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
 
     ctx.save();
     ctx.lineCap = 'round';
@@ -4153,6 +4934,19 @@ export function renderStreetLayoutToContext(
     drawCasedStreetTier(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW, false);
     drawCasedStreetTier(streets, palette.streetCasing, palette.streetFill, streetCasingW, true);
     drawCasedStreetTier(arterials, palette.arterialCasing, palette.arterialFill, arterialCasingW, true);
+
+    const groundAvenues = flatStreets.filter(
+      (s) => s.style === 'grand_avenue' && !s.elevated && s.points.length >= 2,
+    );
+    if (groundAvenues.length > 0) {
+      drawCasedStreetTier(
+        groundAvenues,
+        p11.monumentalParapet,
+        p11.monumentalDeck,
+        arterialCasingW * 1.15,
+        true,
+      );
+    }
 
     for (let i = 0; i < rails.length; i += 1) {
       drawStreetRailCanvas(ctx, rails[i], palette, theme, scaleComp, unitScale);
@@ -4538,6 +5332,11 @@ export function renderStreetLayoutToContext(
       const role = resolveWallRingRole(ring, wi, wallRings.length);
       drawWallRingCanvas(ctx, ring, role, palette, scaleComp, unitScale);
     }
+  }
+
+  // 8b. Dedicated elevated monumental bridges / viaducts / grand avenues pass (above river, roofs & walls!)
+  if (layout.streets.length > 0) {
+    drawMonumentalStreetsCanvas(ctx, layout.streets, palette, p11, theme, labelScaleComp, unitScale);
   }
 
   // 9. Global Zero-Overlap Typography Solver (Landmarks + Vertical Links + District Labels)
@@ -4988,6 +5787,7 @@ function buildLandmarkCategoryGlyphSvg(
 function buildLandmarkRoofDetailSvg(
   lm: RenderedCityLandmark,
   colors: LandmarkVisualStyle,
+  palette: StreetLayoutPalette,
   fmt: (n: number) => string,
 ): string {
   if (lm.footprint.length < 3) return '';
@@ -5000,40 +5800,117 @@ function buildLandmarkRoofDetailSvg(
   const halfL = Math.max(spanW, spanH) * 0.34;
   const halfS = Math.min(spanW, spanH) * 0.28;
   const detailScale = Math.min(1, Math.min(spanW, spanH) / 14);
-  const accent = safeColor(colors.accent, '#f59e0b');
+  const accent = safeColor(colors.accent, '#b59352');
+  const wingFill = safeColor(colors.wingRoof, '#8c5d48');
+  const yardFill = safeColor(palette.landmarkCourtyardFill, '#e4d7b8');
+  const yardStroke = safeColor(palette.landmarkCourtyardStroke, '#735638');
+  const bStroke = safeColor(palette.buildingStroke, '#4a321e');
 
   let inner = '';
   if (lm.category === 'palace') {
+    const wingW = halfL * 0.42;
+    const wingH = halfS * 1.12;
+    const gardenFill = safeColor(palette.treeCanopyMid, '#8ea36d');
     inner =
-      `<path d="M${fmt(-halfL)},0L${fmt(halfL)},0M0,${fmt(-halfS)}L0,${fmt(halfS)}" fill="none" stroke="#fbbf24" stroke-width="${fmt(Math.max(0.65, 1.8 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="0" cy="0" r="${fmt(Math.max(2.0, r * 0.56))}" fill="#fde68a" stroke="#b45309" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}"/>`;
+      `<rect data-lm-plan="palace-forecourt" x="${fmt(-halfL * 0.92)}" y="${fmt(-halfS * 1.15)}" width="${fmt(halfL * 1.84)}" height="${fmt(halfS * 0.34)}" fill="${yardFill}"/>` +
+      `<rect x="${fmt(-halfL * 0.62)}" y="${fmt(-halfS * 1.08)}" width="${fmt(halfL * 0.46)}" height="${fmt(halfS * 0.22)}" fill="${gardenFill}" fill-opacity="0.58"/>` +
+      `<rect x="${fmt(halfL * 0.16)}" y="${fmt(-halfS * 1.08)}" width="${fmt(halfL * 0.46)}" height="${fmt(halfS * 0.22)}" fill="${gardenFill}" fill-opacity="0.58"/>` +
+      `<rect x="${fmt(-halfL * 0.96)}" y="${fmt(-wingH * 0.72)}" width="${fmt(wingW)}" height="${fmt(wingH * 1.44)}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
+      `<rect x="${fmt(halfL * 0.96 - wingW)}" y="${fmt(-wingH * 0.72)}" width="${fmt(wingW)}" height="${fmt(wingH * 1.44)}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
+      `<path d="M${fmt(-halfL * 0.9)},0L${fmt(halfL * 0.9)},0M0,${fmt(-halfS * 0.75)}L0,${fmt(halfS * 0.75)}" fill="none" stroke="#d4af5f" stroke-width="${fmt(Math.max(0.55, 1.45 * detailScale))}" stroke-linecap="round"/>` +
+      `<circle cx="0" cy="0" r="${fmt(Math.max(1.8, r * 0.48))}" fill="#e5cf94" stroke="#8c6930" stroke-width="${fmt(Math.max(0.45, 1.1 * detailScale))}"/>`;
   } else if (lm.category === 'alchemy_guild') {
-    const dr = Math.max(2.0, r * 0.58);
-    inner =
-      `<circle cx="0" cy="0" r="${fmt(dr)}" fill="${accent}" fill-opacity="0.28" stroke="${accent}" stroke-width="${fmt(Math.max(0.5, 1.4 * detailScale))}"/>` +
-      `<circle cx="${fmt(-halfL * 0.65)}" cy="0" r="${fmt(Math.max(1.2, dr * 0.44))}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.1 * detailScale))}"/>` +
-      `<circle cx="${fmt(halfL * 0.65)}" cy="0" r="${fmt(Math.max(1.2, dr * 0.44))}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.1 * detailScale))}"/>`;
-  } else if (lm.category === 'cathedral') {
-    inner =
-      `<path d="M${fmt(-halfL)},0L${fmt(halfL)},0M${fmt(-halfL * 0.15)},${fmt(-halfS * 1.15)}L${fmt(-halfL * 0.15)},${fmt(halfS * 1.15)}" fill="none" stroke="#fef3c7" stroke-width="${fmt(Math.max(0.7, 2 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="${fmt(-halfL * 0.15)}" cy="0" r="${fmt(Math.max(2.0, r * 0.54))}" fill="#fde047" fill-opacity="0.3" stroke="#fde047" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}"/>`;
-  } else if (lm.category === 'academy') {
-    const octR = Math.max(2.2, r * 0.68);
+    const hexR = Math.max(2.0, r * 0.62);
     const pts: string[] = [];
-    for (let k = 0; k < 8; k += 1) {
-      const th = (k / 8) * Math.PI * 2 + Math.PI / 8;
-      pts.push(`${fmt(Math.cos(th) * octR)},${fmt(Math.sin(th) * octR)}`);
+    for (let k = 0; k < 6; k += 1) {
+      const th = (k / 6) * Math.PI * 2;
+      pts.push(`${fmt(Math.cos(th) * hexR)},${fmt(Math.sin(th) * hexR)}`);
     }
-    inner = `<polygon points="${pts.join(' ')}" fill="#93c5fd" fill-opacity="0.24" stroke="${accent}" stroke-width="${fmt(Math.max(0.5, 1.4 * detailScale))}"/>`;
+    const coreFill = palette.isUnderworld ? '#31254a' : '#d8d2ea';
+    inner =
+      `<polygon data-lm-plan="alchemy-hex" points="${pts.join(' ')}" fill="${coreFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.5, 1.35 * detailScale))}"/>` +
+      `<circle cx="${fmt(-halfL * 0.72)}" cy="0" r="${fmt(Math.max(1.2, hexR * 0.46))}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.05 * detailScale))}"/>` +
+      `<circle cx="${fmt(halfL * 0.72)}" cy="0" r="${fmt(Math.max(1.2, hexR * 0.46))}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.05 * detailScale))}"/>`;
+  } else if (lm.category === 'adventurer_guild') {
+    inner =
+      `<rect data-lm-plan="guild-yard" x="${fmt(-halfL * 0.48)}" y="${fmt(halfS * 0.05)}" width="${fmt(halfL * 0.96)}" height="${fmt(halfS * 0.85)}" fill="${yardFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}"/>` +
+      `<path d="M${fmt(-halfL * 0.85)},${fmt(-halfS * 0.35)}L${fmt(halfL * 0.85)},${fmt(-halfS * 0.35)}M${fmt(-halfL * 0.7)},${fmt(-halfS * 0.35)}L${fmt(-halfL * 0.7)},${fmt(halfS * 0.8)}M${fmt(halfL * 0.7)},${fmt(-halfS * 0.35)}L${fmt(halfL * 0.7)},${fmt(halfS * 0.8)}" fill="none" stroke="#fef3c7" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.5, 1.4 * detailScale))}" stroke-linecap="round"/>`;
+  } else if (lm.category === 'cathedral') {
+    const apseR = Math.max(1.8, halfS * 0.48);
+    inner =
+      `<rect data-lm-plan="cathedral-transept" x="${fmt(-halfL * 0.28)}" y="${fmt(-halfS * 1.48)}" width="${fmt(halfL * 0.54)}" height="${fmt(halfS * 2.96)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
+      `<path d="M${fmt(halfL * 0.92)},${fmt(-apseR)}A${fmt(apseR)},${fmt(apseR)} 0 0,1 ${fmt(halfL * 0.92)},${fmt(apseR)}Z" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
+      `<rect x="${fmt(-halfL * 1.32)}" y="${fmt(-halfS * 0.8)}" width="${fmt(halfL * 0.34)}" height="${fmt(halfS * 1.6)}" fill="${yardFill}"/>` +
+      `<path d="M${fmt(-halfL * 0.92)},0L${fmt(halfL * 0.92 + apseR * 0.6)},0M${fmt(-halfL * 0.01)},${fmt(-halfS * 1.38)}L${fmt(-halfL * 0.01)},${fmt(halfS * 1.38)}" fill="none" stroke="#f5eedc" stroke-width="${fmt(Math.max(0.6, 1.7 * detailScale))}" stroke-linecap="round"/>` +
+      `<circle cx="${fmt(-halfL * 0.01)}" cy="0" r="${fmt(Math.max(1.8, r * 0.44))}" fill="#e5d3a3" stroke="#735a2b" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>`;
+  } else if (lm.category === 'academy' || lm.category === 'library') {
+    const quadW = halfL * 1.12;
+    const quadH = halfS * 0.94;
+    const qFill = lm.category === 'academy' ? safeColor(palette.treeCanopyLight, '#adc087') : yardFill;
+    inner =
+      `<rect data-lm-plan="quadrangle" x="${fmt(-quadW * 0.5)}" y="${fmt(-quadH * 0.5)}" width="${fmt(quadW)}" height="${fmt(quadH)}" fill="${qFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.42, 1.1 * detailScale))}"/>` +
+      `<path d="M${fmt(-quadW * 0.5)},0L${fmt(quadW * 0.5)},0M0,${fmt(-quadH * 0.5)}L0,${fmt(quadH * 0.5)}" fill="none" stroke="#fffaf0" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.32, 0.85 * detailScale))}"/>` +
+      `<circle cx="${fmt(halfL * 0.78)}" cy="${fmt(-halfS * 0.64)}" r="${fmt(Math.max(1.6, r * 0.36))}" fill="${accent}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.4, 1.0 * detailScale))}"/>`;
+  } else if (lm.category === 'market') {
+    const stripeColors = ['#c24b3a', '#d99326', '#2b7a78', '#b85042'];
+    const cols = 3;
+    const bandW = (halfL * 1.56) / cols;
+    let stalls = '';
+    for (const row of [-1, 1] as const) {
+      const sy = row < 0 ? -halfS * 0.76 : halfS * 0.32;
+      for (let c = 0; c < cols; c += 1) {
+        const sx = -halfL * 0.78 + c * bandW;
+        const sc = stripeColors[(c + (row > 0 ? 1 : 0)) % stripeColors.length];
+        stalls += `<rect x="${fmt(sx)}" y="${fmt(sy)}" width="${fmt(bandW * 0.82)}" height="${fmt(halfS * 0.44)}" fill="${sc}"/><rect x="${fmt(sx + bandW * 0.28)}" y="${fmt(sy)}" width="${fmt(bandW * 0.24)}" height="${fmt(halfS * 0.44)}" fill="#fffaf0" fill-opacity="0.78"/>`;
+      }
+    }
+    inner =
+      `<rect data-lm-plan="market-plaza" x="${fmt(-halfL * 0.98)}" y="${fmt(-halfS * 0.92)}" width="${fmt(halfL * 1.96)}" height="${fmt(halfS * 1.84)}" fill="${yardFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
+      stalls +
+      `<circle cx="0" cy="0" r="${fmt(Math.max(1.2, r * 0.24))}" fill="${safeColor(palette.waterFill, '#a8c6ce')}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}"/>`;
   } else if (lm.category === 'smith') {
     inner =
-      `<path d="M${fmt(-halfL * 0.85)},0L${fmt(halfL * 0.85)},0" fill="none" stroke="#fca5a5" stroke-opacity="0.5" stroke-width="${fmt(Math.max(0.45, 1.3 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="${fmt(halfL * 0.4)}" cy="${fmt(-halfS * 0.25)}" r="${fmt(Math.max(1.2, r * 0.34))}" fill="#f97316" stroke="#fef08a" stroke-width="${fmt(Math.max(0.4, 1.1 * detailScale))}"/>`;
+      `<path d="M${fmt(-halfL * 0.88)},${fmt(-halfS * 0.16)}L${fmt(halfL * 0.88)},${fmt(-halfS * 0.16)}" fill="none" stroke="#fca5a5" stroke-opacity="0.45" stroke-width="${fmt(Math.max(0.42, 1.15 * detailScale))}" stroke-linecap="round"/>` +
+      `<rect x="${fmt(halfL * 0.34)}" y="${fmt(-halfS * 0.62)}" width="${fmt(halfL * 0.42)}" height="${fmt(halfS * 0.56)}" fill="#47332e" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
+      `<circle cx="${fmt(halfL * 0.55)}" cy="${fmt(-halfS * 0.34)}" r="${fmt(Math.max(1.0, r * 0.24))}" fill="#ea580c" stroke="#fde68a" stroke-width="${fmt(Math.max(0.36, 0.9 * detailScale))}"/>`;
+  } else if (lm.category === 'black_market') {
+    inner = `<rect x="${fmt(-halfL * 0.52)}" y="${fmt(-halfS * 0.46)}" width="${fmt(halfL * 1.04)}" height="${fmt(halfS * 0.92)}" fill="${yardFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}" stroke-dasharray="3.2 2.6"/>`;
+  } else if (lm.category === 'guardhouse') {
+    const kx = halfL * 0.72;
+    const ky = halfS * 0.72;
+    const tr = Math.max(1.1, r * 0.28);
+    const tFill = safeColor(palette.towerFill, '#baa688');
+    const tStroke = safeColor(palette.towerStroke, '#47301c');
+    inner =
+      `<rect x="${fmt(-halfL * 0.42)}" y="${fmt(-halfS * 0.42)}" width="${fmt(halfL * 0.84)}" height="${fmt(halfS * 0.84)}" fill="${yardFill}"/>` +
+      `<circle cx="${fmt(-kx)}" cy="${fmt(-ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
+      `<circle cx="${fmt(kx)}" cy="${fmt(-ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
+      `<circle cx="${fmt(-kx)}" cy="${fmt(ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
+      `<circle cx="${fmt(kx)}" cy="${fmt(ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>`;
+  } else if (lm.category === 'station') {
+    let ribs = '';
+    for (let t = -0.7; t <= 0.72; t += 0.28) {
+      ribs += `M${fmt(halfL * t)},${fmt(-halfS * 0.88)}L${fmt(halfL * t)},${fmt(halfS * 0.88)}`;
+    }
+    inner =
+      `<path d="${ribs}" fill="none" stroke="#e0f2fe" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.42, 1.15 * detailScale))}"/>` +
+      `<path d="M${fmt(-halfL * 0.92)},0L${fmt(halfL * 0.92)},0" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.1 * detailScale))}"/>`;
   } else if (lm.category === 'hospital') {
-    const arm = Math.max(1.8, r * 0.52);
+    const arm = Math.max(1.8, r * 0.56);
     inner = `<path d="M${fmt(-arm)},0L${fmt(arm)},0M0,${fmt(-arm)}L0,${fmt(arm)}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.8, 2.5 * detailScale))}" stroke-linecap="round"/>`;
+  } else if (lm.category === 'harbor') {
+    inner =
+      `<path d="M${fmt(-halfL * 0.85)},${fmt(-halfS * 0.34)}L${fmt(halfL * 0.85)},${fmt(-halfS * 0.34)}M${fmt(-halfL * 0.85)},${fmt(halfS * 0.34)}L${fmt(halfL * 0.85)},${fmt(halfS * 0.34)}" fill="none" stroke="#fff8e8" stroke-opacity="0.56" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}"/>` +
+      `<path d="M${fmt(halfL * 0.72)},${fmt(halfS * 0.65)}L${fmt(halfL * 1.15)},${fmt(halfS * 0.95)}" fill="none" stroke="${safeColor(palette.pierStroke, '#573b21')}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}" stroke-linecap="round"/>`;
+  } else if (lm.category === 'inn' || lm.category === 'tavern') {
+    inner =
+      `<rect x="${fmt(-halfL * 0.65)}" y="${fmt(halfS * 0.28)}" width="${fmt(halfL * 0.56)}" height="${fmt(halfS * 0.58)}" fill="${yardFill}"/>` +
+      `<path d="M${fmt(-halfL * 0.84)},0L${fmt(halfL * 0.84)},0" fill="none" stroke="#fff8e8" stroke-opacity="0.62" stroke-width="${fmt(Math.max(0.45, 1.3 * detailScale))}" stroke-linecap="round"/>` +
+      `<circle cx="${fmt(halfL * 0.48)}" cy="${fmt(-halfS * 0.32)}" r="${fmt(Math.max(0.95, r * 0.22))}" fill="#fbbf24"/>`;
   } else {
-    inner = `<path d="M${fmt(-halfL * 0.82)},0L${fmt(halfL * 0.82)},0" fill="none" stroke="#fff8e8" stroke-opacity="0.55" stroke-width="${fmt(Math.max(0.45, 1.35 * detailScale))}" stroke-linecap="round"/>`;
+    inner =
+      `<path d="M${fmt(-halfL * 0.84)},0L${fmt(halfL * 0.84)},0" fill="none" stroke="#fff8e8" stroke-opacity="0.6" stroke-width="${fmt(Math.max(0.45, 1.3 * detailScale))}" stroke-linecap="round"/>` +
+      `<rect x="${fmt(-halfL * 0.6)}" y="${fmt(-halfS * 0.55)}" width="${fmt(halfL * 1.2)}" height="${fmt(halfS * 1.1)}" fill="none" stroke="${accent}" stroke-opacity="0.65" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>`;
   }
 
   return `<g transform="translate(${fmt(cx)},${fmt(cy)}) rotate(${fmt(angleDeg)})">${inner}</g>`;
@@ -5068,6 +5945,7 @@ export function buildStreetLayoutSvg(
   const wallRings = resolveStreetWallRings(layout);
   const suburbZones = layout.suburbZones ?? [];
   const hasExplicitTrees = Array.isArray(layout.trees) && layout.trees.length > 0;
+  const p11 = resolvePhase11SurfacePalette(theme, palette.isUnderworld);
 
   // 0. Underworld Subterranean Cavern OR Stepped Citadel Terrace Cliff Escarpment (`tierMeta`)
   if (palette.isUnderworld && layout.tierMeta) {
@@ -5262,6 +6140,33 @@ export function buildStreetLayoutSvg(
           `<circle cx="${fmt(px)}" cy="${fmt(py)}" r="3.1" fill="none" stroke="${safeColor(palette.blockStroke, 'rgba(112,86,54,0.3)')}" stroke-width="0.9"/>`,
         );
       }
+
+      if (blk.courtyard && blk.courtyard.length >= 3) {
+        const cyD = polyPathSvg(blk.courtyard, fmt);
+        if (cyD) {
+          const isGarden = Boolean(blk.hasCourtyardGarden);
+          blockItems.push(
+            `<path data-block-courtyard="${isGarden ? 'garden' : 'stone'}" d="${cyD}" fill="${safeColor(isGarden ? p11.gardenFill : p11.stoneFill, '#c8d6a8')}" fill-rule="nonzero" stroke="${safeColor(isGarden ? p11.gardenStroke : p11.stoneStroke, 'rgba(79,106,62,0.34)')}" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}" stroke-linejoin="round"/>`,
+          );
+          if (isGarden) {
+            const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
+            const [gMinX, gMinY, gMaxX, gMaxY] = computePolygonBounds(blk.courtyard);
+            const gW = gMaxX - gMinX;
+            const gH = gMaxY - gMinY;
+            if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
+              const sr = fmt(Math.max(1.1, Math.min(3.2, Math.min(gW, gH) * 0.09)));
+              const shrubFill = safeColor(p11.shrubFill, '#8ca36a');
+              blockItems.push(
+                `<path d="M${fmt(gcx - gW * 0.28)},${fmt(gcy)}L${fmt(gcx + gW * 0.28)},${fmt(gcy)}M${fmt(gcx)},${fmt(gcy - gH * 0.28)}L${fmt(gcx)},${fmt(gcy + gH * 0.28)}" fill="none" stroke="${safeColor(p11.gardenPath, 'rgba(241,232,206,0.82)')}" stroke-width="${fmt(Math.max(0.42, 1.3 * unitScale))}"/>`,
+                `<circle cx="${fmt(gcx - gW * 0.16)}" cy="${fmt(gcy - gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
+                  `<circle cx="${fmt(gcx + gW * 0.16)}" cy="${fmt(gcy - gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
+                  `<circle cx="${fmt(gcx - gW * 0.16)}" cy="${fmt(gcy + gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
+                  `<circle cx="${fmt(gcx + gW * 0.16)}" cy="${fmt(gcy + gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>`,
+              );
+            }
+          }
+        }
+      }
     }
     if (blockItems.length > 0) {
       parts.push(`<g id="street-blocks">${blockItems.join('')}</g>`);
@@ -5294,6 +6199,13 @@ export function buildStreetLayoutSvg(
       const wf = layout.waterFeatures[i];
       const polyD = polyPathSvg(wf.polygon, fmt);
       if (polyD) {
+        if (wf.kind === 'river' || wf.kind === 'canal') {
+          waterItems.push(
+            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentShadow, 'rgba(62,42,22,0.24)')}" stroke-width="${fmt(Math.max(2.8, 8.6 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentStone, '#cbbba0')}" stroke-width="${fmt(Math.max(2.1, 6.2 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentRim, '#6b5137')}" stroke-width="${fmt(Math.max(0.5, 1.5 * unitScale))}" stroke-dasharray="${fmt(Math.max(2.2, 5.5 * unitScale))} ${fmt(Math.max(1.6, 4.0 * unitScale))}" stroke-linejoin="round"/>`,
+          );
+        }
         waterItems.push(
           `<path id="street-water-${sanitizeSvgId(wf.id)}" data-water-kind="${escapeXmlAttr(wf.kind)}" d="${polyD}" fill="${safeColor(palette.waterFill, '#a8c6ce')}" stroke="${safeColor(palette.waterStroke, '#4c6e7b')}" stroke-width="${fmt(Math.max(0.55, 1.45 * unitScale))}" stroke-linejoin="round"/>`,
         );
@@ -5353,14 +6265,15 @@ export function buildStreetLayoutSvg(
     }
   }
 
-  // 4. Streets (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
+  // 4. Flat ground-level streets (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
   if (layout.streets.length > 0) {
     const streetItems: string[] = [];
-    const dirtPaths = layout.streets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
-    const alleys = layout.streets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
-    const streets = layout.streets.filter((s) => s.kind === 'street' && s.points.length >= 2);
-    const arterials = layout.streets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
-    const rails = layout.streets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
+    const flatStreets = layout.streets.filter((s) => !isElevatedMonumentalStreet(s));
+    const dirtPaths = flatStreets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
+    const alleys = flatStreets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
+    const streets = flatStreets.filter((s) => s.kind === 'street' && s.points.length >= 2);
+    const arterials = flatStreets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
+    const rails = flatStreets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
 
     for (const seg of dirtPaths) {
       const smoothed = smoothRoutePolyline(seg.points, 3);
@@ -5404,6 +6317,18 @@ export function buildStreetLayoutSvg(
     pushCasedTierSvg(alleys, palette.alleyCasing, palette.alleyFill, Math.max(0.28, 1.5 * unitScale));
     pushCasedTierSvg(streets, palette.streetCasing, palette.streetFill, Math.max(0.42, 2.1 * unitScale));
     pushCasedTierSvg(arterials, palette.arterialCasing, palette.arterialFill, Math.max(0.62, 2.9 * unitScale));
+
+    const groundAvenues = flatStreets.filter(
+      (s) => s.style === 'grand_avenue' && !s.elevated && s.points.length >= 2,
+    );
+    if (groundAvenues.length > 0) {
+      pushCasedTierSvg(
+        groundAvenues,
+        p11.monumentalParapet,
+        p11.monumentalDeck,
+        Math.max(0.75, 3.35 * unitScale),
+      );
+    }
 
     for (const seg of rails) {
       const smoothed = smoothRoutePolyline(seg.points, 4);
@@ -5681,11 +6606,14 @@ export function buildStreetLayoutSvg(
       const role = resolveWallRingRole(wall, wi, wallRings.length);
       const style = resolveWallRoleStyle(role, palette);
       const thickness = Math.max(1.8 * unitScale + 1.1, (wall.thickness || 7) * style.thicknessMult);
-      const segments = splitWallRingByGates(wall.outerRing, wall.gates, thickness);
+      const hasRiverSegments = Array.isArray(wall.segments) && wall.segments.some((s) => s.length >= 2);
+      const segments = resolveWallDrawSegments(wall, thickness);
       const bastions =
         wall.bastions && wall.bastions.length > 0
           ? wall.bastions
-          : selectWallBastionPoints(wall.outerRing, wall.gates, thickness, unitScale);
+          : hasRiverSegments
+            ? []
+            : selectWallBastionPoints(wall.outerRing, wall.gates, thickness, unitScale);
       const ringItems: string[] = [];
       const wShX = 2.4 * unitScale;
       const wShY = 2.9 * unitScale;
@@ -5778,6 +6706,21 @@ export function buildStreetLayoutSvg(
         );
       }
 
+      if (Array.isArray(wall.watergateTowers) && wall.watergateTowers.length > 0) {
+        const wtR = Math.max(2.2, thickness * 0.95);
+        const capAccent = safeColor(palette.harborGateAccent, '#3f6473');
+        for (const [wx, wy] of wall.watergateTowers) {
+          ringItems.push(
+            `<g data-watergate-tower="true">` +
+              `<circle cx="${fmt(wx + bShX * 1.15)}" cy="${fmt(wy + bShY * 1.15)}" r="${fmt(wtR * 1.06)}" fill="${wShadow}"/>` +
+              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.42, 1.45 * unitScale))}"/>` +
+              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR * 0.56)}" fill="${capAccent}" fill-opacity="0.72" stroke="#fef3c7" stroke-opacity="0.7" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}"/>` +
+              `<circle cx="${fmt(wx - wtR * 0.14)}" cy="${fmt(wy - wtR * 0.14)}" r="${fmt(Math.max(0.55, wtR * 0.2))}" fill="#fffbeb"/>` +
+              `</g>`,
+          );
+        }
+      }
+
       if (ringItems.length > 0) {
         allWallItems.push(
           `<g id="street-wall-ring-${wi}" data-ring-role="${escapeXmlAttr(role)}">${ringItems.join('')}</g>`,
@@ -5787,6 +6730,14 @@ export function buildStreetLayoutSvg(
 
     if (allWallItems.length > 0) {
       parts.push(`<g id="street-wall">${allWallItems.join('')}</g>`);
+    }
+  }
+
+  // 7b. Dedicated elevated monumental bridges / viaducts / grand avenues SVG layer
+  if (layout.streets.length > 0) {
+    const monSvg = buildMonumentalStreetsSvg(layout.streets, palette, p11, theme, fmt, unitScale);
+    if (monSvg) {
+      parts.push(monSvg);
     }
   }
 
@@ -5886,7 +6837,7 @@ export function buildStreetLayoutSvg(
             `<polygon points="${polyPointsSvg(mainFacets.shadedPoly, fmt)}" fill="${safeColor(mainShades.shaded, '#855336')}"/>`,
           );
         }
-        pieces.push(buildLandmarkRoofDetailSvg(lm, colors, fmt));
+        pieces.push(buildLandmarkRoofDetailSvg(lm, colors, palette, fmt));
       }
 
       // Vector category micro-badge medallion

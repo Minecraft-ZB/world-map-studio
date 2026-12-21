@@ -79,6 +79,7 @@ import {
 } from '../schema';
 import {
   buildCityBlueprintFromWorldbookQuery,
+  collectOtherOverworldSettlementNames,
   generateRandomSeed,
   type UseMapStudioReturn,
 } from '../state';
@@ -170,6 +171,16 @@ const NAMED_STREET_KIND_LABELS: Record<NonNullable<CityNamedStreetSpec['kind']>,
   alley: '暗巷',
   rail: '铁道线',
   dirt_path: '土路',
+};
+
+const MONUMENTAL_STREET_STYLE_LABELS: Record<
+  NonNullable<CityNamedStreetSpec['style']>,
+  string
+> = {
+  normal: '常规道路',
+  monumental_bridge: '奇观拱桥',
+  viaduct: '高架长廊',
+  grand_avenue: '宏伟大路',
 };
 
 const QUICK_ADD_LANDMARK_CHIPS: ReadonlyArray<{
@@ -515,6 +526,8 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
   const {
     document: doc,
     scene,
+    atlasManifest,
+    activeNodeId,
     activeZLayer,
     activeParentSettlementName,
     nodesById,
@@ -575,6 +588,38 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
   const effectiveParentSettlementName = isReshapeCurrent
     ? activeParentSettlementName ?? undefined
     : targetSettlement?.name ?? undefined;
+
+  const excludeSettlementNames = useMemo(() => {
+    const activeStub = atlasManifest.nodes[activeNodeId];
+    const targetChildStub = targetChildNodeId ? atlasManifest.nodes[targetChildNodeId] : undefined;
+    const parentDoc = isReshapeCurrent
+      ? activeStub?.parentNodeId
+        ? getNodeDocument(activeStub.parentNodeId) ?? nodesById[activeStub.parentNodeId] ?? null
+        : null
+      : doc;
+    const excludeId = isReshapeCurrent
+      ? activeStub?.parentAnchorRef?.layer === 'settlements'
+        ? activeStub.parentAnchorRef.entityId
+        : null
+      : isReshapeChild
+        ? (targetChildStub?.parentAnchorRef?.layer === 'settlements'
+            ? targetChildStub.parentAnchorRef.entityId
+            : cityBlueprintModalState.targetSettlementId)
+        : targetSettlement?.id ?? null;
+    return collectOtherOverworldSettlementNames(parentDoc, excludeId, initialCityTitle);
+  }, [
+    activeNodeId,
+    atlasManifest.nodes,
+    cityBlueprintModalState.targetSettlementId,
+    doc,
+    getNodeDocument,
+    initialCityTitle,
+    isReshapeChild,
+    isReshapeCurrent,
+    nodesById,
+    targetChildNodeId,
+    targetSettlement?.id,
+  ]);
 
   const [cityTitle, setCityTitle] = useState<string>(initialCityTitle);
   const [promptText, setPromptText] = useState<string>('');
@@ -657,6 +702,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       if (mountedWorldbook) {
         const autoQuery = queryWorldbookForCity(mountedWorldbook, initialCityTitle, {
           parentSettlementName: effectiveParentSettlementName,
+          excludeSettlementNames,
         });
         if (autoQuery.totalMatchedCount > 0) {
           const wbBp = buildCityBlueprintFromWorldbookQuery(autoQuery, {
@@ -754,8 +800,15 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     if (!isOpen || !mountedWorldbook || !effectiveTargetCityName) return null;
     return queryWorldbookForCity(mountedWorldbook, effectiveTargetCityName, {
       parentSettlementName: effectiveParentSettlementName,
+      excludeSettlementNames,
     });
-  }, [effectiveParentSettlementName, effectiveTargetCityName, isOpen, mountedWorldbook]);
+  }, [
+    effectiveParentSettlementName,
+    effectiveTargetCityName,
+    excludeSettlementNames,
+    isOpen,
+    mountedWorldbook,
+  ]);
 
   const showReplacePresetWithWorldbookCta = Boolean(
     isReshape &&
@@ -953,7 +1006,10 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         const cityRes = queryWorldbookForCity(
           mounted,
           cityTitle.trim() || initialCityTitle,
-          { parentSettlementName: effectiveParentSettlementName },
+          {
+            parentSettlementName: effectiveParentSettlementName,
+            excludeSettlementNames,
+          },
         );
         if (cityRes.totalMatchedCount > 0) {
           applyWorldbookCityQueryResult(cityRes, mounted.sourceName);
@@ -2222,6 +2278,27 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                           </option>
                         ))}
                       </select>
+                      <select
+                        aria-label={`选择「${st.name}」奇观样式`}
+                        value={st.style ?? 'normal'}
+                        onChange={(e) => {
+                          const nextStyle = e.target.value as NonNullable<
+                            CityNamedStreetSpec['style']
+                          >;
+                          handleUpdateStreet(st.id, {
+                            style: nextStyle === 'normal' ? undefined : nextStyle,
+                          });
+                        }}
+                        className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                      >
+                        {(
+                          ['normal', 'monumental_bridge', 'viaduct', 'grand_avenue'] as const
+                        ).map((sk) => (
+                          <option key={sk} value={sk}>
+                            {MONUMENTAL_STREET_STYLE_LABELS[sk]}
+                          </option>
+                        ))}
+                      </select>
                       <button
                         type="button"
                         onClick={() => handleDeleteStreet(st.id)}
@@ -2230,6 +2307,49 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                      {(st.style && st.style !== 'normal') ||
+                      st.connectsFrom ||
+                      st.connectsTo ||
+                      st.summary ? (
+                        <div className="flex w-full flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-[var(--wms-text-muted)]">
+                          {st.style && st.style !== 'normal' && (
+                            <span className="rounded-md bg-[var(--wms-accent)]/12 px-1.5 py-0.5 font-medium text-[var(--wms-accent)]">
+                              {MONUMENTAL_STREET_STYLE_LABELS[st.style]}
+                              {st.widthMeters ? ` · ${st.widthMeters}m` : ''}
+                            </span>
+                          )}
+                          <input
+                            type="text"
+                            value={st.connectsFrom ?? ''}
+                            onChange={(e) =>
+                              handleUpdateStreet(st.id, {
+                                connectsFrom: e.target.value || undefined,
+                              })
+                            }
+                            aria-label={`「${st.name}」起点`}
+                            placeholder="起点（如 王宫区）"
+                            className="w-[104px] rounded-md border border-[var(--wms-border)] bg-[var(--wms-surface)] px-1.5 py-0.5 text-[11px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                          />
+                          <span>↔</span>
+                          <input
+                            type="text"
+                            value={st.connectsTo ?? ''}
+                            onChange={(e) =>
+                              handleUpdateStreet(st.id, {
+                                connectsTo: e.target.value || undefined,
+                              })
+                            }
+                            aria-label={`「${st.name}」终点`}
+                            placeholder="终点（如 大教堂）"
+                            className="w-[104px] rounded-md border border-[var(--wms-border)] bg-[var(--wms-surface)] px-1.5 py-0.5 text-[11px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+                          />
+                          {st.summary && (
+                            <span className="min-w-[140px] flex-1 truncate" title={st.summary}>
+                              {st.summary}
+                            </span>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
                   ))}
                 </div>

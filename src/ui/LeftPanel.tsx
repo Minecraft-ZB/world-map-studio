@@ -54,6 +54,7 @@ import {
   type RoadDensityTier,
 } from '../schema';
 import {
+  collectOtherOverworldSettlementNames,
   generateRandomSeed,
   type BackdropImportMode,
   type GenerateDrawerTab,
@@ -689,6 +690,10 @@ export function GenerateTabContent({
     mountWorldbookFile,
     rebuildCurrentCityFromWorldbook,
     activeParentSettlementName,
+    atlasManifest,
+    activeNodeId,
+    nodesById,
+    getNodeDocument,
     atlasBreadcrumb,
     navigateToAtlasNode,
   } = studio;
@@ -700,10 +705,31 @@ export function GenerateTabContent({
   const cityWbFileInputRef = useRef<HTMLInputElement | null>(null);
   const cityWbQuery = useMemo(() => {
     if (!isCitySubMap || !mountedWorldbook) return null;
+    const activeStub = atlasManifest.nodes[activeNodeId];
+    const parentDoc = activeStub?.parentNodeId
+      ? getNodeDocument(activeStub.parentNodeId) ?? nodesById[activeStub.parentNodeId] ?? null
+      : null;
+    const excludeSettlementNames = collectOtherOverworldSettlementNames(
+      parentDoc,
+      activeStub?.parentAnchorRef?.layer === 'settlements'
+        ? activeStub.parentAnchorRef.entityId
+        : null,
+      doc.meta.title,
+    );
     return queryWorldbookForCity(mountedWorldbook, doc.meta.title, {
       parentSettlementName: activeParentSettlementName ?? undefined,
+      excludeSettlementNames,
     });
-  }, [activeParentSettlementName, doc.meta.title, isCitySubMap, mountedWorldbook]);
+  }, [
+    activeNodeId,
+    activeParentSettlementName,
+    atlasManifest.nodes,
+    doc.meta.title,
+    getNodeDocument,
+    isCitySubMap,
+    mountedWorldbook,
+    nodesById,
+  ]);
 
   const [entryTab, setEntryTab] = useState<GenerateDrawerTab>(() =>
     activeBackdrop ? 'backdrop' : 'generate',

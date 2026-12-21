@@ -132,10 +132,15 @@ export {
 } from './drawStreetLayout';
 
 export {
+  MONUMENTAL_STREET_SELECTION_PREFIX,
   derivePitchedRoofColors,
   computePitchedRoofFacets,
   computeBridgeDimensions,
+  computeMonumentalBridgeGeometry,
   computeTreeCanopyLobes,
+  hitTestMonumentalStreet,
+  isElevatedMonumentalStreet,
+  isMonumentalStreet,
   resolveDistrictLabelTracking,
   orientRingForNonZero,
   resolveStreetWallRings,
@@ -143,6 +148,8 @@ export {
   computeDockedSailboats,
   solveMegacityLabels,
   type BridgeDrawDimensions,
+  type MonumentalPierStation,
+  type MonumentalBridgeGeometry,
   type TreeCanopyLobe,
   type PitchedRoofShadingColors,
   type PitchedRoofFacetGeometry,

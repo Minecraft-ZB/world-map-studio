@@ -39,6 +39,10 @@ import {
   STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
 } from '../engine';
 import {
+  MONUMENTAL_STREET_SELECTION_PREFIX,
+  focusPointInViewport,
+} from '../renderer';
+import {
   ALL_ANNOTATION_KINDS,
   ALL_REALM_TYPES,
   ALL_ROUTE_KINDS,
@@ -1291,8 +1295,131 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     );
   }
 
-  /* ---- 2. Route Inspector ---- */
+  /* ---- 2. Route & Monumental Street / Bridge Inspector ---- */
   if (selection.layer === 'routes') {
+    if (selection.entityId.startsWith(MONUMENTAL_STREET_SELECTION_PREFIX)) {
+      const streetId = selection.entityId.slice(MONUMENTAL_STREET_SELECTION_PREFIX.length);
+      const street = scene.streetLayout?.streets?.find((s) => s.id === streetId);
+      if (!street) {
+        return (
+          <div className="py-6 text-center text-[13px] text-[var(--wms-text-muted)]">
+            该奇观通道已不存在。
+          </div>
+        );
+      }
+
+      const styleLabel =
+        street.style === 'monumental_bridge'
+          ? '奇观拱桥'
+          : street.style === 'viaduct'
+            ? '高架长廊'
+            : '宏伟大路';
+      const styleBadgeClass =
+        street.style === 'monumental_bridge'
+          ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+          : street.style === 'viaduct'
+            ? 'border-sky-500/40 bg-sky-500/15 text-sky-800 dark:text-sky-200'
+            : 'border-stone-500/40 bg-stone-500/15 text-stone-800 dark:text-stone-200';
+      const isElevated =
+        Boolean(street.elevated) ||
+        street.style === 'monumental_bridge' ||
+        street.style === 'viaduct';
+      const metersPerUnit = scene.streetLayout?.metersPerUnit ?? 2;
+      let totalUnits = 0;
+      for (let i = 1; i < street.points.length; i += 1) {
+        totalUnits += Math.hypot(
+          street.points[i][0] - street.points[i - 1][0],
+          street.points[i][1] - street.points[i - 1][1],
+        );
+      }
+      const approxLenM = Math.round(totalUnits * metersPerUnit);
+      const approxWidthM = Math.round(street.width * metersPerUnit);
+      const midPt = street.points[Math.floor(street.points.length / 2)] ?? [scene.width * 0.5, scene.height * 0.5];
+
+      return (
+        <div
+          data-testid="monumental-street-inspector"
+          className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]"
+        >
+          <div className="flex flex-col gap-2 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${styleBadgeClass}`}
+              >
+                {styleLabel}
+              </span>
+              {isElevated && (
+                <span className="inline-flex items-center rounded-md border border-[var(--wms-border-strong)] bg-[var(--wms-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--wms-accent)]">
+                  高架跨越
+                </span>
+              )}
+            </div>
+            <h3 className="m-0 text-[16px] font-bold leading-snug text-[var(--wms-text)]">
+              {street.name?.trim() || styleLabel}
+            </h3>
+          </div>
+
+          {(street.connectsFrom || street.connectsTo) && (
+            <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3">
+              <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+                连通区域
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-[var(--wms-text)]">
+                <span className="rounded-md bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[var(--wms-accent)]">
+                  {street.connectsFrom || '城区一端'}
+                </span>
+                <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 text-[var(--wms-text-muted)]" />
+                <span className="rounded-md bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[var(--wms-accent)]">
+                  {street.connectsTo || '城区另一端'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2">
+              <div className="text-[10px] text-[var(--wms-text-muted)]">估算跨度</div>
+              <div className="mt-0.5 text-[13px] font-semibold">
+                {approxLenM > 0 ? `约 ${approxLenM} m` : '—'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2">
+              <div className="text-[10px] text-[var(--wms-text-muted)]">估算宽度</div>
+              <div className="mt-0.5 text-[13px] font-semibold">
+                {approxWidthM > 0 ? `约 ${approxWidthM} m` : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3">
+            <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+              建筑与场景简介
+            </span>
+            <p className="m-0 whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--wms-text)]">
+              {street.summary?.trim() || '暂无更多文字记录。'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = focusPointInViewport(
+                midPt,
+                Math.max(studio.viewport.scale, 1.35),
+                studio.viewport.viewportWidth,
+                studio.viewport.viewportHeight,
+              );
+              studio.setViewportDirect(next);
+            }}
+            className="flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            定位居中
+          </button>
+        </div>
+      );
+    }
+
     const zRoute = isNonSurfaceZLayer
       ? (activeZLayer.routes ?? []).find((r) => r.id === selection.entityId)
       : undefined;
@@ -2240,7 +2367,10 @@ export function InspectorDrawer({ studio }: InspectorDrawerProps) {
     >
       <div className="flex items-center justify-between border-b border-[var(--wms-border)] px-4 py-3">
         <h2 className="m-0 text-[14px] font-semibold text-[var(--wms-text)]">
-          {LAYER_TITLE_MAP[selection.layer]}
+          {selection.layer === 'routes' &&
+          selection.entityId.startsWith(MONUMENTAL_STREET_SELECTION_PREFIX)
+            ? '奇观通道信息'
+            : LAYER_TITLE_MAP[selection.layer]}
         </h2>
         <button
           type="button"
