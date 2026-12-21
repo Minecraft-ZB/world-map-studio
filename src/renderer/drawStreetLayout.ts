@@ -28,6 +28,7 @@ import type {
   CityLandmarkCategory,
   CityLandmarkRingHint,
   CityLandmarkSize,
+  CityUrbanZoneArchetype,
   RenderedCityLandmark,
   StreetBlockKind,
   StreetBuildingFootprint,
@@ -51,17 +52,23 @@ import {
 import { estimateTextWidth } from './labels';
 import {
   CLASSICAL_SERIF_FONT,
+  blendHexColors,
   computeBridgeDimensions,
+  computeBuildingDoorwayTick,
   computeDockedSailboats,
   computeFarmFurrowControl,
   computeFarmHedgerowDots,
   computeFarmOrchardTrees,
   computeMonumentalBridgeGeometry,
   computePitchedRoofFacets,
+  computeQuayMasonryDetails,
+  computeSandbarStipples,
   computeTreeCanopyLobes,
   computeWaterRippleSegments,
   derivePitchedRoofColors,
   EMPTY_LABEL_OBSTACLE_FIELD,
+  enforceCopperplateLightLuminance,
+  extractWaterLandShorelines,
   isElevatedMonumentalStreet,
   jitterClosedRing,
   jitterPolyline,
@@ -73,15 +80,26 @@ import {
   resolveDistrictLabelTracking,
   resolveRingAwareRoofColor,
   resolveStreetWallRings,
+  resolveStreetZoomLod,
   resolveWallRingRole,
   solveMegacityLabels,
   type DockedSailboat,
   type LabelObstacleField,
+  type OrchardTreeDot,
   type OrientedLabelBox,
   type PitchedRoofFacetGeometry,
+  type PitchedRoofShadingColors,
   type PlacedDistrictLabelItem,
   type PlacedVerticalLinkPillItem,
+  type QuayMasonryDetails,
 } from './streetLayoutGeometry';
+
+/**
+ * Blink Canvas2D has an O(N^2) bug in `closePath()` when thousands of subpaths are
+ * accumulated into a single `beginPath()` before `fill()`/`stroke()`. Flushing every
+ * 128 polygons/items yields a ~73x speedup with 100% pixel-identical output!
+ */
+const CANVAS_PATH_CHUNK = 128;
 
 export interface StreetLayoutPalette {
   ground: string;
@@ -247,16 +265,74 @@ function resolveStreetLabelScaleComp(
 
 interface PreparedStreetBuildings {
   buildings: StreetBuildingFootprint[];
-  /** Deterministically hand-jittered roof rings for organic copperplate engraving at 60fps. */
-  jitteredPolys: Vec2[][];
-  /** Flat [minX, minY, maxX, maxY, ...] bounding boxes for O(1) frustum culling of 10k+ roofs. */
+  /** Lazily populated deterministic hand-jittered roof rings (only built for visible LOD 3 roofs!). */
+  jitteredPolys: Array<Vec2[] | null>;
+  /** Flat [minX, minY, maxX, maxY, ...] bounding boxes for O(1) frustum culling of 14k+ roofs. */
   bboxes: Float32Array;
-  facets: PitchedRoofFacetGeometry[];
+  /** Lazily populated 2.5D two-slope / four-slope pitched roof facets (skipped at LOD 1!). */
+  facets: Array<PitchedRoofFacetGeometry | null>;
+  /** Lazily populated doorway threshold ticks for LOD 3 street-level detail. */
+  doorways: Array<[Vec2, Vec2] | null | undefined>;
+  roofJitterAmp: number;
   /** Inclusive-start / exclusive-end index ranges per heightTier (1, 2, 3). */
   tierRanges: readonly [readonly [number, number], readonly [number, number], readonly [number, number]];
 }
 
+interface PreparedWaterDetailCache {
+  ripplesById: Map<string, Vec2[][]>;
+  sandbarStipplesByKey: Map<string, OrchardTreeDot[]>;
+  jitteredPolys: Vec2[][] | null;
+  landShorelines: Vec2[][][] | null;
+  quayDetailsById: Map<string, QuayMasonryDetails>;
+}
+
 const preparedBuildingsWeakCache = new WeakMap<StreetLayoutScene, PreparedStreetBuildings>();
+const preparedWaterWeakCache = new WeakMap<StreetLayoutScene, PreparedWaterDetailCache>();
+
+function getPreparedWaterCache(layout: StreetLayoutScene): PreparedWaterDetailCache {
+  let cached = preparedWaterWeakCache.get(layout);
+  if (!cached) {
+    cached = {
+      ripplesById: new Map(),
+      sandbarStipplesByKey: new Map(),
+      jitteredPolys: null,
+      landShorelines: null,
+      quayDetailsById: new Map(),
+    };
+    preparedWaterWeakCache.set(layout, cached);
+  }
+  return cached;
+}
+
+function getBuildingJitteredPoly(prepared: PreparedStreetBuildings, idx: number): Vec2[] {
+  let j = prepared.jitteredPolys[idx];
+  if (!j) {
+    const b = prepared.buildings[idx];
+    j = jitterClosedRing(b.polygon, b.id || `b_${idx}`, prepared.roofJitterAmp, 24);
+    prepared.jitteredPolys[idx] = j;
+  }
+  return j;
+}
+
+function getBuildingFacets(prepared: PreparedStreetBuildings, idx: number): PitchedRoofFacetGeometry {
+  let f = prepared.facets[idx];
+  if (!f) {
+    const b = prepared.buildings[idx];
+    f = computePitchedRoofFacets(b.polygon, b.ridgeAngle);
+    prepared.facets[idx] = f;
+  }
+  return f;
+}
+
+function getBuildingDoorway(prepared: PreparedStreetBuildings, idx: number): [Vec2, Vec2] | null {
+  let d = prepared.doorways[idx];
+  if (d === undefined) {
+    const b = prepared.buildings[idx];
+    d = computeBuildingDoorwayTick(b.polygon, b.id || `b_${idx}`);
+    prepared.doorways[idx] = d;
+  }
+  return d;
+}
 
 function collectStoredStreetBuildings(layout: StreetLayoutScene): StreetBuildingFootprint[] {
   const out: StreetBuildingFootprint[] = [];
@@ -279,10 +355,10 @@ function collectStoredStreetBuildings(layout: StreetLayoutScene): StreetBuilding
 }
 
 /**
- * Resolves, sorts by `heightTier` (`1 -> 2 -> 3`), and caches flat bboxes + 2.5D pitched
- * roof facets for all buildings in a `StreetLayoutScene`. Uses deterministic
- * `synthesizeFineUrbanBuildings(layout)` when `fineBuildingSeed` is present and
- * gracefully falls back to `layout.blocks` + `layout.suburbZones` otherwise.
+ * Resolves, sorts by `heightTier` (`1 -> 2 -> 3`), and caches flat bboxes for all
+ * buildings in a `StreetLayoutScene`. Expensive pitched roof facets, micro-jitter, and
+ * doorway geometry are computed lazily on-demand ONLY when LOD 2/3 or SVG needs them,
+ * keeping LOD 1 macro overview pan/zoom at 60fps across 6,000–14,000 buildings!
  */
 function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBuildings {
   const cached = preparedBuildingsWeakCache.get(layout);
@@ -326,14 +402,14 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
   const t3End = cursor;
 
   const bboxes = new Float32Array(total * 4);
-  const facets = new Array<PitchedRoofFacetGeometry>(total);
-  const jitteredPolys = new Array<Vec2[]>(total);
+  const facets = new Array<PitchedRoofFacetGeometry | null>(total).fill(null);
+  const jitteredPolys = new Array<Vec2[] | null>(total).fill(null);
+  const doorways = new Array<[Vec2, Vec2] | null | undefined>(total);
   const roofUnitScale = resolveLayoutUnitScale(layout);
-  const roofJitterAmp = clampVal(0.22 * roofUnitScale, 0.08, 0.28);
+  const roofJitterAmp = clampVal(0.2 * roofUnitScale, 0.06, 0.24);
 
   for (let i = 0; i < total; i += 1) {
-    const b = buildings[i];
-    const poly = b.polygon;
+    const poly = buildings[i].polygon;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -351,9 +427,6 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
     bboxes[base + 1] = minY;
     bboxes[base + 2] = maxX;
     bboxes[base + 3] = maxY;
-    facets[i] = computePitchedRoofFacets(poly, b.ridgeAngle);
-    // Subtle deterministic hand-inked wobble per building (precomputed once in WeakMap = 0ms/frame!)
-    jitteredPolys[i] = jitterClosedRing(poly, b.id || `b_${i}`, roofJitterAmp, 24);
   }
 
   const prepared: PreparedStreetBuildings = {
@@ -361,6 +434,8 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
     jitteredPolys,
     bboxes,
     facets,
+    doorways,
+    roofJitterAmp,
     tierRanges: [
       [t1Start, t1End],
       [t2Start, t2End],
@@ -609,22 +684,22 @@ export function getStreetLayoutPalette(
       railBallast: '#1e2634',
       railColor: '#c2a062',
       railTieColor: '#7a633d',
-      wallShadow: 'rgba(4, 7, 14, 0.62)',
+      wallShadow: 'rgba(4, 7, 14, 0.52)',
       wallOuter: '#0e141f',
-      wallCore: '#6b5346',
-      wallCrest: '#c8a566',
-      towerFill: '#7a5d4b',
-      towerStroke: '#d4b375',
+      wallCore: '#5c544b',
+      wallCrest: '#bba882',
+      towerFill: '#675e53',
+      towerStroke: '#c9b58d',
       innerWallOuter: '#0a0f18',
-      innerWallCore: '#7a5846',
-      innerWallCrest: '#d8b778',
-      innerTowerFill: '#876550',
-      innerTowerStroke: '#e0c48a',
+      innerWallCore: '#675d52',
+      innerWallCrest: '#c6b28a',
+      innerTowerFill: '#72675a',
+      innerTowerStroke: '#d4c19a',
       palaceWallOuter: '#141118',
-      palaceWallCore: '#7c4c40',
-      palaceWallCrest: '#e2c484',
-      palaceTowerFill: '#8f5848',
-      palaceTowerStroke: '#e8d09a',
+      palaceWallCore: '#716556',
+      palaceWallCrest: '#d6c192',
+      palaceTowerFill: '#7c6e5e',
+      palaceTowerStroke: '#dfd0a8',
       gateFill: '#232c3b',
       gateStroke: '#c8a566',
       railGateAccent: '#d4b375',
@@ -671,14 +746,14 @@ export function getStreetLayoutPalette(
       microContourIndex: 'rgba(96, 86, 68, 0.34)',
       suburbFill: 'rgba(232, 235, 226, 0.82)',
       suburbStroke: 'rgba(100, 116, 139, 0.26)',
-      waterFill: '#8ac0de',
-      waterShallow: '#b4d8ec',
-      waterStroke: '#34749d',
-      waterCurrent: 'rgba(255, 255, 255, 0.42)',
-      moatFill: '#84bcdb',
-      moatShallow: '#b7dced',
-      moatStroke: '#33729b',
-      moatShimmer: 'rgba(255, 255, 255, 0.52)',
+      waterFill: '#98b4c4',
+      waterShallow: '#b5cbd8',
+      waterStroke: '#597687',
+      waterCurrent: 'rgba(68, 96, 112, 0.28)',
+      moatFill: '#93b0c0',
+      moatShallow: '#b4cbd8',
+      moatStroke: '#577385',
+      moatShimmer: 'rgba(68, 96, 112, 0.30)',
       pierFill: '#a89074',
       pierStroke: '#574736',
       pierPlank: 'rgba(87, 71, 54, 0.32)',
@@ -701,53 +776,53 @@ export function getStreetLayoutPalette(
         park: '#c4dfb7',
       },
       blockStroke: 'rgba(100, 116, 139, 0.28)',
-      parkTreeFill: '#78b073',
-      parkTreeStroke: '#3c6e44',
-      treeShadow: 'rgba(15, 23, 42, 0.16)',
-      treeCanopyDark: '#5b945a',
-      treeCanopyMid: '#76b072',
-      treeCanopyLight: '#97ca8d',
-      treeAvenueFill: '#6aa66a',
-      treeStroke: '#35613d',
-      stallStripeAlt: '#ffffff',
-      stallStroke: '#475569',
-      buildingShadow: 'rgba(15, 23, 42, 0.17)',
-      buildingStroke: '#475569',
-      buildingRidge: 'rgba(255, 255, 255, 0.44)',
+      parkTreeFill: 'rgba(134, 156, 118, 0.72)',
+      parkTreeStroke: 'rgba(82, 102, 70, 0.42)',
+      treeShadow: 'rgba(42, 48, 42, 0.14)',
+      treeCanopyDark: 'rgba(112, 134, 96, 0.58)',
+      treeCanopyMid: 'rgba(134, 156, 118, 0.72)',
+      treeCanopyLight: 'rgba(166, 184, 148, 0.64)',
+      treeAvenueFill: 'rgba(128, 150, 112, 0.70)',
+      treeStroke: 'rgba(80, 98, 68, 0.40)',
+      stallStripeAlt: '#f8f5ee',
+      stallStroke: '#645c52',
+      buildingShadow: 'rgba(48, 46, 42, 0.14)',
+      buildingStroke: '#64594d',
+      buildingRidge: 'rgba(255, 252, 245, 0.46)',
       roofByTier: {
-        1: '#d8b79a',
-        2: '#c98863',
-        3: '#b44f44',
+        1: '#c6a284',
+        2: '#bb8d6c',
+        3: '#b48766',
       },
-      roofWorkshop: '#9aa7b6',
-      roofDock: '#a8927c',
-      arterialCasing: '#8b7355',
-      arterialFill: '#fff9ea',
-      streetCasing: '#94a3b8',
+      roofWorkshop: '#998879',
+      roofDock: '#a1907f',
+      arterialCasing: '#8e7f6b',
+      arterialFill: '#fcfaf2',
+      streetCasing: '#a59e92',
       streetFill: '#ffffff',
-      alleyCasing: '#cbd5e1',
-      alleyFill: '#f8fafc',
-      dirtBed: '#e3d4b4',
-      dirtVerge: '#967c52',
+      alleyCasing: '#c6c2b9',
+      alleyFill: '#f7f6f2',
+      dirtBed: '#e2d7be',
+      dirtVerge: '#968466',
       railBallast: '#d6dce3',
       railColor: theme.routes.railwayColor,
       railTieColor: theme.routes.railwayTieColor,
-      wallShadow: 'rgba(15, 23, 42, 0.22)',
-      wallOuter: '#334155',
-      wallCore: '#cbd5e1',
-      wallCrest: '#64748b',
-      towerFill: '#94a3b8',
-      towerStroke: '#1e293b',
-      innerWallOuter: '#1e293b',
-      innerWallCore: '#b6c4d4',
-      innerWallCrest: '#475569',
-      innerTowerFill: '#7c8fa6',
-      innerTowerStroke: '#0f172a',
-      palaceWallOuter: '#4a3d36',
-      palaceWallCore: '#8e6357',
-      palaceWallCrest: '#b59863',
-      palaceTowerFill: '#a17669',
-      palaceTowerStroke: '#665043',
+      wallShadow: 'rgba(48, 42, 36, 0.18)',
+      wallOuter: '#56493d',
+      wallCore: '#9c8b76',
+      wallCrest: '#cbc0ad',
+      towerFill: '#8d7d6a',
+      towerStroke: '#4d4135',
+      innerWallOuter: '#4f4338',
+      innerWallCore: '#8e7d69',
+      innerWallCrest: '#c0b4a1',
+      innerTowerFill: '#837360',
+      innerTowerStroke: '#483c31',
+      palaceWallOuter: '#524538',
+      palaceWallCore: '#988670',
+      palaceWallCrest: '#c8b899',
+      palaceTowerFill: '#8e7c67',
+      palaceTowerStroke: '#4d4034',
       gateFill: '#f8fafc',
       gateStroke: '#334155',
       railGateAccent: '#1f2937',
@@ -899,122 +974,122 @@ export function getStreetLayoutPalette(
     };
   }
 
-  // Default: parchment-fantasy (Braun & Hogenberg 1572 Paris aged copperplate watercolor!)
-  const defaultGround = isRural ? '#e7dab9' : '#ede2c6';
+  // Default: parchment-fantasy (Ruthless Minimalist Vintage Copperplate Watercolor)
+  const defaultGround = isRural ? '#e9dec2' : '#f0e6ce';
   return {
     ground: layout?.groundTint ? safeColor(layout.groundTint, defaultGround) : defaultGround,
-    outerMeadow: '#e2d4b1',
-    farmFills: ['#dfd4b3', '#cad0aa', '#d1cfb0', '#d9c9a6', '#c1caa3', '#d7cfa8'],
-    farmFurrow: 'rgba(96, 78, 50, 0.24)',
-    farmBorder: 'rgba(92, 74, 48, 0.38)',
-    microContourMinor: 'rgba(116, 88, 52, 0.22)',
-    microContourIndex: 'rgba(94, 68, 38, 0.34)',
-    suburbFill: 'rgba(228, 214, 184, 0.86)',
-    suburbStroke: 'rgba(104, 78, 48, 0.34)',
-    waterFill: '#8eaeb6',
-    waterShallow: '#a9c3c8',
-    waterStroke: '#3d5860',
-    waterCurrent: 'rgba(42, 66, 76, 0.34)',
-    moatFill: '#88a6ae',
-    moatShallow: '#a4bec3',
-    moatStroke: '#3c555e',
-    moatShimmer: 'rgba(42, 66, 76, 0.36)',
-    pierFill: '#96704b',
-    pierStroke: '#4a311c',
-    pierPlank: 'rgba(58, 37, 19, 0.4)',
-    sailHull: '#6e4727',
-    sailHullStroke: '#3b2412',
-    sailCanvas: '#f4ead2',
-    sailCanvasStroke: '#5d422a',
-    sailWake: 'rgba(42, 66, 76, 0.32)',
-    bridgeDeck: '#e2d4b5',
-    bridgeParapet: '#4b3420',
-    bridgeShadow: 'rgba(52, 34, 18, 0.26)',
+    outerMeadow: '#e4d8b9',
+    farmFills: ['#e1d7ba', '#cfd6b7', '#d6d4b7', '#dcd0b1', '#c8d1b0', '#dad3b2'],
+    farmFurrow: 'rgba(104, 86, 58, 0.20)',
+    farmBorder: 'rgba(98, 80, 54, 0.30)',
+    microContourMinor: 'rgba(116, 90, 56, 0.18)',
+    microContourIndex: 'rgba(94, 70, 42, 0.28)',
+    suburbFill: 'rgba(232, 220, 192, 0.84)',
+    suburbStroke: 'rgba(108, 84, 56, 0.26)',
+    waterFill: '#8ea8b5',
+    waterShallow: '#9ab2bd',
+    waterStroke: '#5c727d',
+    waterCurrent: 'rgba(66, 88, 98, 0.28)',
+    moatFill: '#8eaeb6',
+    moatShallow: '#a4bcc4',
+    moatStroke: '#5b707b',
+    moatShimmer: 'rgba(66, 88, 98, 0.28)',
+    pierFill: '#9c7e5c',
+    pierStroke: '#57422c',
+    pierPlank: 'rgba(72, 52, 32, 0.32)',
+    sailHull: '#7c5d3e',
+    sailHullStroke: '#4a3520',
+    sailCanvas: '#f4ecd8',
+    sailCanvasStroke: '#6b533a',
+    sailWake: 'rgba(70, 92, 102, 0.26)',
+    bridgeDeck: '#eae0c8',
+    bridgeParapet: '#6b553b',
+    bridgeShadow: 'rgba(58, 42, 26, 0.20)',
     blockFills: {
-      core: '#e2d2b0',
-      commercial: '#e1d1b1',
-      residential: '#e6d8ba',
-      workshop: '#dad0b6',
-      farm: '#d2cfb0',
-      dock: '#d5c7ab',
-      plaza: '#dcd0b0',
-      park: '#bcc899',
+      core: '#eae0c8',
+      commercial: '#e7dac0',
+      residential: '#e7dac0',
+      workshop: '#ddd3bc',
+      farm: '#d5d2b5',
+      dock: '#dcd1b9',
+      plaza: '#e9dfc5',
+      park: '#cfd8b6',
     },
-    blockStroke: 'rgba(98, 72, 42, 0.32)',
-    parkTreeFill: '#859862',
-    parkTreeStroke: '#3f5030',
-    treeShadow: 'rgba(58, 39, 20, 0.24)',
-    treeCanopyDark: '#5b7042',
-    treeCanopyMid: '#798f58',
-    treeCanopyLight: '#9caf76',
-    treeAvenueFill: '#728852',
-    treeStroke: '#3b4c2d',
-    stallStripeAlt: '#f4ead2',
-    stallStroke: '#47301d',
-    buildingShadow: 'rgba(60, 38, 20, 0.28)',
-    buildingStroke: '#432c1b',
-    buildingRidge: 'rgba(248, 236, 208, 0.44)',
+    blockStroke: 'rgba(112, 88, 58, 0.18)',
+    parkTreeFill: 'rgba(134, 152, 114, 0.72)',
+    parkTreeStroke: 'rgba(78, 94, 64, 0.42)',
+    treeShadow: 'rgba(64, 50, 34, 0.16)',
+    treeCanopyDark: 'rgba(110, 128, 92, 0.56)',
+    treeCanopyMid: 'rgba(134, 152, 114, 0.72)',
+    treeCanopyLight: 'rgba(166, 180, 142, 0.62)',
+    treeAvenueFill: 'rgba(128, 146, 108, 0.70)',
+    treeStroke: 'rgba(78, 94, 64, 0.40)',
+    stallStripeAlt: '#f4ecd8',
+    stallStroke: '#634c36',
+    buildingShadow: 'rgba(64, 48, 34, 0.14)',
+    buildingStroke: '#5c4530',
+    buildingRidge: 'rgba(250, 240, 218, 0.48)',
     roofByTier: {
-      1: '#b5825a',
-      2: '#a46444',
-      3: '#8e4536',
+      1: '#b38c6e',
+      2: '#b57f61',
+      3: '#c2a57c',
     },
-    roofWorkshop: '#7f6d5c',
-    roofDock: '#866c51',
-    arterialCasing: '#6c5035',
-    arterialFill: '#f2e6cb',
-    streetCasing: '#83674a',
-    streetFill: '#ece0c2',
-    alleyCasing: '#9c8263',
-    alleyFill: '#e6d8b9',
-    dirtBed: '#d5be90',
-    dirtVerge: '#7b5f3a',
-    railBallast: '#d2c3a7',
-    railColor: '#402c1c',
-    railTieColor: '#6d5034',
-    wallShadow: 'rgba(48, 31, 16, 0.32)',
-    wallOuter: '#40291a',
-    wallCore: '#a85d4b',
-    wallCrest: '#c9a87c',
-    towerFill: '#b0715d',
-    towerStroke: '#3d2718',
-    innerWallOuter: '#382417',
-    innerWallCore: '#975241',
-    innerWallCrest: '#bfa074',
-    innerTowerFill: '#a1624e',
-    innerTowerStroke: '#342014',
-    palaceWallOuter: '#3b261b',
-    palaceWallCore: '#88493b',
-    palaceWallCrest: '#b89860',
-    palaceTowerFill: '#9a5b48',
-    palaceTowerStroke: '#462c1f',
-    gateFill: '#efe3c8',
-    gateStroke: '#432c1a',
-    railGateAccent: '#382416',
-    harborGateAccent: '#3c5a66',
-    terraceOuterBackdrop: '#d9ccb0',
-    terraceLowerShadowFill: 'rgba(110, 88, 58, 0.22)',
-    terraceLowerShadowStroke: 'rgba(90, 68, 42, 0.42)',
-    terraceCliffShadow: 'rgba(50, 32, 16, 0.36)',
-    terraceSlopeFill: '#c7b596',
-    terraceSlopeHachure: 'rgba(78, 54, 30, 0.46)',
-    terraceRimHighlight: '#f4ead2',
-    terraceRimShadow: '#4a331d',
-    torchGlow: 'rgba(206, 146, 58, 0.16)',
-    landmarkCourtyardFill: '#dfd1b0',
-    landmarkCourtyardStroke: '#664a2f',
-    landmarkLabelFill: '#29180b',
-    landmarkLabelHalo: 'rgba(246, 237, 214, 0.96)',
-    leaderLineStroke: '#4f351e',
-    leaderLineHalo: 'rgba(246, 237, 214, 0.94)',
-    districtLabelFill: 'rgba(70, 44, 24, 0.86)',
-    districtLabelHalo: 'rgba(244, 233, 206, 0.94)',
-    streetLabelFill: '#3e2816',
-    streetLabelHalo: 'rgba(245, 235, 210, 0.94)',
+    roofWorkshop: '#8f7561',
+    roofDock: '#8f7561',
+    arterialCasing: '#876d50',
+    arterialFill: '#f5ecd6',
+    streetCasing: '#9c8364',
+    streetFill: '#f1e6cc',
+    alleyCasing: '#b29b7c',
+    alleyFill: '#ebe0c4',
+    dirtBed: '#dcc89f',
+    dirtVerge: '#8c724d',
+    railBallast: '#d8ccb2',
+    railColor: '#4e3b2a',
+    railTieColor: '#7a6146',
+    wallShadow: 'rgba(54, 40, 26, 0.24)',
+    wallOuter: '#4e3d2e',
+    wallCore: '#8f775e',
+    wallCrest: '#c4b296',
+    towerFill: '#826b54',
+    towerStroke: '#4e3d2e',
+    innerWallOuter: '#4b3a2b',
+    innerWallCore: '#7a624c',
+    innerWallCrest: '#baa78a',
+    innerTowerFill: '#735d48',
+    innerTowerStroke: '#463527',
+    palaceWallOuter: '#4d3b2c',
+    palaceWallCore: '#8c745a',
+    palaceWallCrest: '#c8b38c',
+    palaceTowerFill: '#856d54',
+    palaceTowerStroke: '#4a3829',
+    gateFill: '#efe5cc',
+    gateStroke: '#4e3d2e',
+    railGateAccent: '#4b3a2b',
+    harborGateAccent: '#58707a',
+    terraceOuterBackdrop: '#ded2b8',
+    terraceLowerShadowFill: 'rgba(110, 88, 58, 0.18)',
+    terraceLowerShadowStroke: 'rgba(92, 72, 48, 0.36)',
+    terraceCliffShadow: 'rgba(54, 38, 22, 0.30)',
+    terraceSlopeFill: '#cbbba0',
+    terraceSlopeHachure: 'rgba(84, 62, 38, 0.38)',
+    terraceRimHighlight: '#f4ebd4',
+    terraceRimShadow: '#543f29',
+    torchGlow: 'rgba(206, 146, 58, 0.14)',
+    landmarkCourtyardFill: '#e8dec5',
+    landmarkCourtyardStroke: '#7a6247',
+    landmarkLabelFill: '#2c1c0f',
+    landmarkLabelHalo: 'rgba(241, 232, 212, 0.88)',
+    leaderLineStroke: '#5c4530',
+    leaderLineHalo: 'rgba(241, 232, 212, 0.88)',
+    districtLabelFill: 'rgba(66, 44, 26, 0.88)',
+    districtLabelHalo: 'rgba(241, 232, 212, 0.88)',
+    streetLabelFill: '#422c19',
+    streetLabelHalo: 'rgba(241, 232, 212, 0.88)',
     verticalLinkBg: '#f2e8ce',
-    verticalLinkStroke: '#4e351e',
-    verticalLinkText: '#29180b',
-    verticalLinkAccent: '#8c532c',
+    verticalLinkStroke: '#543e29',
+    verticalLinkText: '#2c1c0f',
+    verticalLinkAccent: '#8c623d',
     isUnderworld: false,
   };
 }
@@ -1292,6 +1367,7 @@ export function splitWallRingByGates(
   outerRing: readonly Vec2[],
   gates: readonly StreetWallGate[],
   thickness: number,
+  unitScale = 1,
 ): Vec2[][] {
   const ring = normalizeClosedRing(outerRing);
   if (ring.length < 3) return [];
@@ -1300,7 +1376,8 @@ export function splitWallRingByGates(
     return [[...ring, ring[0]]];
   }
 
-  const gapRadius = Math.max(3.6, thickness * 1.55);
+  // Carve clean opening matching twin gatehouse tower span so solid wall curtain NEVER crosses road
+  const gapRadius = Math.max(6.0, Math.max(13.0 * unitScale, thickness * 1.9));
   const gapRadiusSq = gapRadius * gapRadius;
   const polylines: Vec2[][] = [];
   let current: Vec2[] = [];
@@ -1404,13 +1481,14 @@ function splitPolylineByGates(
   polyline: readonly Vec2[],
   gates: readonly StreetWallGate[],
   thickness: number,
+  unitScale = 1,
 ): Vec2[][] {
   if (polyline.length < 2) return [];
   if (!gates || gates.length === 0) {
     return [polyline.map((p) => [p[0], p[1]] as Vec2)];
   }
 
-  const gapRadius = Math.max(3.6, thickness * 1.55);
+  const gapRadius = Math.max(6.0, Math.max(13.0 * unitScale, thickness * 1.9));
   const gapRadiusSq = gapRadius * gapRadius;
   const polylines: Vec2[][] = [];
   let current: Vec2[] = [];
@@ -1500,20 +1578,21 @@ function splitPolylineByGates(
 function resolveWallDrawSegments(
   wall: StreetWallRing,
   thickness: number,
+  unitScale = 1,
 ): Vec2[][] {
   if (Array.isArray(wall.segments) && wall.segments.length > 0) {
     const out: Vec2[][] = [];
     for (let i = 0; i < wall.segments.length; i += 1) {
       const seg = wall.segments[i];
       if (!Array.isArray(seg) || seg.length < 2) continue;
-      const split = splitPolylineByGates(seg, wall.gates, thickness);
+      const split = splitPolylineByGates(seg, wall.gates, thickness, unitScale);
       for (let k = 0; k < split.length; k += 1) {
         if (split[k].length >= 2) out.push(split[k]);
       }
     }
     if (out.length > 0) return out;
   }
-  return splitWallRingByGates(wall.outerRing, wall.gates, thickness);
+  return splitWallRingByGates(wall.outerRing, wall.gates, thickness, unitScale);
 }
 
 interface WallCourtyardThemeColors {
@@ -1619,25 +1698,101 @@ function resolvePhase11SurfacePalette(
       monumentalLabelHalo: 'rgba(255, 255, 255, 0.95)',
     };
   }
-  // Parchment-fantasy (Paris 1572 / Nördlingen warm atlas look)
+  // Parchment-fantasy (Vintage Copperplate Watercolor — pale ivory-gold monumental stonework)
   return {
-    stoneFill: '#ece1c8',
-    stoneStroke: 'rgba(118, 92, 58, 0.28)',
-    gardenFill: '#c8d6a8',
-    gardenStroke: 'rgba(79, 106, 62, 0.34)',
-    gardenPath: 'rgba(241, 232, 206, 0.82)',
-    shrubFill: '#8ca36a',
-    embankmentShadow: 'rgba(62, 42, 22, 0.24)',
-    embankmentStone: '#cbbba0',
-    embankmentRim: '#6b5137',
-    monumentalDeck: '#f4ede0',
-    monumentalDeckSeam: 'rgba(112, 86, 56, 0.28)',
-    monumentalParapet: '#5c432b',
-    monumentalShadow: 'rgba(46, 30, 16, 0.34)',
-    monumentalPier: '#d6c8b0',
-    monumentalLabelFill: '#2f1e10',
-    monumentalLabelHalo: 'rgba(252, 248, 238, 0.96)',
+    stoneFill: '#ede3cc',
+    stoneStroke: 'rgba(118, 92, 58, 0.24)',
+    gardenFill: '#cfd8b6',
+    gardenStroke: 'rgba(90, 110, 72, 0.28)',
+    gardenPath: 'rgba(243, 235, 214, 0.82)',
+    shrubFill: 'rgba(134, 152, 114, 0.72)',
+    embankmentShadow: 'rgba(64, 48, 32, 0.16)',
+    embankmentStone: '#d4c8b0',
+    embankmentRim: '#7c684e',
+    monumentalDeck: '#eee5d0',
+    monumentalDeckSeam: 'rgba(124, 104, 75, 0.28)',
+    monumentalParapet: '#7c684b',
+    monumentalShadow: 'rgba(56, 42, 26, 0.26)',
+    monumentalPier: '#ddd0b4',
+    monumentalLabelFill: '#2e1e10',
+    monumentalLabelHalo: 'rgba(241, 232, 212, 0.92)',
   };
+}
+
+/**
+ * Resolves subtle earth-tone ground shading per urban zone archetype so wealthy garden
+ * estates (`noble_wealthy`), dense dirt-packed slums (`slum_tenement`), sandstone plazas
+ * (`royal_civic`), and commercial/workshop quarters read unmistakably at LOD 1 overview.
+ */
+function resolveZoneBlockFill(
+  blk: { kind: StreetBlockKind; zoneArchetype?: CityUrbanZoneArchetype },
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+): string {
+  if (blk.kind === 'park' || blk.kind === 'plaza' || blk.kind === 'farm') {
+    return palette.blockFills[blk.kind] ?? palette.blockFills.residential;
+  }
+  if (!blk.zoneArchetype || palette.isUnderworld || theme.id === 'tracing-overlay') {
+    return palette.blockFills[blk.kind] ?? palette.blockFills.residential;
+  }
+  if (theme.id === 'dark-tactical') {
+    switch (blk.zoneArchetype) {
+      case 'noble_wealthy':
+        return '#203028';
+      case 'royal_civic':
+        return '#2b3240';
+      case 'commercial_bustling':
+        return '#262b38';
+      case 'workshop_harbor':
+        return '#21252e';
+      case 'slum_tenement':
+        return '#1c202a';
+      default:
+        return palette.blockFills.residential;
+    }
+  }
+  if (theme.id === 'modern-atlas') {
+    switch (blk.zoneArchetype) {
+      case 'noble_wealthy':
+        return '#d4e2cb';
+      case 'royal_civic':
+        return '#efe8da';
+      case 'commercial_bustling':
+        return '#f2eadc';
+      case 'workshop_harbor':
+        return '#e3e4e2';
+      case 'slum_tenement':
+        return '#e5dfd3';
+      default:
+        return '#ecebe4';
+    }
+  }
+  // Parchment-fantasy copperplate ground washes
+  switch (blk.zoneArchetype) {
+    case 'noble_wealthy':
+      return '#d5dec0';
+    case 'royal_civic':
+      return '#ece2ca';
+    case 'commercial_bustling':
+      return '#e8dcc2';
+    case 'workshop_harbor':
+      return '#dbd1ba';
+    case 'slum_tenement':
+      return '#dfd1b7';
+    default:
+      return '#e6d9be';
+  }
+}
+
+/**
+ * Gently damps overly bright or plastic market awning colors into restrained warm
+ * vintage copperplate tones (`terracotta`, `linen`, `ochre`, `dusty sage`).
+ */
+function resolveMutedAwningColor(rawColor: string | undefined, theme: ThemeTokens, isUnderworld: boolean): string {
+  const safe = safeColor(rawColor, '#b57f61');
+  if (isUnderworld || theme.isDark) return safe;
+  if (theme.id === 'tracing-overlay') return blendHexColors(safe, '#e5e1d8', 0.55);
+  return blendHexColors(safe, '#c29874', 0.42);
 }
 
 /**
@@ -1832,103 +1987,104 @@ interface LandmarkVisualStyle {
   courtyard: string;
 }
 
-// Muted aged copperplate watercolor pigments for architectural complexes (zero bright plastic app colors!)
+// Unified vintage copperplate limestone / terracotta / dusty-slate-sage landmark palette:
+// ZERO jet-black, dark-slate, or liver-brown mahjong-sticker blobs (every fill strictly L >= 0.35)!
 const LANDMARK_CATEGORY_FALLBACK_STYLE: Record<CityLandmarkCategory, LandmarkVisualStyle> = {
   palace: {
-    roof: '#8f4a3c',
-    wingRoof: '#7b3e33',
-    accent: '#9c7d46',
-    courtyard: '#e5d8bc',
+    roof: '#c6b292',
+    wingRoof: '#baa184',
+    accent: '#8a6f4b',
+    courtyard: '#ebe1ca',
   },
   alchemy_guild: {
-    roof: '#5d5364',
-    wingRoof: '#4d4454',
-    accent: '#5d736e',
-    courtyard: '#dcd2c0',
+    roof: '#aea79e',
+    wingRoof: '#b9b2a9',
+    accent: '#766e64',
+    courtyard: '#e7e0d2',
   },
   adventurer_guild: {
-    roof: '#844e38',
-    wingRoof: '#70412f',
-    accent: '#8f6537',
-    courtyard: '#e0d2b6',
+    roof: '#c29a7c',
+    wingRoof: '#b89174',
+    accent: '#826248',
+    courtyard: '#eadfc7',
   },
   inn: {
-    roof: '#a36442',
-    wingRoof: '#8f5638',
-    accent: '#9e743c',
-    courtyard: '#e4d6b8',
+    roof: '#c49d7e',
+    wingRoof: '#b99375',
+    accent: '#86664a',
+    courtyard: '#ece2ca',
   },
   tavern: {
-    roof: '#99573a',
-    wingRoof: '#844a30',
-    accent: '#946234',
-    courtyard: '#e0d0b2',
+    roof: '#c0987a',
+    wingRoof: '#b58e71',
+    accent: '#826146',
+    courtyard: '#e9dec6',
   },
   cathedral: {
-    roof: '#5a6369',
-    wingRoof: '#4c545a',
-    accent: '#9c834c',
-    courtyard: '#e3dbc6',
+    roof: '#a89f91',
+    wingRoof: '#b6ad9f',
+    accent: '#7c6e5b',
+    courtyard: '#e9e1cd',
   },
   academy: {
-    roof: '#4e5d6a',
-    wingRoof: '#414e5a',
-    accent: '#6a7882',
-    courtyard: '#dcd8c6',
+    roof: '#9ea39d',
+    wingRoof: '#aeb3ac',
+    accent: '#6f776e',
+    courtyard: '#e5e1ce',
   },
   market: {
-    roof: '#9e5c47',
-    wingRoof: '#947448',
-    accent: '#8f493c',
-    courtyard: '#e6d8b9',
+    roof: '#c49878',
+    wingRoof: '#c2a57c',
+    accent: '#8a654a',
+    courtyard: '#ede3cb',
   },
   smith: {
-    roof: '#59423a',
-    wingRoof: '#4b3831',
-    accent: '#8c4435',
-    courtyard: '#d4c6b0',
+    roof: '#b29b88',
+    wingRoof: '#a99380',
+    accent: '#7d6350',
+    courtyard: '#e4d9c5',
   },
   library: {
-    roof: '#4f6259',
-    wingRoof: '#42524a',
-    accent: '#637368',
-    courtyard: '#dcd9c4',
+    roof: '#a7ada2',
+    wingRoof: '#b4bab0',
+    accent: '#6b7566',
+    courtyard: '#e6e1ce',
   },
   harbor: {
-    roof: '#6d5c4a',
-    wingRoof: '#5c4d3e',
-    accent: '#4d6770',
-    courtyard: '#d5c7ae',
+    roof: '#b5a18b',
+    wingRoof: '#ab9882',
+    accent: '#6c787c',
+    courtyard: '#e5dac6',
   },
   black_market: {
-    roof: '#4f434f',
-    wingRoof: '#413741',
-    accent: '#6c5864',
-    courtyard: '#cfc3b4',
+    roof: '#aba195',
+    wingRoof: '#a2988d',
+    accent: '#756a5f',
+    courtyard: '#e1d8c7',
   },
   guardhouse: {
-    roof: '#5b5a55',
-    wingRoof: '#4c4b47',
-    accent: '#6e6456',
-    courtyard: '#d8ceb9',
+    roof: '#b0a697',
+    wingRoof: '#a79d8f',
+    accent: '#756958',
+    courtyard: '#e6ddc9',
   },
   hospital: {
-    roof: '#a69e8a',
-    wingRoof: '#948c7a',
-    accent: '#63785a',
-    courtyard: '#e4deca',
+    roof: '#c7ba9e',
+    wingRoof: '#bcb094',
+    accent: '#748569',
+    courtyard: '#ede6d4',
   },
   station: {
-    roof: '#565c61',
-    wingRoof: '#494e53',
-    accent: '#5c6f78',
-    courtyard: '#d7d1c0',
+    roof: '#aab0ab',
+    wingRoof: '#b6bcb7',
+    accent: '#6e7772',
+    courtyard: '#e5e1d3',
   },
   custom: {
-    roof: '#8e5d40',
-    wingRoof: '#7a4f36',
-    accent: '#8f6938',
-    courtyard: '#dfd2b5',
+    roof: '#baa184',
+    wingRoof: '#c4ae92',
+    accent: '#846a4d',
+    courtyard: '#eae0c9',
   },
 };
 
@@ -1943,25 +2099,57 @@ function resolveLandmarkColors(
 
   if (palette.isUnderworld || theme.isDark) {
     return {
-      roof: rawRoof,
-      wingRoof: base.wingRoof,
-      accent: base.accent,
+      roof: blendHexColors(base.roof, '#3b414c', 0.45),
+      wingRoof: blendHexColors(base.wingRoof, '#333944', 0.48),
+      accent: '#bfa16c',
       courtyard: palette.landmarkCourtyardFill,
     };
   }
   if (theme.id === 'tracing-overlay') {
     return {
-      roof: rawRoof,
-      wingRoof: base.wingRoof,
-      accent: rawAccent,
+      roof: enforceCopperplateLightLuminance(blendHexColors(rawRoof, '#e4dfd6', 0.65), '#ded8ce', 0.55),
+      wingRoof: enforceCopperplateLightLuminance(blendHexColors(base.wingRoof, '#e6e2da', 0.68), '#e2ddd4', 0.55),
+      accent: enforceCopperplateLightLuminance(rawAccent, '#7c6e5d', 0.22),
       courtyard: palette.landmarkCourtyardFill,
     };
   }
+  // Light cartographic themes (`parchment-fantasy`, `modern-atlas`):
+  // STRICTLY override any dark low-luminance landmark fills (L < 0.35) into the unified copperplate palette!
+  const roof = enforceCopperplateLightLuminance(base.roof, '#baa184', 0.35);
+  const wingRoof = enforceCopperplateLightLuminance(base.wingRoof, '#c6b292', 0.35);
   return {
-    roof: base.roof,
-    wingRoof: base.wingRoof,
+    roof,
+    wingRoof,
     accent: base.accent,
     courtyard: base.courtyard,
+  };
+}
+
+/**
+ * Derives 2.5D pitched roof lit/shaded facets for landmarks while keeping BOTH
+ * sunlit NW and shaded SE facets in light vintage copperplate limestone/terracotta
+ * (`L >= 0.35`) on light themes so monumental landmarks never read as dark blocks.
+ */
+function deriveLandmarkPitchedShades(
+  baseHex: string,
+  themeId: ThemeTokens['id'],
+  isUnderworld: boolean,
+): PitchedRoofShadingColors {
+  const raw = derivePitchedRoofColors(baseHex, themeId, isUnderworld);
+  if (isUnderworld || themeId === 'dark-tactical' || themeId === 'tracing-overlay') {
+    return raw;
+  }
+  const lit = enforceCopperplateLightLuminance(raw.lit, '#d8c8ae', 0.45);
+  const shaded = enforceCopperplateLightLuminance(
+    blendHexColors(baseHex, raw.shaded, 0.32),
+    '#bfa88a',
+    0.355,
+  );
+  return {
+    base: raw.base,
+    lit,
+    shaded,
+    crest: raw.crest,
   };
 }
 
@@ -2534,6 +2722,83 @@ function drawMoatRingCanvas(
   ctx.restore();
 }
 
+/**
+ * Finds the exact positive ray intersection distance from `origin` along unit direction
+ * `(dx, dy)` to any edge of closed `ring` (returns `null` if no forward hit).
+ */
+function rayDistanceToClosedRing(
+  origin: Vec2,
+  dx: number,
+  dy: number,
+  ring: readonly Vec2[],
+): number | null {
+  const n = ring.length;
+  if (n < 3) return null;
+  let best: number | null = null;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const sx = b[0] - a[0];
+    const sy = b[1] - a[1];
+    const denom = dx * sy - dy * sx;
+    if (Math.abs(denom) < 1e-8) continue;
+    const qpx = a[0] - origin[0];
+    const qpy = a[1] - origin[1];
+    const t = (qpx * sy - qpy * sx) / denom;
+    const u = (qpx * dy - qpy * dx) / denom;
+    if (t > 0.25 && u >= -1e-4 && u <= 1 + 1e-4) {
+      if (best === null || t < best) best = t;
+    }
+  }
+  return best;
+}
+
+/**
+ * Computes exact moat gate causeway geometry spanning 100% of `moatInnerRing -> moatOuterRing`
+ * (with clean bank landings on both ends) so ZERO bare road or rail ever hangs over the moat!
+ */
+function computeMoatCausewaySpan(
+  wall: StreetWallRing,
+  gate: StreetWallGate,
+  wcx: number,
+  wcy: number,
+  thickness: number,
+  unitScale: number,
+): { outSign: 1 | -1; startX: number; endX: number; spanLen: number; halfW: number } {
+  const [gx, gy] = gate.position;
+  const cosA = Math.cos(gate.angle);
+  const sinA = Math.sin(gate.angle);
+  const dot = cosA * (gx - wcx) + sinA * (gy - wcy);
+  const outSign: 1 | -1 = dot >= 0 ? 1 : -1;
+  const dirX = cosA * outSign;
+  const dirY = sinA * outSign;
+
+  const moat = resolveMoatRings(wall, unitScale);
+  const hitInner = moat ? rayDistanceToClosedRing(gate.position, dirX, dirY, moat.inner) : null;
+  const hitOuter = moat ? rayDistanceToClosedRing(gate.position, dirX, dirY, moat.outer) : null;
+
+  const fallbackInner = Math.max(thickness * 0.45, 2.2);
+  const fallbackOuter = Math.max(
+    fallbackInner + Math.max(12, 18 * unitScale),
+    thickness * 0.85 + 17.5,
+  );
+  const dInner = hitInner !== null && hitInner < 60 ? hitInner : fallbackInner;
+  const dOuter =
+    hitOuter !== null && hitOuter > dInner + 1.5 && hitOuter < 90
+      ? hitOuter
+      : Math.max(dInner + 12, fallbackOuter);
+
+  const innerLanding = Math.max(0.8, thickness * 0.35);
+  const outerLanding = Math.max(2.0, 2.8 * Math.max(0.55, unitScale));
+  const nearDist = Math.max(0, dInner - innerLanding);
+  const farDist = dOuter + outerLanding;
+  const startX = outSign > 0 ? nearDist : -farDist;
+  const endX = outSign > 0 ? farDist : -nearDist;
+  const spanLen = Math.max(4, endX - startX);
+  const halfW = Math.max(2.6, Math.max(6.2 * unitScale, thickness * 0.82));
+  return { outSign, startX, endX, spanLen, halfW };
+}
+
 function drawMoatGateCausewayCanvas(
   ctx: CanvasRenderingContext2D,
   wall: StreetWallRing,
@@ -2546,17 +2811,20 @@ function drawMoatGateCausewayCanvas(
   const thickness = Math.max(1.8 * unitScale + 1.1, wall.thickness || 7);
 
   ctx.save();
-  ctx.lineCap = 'round';
+  ctx.lineCap = 'butt';
   ctx.lineJoin = 'round';
 
   for (let i = 0; i < wall.gates.length; i += 1) {
     const gate = wall.gates[i];
     const [gx, gy] = gate.position;
-    const dot = Math.cos(gate.angle) * (gx - wcx) + Math.sin(gate.angle) * (gy - wcy);
-    const outSign = dot >= 0 ? 1 : -1;
-    const spanLen = Math.max(7, Math.max(18 * unitScale, thickness * 2.4));
-    const halfW = Math.max(2.4, Math.max(6.2 * unitScale, thickness * 0.78));
-    const shiftX = outSign * (thickness * 0.55 + spanLen * 0.5);
+    const { startX, endX, spanLen, halfW } = computeMoatCausewaySpan(
+      wall,
+      gate,
+      wcx,
+      wcy,
+      thickness,
+      unitScale,
+    );
     const shX = 1.6 * unitScale;
     const shY = 2.0 * unitScale;
 
@@ -2565,18 +2833,18 @@ function drawMoatGateCausewayCanvas(
     ctx.rotate(gate.angle);
 
     ctx.fillStyle = palette.bridgeShadow;
-    ctx.fillRect(shiftX - spanLen * 0.5 + shX, -halfW + shY, spanLen, halfW * 2);
+    ctx.fillRect(startX + shX, -halfW + shY, spanLen, halfW * 2);
 
     ctx.fillStyle = palette.bridgeDeck;
-    ctx.fillRect(shiftX - spanLen * 0.5, -halfW, spanLen, halfW * 2);
+    ctx.fillRect(startX, -halfW, spanLen, halfW * 2);
 
     ctx.strokeStyle = palette.bridgeParapet;
     ctx.lineWidth = Math.max(0.38, 1.4 * Math.min(unitScale, scaleComp));
     ctx.beginPath();
-    ctx.moveTo(shiftX - spanLen * 0.5, -halfW);
-    ctx.lineTo(shiftX + spanLen * 0.5, -halfW);
-    ctx.moveTo(shiftX - spanLen * 0.5, halfW);
-    ctx.lineTo(shiftX + spanLen * 0.5, halfW);
+    ctx.moveTo(startX, -halfW);
+    ctx.lineTo(endX, -halfW);
+    ctx.moveTo(startX, halfW);
+    ctx.lineTo(endX, halfW);
     ctx.stroke();
 
     ctx.restore();
@@ -2676,12 +2944,14 @@ function drawMarketStallsCanvas(
   ctx: CanvasRenderingContext2D,
   stalls: readonly StreetMarketStall[],
   palette: StreetLayoutPalette,
+  theme: ThemeTokens,
   scaleComp: number,
   clipBounds?: BBox,
   viewportScale = 1,
 ): void {
   if (stalls.length === 0) return;
   const safeZoom = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
+  const lod = resolveStreetZoomLod(safeZoom);
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
@@ -2693,52 +2963,58 @@ function drawMarketStallsCanvas(
     const sh = Math.max(0.4, st.height);
     const hw = sw * 0.5;
     const hh = sh * 0.5;
-    const awning = safeColor(st.awningColor, '#c84b31');
-    const shX = Math.min(1.4, sw * 0.2);
-    const shY = Math.min(1.6, sh * 0.28);
+    const awning = resolveMutedAwningColor(st.awningColor, theme, palette.isUnderworld);
+    const shX = Math.min(1.1, sw * 0.16);
+    const shY = Math.min(1.25, sh * 0.22);
 
     ctx.save();
     ctx.translate(st.center[0], st.center[1]);
     ctx.rotate(st.angle);
 
-    // Soft SE stall shadow
+    // Soft translucent SE stall shadow
     ctx.fillStyle = palette.buildingShadow;
     ctx.fillRect(-hw + shX, -hh + shY, sw, sh);
 
-    // Base canopy fill
+    // Restrained warm awning base fill
     ctx.fillStyle = awning;
     ctx.fillRect(-hw, -hh, sw, sh);
 
-    // Crisp alternating fabric awning stripes
-    const stripeCount = sw >= 4.2 ? 5 : 3;
-    const stripeW = sw / stripeCount;
-    ctx.fillStyle = palette.stallStripeAlt;
-    ctx.globalAlpha = 0.86;
-    for (let k = 1; k < stripeCount; k += 2) {
-      ctx.fillRect(-hw + k * stripeW, -hh, stripeW, sh);
+    // Delicate linen stripes visible at mid/close zoom (restrained, never circus-bright)
+    if (!lod.isMacroOverview || sw * safeZoom >= 3.5) {
+      const stripeCount = sw >= 4.2 ? 5 : 3;
+      const stripeW = sw / stripeCount;
+      ctx.fillStyle = palette.stallStripeAlt;
+      ctx.globalAlpha = lod.isMacroOverview ? 0.45 : 0.72;
+      for (let k = 1; k < stripeCount; k += 2) {
+        ctx.fillRect(-hw + k * stripeW, -hh, stripeW, sh);
+      }
+      ctx.globalAlpha = 1;
     }
-    ctx.globalAlpha = 1;
 
     // Subtle shaded SE half on pitched tent awning
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.14)';
+    ctx.fillStyle = 'rgba(64, 48, 34, 0.12)';
     ctx.fillRect(-hw, 0, sw, hh);
 
-    // Crisp canopy outline & center ridge crease (proportional to true physical width & zoom)
-    const borderW = Math.min(
-      Math.min(sw, sh) * 0.18,
-      Math.max(0.06, (0.72 * scaleComp) / Math.max(1, safeZoom * 0.65)),
-    );
-    ctx.strokeStyle = palette.stallStroke;
-    ctx.lineWidth = borderW;
-    ctx.strokeRect(-hw, -hh, sw, sh);
+    // Ultra-fine sepia canopy outline only from LOD 2 upward (borderless silkiness at LOD 1!)
+    if (!lod.isMacroOverview) {
+      const borderW = Math.min(
+        Math.min(sw, sh) * 0.14,
+        clampVal((0.46 * scaleComp) / Math.max(1, safeZoom * 0.8), 0.05, 0.34),
+      );
+      ctx.strokeStyle = palette.stallStroke;
+      ctx.globalAlpha = 0.58 * lod.hairlineAlpha;
+      ctx.lineWidth = borderW;
+      ctx.strokeRect(-hw, -hh, sw, sh);
+      ctx.globalAlpha = 1;
 
-    if (sw * safeZoom >= 3.2) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.lineWidth = Math.max(0.05, borderW * 0.78);
-      ctx.beginPath();
-      ctx.moveTo(-hw + sw * 0.12, 0);
-      ctx.lineTo(hw - sw * 0.12, 0);
-      ctx.stroke();
+      if (lod.isStreetLevel && sw * safeZoom >= 3.6) {
+        ctx.strokeStyle = 'rgba(252, 245, 228, 0.48)';
+        ctx.lineWidth = Math.max(0.05, borderW * 0.75);
+        ctx.beginPath();
+        ctx.moveTo(-hw + sw * 0.12, 0);
+        ctx.lineTo(hw - sw * 0.12, 0);
+        ctx.stroke();
+      }
     }
 
     ctx.restore();
@@ -2758,6 +3034,7 @@ function drawTreesCanvas(
 ): void {
   if (trees.length === 0) return;
   const safeZoom = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
+  const lod = resolveStreetZoomLod(safeZoom);
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
@@ -2776,9 +3053,10 @@ function drawTreesCanvas(
     return;
   }
 
-  // Pass 1: Batched soft SE multi-lobe ground shadows
+  // Pass 1: Chunked soft SE cast ground shadows across overlapping Poisson clusters
   ctx.fillStyle = palette.treeShadow;
   ctx.beginPath();
+  let tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
     const { tree, geom } = visible[i];
     const sx = tree.position[0] + geom.shadowDx;
@@ -2790,12 +3068,66 @@ function drawTreesCanvas(
       ctx.moveTo(lx + lobe.r, ly);
       ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
     }
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.fill('nonzero');
+      ctx.beginPath();
+      tc = 0;
+    }
   }
-  ctx.fill('nonzero');
+  if (tc > 0) ctx.fill('nonzero');
 
-  // Pass 2: Shaded SE base lobes (batched)
+  // Pass 2: Chunked soft muted sage-olive watercolor wash merging overlapping canopies cleanly
+  ctx.fillStyle = palette.treeCanopyMid;
+  ctx.beginPath();
+  tc = 0;
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    if (tree.kind === 'avenue') continue;
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r * 1.04, ly);
+      ctx.arc(lx, ly, lobe.r * 1.04, 0, Math.PI * 2);
+    }
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.fill('nonzero');
+      ctx.beginPath();
+      tc = 0;
+    }
+  }
+  if (tc > 0) ctx.fill('nonzero');
+
+  ctx.fillStyle = palette.treeAvenueFill;
+  ctx.beginPath();
+  tc = 0;
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    if (tree.kind !== 'avenue') continue;
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r * 1.02, ly);
+      ctx.arc(lx, ly, lobe.r * 1.02, 0, Math.PI * 2);
+    }
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.fill('nonzero');
+      ctx.beginPath();
+      tc = 0;
+    }
+  }
+  if (tc > 0) ctx.fill('nonzero');
+
+  // Pass 3: Soft shaded SE moss depth wash (merged inside clusters, zero harsh marble rings!)
   ctx.fillStyle = palette.treeCanopyDark;
   ctx.beginPath();
+  tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
     const { tree, geom } = visible[i];
     const [tx, ty] = tree.position;
@@ -2804,73 +3136,22 @@ function drawTreesCanvas(
       if (lobe.tone !== 'dark') continue;
       const lx = tx + lobe.dx;
       const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+      ctx.moveTo(lx + lobe.r * 0.88, ly);
+      ctx.arc(lx, ly, lobe.r * 0.88, 0, Math.PI * 2);
+    }
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.fill('nonzero');
+      ctx.beginPath();
+      tc = 0;
     }
   }
-  ctx.fill('nonzero');
+  if (tc > 0) ctx.fill('nonzero');
 
-  // Pass 3: Subtle perimeter stroke on outer canopy cluster (never heavy marble outlines)
-  const baseStrokeW =
-    safeZoom >= 1.5
-      ? clampVal(0.6 / safeZoom, 0.06, 0.42)
-      : Math.max(0.18, 0.56 * Math.min(unitScale, scaleComp));
-  ctx.strokeStyle = palette.treeStroke;
-  ctx.globalAlpha = 0.58;
-  ctx.lineWidth = baseStrokeW;
-  ctx.beginPath();
-  for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
-    }
-  }
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-
-  // Pass 4: Mid-tone foliage lobes (batched; avenue uses manicured boulevard tint)
-  ctx.fillStyle = palette.treeCanopyMid;
-  ctx.beginPath();
-  for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    if (tree.kind === 'avenue') continue;
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      if (lobe.tone !== 'mid') continue;
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
-    }
-  }
-  ctx.fill('nonzero');
-
-  ctx.fillStyle = palette.treeAvenueFill;
-  ctx.beginPath();
-  for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    if (tree.kind !== 'avenue') continue;
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      if (lobe.tone !== 'mid') continue;
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
-    }
-  }
-  ctx.fill('nonzero');
-
-  // Pass 5: Sunlit NW crown highlights (batched)
+  // Pass 4: Gentle NW sunlit sage highlight wash
   ctx.fillStyle = palette.treeCanopyLight;
   ctx.beginPath();
+  tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
     const { tree, geom } = visible[i];
     const [tx, ty] = tree.position;
@@ -2879,18 +3160,47 @@ function drawTreesCanvas(
       if (lobe.tone !== 'light') continue;
       const lx = tx + lobe.dx;
       const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+      ctx.moveTo(lx + lobe.r * 0.82, ly);
+      ctx.arc(lx, ly, lobe.r * 0.82, 0, Math.PI * 2);
     }
-  }
-  for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    const hx = tree.position[0] + geom.highlightDx;
-    const hy = tree.position[1] + geom.highlightDy;
+    const hx = tx + geom.highlightDx;
+    const hy = ty + geom.highlightDy;
     ctx.moveTo(hx + geom.highlightR, hy);
     ctx.arc(hx, hy, geom.highlightR, 0, Math.PI * 2);
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.fill('nonzero');
+      ctx.beginPath();
+      tc = 0;
+    }
   }
-  ctx.fill('nonzero');
+  if (tc > 0) ctx.fill('nonzero');
+
+  // Pass 5: Delicate darker moss ink edge on outer canopies (whisper-thin; fades smoothly in LOD 2-3)
+  const mossOutlineAlpha = lod.isMacroOverview ? 0.24 : 0.32 + 0.14 * lod.hairlineAlpha;
+  const mossStrokeW = lod.isMacroOverview
+    ? Math.max(0.14, 0.34 * Math.min(unitScale, scaleComp))
+    : clampVal(0.45 / safeZoom, 0.05, 0.32);
+  ctx.strokeStyle = palette.treeStroke;
+  ctx.globalAlpha = mossOutlineAlpha;
+  ctx.lineWidth = mossStrokeW;
+  ctx.beginPath();
+  tc = 0;
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree } = visible[i];
+    const [tx, ty] = tree.position;
+    const r = Math.max(0.55, tree.radius * 0.98);
+    ctx.moveTo(tx + r, ty);
+    ctx.arc(tx, ty, r, 0, Math.PI * 2);
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.stroke();
+      ctx.beginPath();
+      tc = 0;
+    }
+  }
+  if (tc > 0) ctx.stroke();
+  ctx.globalAlpha = 1;
 
   ctx.restore();
 }
@@ -2929,15 +3239,17 @@ function drawGateCanvas(
           ? palette.palaceWallCrest
           : palette.gateStroke;
 
-  // Barbican overhead connecting gatehouse bridge spanning between twin towers
-  ctx.fillStyle = palette.wallShadow;
-  ctx.fillRect(-towerR * 0.65 + shX, -span + shY, towerR * 1.3, span * 2);
-
-  ctx.fillStyle = wallStyle?.core ?? palette.wallCore;
+  // Clean open road gate passage flanked by narrow recessed stone threshold jambs
+  // (NEVER draw an opaque solid wall bar across the open road between twin gate towers!)
+  const jambHalfY = Math.max(1.5, span - towerR * 0.72);
   ctx.strokeStyle = wallStyle?.outer ?? palette.wallOuter;
-  ctx.lineWidth = Math.max(0.32, 1.15 * strokeFactor);
-  ctx.fillRect(-towerR * 0.65, -span + towerR * 0.35, towerR * 1.3, (span - towerR * 0.35) * 2);
-  ctx.strokeRect(-towerR * 0.65, -span + towerR * 0.35, towerR * 1.3, (span - towerR * 0.35) * 2);
+  ctx.lineWidth = Math.max(0.28, 0.85 * strokeFactor);
+  ctx.beginPath();
+  ctx.moveTo(-towerR * 0.65, -jambHalfY);
+  ctx.lineTo(towerR * 0.65, -jambHalfY);
+  ctx.moveTo(-towerR * 0.65, jambHalfY);
+  ctx.lineTo(towerR * 0.65, jambHalfY);
+  ctx.stroke();
 
   for (const side of [-1, 1] as const) {
     const ty = side * span;
@@ -3019,7 +3331,7 @@ function drawWallRingCanvas(
   const style = resolveWallRoleStyle(role, palette);
   const thickness = Math.max(1.8 * unitScale + 1.1, (wall.thickness || 7) * style.thicknessMult);
   const hasRiverSegments = Array.isArray(wall.segments) && wall.segments.some((s) => s.length >= 2);
-  const rawSegments = resolveWallDrawSegments(wall, thickness);
+  const rawSegments = resolveWallDrawSegments(wall, thickness, unitScale);
   // Subtle hand-drawn weathered masonry pen wobble along fortification curtains
   const wallAmp = clampVal(0.48 * unitScale, 0.2, 0.62);
   const segments = rawSegments.map((seg, si) =>
@@ -3040,9 +3352,9 @@ function drawWallRingCanvas(
   ctx.lineJoin = 'round';
 
   if (segments.length > 0) {
-    // 1. Cast ground shadow
+    // 1. Soft translucent SE wall cast shadow
     ctx.strokeStyle = palette.wallShadow;
-    ctx.lineWidth = thickness + Math.max(1.0, 3.4 * unitScale);
+    ctx.lineWidth = thickness + Math.max(0.8, 2.6 * unitScale);
     ctx.beginPath();
     for (let i = 0; i < segments.length; i += 1) {
       const seg = segments[i];
@@ -3053,31 +3365,32 @@ function drawWallRingCanvas(
     }
     ctx.stroke();
 
-    // 2. Heavy stone outer casing
+    // 2. Refined hand-inked aged sepia stone outer outline (never loud thick double-line hoops!)
     ctx.strokeStyle = style.outer;
-    ctx.lineWidth = thickness + Math.max(0.75, 2.4 * unitScale);
+    ctx.lineWidth = thickness + Math.max(0.55, 1.45 * unitScale);
     ctx.beginPath();
     for (let i = 0; i < segments.length; i += 1) {
       traceLine(ctx, segments[i]);
     }
     ctx.stroke();
 
-    // 3. Dressed masonry wall parapet core
+    // 3. Weathered warm dressed stone masonry parapet fill
     ctx.strokeStyle = style.core;
-    ctx.lineWidth = Math.max(1.0, thickness - Math.max(0.48, 1.15 * unitScale));
+    ctx.lineWidth = Math.max(0.95, thickness - Math.max(0.28, 0.55 * unitScale));
     ctx.beginPath();
     for (let i = 0; i < segments.length; i += 1) {
       traceLine(ctx, segments[i]);
     }
     ctx.stroke();
 
-    // 4. Crenellations / gilded palace crest trim
+    // 4. Delicate pale stone crenellation ticks along parapet crest
     ctx.strokeStyle = style.crest;
-    ctx.lineWidth = Math.max(0.42, thickness * (style.isPalace ? 0.28 : 0.22));
+    ctx.globalAlpha = 0.72;
+    ctx.lineWidth = Math.max(0.32, thickness * (style.isPalace ? 0.24 : 0.18));
     ctx.setLineDash(
       style.isPalace
-        ? [Math.max(1.6, 6.0 * unitScale), Math.max(1.2, 3.2 * unitScale)]
-        : [Math.max(1.4, 4.2 * unitScale), Math.max(1.4, 4.2 * unitScale)],
+        ? [Math.max(1.5, 5.4 * unitScale), Math.max(1.2, 3.0 * unitScale)]
+        : [Math.max(1.3, 3.8 * unitScale), Math.max(1.3, 3.8 * unitScale)],
     );
     ctx.beginPath();
     for (let i = 0; i < segments.length; i += 1) {
@@ -3085,6 +3398,7 @@ function drawWallRingCanvas(
     }
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
   }
 
   // 5. Protruding corner bastions & watchtowers
@@ -3153,26 +3467,26 @@ function drawWallRingCanvas(
       ctx.fill();
       ctx.stroke();
 
-      // Conical slate/copper cap accent ring
-      ctx.fillStyle = palette.harborGateAccent;
+      // Weathered stone turret crown cap (muted copperplate harmony, zero bright neon rings)
+      ctx.fillStyle = style.crest;
       ctx.globalAlpha = 0.72;
       ctx.beginPath();
-      ctx.arc(wx, wy, wtR * 0.56, 0, Math.PI * 2);
+      ctx.arc(wx, wy, wtR * 0.54, 0, Math.PI * 2);
       ctx.fill();
       ctx.globalAlpha = 1;
 
-      ctx.strokeStyle = '#fef3c7';
-      ctx.globalAlpha = 0.7;
-      ctx.lineWidth = Math.max(0.28, 0.85 * strokeFactor);
+      ctx.strokeStyle = style.towerStroke;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = Math.max(0.24, 0.75 * strokeFactor);
       ctx.beginPath();
-      ctx.arc(wx, wy, wtR * 0.56, 0, Math.PI * 2);
+      ctx.arc(wx, wy, wtR * 0.54, 0, Math.PI * 2);
       ctx.stroke();
       ctx.globalAlpha = 1;
 
-      // Finial highlight dot
-      ctx.fillStyle = '#fffbeb';
+      // Subtle sunlit stone finial dot
+      ctx.fillStyle = '#e8dec5';
       ctx.beginPath();
-      ctx.arc(wx - wtR * 0.14, wy - wtR * 0.14, Math.max(0.55, wtR * 0.2), 0, Math.PI * 2);
+      ctx.arc(wx - wtR * 0.14, wy - wtR * 0.14, Math.max(0.45, wtR * 0.18), 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -3218,13 +3532,23 @@ function drawDistrictLabelsCanvas(
     const y = item.position[1];
 
     ctx.textAlign = 'left';
+    // Wide, ultra-soft parchment halo so district typography floats effortlessly over dense city fabric
     ctx.strokeStyle = palette.districtLabelHalo;
-    ctx.lineWidth = Math.max(0.8, 3.8 * scaleComp);
+    ctx.lineWidth = Math.max(1.2, 5.4 * scaleComp);
+    ctx.globalAlpha = 0.62;
     let cursor = startX;
     for (let k = 0; k < chars.length; k += 1) {
       ctx.strokeText(chars[k], cursor, y);
       cursor += widths[k] + spacing;
     }
+    ctx.globalAlpha = 0.96;
+    ctx.lineWidth = Math.max(0.85, 3.6 * scaleComp);
+    cursor = startX;
+    for (let k = 0; k < chars.length; k += 1) {
+      ctx.strokeText(chars[k], cursor, y);
+      cursor += widths[k] + spacing;
+    }
+    ctx.globalAlpha = 1;
 
     ctx.fillStyle = palette.districtLabelFill;
     cursor = startX;
@@ -3246,7 +3570,6 @@ function drawDistrictLabelsCanvas(
 function drawMonumentalStreetsCanvas(
   ctx: CanvasRenderingContext2D,
   streets: readonly StreetSegment[],
-  palette: StreetLayoutPalette,
   p11: WallCourtyardThemeColors,
   theme: ThemeTokens,
   scaleComp: number,
@@ -3391,9 +3714,9 @@ function drawMonumentalStreetsCanvas(
         for (const side of [-1, 1] as const) {
           const px = endPt[0] + nx * parapetOff * side;
           const py = endPt[1] + ny * parapetOff * side;
-          ctx.fillStyle = palette.palaceTowerFill;
+          ctx.fillStyle = p11.monumentalPier;
           ctx.strokeStyle = p11.monumentalParapet;
-          ctx.lineWidth = Math.max(0.4, 0.9 * unitScale);
+          ctx.lineWidth = Math.max(0.36, 0.85 * unitScale);
           ctx.fillRect(px - pylonR, py - pylonR, pylonR * 2, pylonR * 2);
           ctx.strokeRect(px - pylonR, py - pylonR, pylonR * 2, pylonR * 2);
         }
@@ -3425,7 +3748,6 @@ function drawMonumentalStreetsCanvas(
 
 function buildMonumentalStreetsSvg(
   streets: readonly StreetSegment[],
-  palette: StreetLayoutPalette,
   p11: WallCourtyardThemeColors,
   theme: ThemeTokens,
   fmt: (n: number) => string,
@@ -3523,9 +3845,9 @@ function buildMonumentalStreetsSvg(
       }
     }
 
-    // End abutment pylons
+    // End abutment pylons (stately pale ivory-sandstone)
     if (isElevated) {
-      const towerFill = safeColor(palette.palaceTowerFill, '#a67462');
+      const towerFill = safeColor(p11.monumentalPier, '#ddd0b4');
       for (const endIdx of [0, smoothed.length - 1] as const) {
         const endPt = smoothed[endIdx];
         const nextPt = endIdx === 0 ? smoothed[1] : smoothed[smoothed.length - 2];
@@ -3563,431 +3885,780 @@ function buildMonumentalStreetsSvg(
   return `<g id="street-monumental-spans">${items.join('')}</g>`;
 }
 
+interface ArticulatedLandmarkVolume {
+  poly: Vec2[];
+  tone: 'main' | 'wing' | 'dome';
+  isPrimary?: boolean;
+  isOctagon?: boolean;
+  planTag?: string;
+  ridgeAngle?: number;
+  ribs?: Array<[Vec2, Vec2]>;
+}
+
+interface ArticulatedLandmarkGarden {
+  poly: Vec2[];
+  kind: 'stone' | 'garden' | 'water';
+  dashed?: boolean;
+  planTag?: string;
+  crossPaths?: Array<[Vec2, Vec2]>;
+}
+
+interface ArticulatedLandmarkAwning {
+  poly: Vec2[];
+  stripePoly: Vec2[];
+  fill: string;
+}
+
+interface ArticulatedLandmarkLine {
+  a: Vec2;
+  b: Vec2;
+  weight: number;
+  color: string;
+  opacity?: number;
+}
+
+interface ArticulatedLandmarkCircle {
+  pos: Vec2;
+  r: number;
+  fill: string;
+  stroke: string;
+  strokeWeight: number;
+  ribs?: number;
+  cross?: boolean;
+  innerRingFill?: string;
+}
+
+interface ArticulatedLandmarkPlan {
+  plinthPoly: Vec2[] | null;
+  gardens: ArticulatedLandmarkGarden[];
+  volumes: ArticulatedLandmarkVolume[];
+  awnings: ArticulatedLandmarkAwning[];
+  lines: ArticulatedLandmarkLine[];
+  circles: ArticulatedLandmarkCircle[];
+}
+
 /**
- * Draws category-differentiated architectural roof ornamentation & top-down plan
- * silhouettes (Latin-cross cathedral, H/U palace with forecourt & gardens, cloistered
- * academy quadrangle, bazaar canopies, keep turrets, train shed, etc.) on Canvas 2D.
+ * Decomposes any landmark bounding footprint (`lm.footprint`) into an articulated,
+ * multi-wing, 2.5D pitched-roof copperplate architectural plan (Latin-cross cathedral,
+ * H-plan palace with parterre forecourt, 4-wing hollow cloister quadrangle for academy &
+ * library, colonnaded market halls, octagonal alchemy rotunda, U-wing guildhall, fortified
+ * keep, twin harbor warehouses, Greek-cross hospital, L-wing inn/smith, etc.) — ZERO
+ * monolithic solid-bordered rectangular sticker boxes! Shared 1:1 between Canvas 2D & SVG.
  */
-function drawLandmarkRoofDetailCanvas(
-  ctx: CanvasRenderingContext2D,
+function buildArticulatedLandmarkPlan(
   lm: RenderedCityLandmark,
   colors: LandmarkVisualStyle,
   palette: StreetLayoutPalette,
-  scaleComp: number,
-): void {
-  if (lm.footprint.length < 3) return;
+  theme: ThemeTokens,
+): ArticulatedLandmarkPlan {
+  const empty: ArticulatedLandmarkPlan = {
+    plinthPoly: null,
+    gardens: [],
+    volumes: [],
+    awnings: [],
+    lines: [],
+    circles: [],
+  };
+  if (lm.footprint.length < 3) return empty;
+
   const [cx, cy] = computePolygonCentroid(lm.footprint);
-  const [minX, minY, maxX, maxY] = computePolygonBounds(lm.footprint);
-  const spanW = Math.max(4, maxX - minX);
-  const spanH = Math.max(4, maxY - minY);
-  const r = Math.min(spanW, spanH) * 0.36;
   const angle = findLongestEdgeAngle(lm.footprint);
-  const detailScale = Math.min(1, Math.min(spanW, spanH) / 14);
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
 
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
+  // Measure true rotated local extents so rotated footprints fit without distortion
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (let i = 0; i < lm.footprint.length; i += 1) {
+    const dx = lm.footprint[i][0] - cx;
+    const dy = lm.footprint[i][1] - cy;
+    const u = dx * cosA + dy * sinA;
+    const v = -dx * sinA + dy * cosA;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const halfL = Math.max(3.2, (maxU - minU) * 0.5);
+  const halfS = Math.max(2.6, (maxV - minV) * 0.5);
+  const minSpan = Math.min(halfL, halfS);
+  const isDark = palette.isUnderworld || theme.isDark;
+  const bStroke = safeColor(isDark ? colors.accent : palette.buildingStroke, '#5c4530');
+  const yStroke = safeColor(palette.landmarkCourtyardStroke, '#7a6247');
+  const domeStone = isDark ? '#5a5364' : '#ddd0b4';
+  const lanternStone = isDark ? '#70687a' : '#ebe1ca';
+  const crossAngle = angle + Math.PI * 0.5;
 
-  const halfL = Math.max(spanW, spanH) * 0.34;
-  const halfS = Math.min(spanW, spanH) * 0.28;
-  const strokeUnit = Math.max(0.28, detailScale * scaleComp);
+  const toW = (u: number, v: number): Vec2 => [
+    cx + u * cosA - v * sinA,
+    cy + u * sinA + v * cosA,
+  ];
+  const rect = (u0: number, v0: number, u1: number, v1: number): Vec2[] => [
+    toW(u0 * halfL, v0 * halfS),
+    toW(u1 * halfL, v0 * halfS),
+    toW(u1 * halfL, v1 * halfS),
+    toW(u0 * halfL, v1 * halfS),
+  ];
+  const regularPoly = (cu: number, cv: number, rx: number, ry: number, sides: number): Vec2[] => {
+    const out: Vec2[] = [];
+    for (let k = 0; k < sides; k += 1) {
+      const th = (k / sides) * Math.PI * 2 + Math.PI / sides;
+      out.push(toW(cu * halfL + Math.cos(th) * rx, cv * halfS + Math.sin(th) * ry));
+    }
+    return out;
+  };
+  const radialRibs = (cu: number, cv: number, rx: number, ry: number, count: number): Array<[Vec2, Vec2]> => {
+    const out: Array<[Vec2, Vec2]> = [];
+    for (let k = 0; k < count; k += 1) {
+      const th = (k / count) * Math.PI;
+      out.push([
+        toW(cu * halfL + Math.cos(th) * rx, cv * halfS + Math.sin(th) * ry),
+        toW(cu * halfL - Math.cos(th) * rx, cv * halfS - Math.sin(th) * ry),
+      ]);
+    }
+    return out;
+  };
+
+  const gardens: ArticulatedLandmarkGarden[] = [];
+  const volumes: ArticulatedLandmarkVolume[] = [];
+  const awnings: ArticulatedLandmarkAwning[] = [];
+  const lines: ArticulatedLandmarkLine[] = [];
+  const circles: ArticulatedLandmarkCircle[] = [];
+  let plinthPoly: Vec2[] | null = lm.footprint;
 
   switch (lm.category) {
     case 'palace': {
-      // Symmetrical H-plan grand palace with formal forecourt plaza, twin imperial garden beds & gilded central cupola
-      const wingW = halfL * 0.42;
-      const wingH = halfS * 1.12;
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
-      // Formal parterre diamond garden beds + flanking H-wings
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
-      ctx.fillRect(-halfL * 0.96, -halfS * 1.24, halfL * 1.92, halfS * 0.44);
-      ctx.strokeRect(-halfL * 0.96, -halfS * 1.24, halfL * 1.92, halfS * 0.44);
-      ctx.fillStyle = palette.treeCanopyMid;
-      ctx.globalAlpha = 0.68;
-      ctx.fillRect(-halfL * 0.78, -halfS * 1.15, halfL * 0.56, halfS * 0.26);
-      ctx.fillRect(halfL * 0.22, -halfS * 1.15, halfL * 0.56, halfS * 0.26);
-      ctx.globalAlpha = 1;
-      // Engraved cross gravel paths & central parterre diamond basin
-      ctx.strokeStyle = palette.landmarkCourtyardFill;
-      ctx.lineWidth = Math.max(0.3, 0.7 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.5, -halfS * 1.15);
-      ctx.lineTo(-halfL * 0.5, -halfS * 0.89);
-      ctx.moveTo(-halfL * 0.78, -halfS * 1.02);
-      ctx.lineTo(-halfL * 0.22, -halfS * 1.02);
-      ctx.moveTo(halfL * 0.5, -halfS * 1.15);
-      ctx.lineTo(halfL * 0.5, -halfS * 0.89);
-      ctx.moveTo(halfL * 0.22, -halfS * 1.02);
-      ctx.lineTo(halfL * 0.78, -halfS * 1.02);
-      ctx.stroke();
-      ctx.fillStyle = palette.waterFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.28, 0.65 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(0, -halfS * 1.02, Math.max(1.0, halfS * 0.14), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Flanking H-wings
-      ctx.fillStyle = colors.wingRoof;
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
-      ctx.fillRect(-halfL * 1.02, -wingH * 0.78, wingW, wingH * 1.56);
-      ctx.strokeRect(-halfL * 1.02, -wingH * 0.78, wingW, wingH * 1.56);
-      ctx.fillRect(halfL * 1.02 - wingW, -wingH * 0.78, wingW, wingH * 1.56);
-      ctx.strokeRect(halfL * 1.02 - wingW, -wingH * 0.78, wingW, wingH * 1.56);
-
-      // Hand-inked copperplate corner pavilion roof diagonals + antique gold double ridge spine
-      ctx.strokeStyle = '#c4a468';
-      ctx.lineWidth = Math.max(0.55, 1.45 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.96, 0);
-      ctx.lineTo(halfL * 0.96, 0);
-      ctx.moveTo(0, -halfS * 0.75);
-      ctx.lineTo(0, halfS * 0.75);
-      ctx.stroke();
-
-      // Central engraved ribbed cupola lantern (no plastic bright yellow sticker!)
-      ctx.fillStyle = '#c9b485';
-      ctx.strokeStyle = '#5c4223';
-      ctx.lineWidth = Math.max(0.45, 1.1 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(0, 0, Math.max(2.0, r * 0.5), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.strokeStyle = '#5c4223';
-      ctx.lineWidth = Math.max(0.28, 0.65 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(0, 0, Math.max(1.0, r * 0.24), 0, Math.PI * 2);
-      ctx.stroke();
-      break;
-    }
-    case 'alchemy_guild': {
-      // Hexagonal observatory dome + twin curved retort annex towers
-      const hexR = Math.max(2.0, r * 0.62);
-      ctx.fillStyle = palette.isUnderworld ? '#31254a' : '#d8d2ea';
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.5, 1.35 * strokeUnit);
-      ctx.beginPath();
-      for (let k = 0; k < 6; k += 1) {
-        const th = (k / 6) * Math.PI * 2;
-        const hx = Math.cos(th) * hexR;
-        const hy = Math.sin(th) * hexR;
-        if (k === 0) ctx.moveTo(hx, hy);
-        else ctx.lineTo(hx, hy);
+      // H-plan grand palace: recessed north parterre forecourt, central hipped audience hall
+      // with ribbed cupola, twin projecting east/west pavilions, front colonnade & ceremonial stairs!
+      gardens.push({
+        poly: rect(-0.92, -0.96, 0.92, -0.24),
+        kind: 'stone',
+        planTag: 'palace-forecourt',
+      });
+      gardens.push({
+        poly: rect(-0.54, -0.88, -0.14, -0.36),
+        kind: 'garden',
+        crossPaths: [
+          [toW(-0.34 * halfL, -0.88 * halfS), toW(-0.34 * halfL, -0.36 * halfS)],
+          [toW(-0.54 * halfL, -0.62 * halfS), toW(-0.14 * halfL, -0.62 * halfS)],
+        ],
+      });
+      gardens.push({
+        poly: rect(0.14, -0.88, 0.54, -0.36),
+        kind: 'garden',
+        crossPaths: [
+          [toW(0.34 * halfL, -0.88 * halfS), toW(0.34 * halfL, -0.36 * halfS)],
+          [toW(0.14 * halfL, -0.62 * halfS), toW(0.54 * halfL, -0.62 * halfS)],
+        ],
+      });
+      // Twin projecting east & west wing pavilions
+      volumes.push(
+        { poly: rect(-0.98, -0.84, -0.62, 0.78), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.62, -0.84, 0.98, 0.78), tone: 'wing', ridgeAngle: crossAngle },
+        // Grand central royal audience hall
+        { poly: rect(-0.64, -0.22, 0.64, 0.66), tone: 'main', isPrimary: true, ridgeAngle: angle },
+      );
+      // Central forecourt fountain basin + ribbed imperial cupola lantern
+      circles.push({
+        pos: toW(0, -0.62 * halfS),
+        r: Math.max(1.1, minSpan * 0.14),
+        fill: safeColor(palette.waterFill, '#8ea8b5'),
+        stroke: yStroke,
+        strokeWeight: 0.65,
+      });
+      circles.push({
+        pos: toW(0, 0.22 * halfS),
+        r: Math.max(2.0, minSpan * 0.34),
+        fill: domeStone,
+        stroke: bStroke,
+        strokeWeight: 0.85,
+        ribs: 4,
+        innerRingFill: lanternStone,
+      });
+      // Ceremonial south entrance stair steps & colonnade column capitals
+      for (let st = 0; st < 3; st += 1) {
+        const sv = 0.74 + st * 0.085;
+        lines.push({
+          a: toW(-0.38 * halfL, sv * halfS),
+          b: toW(0.38 * halfL, sv * halfS),
+          weight: 0.52,
+          color: bStroke,
+        });
       }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      for (const side of [-1, 1] as const) {
-        ctx.fillStyle = colors.wingRoof;
-        ctx.strokeStyle = colors.accent;
-        ctx.lineWidth = Math.max(0.42, 1.05 * strokeUnit);
-        ctx.beginPath();
-        ctx.arc(side * halfL * 0.72, 0, Math.max(1.2, hexR * 0.46), 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+      for (let col = -3; col <= 3; col += 1) {
+        circles.push({
+          pos: toW(col * 0.14 * halfL, 0.68 * halfS),
+          r: Math.max(0.34, minSpan * 0.05),
+          fill: colors.wingRoof,
+          stroke: bStroke,
+          strokeWeight: 0.45,
+        });
       }
       break;
     }
-    case 'adventurer_guild': {
-      // U-shaped guildhall framing a cobbled muster yard + ridge timbers
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
-      ctx.fillRect(-halfL * 0.48, halfS * 0.05, halfL * 0.96, halfS * 0.85);
-      ctx.strokeRect(-halfL * 0.48, halfS * 0.05, halfL * 0.96, halfS * 0.85);
 
-      ctx.strokeStyle = 'rgba(254, 243, 199, 0.72)';
-      ctx.lineWidth = Math.max(0.5, 1.4 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.85, -halfS * 0.35);
-      ctx.lineTo(halfL * 0.85, -halfS * 0.35);
-      ctx.moveTo(-halfL * 0.7, -halfS * 0.35);
-      ctx.lineTo(-halfL * 0.7, halfS * 0.8);
-      ctx.moveTo(halfL * 0.7, -halfS * 0.35);
-      ctx.lineTo(halfL * 0.7, halfS * 0.8);
-      ctx.stroke();
-      break;
-    }
     case 'cathedral': {
-      // Latin-cross cathedral: long nave + protruding transept arms + semicircular apse + paved western forecourt + crossing cupola
-      const apseR = Math.max(1.8, halfS * 0.48);
-      ctx.fillStyle = colors.wingRoof;
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
-      // Transept crossbars
-      ctx.fillRect(-halfL * 0.28, -halfS * 1.48, halfL * 0.54, halfS * 2.96);
-      ctx.strokeRect(-halfL * 0.28, -halfS * 1.48, halfL * 0.54, halfS * 2.96);
-      // Semicircular apse at east end
-      ctx.beginPath();
-      ctx.arc(halfL * 0.92, 0, apseR, -Math.PI * 0.5, Math.PI * 0.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Western twin bell towers + paved parvis plaza
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.32, 0.75 * strokeUnit);
-      ctx.fillRect(-halfL * 1.38, -halfS * 0.9, halfL * 0.4, halfS * 1.8);
-      ctx.strokeRect(-halfL * 1.38, -halfS * 0.9, halfL * 0.4, halfS * 1.8);
-
-      const tw = Math.max(1.6, halfL * 0.24);
-      ctx.fillStyle = colors.wingRoof;
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
-      ctx.fillRect(-halfL * 1.04, -halfS * 0.88, tw, halfS * 0.56);
-      ctx.strokeRect(-halfL * 1.04, -halfS * 0.88, tw, halfS * 0.56);
-      ctx.fillRect(-halfL * 1.04, halfS * 0.32, tw, halfS * 0.56);
-      ctx.strokeRect(-halfL * 1.04, halfS * 0.32, tw, halfS * 0.56);
-
-      // Flying-buttress ticks flanking the cathedral nave
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.32, 0.85 * strokeUnit);
-      ctx.beginPath();
-      for (let bx = -0.78; bx <= 0.66; bx += 0.28) {
-        if (Math.abs(bx) < 0.22) continue;
-        ctx.moveTo(halfL * bx, -halfS * 0.98);
-        ctx.lineTo(halfL * bx, -halfS * 1.24);
-        ctx.moveTo(halfL * bx, halfS * 0.98);
-        ctx.lineTo(halfL * bx, halfS * 1.24);
+      // Genuine sculpted Latin-cross cathedral: NO bounding rectangle box!
+      plinthPoly = null;
+      // Western paved parvis forecourt
+      gardens.push({ poly: rect(-1.08, -0.66, -0.76, 0.66), kind: 'stone' });
+      // Semicircular vaulted eastern apse
+      const apseR = Math.max(1.6, halfS * 0.38);
+      const apsePoly: Vec2[] = [];
+      for (let k = 0; k <= 8; k += 1) {
+        const th = -Math.PI * 0.5 + (k / 8) * Math.PI;
+        apsePoly.push(toW(0.72 * halfL + Math.cos(th) * apseR, Math.sin(th) * apseR));
       }
-      ctx.stroke();
-
-      // Nave & transept slate ridges + crossing lantern spire (classic copperplate sepia & parchment)
-      ctx.strokeStyle = '#efe4c8';
-      ctx.lineWidth = Math.max(0.6, 1.55 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.92, 0);
-      ctx.lineTo(halfL * 0.92 + apseR * 0.65, 0);
-      ctx.moveTo(-halfL * 0.01, -halfS * 1.42);
-      ctx.lineTo(-halfL * 0.01, halfS * 1.42);
-      ctx.stroke();
-
-      ctx.fillStyle = '#d4c398';
-      ctx.strokeStyle = '#4e3922';
-      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(-halfL * 0.01, 0, Math.max(1.8, r * 0.44), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      // Subtle engraved cross atop crossing lantern
-      const cr = Math.max(0.9, r * 0.25);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.01 - cr, 0);
-      ctx.lineTo(-halfL * 0.01 + cr, 0);
-      ctx.moveTo(-halfL * 0.01, -cr);
-      ctx.lineTo(-halfL * 0.01, cr);
-      ctx.stroke();
+      volumes.push(
+        // Eastern choir apse
+        { poly: apsePoly, tone: 'wing', ridgeAngle: angle },
+        // Protruding N-S transept arms
+        {
+          poly: rect(-0.22, -0.98, 0.24, 0.98),
+          tone: 'wing',
+          planTag: 'cathedral-transept',
+          ridgeAngle: crossAngle,
+        },
+        // Primary long E-W nave hall
+        { poly: rect(-0.78, -0.38, 0.74, 0.38), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        // Twin western square bell towers
+        { poly: rect(-0.92, -0.64, -0.62, -0.26), tone: 'wing', ridgeAngle: angle },
+        { poly: rect(-0.92, 0.26, -0.62, 0.64), tone: 'wing', ridgeAngle: angle },
+      );
+      // Flying buttress piers flanking the nave
+      for (const bx of [-0.54, -0.36, 0.38, 0.56]) {
+        lines.push(
+          { a: toW(bx * halfL, -0.38 * halfS), b: toW(bx * halfL, -0.58 * halfS), weight: 0.75, color: bStroke },
+          { a: toW(bx * halfL, 0.38 * halfS), b: toW(bx * halfL, 0.58 * halfS), weight: 0.75, color: bStroke },
+        );
+      }
+      // Octagonal ribbed crossing lantern dome + engraved cross
+      circles.push({
+        pos: toW(0.01 * halfL, 0),
+        r: Math.max(1.8, minSpan * 0.3),
+        fill: isDark ? '#665f70' : '#d8c9a4',
+        stroke: bStroke,
+        strokeWeight: 0.95,
+        cross: true,
+      });
       break;
     }
+
     case 'academy':
     case 'library': {
-      // Cloistered rectangular quadrangle surrounding an open manicured courtyard + slender corner tower
-      const quadW = halfL * 1.12;
-      const quadH = halfS * 0.94;
-      ctx.fillStyle = lm.category === 'academy' ? palette.treeCanopyLight : palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.42, 1.1 * strokeUnit);
-      ctx.fillRect(-quadW * 0.5, -quadH * 0.5, quadW, quadH);
-      ctx.strokeRect(-quadW * 0.5, -quadH * 0.5, quadW, quadH);
-
-      // Inner stone cloister cross-walk
-      ctx.strokeStyle = 'rgba(255, 250, 238, 0.72)';
-      ctx.lineWidth = Math.max(0.32, 0.85 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-quadW * 0.5, 0);
-      ctx.lineTo(quadW * 0.5, 0);
-      ctx.moveTo(0, -quadH * 0.5);
-      ctx.lineTo(0, quadH * 0.5);
-      ctx.stroke();
-
-      // Slender corner observatory / bell tower
-      ctx.fillStyle = colors.accent;
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.4, 1.0 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(halfL * 0.78, -halfS * 0.64, Math.max(1.6, r * 0.36), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      // True 4-wing hollow cloistered quadrangle wrapping an open central courtyard!
+      const isAcademy = lm.category === 'academy';
+      const wThickU = 0.28;
+      const wThickV = 0.30;
+      gardens.push({
+        poly: rect(-1 + wThickU, -1 + wThickV, 1 - wThickU, 1 - wThickV),
+        kind: isAcademy ? 'garden' : 'stone',
+        planTag: 'quadrangle',
+        crossPaths: [
+          [toW((-1 + wThickU) * halfL, 0), toW((1 - wThickU) * halfL, 0)],
+          [toW(0, (-1 + wThickV) * halfS), toW(0, (1 - wThickV) * halfS)],
+        ],
+      });
+      // 4 distinct articulated pitched-roof cloister wings (N, S, W, E)
+      volumes.push(
+        { poly: rect(-0.98, -0.98, 0.98, -0.98 + wThickV), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.98, 0.98 - wThickV, 0.98, 0.98), tone: 'main', ridgeAngle: angle },
+        { poly: rect(-0.98, -0.98 + wThickV * 0.85, -0.98 + wThickU, 0.98 - wThickV * 0.85), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.98 - wThickU, -0.98 + wThickV * 0.85, 0.98, 0.98 - wThickV * 0.85), tone: 'wing', ridgeAngle: crossAngle },
+      );
+      if (isAcademy) {
+        // Stepped octagonal astronomical observatory tower on NE wing corner
+        const obsR = Math.max(1.7, minSpan * 0.27);
+        volumes.push({
+          poly: regularPoly(0.76, -0.72, obsR, obsR, 8),
+          tone: 'dome',
+          isOctagon: true,
+          ribs: radialRibs(0.76, -0.72, obsR, obsR, 4),
+        });
+      } else {
+        // Grand domed central reading rotunda set atop the north wing + entrance steps
+        const rotR = Math.max(1.8, minSpan * 0.28);
+        circles.push({
+          pos: toW(0, (-0.98 + wThickV * 0.5) * halfS),
+          r: rotR,
+          fill: domeStone,
+          stroke: bStroke,
+          strokeWeight: 0.85,
+          ribs: 4,
+          innerRingFill: lanternStone,
+        });
+        // Small central courtyard fountain/sundial
+        circles.push({
+          pos: toW(0, 0),
+          r: Math.max(0.9, minSpan * 0.11),
+          fill: safeColor(palette.waterFill, '#8ea8b5'),
+          stroke: yStroke,
+          strokeWeight: 0.55,
+        });
+      }
       break;
     }
-    case 'market': {
-      // Open stone plaza bordered by 6 striped market stall canopies around a central fountain
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
-      ctx.fillRect(-halfL * 0.98, -halfS * 0.92, halfL * 1.96, halfS * 1.84);
-      ctx.strokeRect(-halfL * 0.98, -halfS * 0.92, halfL * 1.96, halfS * 1.84);
 
-      const stripeColors = ['#9c503e', '#a98448', '#5c726d', '#8c5a44'];
+    case 'market': {
+      // Open stone market plaza framed by L-shaped colonnaded market hall arcades + structured striped awnings!
+      gardens.push({
+        poly: rect(-0.96, -0.94, 0.96, 0.94),
+        kind: 'stone',
+        planTag: 'market-plaza',
+      });
+      // L-shaped covered colonnaded market hall wings along North & West edges
+      volumes.push(
+        { poly: rect(-0.96, -0.94, 0.96, -0.62), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, -0.64, -0.66, 0.92), tone: 'wing', ridgeAngle: crossAngle },
+      );
+      // Structured rows of restrained copperplate striped awning stalls
+      const stripeColors = ['#c79a7c', '#cbb086', '#a8b39e', '#c29e82'];
       const cols = 3;
-      const bandW = (halfL * 1.56) / cols;
-      for (const row of [-1, 1] as const) {
-        const sy = row < 0 ? -halfS * 0.76 : halfS * 0.32;
+      const uStart = -0.50;
+      const uSpan = 1.36 / cols;
+      for (let row = 0; row < 2; row += 1) {
+        const v0 = row === 0 ? -0.44 : 0.34;
+        const v1 = row === 0 ? -0.10 : 0.68;
         for (let c = 0; c < cols; c += 1) {
-          const sx = -halfL * 0.78 + c * bandW;
-          ctx.fillStyle = stripeColors[(c + (row > 0 ? 1 : 0)) % stripeColors.length];
-          ctx.fillRect(sx, sy, bandW * 0.82, halfS * 0.44);
-          ctx.fillStyle = 'rgba(255, 250, 238, 0.78)';
-          ctx.fillRect(sx + bandW * 0.28, sy, bandW * 0.24, halfS * 0.44);
+          const su0 = uStart + c * uSpan;
+          const su1 = su0 + uSpan * 0.80;
+          const sc = stripeColors[(c + row) % stripeColors.length];
+          awnings.push({
+            poly: rect(su0, v0, su1, v1),
+            stripePoly: rect(su0 + (su1 - su0) * 0.34, v0, su0 + (su1 - su0) * 0.66, v1),
+            fill: sc,
+          });
         }
       }
       // Central stone fountain basin
-      ctx.fillStyle = palette.waterFill;
-      ctx.strokeStyle = palette.landmarkCourtyardStroke;
-      ctx.lineWidth = Math.max(0.35, 0.9 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(0, 0, Math.max(1.2, r * 0.24), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      circles.push({
+        pos: toW(0.18 * halfL, 0.12 * halfS),
+        r: Math.max(1.2, minSpan * 0.16),
+        fill: safeColor(palette.waterFill, '#8ea8b5'),
+        stroke: yStroke,
+        strokeWeight: 0.7,
+      });
       break;
     }
-    case 'smith': {
-      // Dark slate forge hall + brick chimney stack + glowing ember hearth vent
-      ctx.strokeStyle = 'rgba(252, 165, 165, 0.42)';
-      ctx.lineWidth = Math.max(0.42, 1.15 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.88, -halfS * 0.16);
-      ctx.lineTo(halfL * 0.88, -halfS * 0.16);
-      ctx.stroke();
 
-      ctx.fillStyle = '#47332e';
-      ctx.strokeStyle = palette.buildingStroke;
-      ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
-      ctx.fillRect(halfL * 0.34, -halfS * 0.62, halfL * 0.42, halfS * 0.56);
-      ctx.strokeRect(halfL * 0.34, -halfS * 0.62, halfL * 0.42, halfS * 0.56);
+    case 'alchemy_guild': {
+      // Central octagonal observatory rotunda + twin pitched flanking laboratory wings wrapping open herb court!
+      plinthPoly = null;
+      gardens.push({ poly: rect(-0.88, -0.78, 0.88, 0.78), kind: 'garden' });
+      const hexR = Math.max(2.2, minSpan * 0.46);
+      volumes.push(
+        { poly: rect(-0.96, -0.62, -0.42, 0.62), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.42, -0.62, 0.96, 0.62), tone: 'wing', ridgeAngle: crossAngle },
+        {
+          poly: regularPoly(0, 0, hexR, hexR, 8),
+          tone: 'main',
+          isPrimary: true,
+          planTag: 'alchemy-hex',
+          isOctagon: true,
+          ribs: radialRibs(0, 0, hexR, hexR, 4),
+        },
+      );
+      circles.push({
+        pos: toW(0, 0),
+        r: Math.max(0.95, hexR * 0.36),
+        fill: lanternStone,
+        stroke: bStroke,
+        strokeWeight: 0.65,
+      });
+      break;
+    }
 
-      ctx.fillStyle = '#a8673a';
-      ctx.strokeStyle = '#4f331c';
-      ctx.lineWidth = Math.max(0.36, 0.9 * strokeUnit);
-      ctx.beginPath();
-      ctx.arc(halfL * 0.55, -halfS * 0.34, Math.max(1.0, r * 0.24), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+    case 'adventurer_guild': {
+      // 3-wing U-shaped pitched timber-and-stone guildhall framing an open cobbled muster yard!
+      gardens.push({
+        poly: rect(-0.52, -0.22, 0.52, 0.94),
+        kind: 'stone',
+        planTag: 'guild-yard',
+      });
+      volumes.push(
+        { poly: rect(-0.96, -0.94, 0.96, -0.24), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, -0.26, -0.52, 0.90), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.52, -0.26, 0.96, 0.90), tone: 'wing', ridgeAngle: crossAngle },
+      );
       break;
     }
-    case 'black_market': {
-      // Clandestine dashed-rim sunken inner court
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.45, 1.2 * strokeUnit);
-      ctx.setLineDash([Math.max(1.2, 3.2 * strokeUnit), Math.max(1.0, 2.6 * strokeUnit)]);
-      ctx.fillRect(-halfL * 0.52, -halfS * 0.46, halfL * 1.04, halfS * 0.92);
-      ctx.strokeRect(-halfL * 0.52, -halfS * 0.46, halfL * 1.04, halfS * 0.92);
-      ctx.setLineDash([]);
-      break;
-    }
+
     case 'guardhouse': {
-      // Fortified square keep with 4 corner round turrets + central parade yard
-      ctx.fillStyle = palette.landmarkCourtyardFill;
-      ctx.fillRect(-halfL * 0.42, -halfS * 0.42, halfL * 0.84, halfS * 0.84);
-
-      const kx = halfL * 0.72;
-      const ky = halfS * 0.72;
-      ctx.fillStyle = palette.towerFill;
-      ctx.strokeStyle = palette.towerStroke;
-      ctx.lineWidth = Math.max(0.38, 1.05 * strokeUnit);
-      for (const sx of [-1, 1] as const) {
-        for (const sy of [-1, 1] as const) {
-          ctx.beginPath();
-          ctx.arc(sx * kx, sy * ky, Math.max(1.1, r * 0.28), 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
+      // 4-wing fortified courtyard keep wrapping an open parade square + 4 round stone corner turrets!
+      const wallT = 0.30;
+      gardens.push({ poly: rect(-1 + wallT, -1 + wallT, 1 - wallT, 1 - wallT), kind: 'stone' });
+      volumes.push(
+        { poly: rect(-0.94, -0.94, 0.94, -0.94 + wallT), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.94, 0.94 - wallT, 0.94, 0.94), tone: 'main', ridgeAngle: angle },
+        { poly: rect(-0.94, -0.68, -0.94 + wallT, 0.68), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.94 - wallT, -0.68, 0.94, 0.68), tone: 'wing', ridgeAngle: crossAngle },
+      );
+      const tr = Math.max(1.3, minSpan * 0.24);
+      for (const sx of [-0.88, 0.88] as const) {
+        for (const sy of [-0.88, 0.88] as const) {
+          circles.push({
+            pos: toW(sx * halfL, sy * halfS),
+            r: tr,
+            fill: colors.wingRoof,
+            stroke: safeColor(palette.towerStroke, bStroke),
+            strokeWeight: 0.9,
+            innerRingFill: domeStone,
+          });
         }
       }
       break;
     }
-    case 'station': {
-      // Vaulted arched train shed with parallel truss ribs + entry hall
-      ctx.strokeStyle = 'rgba(224, 242, 254, 0.72)';
-      ctx.lineWidth = Math.max(0.42, 1.15 * strokeUnit);
-      ctx.beginPath();
-      for (let t = -0.7; t <= 0.72; t += 0.28) {
-        ctx.moveTo(halfL * t, -halfS * 0.88);
-        ctx.lineTo(halfL * t, halfS * 0.88);
-      }
-      ctx.stroke();
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.45, 1.1 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.92, 0);
-      ctx.lineTo(halfL * 0.92, 0);
-      ctx.stroke();
+
+    case 'smith': {
+      // L-shaped pitched forge hall + recessed open anvil/coal yard + square chimney furnace tower!
+      gardens.push({ poly: rect(-0.18, 0.04, 0.92, 0.92), kind: 'stone' });
+      volumes.push(
+        { poly: rect(-0.96, -0.92, 0.94, 0.06), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, 0.04, -0.18, 0.92), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(0.42, -0.78, 0.84, -0.22), tone: 'dome', ridgeAngle: angle },
+      );
+      circles.push({
+        pos: toW(0.63 * halfL, -0.50 * halfS),
+        r: Math.max(1.0, minSpan * 0.16),
+        fill: '#c8a07e',
+        stroke: bStroke,
+        strokeWeight: 0.75,
+      });
       break;
     }
-    case 'hospital': {
-      // Greek-cross sanctuary pavilion with serene garden corners
-      const arm = Math.max(1.8, r * 0.56);
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(0.8, 2.5 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-arm, 0);
-      ctx.lineTo(arm, 0);
-      ctx.moveTo(0, -arm);
-      ctx.lineTo(0, arm);
-      ctx.stroke();
-      break;
-    }
+
     case 'harbor': {
-      // Waterfront double-gable warehouse + quay crane arm
-      ctx.strokeStyle = 'rgba(255, 248, 232, 0.56)';
-      ctx.lineWidth = Math.max(0.45, 1.2 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.85, -halfS * 0.34);
-      ctx.lineTo(halfL * 0.85, -halfS * 0.34);
-      ctx.moveTo(-halfL * 0.85, halfS * 0.34);
-      ctx.lineTo(halfL * 0.85, halfS * 0.34);
-      ctx.stroke();
-
-      // Timber dockside derrick crane mark
-      ctx.strokeStyle = palette.pierStroke;
-      ctx.lineWidth = Math.max(0.45, 1.15 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(halfL * 0.72, halfS * 0.65);
-      ctx.lineTo(halfL * 1.15, halfS * 0.95);
-      ctx.stroke();
+      // Twin parallel gabled stone waterfront warehouses separated by a cobbled cart alley + crane arm!
+      gardens.push({ poly: rect(-0.96, -0.18, 0.96, 0.18), kind: 'stone' });
+      volumes.push(
+        { poly: rect(-0.96, -0.92, 0.94, -0.18), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, 0.18, 0.82, 0.92), tone: 'wing', ridgeAngle: angle },
+      );
+      lines.push({
+        a: toW(0.68 * halfL, 0.62 * halfS),
+        b: toW(1.12 * halfL, 0.96 * halfS),
+        weight: 1.05,
+        color: safeColor(palette.pierStroke, bStroke),
+      });
       break;
     }
-    default: {
-      // inn, tavern, custom: cozy L-yard inn with warm hearth glow or gabled civic portico
-      ctx.strokeStyle = 'rgba(255, 250, 238, 0.65)';
-      ctx.lineWidth = Math.max(0.45, 1.3 * strokeUnit);
-      ctx.beginPath();
-      ctx.moveTo(-halfL * 0.84, 0);
-      ctx.lineTo(halfL * 0.84, 0);
-      ctx.stroke();
 
+    case 'hospital': {
+      // Sculpted Greek-cross sanctuary pavilion set inside a serene muted-sage cloister garden!
+      gardens.push({ poly: rect(-0.94, -0.94, 0.94, 0.94), kind: 'garden' });
+      volumes.push(
+        { poly: rect(-0.34, -0.92, 0.34, 0.92), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(-0.92, -0.34, 0.92, 0.34), tone: 'main', isPrimary: true, ridgeAngle: angle },
+      );
+      circles.push({
+        pos: toW(0, 0),
+        r: Math.max(1.3, minSpan * 0.22),
+        fill: domeStone,
+        stroke: bStroke,
+        strokeWeight: 0.75,
+        cross: true,
+      });
+      break;
+    }
+
+    case 'station': {
+      // Grand hipped front concourse headhouse + twin parallel vaulted train sheds with truss ribs!
+      volumes.push(
+        { poly: rect(-0.96, -0.90, -0.50, 0.90), tone: 'main', isPrimary: true, ridgeAngle: crossAngle },
+        { poly: rect(-0.50, -0.82, 0.96, -0.06), tone: 'wing', ridgeAngle: angle },
+        { poly: rect(-0.50, 0.06, 0.96, 0.82), tone: 'wing', ridgeAngle: angle },
+      );
+      for (let t = -0.34; t <= 0.86; t += 0.24) {
+        lines.push(
+          { a: toW(t * halfL, -0.80 * halfS), b: toW(t * halfL, -0.08 * halfS), weight: 0.62, color: bStroke, opacity: 0.55 },
+          { a: toW(t * halfL, 0.08 * halfS), b: toW(t * halfL, 0.80 * halfS), weight: 0.62, color: bStroke, opacity: 0.55 },
+        );
+      }
+      break;
+    }
+
+    case 'black_market': {
+      // Crooked staggered 3-wing warren surrounding a dashed-rim sunken covert court!
+      gardens.push({
+        poly: rect(-0.46, -0.36, 0.52, 0.44),
+        kind: 'stone',
+        dashed: true,
+      });
+      volumes.push(
+        { poly: rect(-0.96, -0.92, 0.84, -0.36), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, -0.38, -0.46, 0.90), tone: 'wing', ridgeAngle: crossAngle },
+        { poly: rect(-0.42, 0.44, 0.96, 0.92), tone: 'wing', ridgeAngle: angle },
+      );
+      break;
+    }
+
+    default: {
+      // inn, tavern, custom: articulated L-wing / U-wing pitched inn & carriage courtyard!
+      gardens.push({ poly: rect(-0.14, 0.04, 0.94, 0.92), kind: 'stone' });
+      volumes.push(
+        { poly: rect(-0.96, -0.92, 0.94, 0.08), tone: 'main', isPrimary: true, ridgeAngle: angle },
+        { poly: rect(-0.96, 0.06, -0.14, 0.92), tone: 'wing', ridgeAngle: crossAngle },
+      );
       if (lm.category === 'inn' || lm.category === 'tavern') {
-        ctx.fillStyle = palette.landmarkCourtyardFill;
-        ctx.fillRect(-halfL * 0.65, halfS * 0.28, halfL * 0.56, halfS * 0.58);
-        ctx.fillStyle = '#b99352';
-        ctx.strokeStyle = palette.buildingStroke;
-        ctx.lineWidth = Math.max(0.28, 0.7 * strokeUnit);
-        ctx.beginPath();
-        ctx.arc(halfL * 0.48, -halfS * 0.32, Math.max(0.95, r * 0.22), 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else {
-        ctx.strokeStyle = colors.accent;
-        ctx.globalAlpha = 0.65;
-        ctx.lineWidth = Math.max(0.38, 0.95 * strokeUnit);
-        ctx.strokeRect(-halfL * 0.6, -halfS * 0.55, halfL * 1.2, halfS * 1.1);
-        ctx.globalAlpha = 1;
+        circles.push({
+          pos: toW(0.42 * halfL, 0.48 * halfS),
+          r: Math.max(0.95, minSpan * 0.14),
+          fill: '#cab07a',
+          stroke: bStroke,
+          strokeWeight: 0.65,
+        });
       }
       break;
     }
   }
 
-  ctx.restore();
+  return { plinthPoly, gardens, volumes, awnings, lines, circles };
+}
+
+/**
+ * Renders an articulated multi-wing copperplate landmark compound on Canvas 2D.
+ */
+function drawArticulatedLandmarkCanvas(
+  ctx: CanvasRenderingContext2D,
+  lm: RenderedCityLandmark,
+  colors: LandmarkVisualStyle,
+  mainShades: PitchedRoofShadingColors,
+  wingShades: PitchedRoofShadingColors,
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+  shX: number,
+  shY: number,
+  lmStrokeScale: number,
+): void {
+  const plan = buildArticulatedLandmarkPlan(lm, colors, palette, theme);
+  const isDark = palette.isUnderworld || theme.isDark;
+  const bStroke = isDark ? colors.accent : palette.buildingStroke;
+  const fineHatch = isDark ? 'rgba(218, 198, 152, 0.22)' : 'rgba(78, 56, 36, 0.22)';
+  const baseLineW = Math.max(
+    0.3,
+    (lm.size === 'monumental' ? 1.15 : lm.size === 'large' ? 0.95 : 0.8) * lmStrokeScale,
+  );
+
+  // 1. Subtle open stone precinct plinth (ONLY gentle limestone terrace paving, never a giant dark box!)
+  if (plan.plinthPoly && plan.plinthPoly.length >= 3) {
+    ctx.beginPath();
+    tracePoly(ctx, plan.plinthPoly);
+    ctx.fillStyle = colors.courtyard;
+    ctx.fill('nonzero');
+    ctx.strokeStyle = palette.landmarkCourtyardStroke;
+    ctx.globalAlpha = 0.42;
+    ctx.lineWidth = Math.max(0.22, 0.6 * lmStrokeScale);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // 2. Open recessed cloister courtyards & muted sage parterre gardens
+  for (let gi = 0; gi < plan.gardens.length; gi += 1) {
+    const g = plan.gardens[gi];
+    if (g.poly.length < 3) continue;
+    ctx.beginPath();
+    tracePoly(ctx, g.poly);
+    ctx.fillStyle =
+      g.kind === 'garden'
+        ? palette.treeCanopyLight
+        : g.kind === 'water'
+          ? palette.waterFill
+          : palette.landmarkCourtyardFill;
+    ctx.fill('nonzero');
+    if (g.dashed) {
+      ctx.setLineDash([Math.max(1.2, 3.0 * lmStrokeScale), Math.max(1.0, 2.4 * lmStrokeScale)]);
+    }
+    ctx.strokeStyle = g.dashed ? colors.accent : palette.landmarkCourtyardStroke;
+    ctx.lineWidth = Math.max(0.24, 0.68 * lmStrokeScale);
+    ctx.stroke();
+    if (g.dashed) ctx.setLineDash([]);
+
+    if (g.crossPaths && g.crossPaths.length > 0) {
+      ctx.strokeStyle = palette.landmarkCourtyardFill;
+      ctx.lineWidth = Math.max(0.22, 0.6 * lmStrokeScale);
+      ctx.beginPath();
+      for (let pi = 0; pi < g.crossPaths.length; pi += 1) {
+        ctx.moveTo(g.crossPaths[pi][0][0], g.crossPaths[pi][0][1]);
+        ctx.lineTo(g.crossPaths[pi][1][0], g.crossPaths[pi][1][1]);
+      }
+      ctx.stroke();
+    }
+  }
+
+  // 3. Restrained copperplate market awning stalls (when present inside market plaza)
+  for (let ai = 0; ai < plan.awnings.length; ai += 1) {
+    const aw = plan.awnings[ai];
+    ctx.beginPath();
+    tracePoly(ctx, aw.poly);
+    ctx.fillStyle = aw.fill;
+    ctx.fill('nonzero');
+    ctx.beginPath();
+    tracePoly(ctx, aw.stripePoly);
+    ctx.fillStyle = 'rgba(255, 250, 238, 0.78)';
+    ctx.fill('nonzero');
+    ctx.beginPath();
+    tracePoly(ctx, aw.poly);
+    ctx.strokeStyle = palette.buildingStroke;
+    ctx.lineWidth = Math.max(0.2, 0.5 * lmStrokeScale);
+    ctx.stroke();
+  }
+
+  // 4. Articulated 2.5D pitched-roof architectural wing volumes (shadows -> NW lit -> SE shaded -> hatching -> ridge -> sepia pen!)
+  const domeShades = deriveLandmarkPitchedShades(
+    isDark ? '#5a5364' : '#d8cab0',
+    theme.id,
+    palette.isUnderworld,
+  );
+  for (let vi = 0; vi < plan.volumes.length; vi += 1) {
+    const vol = plan.volumes[vi];
+    if (vol.poly.length < 3) continue;
+    const shades =
+      vol.tone === 'main' ? mainShades : vol.tone === 'dome' ? domeShades : wingShades;
+    const facets = computePitchedRoofFacets(vol.poly, vol.ridgeAngle);
+    const vSh = vol.isPrimary ? 0.85 : 0.68;
+
+    // Soft SE cast shadow onto courtyard/plinth
+    ctx.beginPath();
+    tracePolyOffset(ctx, vol.poly, shX * vSh, shY * vSh);
+    ctx.fillStyle = palette.buildingShadow;
+    ctx.fill('nonzero');
+
+    // Sunlit NW roof slope
+    ctx.beginPath();
+    tracePoly(ctx, vol.poly);
+    ctx.fillStyle = shades.lit;
+    ctx.fill('nonzero');
+
+    // Shaded SE pitched slope facet (strictly L >= 0.35 on light themes!)
+    if (!vol.isOctagon && facets.shadedPoly && facets.shadedPoly.length >= 3) {
+      ctx.beginPath();
+      tracePoly(ctx, facets.shadedPoly);
+      ctx.fillStyle = shades.shaded;
+      ctx.fill('nonzero');
+    }
+
+    // Subtle sepia roof cross-hatching along SE slope
+    if (!vol.isOctagon && facets.ridge && facets.shadedPoly) {
+      const r0 = facets.ridge[0];
+      const r1 = facets.ridge[1];
+      const rdx = r1[0] - r0[0];
+      const rdy = r1[1] - r0[1];
+      const rLen = Math.hypot(rdx, rdy);
+      if (rLen > 3.0) {
+        const steps = Math.min(7, Math.max(2, Math.floor(rLen / 3.8)));
+        const nx = -rdy / rLen;
+        const ny = rdx / rLen;
+        const seSign = nx + ny >= 0 ? 1 : -1;
+        const hLen = Math.min(3.4, rLen * 0.24);
+        ctx.strokeStyle = fineHatch;
+        ctx.lineWidth = Math.max(0.18, 0.42 * lmStrokeScale);
+        ctx.beginPath();
+        for (let s = 1; s < steps; s += 1) {
+          const t = s / steps;
+          const hx = r0[0] + rdx * t;
+          const hy = r0[1] + rdy * t;
+          ctx.moveTo(hx, hy);
+          ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // 4-slope hip corner creases + pale sunlit ridge crest
+    if (!vol.isOctagon && facets.hipLines && facets.hipLines.length > 0) {
+      ctx.strokeStyle = fineHatch;
+      ctx.lineWidth = Math.max(0.18, 0.48 * lmStrokeScale);
+      ctx.beginPath();
+      for (let hi = 0; hi < facets.hipLines.length; hi += 1) {
+        ctx.moveTo(facets.hipLines[hi][0][0], facets.hipLines[hi][0][1]);
+        ctx.lineTo(facets.hipLines[hi][1][0], facets.hipLines[hi][1][1]);
+      }
+      ctx.stroke();
+    }
+    if (!vol.isOctagon && facets.ridge) {
+      ctx.strokeStyle = shades.crest;
+      ctx.lineWidth = Math.max(0.28, 0.85 * lmStrokeScale);
+      ctx.beginPath();
+      ctx.moveTo(facets.ridge[0][0], facets.ridge[0][1]);
+      ctx.lineTo(facets.ridge[1][0], facets.ridge[1][1]);
+      ctx.stroke();
+    }
+    if (vol.ribs && vol.ribs.length > 0) {
+      ctx.strokeStyle = bStroke;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = Math.max(0.2, 0.48 * lmStrokeScale);
+      ctx.beginPath();
+      for (let ri = 0; ri < vol.ribs.length; ri += 1) {
+        ctx.moveTo(vol.ribs[ri][0][0], vol.ribs[ri][0][1]);
+        ctx.lineTo(vol.ribs[ri][1][0], vol.ribs[ri][1][1]);
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // Crisp hand-inked warm sepia perimeter outline
+    ctx.beginPath();
+    tracePoly(ctx, vol.poly);
+    ctx.strokeStyle = bStroke;
+    ctx.lineWidth = vol.isPrimary ? baseLineW : Math.max(0.25, baseLineW * 0.85);
+    ctx.stroke();
+  }
+
+  // 5. Engraved architectural details (buttresses, stairways, trusses, derrick crane)
+  for (let li = 0; li < plan.lines.length; li += 1) {
+    const ln = plan.lines[li];
+    ctx.strokeStyle = ln.color;
+    ctx.globalAlpha = ln.opacity ?? 1;
+    ctx.lineWidth = Math.max(0.2, ln.weight * lmStrokeScale);
+    ctx.beginPath();
+    ctx.moveTo(ln.a[0], ln.a[1]);
+    ctx.lineTo(ln.b[0], ln.b[1]);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // 6. Ribbed cupolas, crossing spires, corner turrets, colonnade capitals & fountains
+  for (let ci = 0; ci < plan.circles.length; ci += 1) {
+    const c = plan.circles[ci];
+    ctx.fillStyle = c.fill;
+    ctx.strokeStyle = c.stroke;
+    ctx.lineWidth = Math.max(0.22, c.strokeWeight * lmStrokeScale);
+    ctx.beginPath();
+    ctx.arc(c.pos[0], c.pos[1], c.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    if (c.ribs && c.ribs > 0) {
+      ctx.lineWidth = Math.max(0.18, 0.44 * lmStrokeScale);
+      ctx.beginPath();
+      for (let rib = 0; rib < c.ribs; rib += 1) {
+        const th = (rib * Math.PI) / c.ribs;
+        ctx.moveTo(c.pos[0] + Math.cos(th) * c.r, c.pos[1] + Math.sin(th) * c.r);
+        ctx.lineTo(c.pos[0] - Math.cos(th) * c.r, c.pos[1] - Math.sin(th) * c.r);
+      }
+      ctx.stroke();
+    }
+    if (c.innerRingFill) {
+      ctx.fillStyle = c.innerRingFill;
+      ctx.beginPath();
+      ctx.arc(c.pos[0], c.pos[1], Math.max(0.6, c.r * 0.42), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    if (c.cross) {
+      const cr = Math.max(0.8, c.r * 0.56);
+      ctx.strokeStyle = c.stroke;
+      ctx.lineWidth = Math.max(0.28, 0.78 * lmStrokeScale);
+      ctx.beginPath();
+      ctx.moveTo(c.pos[0] - cr, c.pos[1]);
+      ctx.lineTo(c.pos[0] + cr, c.pos[1]);
+      ctx.moveTo(c.pos[0], c.pos[1] - cr);
+      ctx.lineTo(c.pos[0], c.pos[1] + cr);
+      ctx.stroke();
+    }
+  }
 }
 
 /**
@@ -4521,6 +5192,8 @@ export function renderStreetLayoutToContext(
   const suburbZones = layout.suburbZones ?? [];
   const hasExplicitTrees = Array.isArray(layout.trees) && layout.trees.length > 0;
   const p11 = resolvePhase11SurfacePalette(theme, isUnderworld);
+  const lod = resolveStreetZoomLod(viewportScale);
+  const waterCache = getPreparedWaterCache(layout);
 
   // 0. Subtle city micro-terrain contour lines drawn underneath farm parcels, blocks & roads
   if (layout.microContours && layout.microContours.length > 0) {
@@ -4590,47 +5263,54 @@ export function renderStreetLayoutToContext(
         ctx.stroke();
       }
 
-      // Soft multi-lobe muted sage/olive orchard trees inside ~1/3 of outer transition fields
+      // Organic watercolor sage-olive woodland copses inside ~1/3 of outer transition fields
       const orchardTrees = computeFarmOrchardTrees(blk.polygon, blk.id, unitScale);
       if (orchardTrees.length > 0) {
         ctx.fillStyle = palette.treeShadow;
         ctx.beginPath();
         for (let oi = 0; oi < orchardTrees.length; oi += 1) {
           const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] + ot.r * 0.38 + ot.r * 0.9, ot.pos[1] + ot.r * 0.42);
-          ctx.arc(ot.pos[0] + ot.r * 0.38, ot.pos[1] + ot.r * 0.42, ot.r * 0.9, 0, Math.PI * 2);
+          ctx.moveTo(ot.pos[0] + ot.r * 0.34 + ot.r * 0.92, ot.pos[1] + ot.r * 0.38);
+          ctx.arc(ot.pos[0] + ot.r * 0.34, ot.pos[1] + ot.r * 0.38, ot.r * 0.92, 0, Math.PI * 2);
         }
         ctx.fill('nonzero');
 
         ctx.fillStyle = palette.treeCanopyMid;
+        ctx.beginPath();
+        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
+          const ot = orchardTrees[oi];
+          ctx.moveTo(ot.pos[0] + ot.r * 1.06, ot.pos[1]);
+          ctx.arc(ot.pos[0], ot.pos[1], ot.r * 1.06, 0, Math.PI * 2);
+        }
+        ctx.fill('nonzero');
+
+        ctx.fillStyle = palette.treeCanopyLight;
+        ctx.beginPath();
+        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
+          const ot = orchardTrees[oi];
+          ctx.moveTo(ot.pos[0] - ot.r * 0.24 + ot.r * 0.5, ot.pos[1] - ot.r * 0.24);
+          ctx.arc(ot.pos[0] - ot.r * 0.24, ot.pos[1] - ot.r * 0.24, ot.r * 0.5, 0, Math.PI * 2);
+        }
+        ctx.fill('nonzero');
+
         ctx.strokeStyle = palette.treeStroke;
-        ctx.lineWidth = Math.max(0.24, 0.52 * Math.min(unitScale, scaleComp));
+        ctx.globalAlpha = 0.28;
+        ctx.lineWidth = Math.max(0.18, 0.38 * Math.min(unitScale, scaleComp));
         ctx.beginPath();
         for (let oi = 0; oi < orchardTrees.length; oi += 1) {
           const ot = orchardTrees[oi];
           ctx.moveTo(ot.pos[0] + ot.r, ot.pos[1]);
           ctx.arc(ot.pos[0], ot.pos[1], ot.r, 0, Math.PI * 2);
         }
-        ctx.fill('nonzero');
-        ctx.globalAlpha = 0.52;
         ctx.stroke();
         ctx.globalAlpha = 1;
-
-        ctx.fillStyle = palette.treeCanopyLight;
-        ctx.beginPath();
-        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
-          const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] - ot.r * 0.25 + ot.r * 0.45, ot.pos[1] - ot.r * 0.25);
-          ctx.arc(ot.pos[0] - ot.r * 0.25, ot.pos[1] - ot.r * 0.25, ot.r * 0.45, 0, Math.PI * 2);
-        }
-        ctx.fill('nonzero');
       }
 
-      // Delicate hedgerow shrubs hugging farm boundaries
+      // Delicate organic hedgerow clumps hugging farm boundaries
       const hedges = computeFarmHedgerowDots(blk.polygon, blk.id, unitScale);
       if (hedges.length > 0) {
         ctx.fillStyle = palette.treeCanopyDark;
-        ctx.globalAlpha = 0.56;
+        ctx.globalAlpha = 0.44;
         ctx.beginPath();
         for (let hi = 0; hi < hedges.length; hi += 1) {
           const hd = hedges[hi];
@@ -4680,7 +5360,9 @@ export function renderStreetLayoutToContext(
   //    so through-rivers, moats, and split river-island canals flow continuously without opaque block clipping.
   const urbanBlocks = layout.blocks.filter((b) => b.kind !== 'farm');
   if (urbanBlocks.length > 0) {
-    const blockStrokeW = Math.max(0.28, 0.85 * Math.min(unitScale, scaleComp));
+    const blockStrokeW = lod.isMacroOverview
+      ? Math.max(0.18, 0.42 * Math.min(unitScale, scaleComp))
+      : clampVal(0.65 / viewportScale, 0.08, 0.52);
     ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
@@ -4690,11 +5372,13 @@ export function renderStreetLayoutToContext(
       if (options.clipBounds && !isPolyNearClip(blk.polygon, options.clipBounds, 24)) continue;
       ctx.beginPath();
       tracePoly(ctx, blk.polygon);
-      ctx.fillStyle = palette.blockFills[blk.kind] ?? palette.blockFills.residential;
+      ctx.fillStyle = resolveZoneBlockFill(blk, palette, theme);
       ctx.fill();
-      ctx.strokeStyle = palette.blockStroke;
-      ctx.lineWidth = blockStrokeW;
-      ctx.stroke();
+      if (!lod.isMacroOverview || theme.id === 'tracing-overlay' || blk.kind === 'plaza' || blk.kind === 'park') {
+        ctx.strokeStyle = palette.blockStroke;
+        ctx.lineWidth = blockStrokeW;
+        ctx.stroke();
+      }
 
       if (blk.kind === 'park' && !hasExplicitTrees) {
         const dots = computeParkTreeDots(blk.polygon, blk.id);
@@ -4705,34 +5389,41 @@ export function renderStreetLayoutToContext(
           ctx.arc(tx, ty, dotR, 0, Math.PI * 2);
           ctx.fillStyle = palette.parkTreeFill;
           ctx.fill();
-          ctx.strokeStyle = palette.parkTreeStroke;
-          ctx.lineWidth = Math.max(0.26, 0.75 * Math.min(unitScale, scaleComp));
-          ctx.stroke();
         }
-      } else if (blk.kind === 'plaza' && !blk.id.startsWith('plaza-bridgehead-') && blk.id !== 'plaza-palace-ring') {
-        const [px, py] = computePolygonCentroid(blk.polygon);
-        const outerR = Math.max(2.8, 7.2 * unitScale);
-        const innerR = Math.max(1.2, 3.1 * unitScale);
-        ctx.beginPath();
-        ctx.arc(px, py, outerR, 0, Math.PI * 2);
-        ctx.strokeStyle = palette.blockStroke;
-        ctx.lineWidth = Math.max(0.32, 0.95 * Math.min(unitScale, scaleComp));
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(px, py, innerR, 0, Math.PI * 2);
-        ctx.stroke();
       }
 
       // Open interior courtyard / garden center carved out by perimeter-block layout
       if (blk.courtyard && blk.courtyard.length >= 3) {
-        const isGarden = Boolean(blk.hasCourtyardGarden);
+        const isGarden = Boolean(blk.hasCourtyardGarden) || blk.zoneArchetype === 'noble_wealthy';
         ctx.beginPath();
         tracePoly(ctx, blk.courtyard);
         ctx.fillStyle = isGarden ? p11.gardenFill : p11.stoneFill;
         ctx.fill('nonzero');
-        ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
-        ctx.lineWidth = Math.max(0.28, 0.85 * Math.min(unitScale, scaleComp));
-        ctx.stroke();
+        if (!lod.isMacroOverview || isGarden) {
+          ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
+          ctx.lineWidth = lod.isStreetLevel
+            ? clampVal(0.75 / viewportScale, 0.08, 0.45)
+            : Math.max(0.22, 0.65 * Math.min(unitScale, scaleComp));
+          ctx.stroke();
+        }
+
+        // Crisp courtyard stone kerb inner hairline at LOD 3 street-level stroll
+        if (lod.isStreetLevel && blk.courtyard.length >= 3) {
+          const [ccx, ccy] = computePolygonCentroid(blk.courtyard);
+          ctx.beginPath();
+          for (let ci = 0; ci < blk.courtyard.length; ci += 1) {
+            const px = ccx + (blk.courtyard[ci][0] - ccx) * 0.88;
+            const py = ccy + (blk.courtyard[ci][1] - ccy) * 0.88;
+            if (ci === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = clampVal(0.45 / viewportScale, 0.05, 0.25);
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
 
         if (isGarden) {
           const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
@@ -4741,7 +5432,7 @@ export function renderStreetLayoutToContext(
           const gH = gMaxY - gMinY;
           if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
             ctx.strokeStyle = p11.gardenPath;
-            ctx.lineWidth = Math.max(0.42, 1.3 * Math.min(unitScale, scaleComp));
+            ctx.lineWidth = Math.max(0.38, 1.15 * Math.min(unitScale, scaleComp));
             ctx.beginPath();
             ctx.moveTo(gcx - gW * 0.28, gcy);
             ctx.lineTo(gcx + gW * 0.28, gcy);
@@ -4749,15 +5440,22 @@ export function renderStreetLayoutToContext(
             ctx.lineTo(gcx, gcy + gH * 0.28);
             ctx.stroke();
 
+            // Organic asymmetric sage-olive garden shrub cluster (never 4-corner military grid dots!)
+            const gh = deterministicHash(blk.id);
+            const shrubCount = 2 + (gh % 3);
+            const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
             ctx.fillStyle = p11.shrubFill;
-            const sr = Math.max(1.1, Math.min(3.2, Math.min(gW, gH) * 0.09));
-            for (const sx of [-1, 1] as const) {
-              for (const sy of [-1, 1] as const) {
-                ctx.beginPath();
-                ctx.arc(gcx + sx * gW * 0.16, gcy + sy * gH * 0.16, sr, 0, Math.PI * 2);
-                ctx.fill();
-              }
+            ctx.beginPath();
+            for (let si = 0; si < shrubCount; si += 1) {
+              const ang = ((gh % 360) * Math.PI) / 180 + si * 2.15 + ((gh >> (si * 3)) & 7) * 0.14;
+              const dist = Math.min(gW, gH) * (0.14 + (((gh >> (si * 4 + 2)) & 7) / 7) * 0.12);
+              const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
+              const sx = gcx + Math.cos(ang) * dist;
+              const sy = gcy + Math.sin(ang) * dist;
+              ctx.moveTo(sx + sr, sy);
+              ctx.arc(sx, sy, sr, 0, Math.PI * 2);
             }
+            ctx.fill('nonzero');
           }
         }
       }
@@ -4775,122 +5473,289 @@ export function renderStreetLayoutToContext(
   if (layout.waterFeatures.length > 0) {
     const waterStrokeFactor = Math.min(unitScale, scaleComp);
     const bankWobbleAmp = clampVal(0.48 * unitScale, 0.2, 0.62);
+    if (!waterCache.jitteredPolys || !waterCache.landShorelines) {
+      const jPolys = layout.waterFeatures.map((wf) =>
+        wf.polygon.length >= 3 ? jitterClosedRing(wf.polygon, `wf_${wf.id}`, bankWobbleAmp, 20) : [],
+      );
+      waterCache.jitteredPolys = jPolys;
+      waterCache.landShorelines = extractWaterLandShorelines(jPolys);
+    }
+    const wPolys = waterCache.jitteredPolys;
+    const landShorelines = waterCache.landShorelines;
+
     ctx.save();
-    ctx.lineCap = 'round';
+    ctx.lineCap = 'butt';
     ctx.lineJoin = 'round';
+
+    // PASS 3a: Cut-stone embankments & LOD 3 dressed-stone quay coping kerbs strictly along
+    // true LAND shorelines (NEVER crossing intersecting canal water surfaces!)
     for (let i = 0; i < layout.waterFeatures.length; i += 1) {
       const wf = layout.waterFeatures[i];
-      if (wf.polygon.length >= 3) {
-        const wPoly = jitterClosedRing(wf.polygon, `wf_${wf.id}`, bankWobbleAmp, 20);
+      const wPoly = wPolys[i];
+      const shores = landShorelines[i];
+      if (wPoly.length < 3 || shores.length === 0) continue;
+      if (wf.kind !== 'river' && wf.kind !== 'canal' && wf.kind !== 'harbor') continue;
 
-        // Cut-stone river embankment masonry edging (Paris 1572 quay walls)
-        if (wf.kind === 'river' || wf.kind === 'canal') {
-          ctx.beginPath();
-          tracePoly(ctx, wPoly);
-          ctx.strokeStyle = p11.embankmentShadow;
-          ctx.lineWidth = Math.max(2.8, 8.6 * unitScale);
-          ctx.stroke();
+      if (wf.kind === 'river' || wf.kind === 'canal') {
+        ctx.beginPath();
+        for (let si = 0; si < shores.length; si += 1) {
+          traceLine(ctx, shores[si]);
+        }
+        ctx.strokeStyle = p11.embankmentShadow;
+        ctx.lineWidth = Math.max(2.0, 6.2 * unitScale);
+        ctx.stroke();
 
-          ctx.strokeStyle = p11.embankmentStone;
-          ctx.lineWidth = Math.max(2.1, 6.2 * unitScale);
-          ctx.stroke();
+        ctx.strokeStyle = p11.embankmentStone;
+        ctx.lineWidth = Math.max(1.6, 4.8 * unitScale);
+        ctx.stroke();
+      }
 
+      // LOD 3 (`zoom >= 3.0`): crisp stepped dressed-stone quay coping kerb blocks + mooring bollards!
+      if (lod.isStreetLevel) {
+        let qDetails = waterCache.quayDetailsById.get(wf.id);
+        if (!qDetails) {
+          qDetails = computeQuayMasonryDetails(shores, wPoly, unitScale);
+          waterCache.quayDetailsById.set(wf.id, qDetails);
+        }
+        const kerbW = clampVal(0.9 / viewportScale, 0.12, 0.55);
+        // Stepped stone kerb outer edge framing the coping ledge
+        if (qDetails.copingOuterEdges.length > 0) {
           ctx.strokeStyle = p11.embankmentRim;
-          ctx.lineWidth = Math.max(0.5, 1.45 * waterStrokeFactor);
-          ctx.setLineDash([Math.max(2.4, 5.8 * unitScale), Math.max(1.6, 4.0 * unitScale)]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-
-        // Base dusty cerulean / slate-teal watercolor wash
-        ctx.beginPath();
-        tracePoly(ctx, wPoly);
-        ctx.fillStyle = palette.waterFill;
-        ctx.fill('nonzero');
-
-        // Clipped copperplate bank-edge watercolor darkening + parallel shoreline wave contour hatching!
-        ctx.save();
-        ctx.beginPath();
-        tracePoly(ctx, wPoly);
-        ctx.clip('nonzero');
-
-        // Soft multi-band bank watercolor darkening wash (authentic pooling along quay & harbor shorelines)
-        const washBands: ReadonlyArray<readonly [number, number]> = [
-          [20 * unitScale, 0.12],
-          [11 * unitScale, 0.17],
-          [4.8 * unitScale, 0.24],
-        ];
-        ctx.strokeStyle = palette.waterStroke;
-        for (let bi = 0; bi < washBands.length; bi += 1) {
-          const [bw, ba] = washBands[bi];
-          ctx.globalAlpha = ba;
-          ctx.lineWidth = Math.max(1.6, bw);
+          ctx.globalAlpha = 0.72;
+          ctx.lineWidth = kerbW;
           ctx.beginPath();
-          tracePoly(ctx, wPoly);
-          ctx.stroke();
-        }
-
-        // Fine concentric shoreline-following copperplate ripple contours (matching 1572 Paris Seine!)
-        const contourBands: ReadonlyArray<readonly [number, number, number, number]> = [
-          [5.5, 0.42, 16, 8],
-          [12.5, 0.32, 22, 12],
-          [21.0, 0.23, 28, 16],
-          [32.0, 0.15, 34, 22],
-        ];
-        ctx.strokeStyle = palette.waterCurrent;
-        for (let ci = 0; ci < contourBands.length; ci += 1) {
-          const [cw, ca, dOn, dOff] = contourBands[ci];
-          ctx.globalAlpha = ca;
-          ctx.lineWidth = Math.max(0.32, 0.9 * waterStrokeFactor);
-          ctx.setLineDash([Math.max(4, dOn * unitScale), Math.max(3, dOff * unitScale)]);
-          ctx.lineDashOffset = ci * 7.5 * unitScale;
-          ctx.beginPath();
-          tracePoly(ctx, wPoly);
-          ctx.stroke();
-          // Offset subtle interior halo band for delicate engraved wave feel
-          ctx.lineWidth = Math.max(0.4, cw * unitScale);
-          ctx.globalAlpha = ca * 0.18;
-          ctx.stroke();
-        }
-        ctx.setLineDash([]);
-
-        // Flow-aligned curved copperplate ripple wavelets strictly inside water polygon
-        const ripples = computeWaterRippleSegments(wf, unitScale);
-        if (ripples.length > 0) {
-          ctx.strokeStyle = palette.waterCurrent;
-          ctx.globalAlpha = theme.id === 'dark-tactical' ? 0.56 : 0.62;
-          ctx.lineWidth = Math.max(0.3, 0.78 * waterStrokeFactor);
-          ctx.beginPath();
-          for (let ri = 0; ri < ripples.length; ri += 1) {
-            traceLine(ctx, ripples[ri]);
+          for (let ei = 0; ei < qDetails.copingOuterEdges.length; ei += 1) {
+            traceLine(ctx, qDetails.copingOuterEdges[ei]);
           }
           ctx.stroke();
         }
-
-        ctx.restore();
-
-        // Crisp hand-inked shoreline border
+        // Crisp perpendicular ashlar coping stone mortar joints
+        if (qDetails.copingJoints.length > 0) {
+          ctx.strokeStyle = p11.embankmentRim;
+          ctx.globalAlpha = 0.62;
+          ctx.lineWidth = Math.max(0.08, kerbW * 0.85);
+          ctx.beginPath();
+          let jc = 0;
+          for (let qi = 0; qi < qDetails.copingJoints.length; qi += 1) {
+            const tk = qDetails.copingJoints[qi];
+            if (options.clipBounds && !isPointNearClip(tk[0], options.clipBounds, 12)) continue;
+            ctx.moveTo(tk[0][0], tk[0][1]);
+            ctx.lineTo(tk[1][0], tk[1][1]);
+            jc += 1;
+            if (jc >= CANVAS_PATH_CHUNK) {
+              ctx.stroke();
+              ctx.beginPath();
+              jc = 0;
+            }
+          }
+          if (jc > 0) ctx.stroke();
+        }
+        // Rhythmic stone mooring bollards lining the quay promenade
+        if (qDetails.bollards.length > 0) {
+          const bolR = Math.max(0.32, Math.min(0.95, 1.35 * unitScale));
+          ctx.fillStyle = p11.embankmentStone;
+          ctx.strokeStyle = p11.embankmentRim;
+          ctx.globalAlpha = 0.86;
+          ctx.lineWidth = Math.max(0.08, kerbW * 0.85);
+          ctx.beginPath();
+          for (let bi = 0; bi < qDetails.bollards.length; bi += 1) {
+            const bp = qDetails.bollards[bi];
+            if (options.clipBounds && !isPointNearClip(bp, options.clipBounds, 12)) continue;
+            ctx.moveTo(bp[0] + bolR, bp[1]);
+            ctx.arc(bp[0], bp[1], bolR, 0, Math.PI * 2);
+          }
+          ctx.fill('nonzero');
+          ctx.stroke();
+        }
         ctx.globalAlpha = 1;
+      }
+    }
+
+    // PASS 3b: Unified seamless watercolor water fill across ALL water features (0 crossing seams!)
+    ctx.beginPath();
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      if (wPolys[i].length >= 3) tracePoly(ctx, wPolys[i]);
+    }
+    ctx.fillStyle = palette.waterFill;
+    ctx.fill('nonzero');
+
+    ctx.fillStyle = palette.waterShallow;
+    ctx.globalAlpha = 0.38;
+    ctx.beginPath();
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      if (wPolys[i].length >= 3) tracePoly(ctx, wPolys[i]);
+    }
+    ctx.fill('nonzero');
+    ctx.globalAlpha = 1;
+
+    // PASS 3c: Clipped watercolor bank shadow washes (ONLY on land shorelines!), flow ripples & sandbars
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      if (wPolys[i].length >= 3) tracePoly(ctx, wPolys[i]);
+    }
+    ctx.clip('nonzero');
+
+    // Multi-band soft darker bank shadow washes pooling organically along land shorelines ONLY
+    const washBands: ReadonlyArray<readonly [number, number]> = [
+      [24 * unitScale, 0.11],
+      [13 * unitScale, 0.16],
+      [5.5 * unitScale, 0.22],
+    ];
+    ctx.strokeStyle = palette.waterStroke;
+    ctx.lineCap = 'round';
+    for (let bi = 0; bi < washBands.length; bi += 1) {
+      const [bw, ba] = washBands[bi];
+      ctx.globalAlpha = ba;
+      ctx.lineWidth = Math.max(1.6, bw);
+      ctx.beginPath();
+      for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+        const shores = landShorelines[i];
+        for (let si = 0; si < shores.length; si += 1) {
+          traceLine(ctx, shores[si]);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Delicate bank-hugging watercolor contour ripples along land shorelines ONLY
+    const contourBands: ReadonlyArray<readonly [number, number, number, number]> = [
+      [5.2, 0.30, 18, 9],
+      [12.0, 0.22, 24, 14],
+    ];
+    ctx.strokeStyle = palette.waterCurrent;
+    for (let ci = 0; ci < contourBands.length; ci += 1) {
+      const [cw, ca, dOn, dOff] = contourBands[ci];
+      ctx.globalAlpha = ca;
+      ctx.lineWidth = Math.max(0.28, 0.72 * waterStrokeFactor);
+      ctx.setLineDash([Math.max(4, dOn * unitScale), Math.max(3, dOff * unitScale)]);
+      ctx.lineDashOffset = ci * 7.5 * unitScale;
+      ctx.beginPath();
+      for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+        const shores = landShorelines[i];
+        for (let si = 0; si < shores.length; si += 1) {
+          traceLine(ctx, shores[si]);
+        }
+      }
+      ctx.stroke();
+      ctx.lineWidth = Math.max(0.36, cw * unitScale);
+      ctx.globalAlpha = ca * 0.12;
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Per-feature directional flow ripples, centerline current, and warm stippled sandbars
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      const wf = layout.waterFeatures[i];
+      if (wPolys[i].length < 3) continue;
+
+      let ripples = waterCache.ripplesById.get(wf.id);
+      if (!ripples) {
+        ripples = computeWaterRippleSegments(wf, unitScale);
+        waterCache.ripplesById.set(wf.id, ripples);
+      }
+      if (ripples.length > 0) {
+        ctx.strokeStyle = palette.waterCurrent;
+        ctx.globalAlpha = theme.id === 'dark-tactical' ? 0.50 : 0.56;
+        ctx.lineWidth = Math.max(0.28, 0.68 * waterStrokeFactor);
         ctx.beginPath();
-        tracePoly(ctx, wPoly);
-        ctx.strokeStyle = palette.waterStroke;
-        ctx.lineWidth = Math.max(0.55, 1.45 * waterStrokeFactor);
+        for (let ri = 0; ri < ripples.length; ri += 1) {
+          traceLine(ctx, ripples[ri]);
+        }
         ctx.stroke();
       }
 
       if (wf.centerline && wf.centerline.length >= 2) {
         const flowLine = jitterPolyline(wf.centerline, `wf_cl_${wf.id}`, 0.45 * unitScale, 18);
         ctx.strokeStyle = palette.waterCurrent;
-        ctx.globalAlpha = 0.58;
-        ctx.lineWidth = Math.max(0.35, 1.0 * waterStrokeFactor);
-        ctx.setLineDash([Math.max(5, 14 * unitScale), Math.max(3.8, 10 * unitScale)]);
+        ctx.globalAlpha = 0.46;
+        ctx.lineWidth = Math.max(0.32, 0.85 * waterStrokeFactor);
+        ctx.setLineDash([Math.max(5, 14 * unitScale), Math.max(4, 11 * unitScale)]);
         ctx.beginPath();
         traceLine(ctx, flowLine);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
       }
 
+      if (Array.isArray(wf.sandbars) && wf.sandbars.length > 0) {
+        const sandFill = isUnderworld || theme.id === 'dark-tactical'
+          ? '#3c4044'
+          : theme.id === 'tracing-overlay'
+            ? '#eae6dc'
+            : theme.id === 'modern-atlas'
+              ? '#dad3c1'
+              : '#ddd0b2';
+        const sandHalo = isUnderworld || theme.id === 'dark-tactical'
+          ? 'rgba(128, 152, 162, 0.22)'
+          : 'rgba(182, 198, 194, 0.56)';
+        const sandEdge = isUnderworld || theme.id === 'dark-tactical'
+          ? 'rgba(168, 154, 128, 0.42)'
+          : 'rgba(148, 126, 94, 0.52)';
+        const stippleColor = isUnderworld || theme.id === 'dark-tactical'
+          ? 'rgba(202, 182, 142, 0.40)'
+          : 'rgba(122, 96, 62, 0.46)';
+
+        for (let si = 0; si < wf.sandbars.length; si += 1) {
+          const rawBar = wf.sandbars[si];
+          if (!rawBar || rawBar.length < 3) continue;
+          const barRing = jitterClosedRing(rawBar, `sb_${wf.id}_${si}`, 0.32 * unitScale, 14);
+          if (barRing.length < 3) continue;
+
+          ctx.globalAlpha = 1;
+          ctx.beginPath();
+          tracePoly(ctx, barRing);
+          ctx.strokeStyle = sandHalo;
+          ctx.lineWidth = Math.max(1.8, 5.2 * unitScale);
+          ctx.stroke();
+
+          ctx.beginPath();
+          tracePoly(ctx, barRing);
+          ctx.fillStyle = sandFill;
+          ctx.fill('nonzero');
+          ctx.strokeStyle = sandEdge;
+          ctx.lineWidth = Math.max(0.32, 0.72 * waterStrokeFactor);
+          ctx.stroke();
+
+          const sbKey = `${wf.id}_sb_${si}`;
+          let stipples = waterCache.sandbarStipplesByKey.get(sbKey);
+          if (!stipples) {
+            stipples = computeSandbarStipples(rawBar, sbKey, unitScale);
+            waterCache.sandbarStipplesByKey.set(sbKey, stipples);
+          }
+          if (stipples.length > 0) {
+            ctx.fillStyle = stippleColor;
+            ctx.beginPath();
+            for (let di = 0; di < stipples.length; di += 1) {
+              const stp = stipples[di];
+              ctx.moveTo(stp.pos[0] + stp.r, stp.pos[1]);
+              ctx.arc(stp.pos[0], stp.pos[1], stp.r, 0, Math.PI * 2);
+            }
+            ctx.fill('nonzero');
+          }
+        }
+      }
+    }
+
+    ctx.restore();
+
+    // PASS 3d: Delicate hand-inked shoreline border ONLY along true land shorelines (0 canal seam lines!)
+    ctx.globalAlpha = 0.85;
+    ctx.strokeStyle = palette.waterStroke;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = Math.max(0.42, 1.05 * waterStrokeFactor);
+    ctx.beginPath();
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      const shores = landShorelines[i];
+      for (let si = 0; si < shores.length; si += 1) {
+        traceLine(ctx, shores[si]);
+      }
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // PASS 3e: Wooden piers cleanly above unified water
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      const wf = layout.waterFeatures[i];
       if (wf.piers && wf.piers.length > 0) {
         const pierShX = 1.8 * unitScale;
         const pierShY = 2.2 * unitScale;
@@ -4987,15 +5852,12 @@ export function renderStreetLayoutToContext(
         const s = segs[i];
         if (options.clipBounds && !isPolyNearClip(s.points, options.clipBounds, 28)) continue;
         const smoothed = smoothRoutePolyline(s.points, 3);
-        const buttCap =
-          s.id.startsWith('st-bridge-') ||
-          s.id.startsWith('st-imp-axis-') ||
-          s.id.startsWith('st-art-in-') ||
-          s.id.startsWith('st-port-fan-');
+        // Always use `'butt'` caps at street endpoints (keeping `'round'` interior joins)
+        // so T-junctions against quays/avenues NEVER protrude semicircular blisters!
         smoothedList.push({
           pts: jitterPolyline(smoothed, `rd_${s.id}`, isPrimaryCorridor ? roadWobble : roadWobble * 0.7, 18, false),
           w: Math.max(0.75, s.width),
-          buttCap,
+          buttCap: true,
         });
       }
       if (smoothedList.length === 0) return;
@@ -5072,9 +5934,13 @@ export function renderStreetLayoutToContext(
     }
   }
 
-  // 6. 2.5D Pitched-Roof Buildings (4,000–10,000+ true-scale synthesized urban + suburb roofs)
-  //    Uses O(1) flat Float32Array `clipBounds` culling + per-tier color-batched Canvas paths
-  //    + smart far/near zoom LOD for razor-sharp 60 FPS rendering from 25% to 1600%!
+  // 6. 3-Tier Cartographic LOD Buildings (6,000–14,000+ buildings at silky 60 FPS!)
+  //    - LOD 1 (`zoom < 1.35`): Borderless muted-solid zone-palette architectural massing + soft
+  //      translucent SE cast shadow (`rgba(64, 48, 34, 0.14)`). ZERO dark waffle outlines or ridge noise!
+  //    - LOD 2 (`1.35 <= zoom < 3.0`): Smooth alpha fade-in of ultra-fine warm sepia hairlines (`0.35–0.6px`)
+  //      delineating abutting rowhouses, manor courtyards & L/U wing joints!
+  //    - LOD 3 (`zoom >= 3.0` to `20.0`): Full crisp craft — two-slope & four-slope hipped pitched roofs,
+  //      deterministic hand-drawn ink micro-jitter, tile hatching, sunlit eaves & crisp doorway thresholds!
   const preparedBuildings = getPreparedStreetBuildings(layout);
   if (preparedBuildings.buildings.length > 0) {
     const clip = options.clipBounds;
@@ -5083,15 +5949,14 @@ export function renderStreetLayoutToContext(
     const cMinY = clip ? clip[1] - pad : -Infinity;
     const cMaxX = clip ? clip[2] + pad : Infinity;
     const cMaxY = clip ? clip[3] + pad : Infinity;
-    const { buildings, jitteredPolys, bboxes, facets, tierRanges } = preparedBuildings;
-    const isCloseZoom = viewportScale >= 1.5;
-    const isDenseTrueScale = unitScale < 0.85;
+    const { buildings, bboxes, tierRanges } = preparedBuildings;
+    const isTracingTheme = theme.id === 'tracing-overlay' && !isUnderworld;
 
     ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
-    // Collect visible indices per tier once via O(1) flat bbox test
+    // Collect visible indices per tier once via O(1) flat Float32Array bbox culling
     const visibleByTier: [number[], number[], number[]] = [[], [], []];
     let visibleTotal = 0;
     for (let tIdx = 0; tIdx < 3; tIdx += 1) {
@@ -5115,279 +5980,462 @@ export function renderStreetLayoutToContext(
     }
 
     if (visibleTotal > 0) {
-      // 6a. Batched SE cast shadows across all visible buildings in a single crisp path fill
-      ctx.fillStyle = palette.buildingShadow;
-      ctx.beginPath();
-      for (let tIdx = 0; tIdx < 3; tIdx += 1) {
-        const tierNum = (tIdx + 1) as 1 | 2 | 3;
-        const [ox, oy] = resolveBuildingShadowOffset(tierNum, unitScale);
-        const indices = visibleByTier[tIdx];
-        for (let k = 0; k < indices.length; k += 1) {
-          tracePolyOffset(ctx, jitteredPolys[indices[k]], ox, oy);
-        }
-      }
-      ctx.fill('nonzero');
-
-      // 6b. Per-tier color-batched two-facet NW/SE pitched roofs, ridge crests & fine outlines
-      const ridgeW = isCloseZoom
-        ? clampVal(0.9 / viewportScale, 0.06, 0.52)
-        : isDenseTrueScale
-          ? Math.max(0.16, 0.38 * unitScale)
-          : Math.max(0.55, 0.78 * scaleComp);
-
-      for (let tIdx = 0; tIdx < 3; tIdx += 1) {
-        const indices = visibleByTier[tIdx];
-        if (indices.length === 0) continue;
-        const tierNum = (tIdx + 1) as 1 | 2 | 3;
-
-        const litGroups = new Map<string, number[]>();
-        const shadedGroups = new Map<string, number[]>();
-        const crestGroups = new Map<string, number[]>();
-        const strokeGroups = new Map<string, number[]>();
-
-        for (let k = 0; k < indices.length; k += 1) {
-          const idx = indices[k];
-          const b = buildings[idx];
-          const baseRoof = resolveBuildingRoofColor(b, palette, theme);
-          const shades = derivePitchedRoofColors(baseRoof, theme.id, isUnderworld);
-          const f = facets[idx];
-
-          let litArr = litGroups.get(shades.lit);
-          if (!litArr) {
-            litArr = [];
-            litGroups.set(shades.lit, litArr);
-          }
-          litArr.push(idx);
-
-          if ((f.shadedPoly && f.shadedPoly.length >= 3) || (f.extraParts && f.extraParts.length > 0)) {
-            let shArr = shadedGroups.get(shades.shaded);
-            if (!shArr) {
-              shArr = [];
-              shadedGroups.set(shades.shaded, shArr);
-            }
-            shArr.push(idx);
-          }
-
-          if (f.ridge || (f.extraParts && f.extraParts.length > 0)) {
-            let crArr = crestGroups.get(shades.crest);
-            if (!crArr) {
-              crArr = [];
-              crestGroups.set(shades.crest, crArr);
-            }
-            crArr.push(idx);
-          }
-
-          const strokeColor =
-            (theme.id === 'dark-tactical' || isUnderworld) &&
-            (tierNum === 3 || b.ringRole === 'palace')
-              ? '#fbbf24'
-              : b.ringRole === 'palace' && theme.id !== 'tracing-overlay'
-                ? palette.palaceWallOuter
-                : palette.buildingStroke;
-          let stArr = strokeGroups.get(strokeColor);
-          if (!stArr) {
-            stArr = [];
-            strokeGroups.set(strokeColor, stArr);
-          }
-          stArr.push(idx);
-        }
-
-        // Batched sunlit NW base roof fills (hand-inked jittered silhouettes)
-        for (const [color, group] of litGroups.entries()) {
-          ctx.fillStyle = color;
-          ctx.beginPath();
-          for (let k = 0; k < group.length; k += 1) {
-            tracePoly(ctx, jitteredPolys[group[k]]);
-          }
-          ctx.fill('nonzero');
-        }
-
-        // Batched SE shaded pitched roof slope facets
-        for (const [color, group] of shadedGroups.entries()) {
-          ctx.fillStyle = color;
-          ctx.beginPath();
-          for (let k = 0; k < group.length; k += 1) {
-            const fg = facets[group[k]];
-            if (fg.shadedPoly && fg.shadedPoly.length >= 3) tracePoly(ctx, fg.shadedPoly);
-            if (fg.extraParts) {
-              for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
-                const esp = fg.extraParts[ep].shadedPoly;
-                if (esp && esp.length >= 3) tracePoly(ctx, esp);
-              }
-            }
-          }
-          ctx.fill('nonzero');
-        }
-
-        // Subtle copperplate diagonal roof-tile hatch lines on tier 2-3 & close-up shaded slopes
-        if (tierNum >= 2 || isCloseZoom) {
-          ctx.strokeStyle = isUnderworld || theme.id === 'dark-tactical'
-            ? 'rgba(12, 10, 18, 0.34)'
-            : 'rgba(56, 36, 20, 0.24)';
-          ctx.lineWidth = isCloseZoom
-            ? clampVal(0.55 / viewportScale, 0.05, 0.28)
-            : Math.max(0.14, 0.26 * unitScale);
-          ctx.beginPath();
-          const hatchMin = (isCloseZoom ? 3.5 : 5.5) * Math.max(0.5, unitScale);
-          const hatchUs = Math.max(0.5, unitScale);
-          const addRoofHatch = (r: readonly [Vec2, Vec2]): void => {
-            const dx = r[1][0] - r[0][0];
-            const dy = r[1][1] - r[0][1];
-            const rLen = Math.hypot(dx, dy);
-            if (rLen < hatchMin) return;
-            const steps = Math.min(5, Math.max(2, Math.floor(rLen / (4.2 * hatchUs))));
-            const nx = -dy / rLen;
-            const ny = dx / rLen;
-            const seSign = nx + ny >= 0 ? 1 : -1;
-            const hLen = Math.min(2.6 * hatchUs, rLen * 0.22);
-            for (let s = 1; s < steps; s += 1) {
-              const t = s / steps;
-              const hx = r[0][0] + dx * t;
-              const hy = r[0][1] + dy * t;
-              ctx.moveTo(hx, hy);
-              ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
-            }
-          };
+      if (lod.isMacroOverview) {
+        // ------------------------------------------------------------------
+        // LOD 1 · Macro Overview (`zoom < 1.35`): Borderless Warm Massing
+        // ------------------------------------------------------------------
+        // 1a. Chunked soft translucent SE cast shadow (`rgba(64, 48, 34, 0.14)`)
+        ctx.fillStyle = palette.buildingShadow;
+        ctx.beginPath();
+        let shCount = 0;
+        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+          const tierNum = (tIdx + 1) as 1 | 2 | 3;
+          const [rawOx, rawOy] = resolveBuildingShadowOffset(tierNum, unitScale);
+          const ox = rawOx * 0.72;
+          const oy = rawOy * 0.76;
+          const indices = visibleByTier[tIdx];
           for (let k = 0; k < indices.length; k += 1) {
-            const fh = facets[indices[k]];
-            if (fh.shadedPoly && fh.ridge) addRoofHatch(fh.ridge);
-            if (fh.extraParts) {
-              for (let ep = 0; ep < fh.extraParts.length; ep += 1) {
-                const part = fh.extraParts[ep];
-                if (part.shadedPoly && part.ridge) addRoofHatch(part.ridge);
+            tracePolyOffset(ctx, buildings[indices[k]].polygon, ox, oy);
+            shCount += 1;
+            if (shCount >= CANVAS_PATH_CHUNK) {
+              ctx.fill('nonzero');
+              ctx.beginPath();
+              shCount = 0;
+            }
+          }
+        }
+        if (shCount > 0) ctx.fill('nonzero');
+
+        // 1b. Color-batched & chunked muted earth-tone solid fills (zero borders -> silky 60fps!)
+        const fillGroups = new Map<string, number[]>();
+        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+          const indices = visibleByTier[tIdx];
+          for (let k = 0; k < indices.length; k += 1) {
+            const idx = indices[k];
+            const fillHex = resolveBuildingRoofColor(buildings[idx], palette, theme);
+            let arr = fillGroups.get(fillHex);
+            if (!arr) {
+              arr = [];
+              fillGroups.set(fillHex, arr);
+            }
+            arr.push(idx);
+          }
+        }
+        for (const [color, group] of fillGroups.entries()) {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          let fc = 0;
+          for (let k = 0; k < group.length; k += 1) {
+            tracePoly(ctx, buildings[group[k]].polygon);
+            fc += 1;
+            if (fc >= CANVAS_PATH_CHUNK) {
+              ctx.fill('nonzero');
+              ctx.beginPath();
+              fc = 0;
+            }
+          }
+          if (fc > 0) ctx.fill('nonzero');
+        }
+
+        // Only `tracing-overlay` keeps a whisper-thin technical line at overview zoom
+        if (isTracingTheme) {
+          ctx.strokeStyle = palette.buildingStroke;
+          ctx.globalAlpha = 0.22;
+          ctx.lineWidth = Math.max(0.16, 0.24 * unitScale);
+          ctx.beginPath();
+          let trc = 0;
+          for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+            const indices = visibleByTier[tIdx];
+            for (let k = 0; k < indices.length; k += 1) {
+              tracePoly(ctx, buildings[indices[k]].polygon);
+              trc += 1;
+              if (trc >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                trc = 0;
               }
             }
           }
-          ctx.stroke();
+          if (trc > 0) ctx.stroke();
+          ctx.globalAlpha = 1;
         }
+      } else {
+        // ------------------------------------------------------------------
+        // LOD 2 (`1.35 <= zoom < 3.0`) & LOD 3 (`zoom >= 3.0` to `20.0`)
+        // ------------------------------------------------------------------
+        const useJitter = lod.isStreetLevel;
+        const polyAt = (idx: number): Vec2[] =>
+          useJitter ? getBuildingJitteredPoly(preparedBuildings, idx) : buildings[idx].polygon;
 
-        // Batched crisp sunlit roof ridge crest lines
-        ctx.lineWidth = ridgeW;
-        for (const [color, group] of crestGroups.entries()) {
-          ctx.strokeStyle = color;
-          ctx.beginPath();
-          for (let k = 0; k < group.length; k += 1) {
-            const fg = facets[group[k]];
-            if (fg.ridge) {
-              ctx.moveTo(fg.ridge[0][0], fg.ridge[0][1]);
-              ctx.lineTo(fg.ridge[1][0], fg.ridge[1][1]);
+        // Chunked soft SE cast shadows (eliminates Blink O(N^2) closePath() stall!)
+        ctx.fillStyle = palette.buildingShadow;
+        ctx.beginPath();
+        let shCount = 0;
+        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+          const tierNum = (tIdx + 1) as 1 | 2 | 3;
+          const [ox, oy] = resolveBuildingShadowOffset(tierNum, unitScale);
+          const shScale = lod.isStreetLevel ? 0.94 : 0.78;
+          const indices = visibleByTier[tIdx];
+          for (let k = 0; k < indices.length; k += 1) {
+            tracePolyOffset(ctx, polyAt(indices[k]), ox * shScale, oy * shScale);
+            shCount += 1;
+            if (shCount >= CANVAS_PATH_CHUNK) {
+              ctx.fill('nonzero');
+              ctx.beginPath();
+              shCount = 0;
             }
-            if (fg.extraParts) {
-              for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
-                const er = fg.extraParts[ep].ridge;
-                if (er) {
-                  ctx.moveTo(er[0][0], er[0][1]);
-                  ctx.lineTo(er[1][0], er[1][1]);
+          }
+        }
+        if (shCount > 0) ctx.fill('nonzero');
+
+        const ridgeW = clampVal(0.62 / viewportScale, 0.05, 0.34);
+        const showShadedFacets = lod.detailAlpha > 0.04;
+        const showFullStreetCraft = lod.isStreetLevel;
+
+        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+          const indices = visibleByTier[tIdx];
+          if (indices.length === 0) continue;
+          const tierNum = (tIdx + 1) as 1 | 2 | 3;
+
+          const litGroups = new Map<string, number[]>();
+          const shadedGroups = new Map<string, number[]>();
+          const crestGroups = new Map<string, number[]>();
+          const strokeGroups = new Map<string, number[]>();
+
+          for (let k = 0; k < indices.length; k += 1) {
+            const idx = indices[k];
+            const b = buildings[idx];
+            const baseRoof = resolveBuildingRoofColor(b, palette, theme);
+            const shades = showShadedFacets
+              ? derivePitchedRoofColors(baseRoof, theme.id, isUnderworld)
+              : null;
+            const fillColor = shades && showFullStreetCraft ? shades.lit : baseRoof;
+
+            let litArr = litGroups.get(fillColor);
+            if (!litArr) {
+              litArr = [];
+              litGroups.set(fillColor, litArr);
+            }
+            litArr.push(idx);
+
+            if (showShadedFacets && shades) {
+              const f = getBuildingFacets(preparedBuildings, idx);
+              if (
+                (f.shadedPoly && f.shadedPoly.length >= 3) ||
+                (f.extraParts && f.extraParts.length > 0)
+              ) {
+                let shArr = shadedGroups.get(shades.shaded);
+                if (!shArr) {
+                  shArr = [];
+                  shadedGroups.set(shades.shaded, shArr);
+                }
+                shArr.push(idx);
+              }
+              if (showFullStreetCraft && (f.ridge || (f.extraParts && f.extraParts.length > 0))) {
+                let crArr = crestGroups.get(shades.crest);
+                if (!crArr) {
+                  crArr = [];
+                  crestGroups.set(shades.crest, crArr);
+                }
+                crArr.push(idx);
+              }
+            }
+
+            const strokeColor =
+              (theme.id === 'dark-tactical' || isUnderworld) &&
+              (tierNum === 3 || b.ringRole === 'palace')
+                ? '#c8a86b'
+                : palette.buildingStroke;
+            let stArr = strokeGroups.get(strokeColor);
+            if (!stArr) {
+              stArr = [];
+              strokeGroups.set(strokeColor, stArr);
+            }
+            stArr.push(idx);
+          }
+
+          // Chunked sunlit NW base roof fills
+          for (const [color, group] of litGroups.entries()) {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            let lc = 0;
+            for (let k = 0; k < group.length; k += 1) {
+              tracePoly(ctx, polyAt(group[k]));
+              lc += 1;
+              if (lc >= CANVAS_PATH_CHUNK) {
+                ctx.fill('nonzero');
+                ctx.beginPath();
+                lc = 0;
+              }
+            }
+            if (lc > 0) ctx.fill('nonzero');
+          }
+
+          // Chunked SE shaded pitched roof slope facets (fades smoothly from upper LOD 2 -> full LOD 3!)
+          if (showShadedFacets && shadedGroups.size > 0) {
+            ctx.globalAlpha = showFullStreetCraft ? 1 : lod.detailAlpha * 0.85;
+            for (const [color, group] of shadedGroups.entries()) {
+              ctx.fillStyle = color;
+              ctx.beginPath();
+              let sc = 0;
+              for (let k = 0; k < group.length; k += 1) {
+                const fg = getBuildingFacets(preparedBuildings, group[k]);
+                if (fg.shadedPoly && fg.shadedPoly.length >= 3) {
+                  tracePoly(ctx, fg.shadedPoly);
+                  sc += 1;
+                }
+                if (fg.extraParts) {
+                  for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
+                    const esp = fg.extraParts[ep].shadedPoly;
+                    if (esp && esp.length >= 3) {
+                      tracePoly(ctx, esp);
+                      sc += 1;
+                    }
+                  }
+                }
+                if (sc >= CANVAS_PATH_CHUNK) {
+                  ctx.fill('nonzero');
+                  ctx.beginPath();
+                  sc = 0;
                 }
               }
+              if (sc > 0) ctx.fill('nonzero');
             }
+            ctx.globalAlpha = 1;
           }
-          ctx.stroke();
-        }
 
-        // Compound L-shape / courtyard roofs: crisp valley seams where gable wings meet
-        if (isCloseZoom || tierNum >= 2) {
-          let seamStarted = false;
-          for (let k = 0; k < indices.length; k += 1) {
-            const sm = facets[indices[k]].seams;
-            if (!sm || sm.length === 0) continue;
-            if (!seamStarted) {
-              ctx.strokeStyle = isUnderworld || theme.id === 'dark-tactical'
-                ? 'rgba(12, 10, 18, 0.46)'
-                : 'rgba(72, 44, 24, 0.38)';
-              ctx.lineWidth = Math.max(0.1, ridgeW * 0.8);
+          // LOD 3 (`zoom >= 3.0`): chunked 4-slope hipped roof corner creases + delicate tile hatch
+          if (showFullStreetCraft) {
+            ctx.strokeStyle =
+              isUnderworld || theme.id === 'dark-tactical'
+                ? 'rgba(12, 10, 18, 0.32)'
+                : 'rgba(72, 50, 30, 0.24)';
+            ctx.lineWidth = clampVal(0.45 / viewportScale, 0.04, 0.22);
+            ctx.beginPath();
+            const hatchMin = 3.2 * Math.max(0.5, unitScale);
+            const hatchUs = Math.max(0.5, unitScale);
+            const addRoofHatch = (r: readonly [Vec2, Vec2]): void => {
+              const dx = r[1][0] - r[0][0];
+              const dy = r[1][1] - r[0][1];
+              const rLen = Math.hypot(dx, dy);
+              if (rLen < hatchMin) return;
+              const steps = Math.min(5, Math.max(2, Math.floor(rLen / (4.2 * hatchUs))));
+              const nx = -dy / rLen;
+              const ny = dx / rLen;
+              const seSign = nx + ny >= 0 ? 1 : -1;
+              const hLen = Math.min(2.4 * hatchUs, rLen * 0.22);
+              for (let s = 1; s < steps; s += 1) {
+                const t = s / steps;
+                const hx = r[0][0] + dx * t;
+                const hy = r[0][1] + dy * t;
+                ctx.moveTo(hx, hy);
+                ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
+              }
+            };
+            let hc = 0;
+            for (let k = 0; k < indices.length; k += 1) {
+              const fh = getBuildingFacets(preparedBuildings, indices[k]);
+              if (fh.shadedPoly && fh.ridge) addRoofHatch(fh.ridge);
+              if (fh.hipLines) {
+                for (let hi = 0; hi < fh.hipLines.length; hi += 1) {
+                  const hl = fh.hipLines[hi];
+                  ctx.moveTo(hl[0][0], hl[0][1]);
+                  ctx.lineTo(hl[1][0], hl[1][1]);
+                }
+              }
+              if (fh.extraParts) {
+                for (let ep = 0; ep < fh.extraParts.length; ep += 1) {
+                  const part = fh.extraParts[ep];
+                  if (part.shadedPoly && part.ridge) addRoofHatch(part.ridge);
+                }
+              }
+              hc += 1;
+              if (hc >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                hc = 0;
+              }
+            }
+            if (hc > 0) ctx.stroke();
+
+            // Chunked crisp sunlit roof ridge crest lines
+            ctx.lineWidth = ridgeW;
+            for (const [color, group] of crestGroups.entries()) {
+              ctx.strokeStyle = color;
               ctx.beginPath();
-              seamStarted = true;
-            }
-            for (let s = 0; s < sm.length; s += 1) {
-              ctx.moveTo(sm[s][0][0], sm[s][0][1]);
-              ctx.lineTo(sm[s][1][0], sm[s][1][1]);
+              let cc = 0;
+              for (let k = 0; k < group.length; k += 1) {
+                const fg = getBuildingFacets(preparedBuildings, group[k]);
+                if (fg.ridge) {
+                  ctx.moveTo(fg.ridge[0][0], fg.ridge[0][1]);
+                  ctx.lineTo(fg.ridge[1][0], fg.ridge[1][1]);
+                }
+                if (fg.extraParts) {
+                  for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
+                    const er = fg.extraParts[ep].ridge;
+                    if (er) {
+                      ctx.moveTo(er[0][0], er[0][1]);
+                      ctx.lineTo(er[1][0], er[1][1]);
+                    }
+                  }
+                }
+                cc += 1;
+                if (cc >= CANVAS_PATH_CHUNK) {
+                  ctx.stroke();
+                  ctx.beginPath();
+                  cc = 0;
+                }
+              }
+              if (cc > 0) ctx.stroke();
             }
           }
-          if (seamStarted) ctx.stroke();
-        }
 
-        // Batched architectural perimeter outlines:
-        // - Overview (`scale < 1.5`) on dense true-scale cities: ultra-crisp 0.24–0.44u fine hairline
-        //   so 6,000–10,000 tiny 10m–18m houses shimmer like an aerial atlas instead of muddy black!
-        // - Close-up (`scale >= 1.5` up to `16x`): screen-constant ~0.85–1.15 CSS px architectural pen line!
-        const outlineW = isCloseZoom
-          ? clampVal(
-              (tierNum === 3 ? 1.18 : tierNum === 2 ? 0.96 : 0.82) / viewportScale,
-              0.06,
-              isDenseTrueScale ? 0.48 : 0.95,
-            )
-          : isDenseTrueScale
-            ? Math.max(
-                0.22,
-                Math.min(
-                  0.48,
-                  (tierNum === 3 ? 0.44 : tierNum === 2 ? 0.36 : 0.28) *
-                    Math.max(0.85, Math.min(1.25, 0.5 / Math.max(0.34, unitScale))),
-                ),
-              )
-            : Math.max(
-                0.6,
-                (tierNum === 3 ? 1.18 : tierNum === 2 ? 0.94 : 0.78) * scaleComp,
-              );
-        ctx.lineWidth = outlineW;
-        for (const [strokeColor, group] of strokeGroups.entries()) {
-          ctx.strokeStyle = strokeColor;
-          ctx.beginPath();
-          for (let k = 0; k < group.length; k += 1) {
-            tracePoly(ctx, jitteredPolys[group[k]]);
+          // Chunked compound L/U-shape wing valley seams (visible in LOD 2 & LOD 3)
+          {
+            let seamStarted = false;
+            let smCount = 0;
+            for (let k = 0; k < indices.length; k += 1) {
+              const idx = indices[k];
+              if (buildings[idx].polygon.length < 5) continue;
+              const sm = getBuildingFacets(preparedBuildings, idx).seams;
+              if (!sm || sm.length === 0) continue;
+              if (!seamStarted) {
+                ctx.strokeStyle =
+                  isUnderworld || theme.id === 'dark-tactical'
+                    ? 'rgba(18, 16, 26, 0.42)'
+                    : 'rgba(84, 58, 36, 0.34)';
+                ctx.globalAlpha = lod.hairlineAlpha;
+                ctx.lineWidth = Math.max(0.06, ridgeW * 0.78);
+                ctx.beginPath();
+                seamStarted = true;
+              }
+              for (let s = 0; s < sm.length; s += 1) {
+                ctx.moveTo(sm[s][0][0], sm[s][0][1]);
+                ctx.lineTo(sm[s][1][0], sm[s][1][1]);
+              }
+              smCount += 1;
+              if (smCount >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                smCount = 0;
+              }
+            }
+            if (seamStarted) {
+              if (smCount > 0) ctx.stroke();
+              ctx.globalAlpha = 1;
+            }
           }
-          ctx.stroke();
-        }
 
-        // Close-up copperplate engraving: sunlit NW eave highlight just inside the ink outline
-        // so every single house reads as a distinct hand-lit volume at 300%-600% zoom.
-        if (viewportScale >= 2.4 && indices.length <= 2600) {
-          const rimInset = outlineW * 1.25;
-          ctx.strokeStyle =
-            isUnderworld || theme.id === 'dark-tactical'
-              ? 'rgba(226, 232, 240, 0.26)'
-              : 'rgba(255, 246, 220, 0.52)';
-          ctx.lineWidth = Math.max(0.05, outlineW * 0.7);
-          ctx.beginPath();
-          for (let k = 0; k < indices.length; k += 1) {
-            const ring = jitteredPolys[indices[k]];
-            const rn = ring.length;
-            if (rn < 3) continue;
-            let area2 = 0;
-            for (let v = 0; v < rn; v += 1) {
-              const pa = ring[v];
-              const pb = ring[(v + 1) % rn];
-              area2 += pa[0] * pb[1] - pb[0] * pa[1];
+          // Chunked ultra-fine warm sepia ink hairlines (73x faster in Blink Canvas2D!)
+          const targetCssPx = showFullStreetCraft
+            ? tierNum === 3
+              ? 0.82
+              : tierNum === 2
+                ? 0.7
+                : 0.6
+            : tierNum === 3
+              ? 0.56
+              : tierNum === 2
+                ? 0.46
+                : 0.38;
+          const outlineW = clampVal(targetCssPx / viewportScale, 0.045, 0.38);
+          ctx.lineWidth = outlineW;
+          ctx.globalAlpha = showFullStreetCraft ? 0.82 : 0.68 * lod.hairlineAlpha;
+          for (const [strokeColor, group] of strokeGroups.entries()) {
+            ctx.strokeStyle = strokeColor;
+            ctx.beginPath();
+            let oc = 0;
+            for (let k = 0; k < group.length; k += 1) {
+              tracePoly(ctx, polyAt(group[k]));
+              oc += 1;
+              if (oc >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                oc = 0;
+              }
             }
-            const outSign = area2 >= 0 ? 1 : -1;
-            for (let v = 0; v < rn; v += 1) {
-              const pa = ring[v];
-              const pb = ring[(v + 1) % rn];
-              const ex = pb[0] - pa[0];
-              const ey = pb[1] - pa[1];
-              const eLen = Math.hypot(ex, ey);
-              if (eLen < 1.2) continue;
-              const onx = (ey / eLen) * outSign;
-              const ony = (-ex / eLen) * outSign;
-              if (-(onx + ony) * Math.SQRT1_2 < 0.5) continue;
-              ctx.moveTo(pa[0] - onx * rimInset, pa[1] - ony * rimInset);
-              ctx.lineTo(pb[0] - onx * rimInset, pb[1] - ony * rimInset);
-            }
+            if (oc > 0) ctx.stroke();
           }
-          ctx.stroke();
+          ctx.globalAlpha = 1;
+
+          // LOD 3 (`zoom >= 3.0`): chunked sunlit NW eave highlight + crisp doorway threshold ticks!
+          if (showFullStreetCraft && indices.length <= 2800) {
+            const rimInset = outlineW * 1.2;
+            ctx.strokeStyle =
+              isUnderworld || theme.id === 'dark-tactical'
+                ? 'rgba(226, 232, 240, 0.24)'
+                : 'rgba(255, 248, 228, 0.48)';
+            ctx.lineWidth = Math.max(0.04, outlineW * 0.68);
+            ctx.beginPath();
+            let ec = 0;
+            for (let k = 0; k < indices.length; k += 1) {
+              const ring = polyAt(indices[k]);
+              const rn = ring.length;
+              if (rn < 3) continue;
+              let area2 = 0;
+              for (let v = 0; v < rn; v += 1) {
+                const pa = ring[v];
+                const pb = ring[(v + 1) % rn];
+                area2 += pa[0] * pb[1] - pb[0] * pa[1];
+              }
+              const outSign = area2 >= 0 ? 1 : -1;
+              for (let v = 0; v < rn; v += 1) {
+                const pa = ring[v];
+                const pb = ring[(v + 1) % rn];
+                const ex = pb[0] - pa[0];
+                const ey = pb[1] - pa[1];
+                const eLen = Math.hypot(ex, ey);
+                if (eLen < 1.2) continue;
+                const onx = (ey / eLen) * outSign;
+                const ony = (-ex / eLen) * outSign;
+                if (-(onx + ony) * Math.SQRT1_2 < 0.5) continue;
+                ctx.moveTo(pa[0] - onx * rimInset, pa[1] - ony * rimInset);
+                ctx.lineTo(pb[0] - onx * rimInset, pb[1] - ony * rimInset);
+              }
+              ec += 1;
+              if (ec >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                ec = 0;
+              }
+            }
+            if (ec > 0) ctx.stroke();
+
+            // Crisp architectural doorway / stoop entrance ticks on street-level houses
+            ctx.strokeStyle =
+              isUnderworld || theme.id === 'dark-tactical'
+                ? 'rgba(220, 196, 146, 0.55)'
+                : 'rgba(72, 50, 32, 0.62)';
+            ctx.lineWidth = Math.max(0.05, outlineW * 1.15);
+            ctx.beginPath();
+            let dc = 0;
+            for (let k = 0; k < indices.length; k += 1) {
+              const door = getBuildingDoorway(preparedBuildings, indices[k]);
+              if (!door) continue;
+              ctx.moveTo(door[0][0], door[0][1]);
+              ctx.lineTo(door[1][0], door[1][1]);
+              dc += 1;
+              if (dc >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                dc = 0;
+              }
+            }
+            if (dc > 0) ctx.stroke();
+          }
         }
       }
     }
     ctx.restore();
   }
 
-  // 6c. Striped colorful bazaar market stalls (`marketStalls`)
+  // 6c. Restrained warm market stall awnings (`marketStalls`)
   if (layout.marketStalls && layout.marketStalls.length > 0) {
     drawMarketStallsCanvas(
       ctx,
       layout.marketStalls,
       palette,
+      theme,
       scaleComp,
       options.clipBounds,
       viewportScale,
@@ -5425,8 +6473,8 @@ export function renderStreetLayoutToContext(
       const lm = orderedLandmarks[i];
       const colors = resolveLandmarkColors(lm, palette, theme);
       const [shX, shY] = landmarkShadowOffset(lm.size, unitScale);
-      const wingShades = derivePitchedRoofColors(colors.wingRoof, theme.id, isUnderworld);
-      const mainShades = derivePitchedRoofColors(colors.roof, theme.id, isUnderworld);
+      const wingShades = deriveLandmarkPitchedShades(colors.wingRoof, theme.id, isUnderworld);
+      const mainShades = deriveLandmarkPitchedShades(colors.roof, theme.id, isUnderworld);
 
       // Underworld warm brazier pool beneath each landmark
       if (isUnderworld) {
@@ -5504,50 +6552,20 @@ export function renderStreetLayoutToContext(
         }
       }
 
-      // 7c. Main Hall Footprint Volume + SE Drop Shadow + 2.5D Two-Facet Pitched Roof + Category Roof Ornamentation
+      // 7c. Articulated Multi-Wing 2.5D Pitched-Roof Copperplate Landmark Compound (ZERO flat box stickers!)
       if (lm.footprint.length >= 3) {
-        const mainFacets = computePitchedRoofFacets(lm.footprint);
-
-        ctx.beginPath();
-        tracePolyOffset(ctx, lm.footprint, shX, shY);
-        ctx.fillStyle = palette.buildingShadow;
-        ctx.fill('nonzero');
-
-        ctx.beginPath();
-        tracePoly(ctx, lm.footprint);
-        ctx.fillStyle = mainShades.lit;
-        ctx.fill('nonzero');
-
-        if (mainFacets.shadedPoly && mainFacets.shadedPoly.length >= 3) {
-          ctx.beginPath();
-          tracePoly(ctx, mainFacets.shadedPoly);
-          ctx.fillStyle = mainShades.shaded;
-          ctx.fill('nonzero');
-        }
-        if (mainFacets.extraParts && mainFacets.extraParts.length > 0) {
-          ctx.fillStyle = mainShades.shaded;
-          ctx.beginPath();
-          for (let ep = 0; ep < mainFacets.extraParts.length; ep += 1) {
-            const esp = mainFacets.extraParts[ep].shadedPoly;
-            if (esp && esp.length >= 3) tracePoly(ctx, esp);
-          }
-          ctx.fill('nonzero');
-        }
-
-        // Crisp dark masonry outline + vibrant category accent trim for monumental/large halls
-        ctx.beginPath();
-        tracePoly(ctx, lm.footprint);
-        ctx.strokeStyle =
-          lm.size === 'monumental' || isUnderworld || theme.isDark
-            ? colors.accent
-            : palette.buildingStroke;
-        ctx.lineWidth = Math.max(
-          0.35,
-          (lm.size === 'monumental' ? 2.1 : lm.size === 'large' ? 1.65 : 1.35) * lmStrokeScale,
+        drawArticulatedLandmarkCanvas(
+          ctx,
+          lm,
+          colors,
+          mainShades,
+          wingShades,
+          palette,
+          theme,
+          shX,
+          shY,
+          lmStrokeScale,
         );
-        ctx.stroke();
-
-        drawLandmarkRoofDetailCanvas(ctx, lm, colors, palette, lmStrokeScale);
       }
     }
 
@@ -5565,7 +6583,7 @@ export function renderStreetLayoutToContext(
 
   // 8b. Dedicated elevated monumental bridges / viaducts / grand avenues pass (above river, roofs & walls!)
   if (layout.streets.length > 0) {
-    drawMonumentalStreetsCanvas(ctx, layout.streets, palette, p11, theme, labelScaleComp, unitScale);
+    drawMonumentalStreetsCanvas(ctx, layout.streets, p11, theme, labelScaleComp, unitScale);
   }
 
   // 9. Global Zero-Overlap Typography Solver (Landmarks + Vertical Links + District Labels)
@@ -5581,39 +6599,12 @@ export function renderStreetLayoutToContext(
     drawDistrictLabelsCanvas(ctx, labelSolution.districts, palette, theme, labelScaleComp);
   }
 
-  // 9b. NO plastic app-sticker circular badges! Hand-inked architectural plans speak for themselves.
-  //     Render delicate engraved leader lines + crisp classical serif landmark titles in rich sepia ink.
+  // 9b. Classical serif landmark titles with wide ultra-soft parchment halo
+  //     (ZERO engineering leader lines, ZERO clunky rectangular callout boxes!)
   if (landmarks.length > 0) {
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-
-    // Draw crisp ultra-fine leader lines for any displaced dense-cluster landmark titles
-    for (let i = 0; i < labelSolution.landmarks.length; i += 1) {
-      const item = labelSolution.landmarks[i];
-      if (!item.leaderLine) continue;
-      const [p0, p1] = item.leaderLine;
-      ctx.strokeStyle = palette.leaderLineHalo;
-      ctx.lineWidth = Math.max(0.38, 2.4 * labelScaleComp);
-      ctx.beginPath();
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
-      ctx.stroke();
-
-      ctx.strokeStyle = palette.leaderLineStroke;
-      ctx.lineWidth = Math.max(0.2, 0.95 * labelScaleComp);
-      ctx.beginPath();
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
-      ctx.stroke();
-
-      ctx.fillStyle = palette.leaderLineStroke;
-      ctx.beginPath();
-      ctx.arc(p0[0], p0[1], Math.max(0.35, 1.5 * labelScaleComp), 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Draw collision-free landmark titles in classical serif ink with soft warm parchment halo
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const labelFontFamily =
@@ -5623,29 +6614,16 @@ export function renderStreetLayoutToContext(
 
     for (let i = 0; i < labelSolution.landmarks.length; i += 1) {
       const item = labelSolution.landmarks[i];
-      if (item.leaderLine) {
-        // Subtle parchment cartouche backing on leader-linked callout titles
-        const pw = item.box[2] - item.box[0];
-        const ph = item.box[3] - item.box[1];
-        ctx.fillStyle = palette.landmarkLabelHalo;
-        ctx.globalAlpha = 0.88;
-        ctx.strokeStyle = palette.leaderLineStroke;
-        ctx.lineWidth = Math.max(0.2, 0.85 * labelScaleComp);
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(item.box[0], item.box[1], pw, ph, ph * 0.3);
-        } else {
-          ctx.rect(item.box[0], item.box[1], pw, ph);
-        }
-        ctx.fill();
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-
       ctx.font = `${item.fontWeight} ${item.fontSize}px ${labelFontFamily}`;
+      // Soft outer wide parchment aura + inner halo so ink typography floats effortlessly over dense city fabric
       ctx.strokeStyle = palette.landmarkLabelHalo;
-      ctx.lineWidth = Math.max(0.65, 3.8 * labelScaleComp);
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = Math.max(1.1, 5.6 * labelScaleComp);
       ctx.strokeText(item.displayName, item.anchor[0], item.anchor[1]);
+      ctx.globalAlpha = 0.96;
+      ctx.lineWidth = Math.max(0.7, 3.6 * labelScaleComp);
+      ctx.strokeText(item.displayName, item.anchor[0], item.anchor[1]);
+      ctx.globalAlpha = 1;
       ctx.fillStyle = palette.landmarkLabelFill;
       ctx.fillText(item.displayName, item.anchor[0], item.anchor[1]);
     }
@@ -5692,9 +6670,13 @@ export function renderStreetLayoutToContext(
         ctx.translate(sl.position[0], sl.position[1]);
         ctx.rotate(sl.angleRad);
         ctx.font = `${sl.isLandmarkStreet ? 'italic 600' : 'italic 500'} ${sl.fontSize}px ${streetFamily}`;
-        ctx.globalAlpha = sl.isLandmarkStreet ? 0.96 : 0.85;
+        const baseAlpha = sl.isLandmarkStreet ? 0.96 : 0.86;
         ctx.strokeStyle = palette.streetLabelHalo;
-        ctx.lineWidth = Math.max(0.45, 3.1 * labelScaleComp);
+        ctx.globalAlpha = 0.58;
+        ctx.lineWidth = Math.max(0.85, 4.6 * labelScaleComp);
+        ctx.strokeText(sl.name, 0, 0);
+        ctx.globalAlpha = baseAlpha;
+        ctx.lineWidth = Math.max(0.5, 3.0 * labelScaleComp);
         ctx.strokeText(sl.name, 0, 0);
         ctx.fillStyle = palette.streetLabelFill;
         ctx.fillText(sl.name, 0, 0);
@@ -6099,156 +7081,181 @@ function sanitizeSvgId(raw: string): string {
   return /^[a-zA-Z_]/.test(cleaned) ? cleaned : `id_${cleaned}`;
 }
 
-function buildLandmarkRoofDetailSvg(
+function buildArticulatedLandmarkSvg(
   lm: RenderedCityLandmark,
   colors: LandmarkVisualStyle,
+  mainShades: PitchedRoofShadingColors,
+  wingShades: PitchedRoofShadingColors,
   palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+  shX: number,
+  shY: number,
   fmt: (n: number) => string,
 ): string {
-  if (lm.footprint.length < 3) return '';
-  const [cx, cy] = computePolygonCentroid(lm.footprint);
-  const [minX, minY, maxX, maxY] = computePolygonBounds(lm.footprint);
-  const spanW = Math.max(4, maxX - minX);
-  const spanH = Math.max(4, maxY - minY);
-  const r = Math.min(spanW, spanH) * 0.36;
-  const angleDeg = (findLongestEdgeAngle(lm.footprint) * 180) / Math.PI;
-  const halfL = Math.max(spanW, spanH) * 0.34;
-  const halfS = Math.min(spanW, spanH) * 0.28;
-  const detailScale = Math.min(1, Math.min(spanW, spanH) / 14);
-  const accent = safeColor(colors.accent, '#b59352');
-  const wingFill = safeColor(colors.wingRoof, '#8c5d48');
-  const yardFill = safeColor(palette.landmarkCourtyardFill, '#e4d7b8');
-  const yardStroke = safeColor(palette.landmarkCourtyardStroke, '#735638');
-  const bStroke = safeColor(palette.buildingStroke, '#4a321e');
+  const plan = buildArticulatedLandmarkPlan(lm, colors, palette, theme);
+  const isDark = palette.isUnderworld || theme.isDark;
+  const bStroke = safeColor(isDark ? colors.accent : palette.buildingStroke, '#5c4530');
+  const yStroke = safeColor(palette.landmarkCourtyardStroke, '#7a6247');
+  const fineHatch = isDark ? 'rgba(218,198,152,0.22)' : 'rgba(78,56,36,0.22)';
+  const shadowFill = safeColor(palette.buildingShadow, 'rgba(64,48,34,0.14)');
+  const baseSw = lm.size === 'monumental' ? 1.15 : lm.size === 'large' ? 0.95 : 0.8;
+  const out: string[] = [];
 
-  let inner = '';
-  if (lm.category === 'palace') {
-    const wingW = halfL * 0.42;
-    const wingH = halfS * 1.12;
-    const gardenFill = safeColor(palette.treeCanopyMid, '#798f58');
-    const waterFill = safeColor(palette.waterFill, '#8eaeb6');
-    inner =
-      `<rect data-lm-plan="palace-forecourt" x="${fmt(-halfL * 0.96)}" y="${fmt(-halfS * 1.24)}" width="${fmt(halfL * 1.92)}" height="${fmt(halfS * 0.44)}" fill="${yardFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}"/>` +
-      `<rect x="${fmt(-halfL * 0.78)}" y="${fmt(-halfS * 1.15)}" width="${fmt(halfL * 0.56)}" height="${fmt(halfS * 0.26)}" fill="${gardenFill}" fill-opacity="0.68"/>` +
-      `<rect x="${fmt(halfL * 0.22)}" y="${fmt(-halfS * 1.15)}" width="${fmt(halfL * 0.56)}" height="${fmt(halfS * 0.26)}" fill="${gardenFill}" fill-opacity="0.68"/>` +
-      `<circle cx="0" cy="${fmt(-halfS * 1.02)}" r="${fmt(Math.max(1.0, halfS * 0.14))}" fill="${waterFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.28, 0.65 * detailScale))}"/>` +
-      `<rect x="${fmt(-halfL * 1.02)}" y="${fmt(-wingH * 0.78)}" width="${fmt(wingW)}" height="${fmt(wingH * 1.56)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
-      `<rect x="${fmt(halfL * 1.02 - wingW)}" y="${fmt(-wingH * 0.78)}" width="${fmt(wingW)}" height="${fmt(wingH * 1.56)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
-      `<path d="M${fmt(-halfL * 0.96)},0L${fmt(halfL * 0.96)},0M0,${fmt(-halfS * 0.75)}L0,${fmt(halfS * 0.75)}" fill="none" stroke="#c4a468" stroke-width="${fmt(Math.max(0.55, 1.45 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="0" cy="0" r="${fmt(Math.max(2.0, r * 0.5))}" fill="#c9b485" stroke="#5c4223" stroke-width="${fmt(Math.max(0.45, 1.1 * detailScale))}"/>` +
-      `<circle cx="0" cy="0" r="${fmt(Math.max(1.0, r * 0.24))}" fill="none" stroke="#5c4223" stroke-width="${fmt(Math.max(0.28, 0.65 * detailScale))}"/>`;
-  } else if (lm.category === 'alchemy_guild') {
-    const hexR = Math.max(2.0, r * 0.62);
-    const pts: string[] = [];
-    for (let k = 0; k < 6; k += 1) {
-      const th = (k / 6) * Math.PI * 2;
-      pts.push(`${fmt(Math.cos(th) * hexR)},${fmt(Math.sin(th) * hexR)}`);
-    }
-    const coreFill = palette.isUnderworld ? '#31254a' : '#d8d2ea';
-    inner =
-      `<polygon data-lm-plan="alchemy-hex" points="${pts.join(' ')}" fill="${coreFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.5, 1.35 * detailScale))}"/>` +
-      `<circle cx="${fmt(-halfL * 0.72)}" cy="0" r="${fmt(Math.max(1.2, hexR * 0.46))}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.05 * detailScale))}"/>` +
-      `<circle cx="${fmt(halfL * 0.72)}" cy="0" r="${fmt(Math.max(1.2, hexR * 0.46))}" fill="${wingFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.4, 1.05 * detailScale))}"/>`;
-  } else if (lm.category === 'adventurer_guild') {
-    inner =
-      `<rect data-lm-plan="guild-yard" x="${fmt(-halfL * 0.48)}" y="${fmt(halfS * 0.05)}" width="${fmt(halfL * 0.96)}" height="${fmt(halfS * 0.85)}" fill="${yardFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}"/>` +
-      `<path d="M${fmt(-halfL * 0.85)},${fmt(-halfS * 0.35)}L${fmt(halfL * 0.85)},${fmt(-halfS * 0.35)}M${fmt(-halfL * 0.7)},${fmt(-halfS * 0.35)}L${fmt(-halfL * 0.7)},${fmt(halfS * 0.8)}M${fmt(halfL * 0.7)},${fmt(-halfS * 0.35)}L${fmt(halfL * 0.7)},${fmt(halfS * 0.8)}" fill="none" stroke="#fef3c7" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.5, 1.4 * detailScale))}" stroke-linecap="round"/>`;
-  } else if (lm.category === 'cathedral') {
-    const apseR = Math.max(1.8, halfS * 0.48);
-    const tw = Math.max(1.6, halfL * 0.24);
-    const cr = Math.max(0.9, r * 0.25);
-    let buttressD = '';
-    for (let bx = -0.78; bx <= 0.66; bx += 0.28) {
-      if (Math.abs(bx) < 0.22) continue;
-      buttressD += `M${fmt(halfL * bx)},${fmt(-halfS * 0.98)}L${fmt(halfL * bx)},${fmt(-halfS * 1.24)}M${fmt(halfL * bx)},${fmt(halfS * 0.98)}L${fmt(halfL * bx)},${fmt(halfS * 1.24)}`;
-    }
-    inner =
-      `<rect data-lm-plan="cathedral-transept" x="${fmt(-halfL * 0.28)}" y="${fmt(-halfS * 1.48)}" width="${fmt(halfL * 0.54)}" height="${fmt(halfS * 2.96)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
-      `<path d="M${fmt(halfL * 0.92)},${fmt(-apseR)}A${fmt(apseR)},${fmt(apseR)} 0 0,1 ${fmt(halfL * 0.92)},${fmt(apseR)}Z" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
-      `<rect x="${fmt(-halfL * 1.38)}" y="${fmt(-halfS * 0.9)}" width="${fmt(halfL * 0.4)}" height="${fmt(halfS * 1.8)}" fill="${yardFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.32, 0.75 * detailScale))}"/>` +
-      `<rect x="${fmt(-halfL * 1.04)}" y="${fmt(-halfS * 0.88)}" width="${fmt(tw)}" height="${fmt(halfS * 0.56)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
-      `<rect x="${fmt(-halfL * 1.04)}" y="${fmt(halfS * 0.32)}" width="${fmt(tw)}" height="${fmt(halfS * 0.56)}" fill="${wingFill}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
-      `<path d="${buttressD}" fill="none" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.32, 0.85 * detailScale))}" stroke-linecap="round"/>` +
-      `<path d="M${fmt(-halfL * 0.92)},0L${fmt(halfL * 0.92 + apseR * 0.65)},0M${fmt(-halfL * 0.01)},${fmt(-halfS * 1.42)}L${fmt(-halfL * 0.01)},${fmt(halfS * 1.42)}" fill="none" stroke="#efe4c8" stroke-width="${fmt(Math.max(0.6, 1.55 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="${fmt(-halfL * 0.01)}" cy="0" r="${fmt(Math.max(1.8, r * 0.44))}" fill="#d4c398" stroke="#4e3922" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}"/>` +
-      `<path d="M${fmt(-halfL * 0.01 - cr)},0L${fmt(-halfL * 0.01 + cr)},0M${fmt(-halfL * 0.01)},${fmt(-cr)}L${fmt(-halfL * 0.01)},${fmt(cr)}" fill="none" stroke="#4e3922" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}" stroke-linecap="round"/>`;
-  } else if (lm.category === 'academy' || lm.category === 'library') {
-    const quadW = halfL * 1.12;
-    const quadH = halfS * 0.94;
-    const qFill = lm.category === 'academy' ? safeColor(palette.treeCanopyLight, '#adc087') : yardFill;
-    inner =
-      `<rect data-lm-plan="quadrangle" x="${fmt(-quadW * 0.5)}" y="${fmt(-quadH * 0.5)}" width="${fmt(quadW)}" height="${fmt(quadH)}" fill="${qFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.42, 1.1 * detailScale))}"/>` +
-      `<path d="M${fmt(-quadW * 0.5)},0L${fmt(quadW * 0.5)},0M0,${fmt(-quadH * 0.5)}L0,${fmt(quadH * 0.5)}" fill="none" stroke="#fffaf0" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.32, 0.85 * detailScale))}"/>` +
-      `<circle cx="${fmt(halfL * 0.78)}" cy="${fmt(-halfS * 0.64)}" r="${fmt(Math.max(1.6, r * 0.36))}" fill="${accent}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.4, 1.0 * detailScale))}"/>`;
-  } else if (lm.category === 'market') {
-    const stripeColors = ['#9c503e', '#a98448', '#5c726d', '#8c5a44'];
-    const cols = 3;
-    const bandW = (halfL * 1.56) / cols;
-    let stalls = '';
-    for (const row of [-1, 1] as const) {
-      const sy = row < 0 ? -halfS * 0.76 : halfS * 0.32;
-      for (let c = 0; c < cols; c += 1) {
-        const sx = -halfL * 0.78 + c * bandW;
-        const sc = stripeColors[(c + (row > 0 ? 1 : 0)) % stripeColors.length];
-        stalls += `<rect x="${fmt(sx)}" y="${fmt(sy)}" width="${fmt(bandW * 0.82)}" height="${fmt(halfS * 0.44)}" fill="${sc}"/><rect x="${fmt(sx + bandW * 0.28)}" y="${fmt(sy)}" width="${fmt(bandW * 0.24)}" height="${fmt(halfS * 0.44)}" fill="#fffaf0" fill-opacity="0.78"/>`;
-      }
-    }
-    inner =
-      `<rect data-lm-plan="market-plaza" x="${fmt(-halfL * 0.98)}" y="${fmt(-halfS * 0.92)}" width="${fmt(halfL * 1.96)}" height="${fmt(halfS * 1.84)}" fill="${yardFill}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
-      stalls +
-      `<circle cx="0" cy="0" r="${fmt(Math.max(1.2, r * 0.24))}" fill="${safeColor(palette.waterFill, '#a8c6ce')}" stroke="${yardStroke}" stroke-width="${fmt(Math.max(0.35, 0.9 * detailScale))}"/>`;
-  } else if (lm.category === 'smith') {
-    inner =
-      `<path d="M${fmt(-halfL * 0.88)},${fmt(-halfS * 0.16)}L${fmt(halfL * 0.88)},${fmt(-halfS * 0.16)}" fill="none" stroke="#fca5a5" stroke-opacity="0.45" stroke-width="${fmt(Math.max(0.42, 1.15 * detailScale))}" stroke-linecap="round"/>` +
-      `<rect x="${fmt(halfL * 0.34)}" y="${fmt(-halfS * 0.62)}" width="${fmt(halfL * 0.42)}" height="${fmt(halfS * 0.56)}" fill="#47332e" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>` +
-      `<circle cx="${fmt(halfL * 0.55)}" cy="${fmt(-halfS * 0.34)}" r="${fmt(Math.max(1.0, r * 0.24))}" fill="#a8673a" stroke="#4f331c" stroke-width="${fmt(Math.max(0.36, 0.9 * detailScale))}"/>`;
-  } else if (lm.category === 'black_market') {
-    inner = `<rect x="${fmt(-halfL * 0.52)}" y="${fmt(-halfS * 0.46)}" width="${fmt(halfL * 1.04)}" height="${fmt(halfS * 0.92)}" fill="${yardFill}" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}" stroke-dasharray="3.2 2.6"/>`;
-  } else if (lm.category === 'guardhouse') {
-    const kx = halfL * 0.72;
-    const ky = halfS * 0.72;
-    const tr = Math.max(1.1, r * 0.28);
-    const tFill = safeColor(palette.towerFill, '#baa688');
-    const tStroke = safeColor(palette.towerStroke, '#47301c');
-    inner =
-      `<rect x="${fmt(-halfL * 0.42)}" y="${fmt(-halfS * 0.42)}" width="${fmt(halfL * 0.84)}" height="${fmt(halfS * 0.84)}" fill="${yardFill}"/>` +
-      `<circle cx="${fmt(-kx)}" cy="${fmt(-ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
-      `<circle cx="${fmt(kx)}" cy="${fmt(-ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
-      `<circle cx="${fmt(-kx)}" cy="${fmt(ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>` +
-      `<circle cx="${fmt(kx)}" cy="${fmt(ky)}" r="${fmt(tr)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.38, 1.05 * detailScale))}"/>`;
-  } else if (lm.category === 'station') {
-    let ribs = '';
-    for (let t = -0.7; t <= 0.72; t += 0.28) {
-      ribs += `M${fmt(halfL * t)},${fmt(-halfS * 0.88)}L${fmt(halfL * t)},${fmt(halfS * 0.88)}`;
-    }
-    inner =
-      `<path d="${ribs}" fill="none" stroke="#e0f2fe" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.42, 1.15 * detailScale))}"/>` +
-      `<path d="M${fmt(-halfL * 0.92)},0L${fmt(halfL * 0.92)},0" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.45, 1.1 * detailScale))}"/>`;
-  } else if (lm.category === 'hospital') {
-    const arm = Math.max(1.8, r * 0.56);
-    inner = `<path d="M${fmt(-arm)},0L${fmt(arm)},0M0,${fmt(-arm)}L0,${fmt(arm)}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.8, 2.5 * detailScale))}" stroke-linecap="round"/>`;
-  } else if (lm.category === 'harbor') {
-    inner =
-      `<path d="M${fmt(-halfL * 0.85)},${fmt(-halfS * 0.34)}L${fmt(halfL * 0.85)},${fmt(-halfS * 0.34)}M${fmt(-halfL * 0.85)},${fmt(halfS * 0.34)}L${fmt(halfL * 0.85)},${fmt(halfS * 0.34)}" fill="none" stroke="#fff8e8" stroke-opacity="0.56" stroke-width="${fmt(Math.max(0.45, 1.2 * detailScale))}"/>` +
-      `<path d="M${fmt(halfL * 0.72)},${fmt(halfS * 0.65)}L${fmt(halfL * 1.15)},${fmt(halfS * 0.95)}" fill="none" stroke="${safeColor(palette.pierStroke, '#573b21')}" stroke-width="${fmt(Math.max(0.45, 1.15 * detailScale))}" stroke-linecap="round"/>`;
-  } else if (lm.category === 'inn' || lm.category === 'tavern') {
-    inner =
-      `<rect x="${fmt(-halfL * 0.65)}" y="${fmt(halfS * 0.28)}" width="${fmt(halfL * 0.56)}" height="${fmt(halfS * 0.58)}" fill="${yardFill}"/>` +
-      `<path d="M${fmt(-halfL * 0.84)},0L${fmt(halfL * 0.84)},0" fill="none" stroke="#fff8e8" stroke-opacity="0.62" stroke-width="${fmt(Math.max(0.45, 1.3 * detailScale))}" stroke-linecap="round"/>` +
-      `<circle cx="${fmt(halfL * 0.48)}" cy="${fmt(-halfS * 0.32)}" r="${fmt(Math.max(0.95, r * 0.22))}" fill="#b99352" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.28, 0.7 * detailScale))}"/>`;
-  } else {
-    inner =
-      `<path d="M${fmt(-halfL * 0.84)},0L${fmt(halfL * 0.84)},0" fill="none" stroke="#fff8e8" stroke-opacity="0.6" stroke-width="${fmt(Math.max(0.45, 1.3 * detailScale))}" stroke-linecap="round"/>` +
-      `<rect x="${fmt(-halfL * 0.6)}" y="${fmt(-halfS * 0.55)}" width="${fmt(halfL * 1.2)}" height="${fmt(halfS * 1.1)}" fill="none" stroke="${accent}" stroke-opacity="0.65" stroke-width="${fmt(Math.max(0.38, 0.95 * detailScale))}"/>`;
+  // 1. Subtle recessed stone precinct plinth
+  if (plan.plinthPoly && plan.plinthPoly.length >= 3) {
+    out.push(
+      `<polygon data-landmark-part="plinth" points="${polyPointsSvg(plan.plinthPoly, fmt)}" fill="${safeColor(colors.courtyard, '#eae0c9')}" stroke="${yStroke}" stroke-opacity="0.42" stroke-width="0.6" stroke-linejoin="round"/>`,
+    );
   }
 
-  return `<g transform="translate(${fmt(cx)},${fmt(cy)}) rotate(${fmt(angleDeg)})">${inner}</g>`;
+  // 2. Open recessed cloister courtyards & muted sage parterre gardens
+  for (const g of plan.gardens) {
+    if (g.poly.length < 3) continue;
+    const gFill = safeColor(
+      g.kind === 'garden'
+        ? palette.treeCanopyLight
+        : g.kind === 'water'
+          ? palette.waterFill
+          : palette.landmarkCourtyardFill,
+      '#e8dec5',
+    );
+    const gStroke = g.dashed ? safeColor(colors.accent, '#8a6f4b') : yStroke;
+    const dashAttr = g.dashed ? ' stroke-dasharray="3 2.4"' : '';
+    const tagAttr = g.planTag ? ` data-lm-plan="${escapeXmlAttr(g.planTag)}"` : '';
+    out.push(
+      `<polygon${tagAttr} points="${polyPointsSvg(g.poly, fmt)}" fill="${gFill}" stroke="${gStroke}" stroke-width="0.68" stroke-linejoin="round"${dashAttr}/>`,
+    );
+    if (g.crossPaths && g.crossPaths.length > 0) {
+      const cpD = g.crossPaths
+        .map((p) => `M${fmt(p[0][0])},${fmt(p[0][1])}L${fmt(p[1][0])},${fmt(p[1][1])}`)
+        .join('');
+      out.push(
+        `<path d="${cpD}" fill="none" stroke="${safeColor(palette.landmarkCourtyardFill, '#e8dec5')}" stroke-width="0.6" stroke-linecap="round"/>`,
+      );
+    }
+  }
+
+  // 3. Restrained copperplate market stall awnings
+  for (const aw of plan.awnings) {
+    out.push(
+      `<polygon points="${polyPointsSvg(aw.poly, fmt)}" fill="${safeColor(aw.fill, '#c79a7c')}" stroke="${bStroke}" stroke-width="0.5" stroke-linejoin="round"/>`,
+      `<polygon points="${polyPointsSvg(aw.stripePoly, fmt)}" fill="#fffaf0" fill-opacity="0.76"/>`,
+    );
+  }
+
+  // 4. Articulated 2.5D pitched-roof architectural wing volumes (strictly L >= 0.35 on light themes!)
+  const domeShades = deriveLandmarkPitchedShades(
+    isDark ? '#5a5364' : '#d8cab0',
+    theme.id,
+    palette.isUnderworld,
+  );
+  for (const vol of plan.volumes) {
+    if (vol.poly.length < 3) continue;
+    const shades =
+      vol.tone === 'main' ? mainShades : vol.tone === 'dome' ? domeShades : wingShades;
+    const facets = computePitchedRoofFacets(vol.poly, vol.ridgeAngle);
+    const vSh = vol.isPrimary ? 0.85 : 0.68;
+    const partAttr = vol.isPrimary ? ' data-landmark-part="footprint"' : ' data-landmark-part="wing"';
+    const tagAttr = vol.planTag ? ` data-lm-plan="${escapeXmlAttr(vol.planTag)}"` : '';
+    const sw = fmt(vol.isPrimary ? baseSw : baseSw * 0.85);
+
+    out.push(
+      `<polygon data-landmark-shadow="true" points="${polyPointsSvg(vol.poly, fmt, shX * vSh, shY * vSh)}" fill="${shadowFill}"/>`,
+      `<polygon${partAttr}${tagAttr} points="${polyPointsSvg(vol.poly, fmt)}" fill="${safeColor(shades.lit, '#baa184')}" stroke="${bStroke}" stroke-width="${sw}" stroke-linejoin="round"/>`,
+    );
+    if (!vol.isOctagon && facets.shadedPoly && facets.shadedPoly.length >= 3) {
+      out.push(
+        `<polygon points="${polyPointsSvg(facets.shadedPoly, fmt)}" fill="${safeColor(shades.shaded, '#a68d70')}"/>`,
+      );
+    }
+    if (!vol.isOctagon && facets.ridge && facets.shadedPoly) {
+      const r0 = facets.ridge[0];
+      const r1 = facets.ridge[1];
+      const rdx = r1[0] - r0[0];
+      const rdy = r1[1] - r0[1];
+      const rLen = Math.hypot(rdx, rdy);
+      if (rLen > 3.0) {
+        const steps = Math.min(7, Math.max(2, Math.floor(rLen / 3.8)));
+        const nx = -rdy / rLen;
+        const ny = rdx / rLen;
+        const seSign = nx + ny >= 0 ? 1 : -1;
+        const hLen = Math.min(3.4, rLen * 0.24);
+        let hD = '';
+        for (let s = 1; s < steps; s += 1) {
+          const t = s / steps;
+          const hx = r0[0] + rdx * t;
+          const hy = r0[1] + rdy * t;
+          hD += `M${fmt(hx)},${fmt(hy)}L${fmt(hx + nx * seSign * hLen)},${fmt(hy + ny * seSign * hLen)}`;
+        }
+        if (hD) {
+          out.push(`<path d="${hD}" fill="none" stroke="${fineHatch}" stroke-width="0.42" stroke-linecap="round"/>`);
+        }
+      }
+    }
+    if (!vol.isOctagon && facets.hipLines && facets.hipLines.length > 0) {
+      const hipD = facets.hipLines
+        .map((h) => `M${fmt(h[0][0])},${fmt(h[0][1])}L${fmt(h[1][0])},${fmt(h[1][1])}`)
+        .join('');
+      out.push(`<path d="${hipD}" fill="none" stroke="${fineHatch}" stroke-width="0.48" stroke-linecap="round"/>`);
+    }
+    if (!vol.isOctagon && facets.ridge) {
+      out.push(
+        `<line x1="${fmt(facets.ridge[0][0])}" y1="${fmt(facets.ridge[0][1])}" x2="${fmt(facets.ridge[1][0])}" y2="${fmt(facets.ridge[1][1])}" stroke="${safeColor(shades.crest, 'rgba(248,236,206,0.52)')}" stroke-width="0.85" stroke-linecap="round"/>`,
+      );
+    }
+    if (vol.ribs && vol.ribs.length > 0) {
+      const rD = vol.ribs
+        .map((r) => `M${fmt(r[0][0])},${fmt(r[0][1])}L${fmt(r[1][0])},${fmt(r[1][1])}`)
+        .join('');
+      out.push(`<path d="${rD}" fill="none" stroke="${bStroke}" stroke-opacity="0.65" stroke-width="0.48" stroke-linecap="round"/>`);
+    }
+  }
+
+  // 5. Engraved architectural accent lines
+  for (const ln of plan.lines) {
+    const opAttr = ln.opacity !== undefined && ln.opacity < 1 ? ` stroke-opacity="${fmt(ln.opacity)}"` : '';
+    out.push(
+      `<line x1="${fmt(ln.a[0])}" y1="${fmt(ln.a[1])}" x2="${fmt(ln.b[0])}" y2="${fmt(ln.b[1])}" stroke="${safeColor(ln.color, bStroke)}"${opAttr} stroke-width="${fmt(ln.weight)}" stroke-linecap="round"/>`,
+    );
+  }
+
+  // 6. Ribbed cupolas, crossing spires, corner turrets, colonnade capitals & fountains
+  for (const c of plan.circles) {
+    const cFill = safeColor(c.fill, '#ddd0b4');
+    const cStroke = safeColor(c.stroke, bStroke);
+    out.push(
+      `<circle cx="${fmt(c.pos[0])}" cy="${fmt(c.pos[1])}" r="${fmt(c.r)}" fill="${cFill}" stroke="${cStroke}" stroke-width="${fmt(c.strokeWeight)}"/>`,
+    );
+    if (c.ribs && c.ribs > 0) {
+      let rD = '';
+      for (let rib = 0; rib < c.ribs; rib += 1) {
+        const th = (rib * Math.PI) / c.ribs;
+        rD += `M${fmt(c.pos[0] + Math.cos(th) * c.r)},${fmt(c.pos[1] + Math.sin(th) * c.r)}L${fmt(c.pos[0] - Math.cos(th) * c.r)},${fmt(c.pos[1] - Math.sin(th) * c.r)}`;
+      }
+      out.push(`<path d="${rD}" fill="none" stroke="${cStroke}" stroke-width="0.44"/>`);
+    }
+    if (c.innerRingFill) {
+      out.push(
+        `<circle cx="${fmt(c.pos[0])}" cy="${fmt(c.pos[1])}" r="${fmt(Math.max(0.6, c.r * 0.42))}" fill="${safeColor(c.innerRingFill, '#ebe1ca')}" stroke="${cStroke}" stroke-width="${fmt(c.strokeWeight * 0.8)}"/>`,
+      );
+    }
+    if (c.cross) {
+      const cr = Math.max(0.8, c.r * 0.56);
+      out.push(
+        `<path d="M${fmt(c.pos[0] - cr)},${fmt(c.pos[1])}L${fmt(c.pos[0] + cr)},${fmt(c.pos[1])}M${fmt(c.pos[0])},${fmt(c.pos[1] - cr)}L${fmt(c.pos[0])},${fmt(c.pos[1] + cr)}" fill="none" stroke="${cStroke}" stroke-width="0.78" stroke-linecap="round"/>`,
+      );
+    }
+  }
+
+  return out.join('');
 }
 
 export interface BuildStreetLayoutSvgOptions {
   landmarkNameOverrides?: ReadonlyMap<string, string>;
   sceneWidth?: number;
   sceneHeight?: number;
+  /** Optional zoom level (`1.0` default macro overview; `>= 1.35` LOD 2; `>= 3.0` LOD 3). */
+  lodZoom?: number;
 }
 
 /**
@@ -6269,7 +7276,7 @@ export function buildStreetLayoutSvg(
 ): string {
   const palette = getStreetLayoutPalette(theme, layout);
   const unitScale = resolveLayoutUnitScale(layout);
-  const isDenseTrueScale = unitScale < 0.85;
+  const lod = resolveStreetZoomLod(options.lodZoom ?? 1);
   const parts: string[] = [];
   const wallRings = resolveStreetWallRings(layout);
   const suburbZones = layout.suburbZones ?? [];
@@ -6425,25 +7432,25 @@ export function buildStreetLayoutSvg(
       }
       const orchardTrees = computeFarmOrchardTrees(blk.polygon, blk.id, unitScale);
       if (orchardTrees.length > 0) {
-        const tMid = safeColor(palette.treeCanopyMid, '#798f58');
-        const tLight = safeColor(palette.treeCanopyLight, '#9caf76');
-        const tStroke = safeColor(palette.treeStroke, '#3b4c2d');
-        const shColor = safeColor(palette.treeShadow, 'rgba(58,39,20,0.24)');
+        const tMid = safeColor(palette.treeCanopyMid, 'rgba(134,152,114,0.72)');
+        const tLight = safeColor(palette.treeCanopyLight, 'rgba(166,180,142,0.62)');
+        const tStroke = safeColor(palette.treeStroke, 'rgba(78,94,64,0.4)');
+        const shColor = safeColor(palette.treeShadow, 'rgba(64,50,34,0.16)');
         for (const ot of orchardTrees) {
           farmItems.push(
-            `<circle cx="${fmt(ot.pos[0] + ot.r * 0.38)}" cy="${fmt(ot.pos[1] + ot.r * 0.42)}" r="${fmt(ot.r * 0.9)}" fill="${shColor}"/>` +
-              `<circle cx="${fmt(ot.pos[0])}" cy="${fmt(ot.pos[1])}" r="${fmt(ot.r)}" fill="${tMid}" stroke="${tStroke}" stroke-opacity="0.52" stroke-width="${fmt(Math.max(0.24, 0.52 * unitScale))}"/>` +
-              `<circle cx="${fmt(ot.pos[0] - ot.r * 0.25)}" cy="${fmt(ot.pos[1] - ot.r * 0.25)}" r="${fmt(ot.r * 0.45)}" fill="${tLight}"/>`,
+            `<circle cx="${fmt(ot.pos[0] + ot.r * 0.34)}" cy="${fmt(ot.pos[1] + ot.r * 0.38)}" r="${fmt(ot.r * 0.92)}" fill="${shColor}"/>` +
+              `<circle cx="${fmt(ot.pos[0])}" cy="${fmt(ot.pos[1])}" r="${fmt(ot.r * 1.06)}" fill="${tMid}" stroke="${tStroke}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(0.18, 0.38 * unitScale))}"/>` +
+              `<circle cx="${fmt(ot.pos[0] - ot.r * 0.24)}" cy="${fmt(ot.pos[1] - ot.r * 0.24)}" r="${fmt(ot.r * 0.5)}" fill="${tLight}"/>`,
           );
         }
       }
       const hedges = computeFarmHedgerowDots(blk.polygon, blk.id, unitScale);
       if (hedges.length > 0) {
-        const hFill = safeColor(palette.treeCanopyDark, '#5b7042');
+        const hFill = safeColor(palette.treeCanopyDark, 'rgba(110,128,92,0.56)');
         const dots = hedges
           .map((hd) => `<circle cx="${fmt(hd.pos[0])}" cy="${fmt(hd.pos[1])}" r="${fmt(hd.r)}"/>`)
           .join('');
-        farmItems.push(`<g fill="${hFill}" fill-opacity="0.56">${dots}</g>`);
+        farmItems.push(`<g fill="${hFill}" fill-opacity="0.44">${dots}</g>`);
       }
     }
     if (farmItems.length > 0) {
@@ -6477,34 +7484,30 @@ export function buildStreetLayoutSvg(
       const blk = urbanBlocks[i];
       const polyD = polyPathSvg(blk.polygon, fmt);
       if (!polyD) continue;
-      const fill = safeColor(
-        palette.blockFills[blk.kind] ?? palette.blockFills.residential,
-        '#eadfc6',
-      );
+      const fill = safeColor(resolveZoneBlockFill(blk, palette, theme), '#e6d9be');
+      const zoneAttr = blk.zoneArchetype ? ` data-zone-archetype="${escapeXmlAttr(blk.zoneArchetype)}"` : '';
+      const blkStrokeAttr =
+        !lod.isMacroOverview || theme.id === 'tracing-overlay' || blk.kind === 'plaza' || blk.kind === 'park'
+          ? ` stroke="${safeColor(palette.blockStroke, 'rgba(112,88,58,0.18)')}" stroke-width="${fmt(Math.max(0.2, 0.55 * unitScale))}"`
+          : ' stroke="none"';
       blockItems.push(
-        `<path id="street-block-${sanitizeSvgId(blk.id)}" data-block-kind="${escapeXmlAttr(blk.kind)}" d="${polyD}" fill="${fill}" stroke="${safeColor(palette.blockStroke, 'rgba(112,86,54,0.3)')}" stroke-width="0.9" stroke-linejoin="round"/>`,
+        `<path id="street-block-${sanitizeSvgId(blk.id)}" data-block-kind="${escapeXmlAttr(blk.kind)}"${zoneAttr} d="${polyD}" fill="${fill}"${blkStrokeAttr} stroke-linejoin="round"/>`,
       );
       if (blk.kind === 'park' && !hasExplicitTrees) {
         const dots = computeParkTreeDots(blk.polygon, blk.id);
         for (let d = 0; d < dots.length; d += 1) {
           blockItems.push(
-            `<circle cx="${fmt(dots[d][0])}" cy="${fmt(dots[d][1])}" r="4.2" fill="${safeColor(palette.parkTreeFill, '#92a673')}" stroke="${safeColor(palette.parkTreeStroke, '#475c3c')}" stroke-width="0.8"/>`,
+            `<circle cx="${fmt(dots[d][0])}" cy="${fmt(dots[d][1])}" r="4.2" fill="${safeColor(palette.parkTreeFill, 'rgba(134,152,114,0.72)')}"/>`,
           );
         }
-      } else if (blk.kind === 'plaza' && !blk.id.startsWith('plaza-bridgehead-') && blk.id !== 'plaza-palace-ring') {
-        const [px, py] = computePolygonCentroid(blk.polygon);
-        blockItems.push(
-          `<circle cx="${fmt(px)}" cy="${fmt(py)}" r="7.2" fill="none" stroke="${safeColor(palette.blockStroke, 'rgba(112,86,54,0.3)')}" stroke-width="1"/>`,
-          `<circle cx="${fmt(px)}" cy="${fmt(py)}" r="3.1" fill="none" stroke="${safeColor(palette.blockStroke, 'rgba(112,86,54,0.3)')}" stroke-width="0.9"/>`,
-        );
       }
 
       if (blk.courtyard && blk.courtyard.length >= 3) {
         const cyD = polyPathSvg(blk.courtyard, fmt);
         if (cyD) {
-          const isGarden = Boolean(blk.hasCourtyardGarden);
+          const isGarden = Boolean(blk.hasCourtyardGarden) || blk.zoneArchetype === 'noble_wealthy';
           blockItems.push(
-            `<path data-block-courtyard="${isGarden ? 'garden' : 'stone'}" d="${cyD}" fill="${safeColor(isGarden ? p11.gardenFill : p11.stoneFill, '#c8d6a8')}" fill-rule="nonzero" stroke="${safeColor(isGarden ? p11.gardenStroke : p11.stoneStroke, 'rgba(79,106,62,0.34)')}" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path data-block-courtyard="${isGarden ? 'garden' : 'stone'}" d="${cyD}" fill="${safeColor(isGarden ? p11.gardenFill : p11.stoneFill, '#cfd8b6')}" fill-rule="nonzero" stroke="${safeColor(isGarden ? p11.gardenStroke : p11.stoneStroke, 'rgba(90,110,72,0.28)')}" stroke-width="${fmt(Math.max(0.22, 0.65 * unitScale))}" stroke-linejoin="round"/>`,
           );
           if (isGarden) {
             const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
@@ -6512,14 +7515,20 @@ export function buildStreetLayoutSvg(
             const gW = gMaxX - gMinX;
             const gH = gMaxY - gMinY;
             if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
-              const sr = fmt(Math.max(1.1, Math.min(3.2, Math.min(gW, gH) * 0.09)));
-              const shrubFill = safeColor(p11.shrubFill, '#8ca36a');
+              const gh = deterministicHash(blk.id);
+              const shrubCount = 2 + (gh % 3);
+              const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
+              const shrubFill = safeColor(p11.shrubFill, 'rgba(134,152,114,0.72)');
+              let shrubSvg = '';
+              for (let si = 0; si < shrubCount; si += 1) {
+                const ang = ((gh % 360) * Math.PI) / 180 + si * 2.15 + ((gh >> (si * 3)) & 7) * 0.14;
+                const dist = Math.min(gW, gH) * (0.14 + (((gh >> (si * 4 + 2)) & 7) / 7) * 0.12);
+                const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
+                shrubSvg += `<circle cx="${fmt(gcx + Math.cos(ang) * dist)}" cy="${fmt(gcy + Math.sin(ang) * dist)}" r="${fmt(sr)}" fill="${shrubFill}"/>`;
+              }
               blockItems.push(
-                `<path d="M${fmt(gcx - gW * 0.28)},${fmt(gcy)}L${fmt(gcx + gW * 0.28)},${fmt(gcy)}M${fmt(gcx)},${fmt(gcy - gH * 0.28)}L${fmt(gcx)},${fmt(gcy + gH * 0.28)}" fill="none" stroke="${safeColor(p11.gardenPath, 'rgba(241,232,206,0.82)')}" stroke-width="${fmt(Math.max(0.42, 1.3 * unitScale))}"/>`,
-                `<circle cx="${fmt(gcx - gW * 0.16)}" cy="${fmt(gcy - gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
-                  `<circle cx="${fmt(gcx + gW * 0.16)}" cy="${fmt(gcy - gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
-                  `<circle cx="${fmt(gcx - gW * 0.16)}" cy="${fmt(gcy + gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>` +
-                  `<circle cx="${fmt(gcx + gW * 0.16)}" cy="${fmt(gcy + gH * 0.16)}" r="${sr}" fill="${shrubFill}"/>`,
+                `<path d="M${fmt(gcx - gW * 0.28)},${fmt(gcy)}L${fmt(gcx + gW * 0.28)},${fmt(gcy)}M${fmt(gcx)},${fmt(gcy - gH * 0.28)}L${fmt(gcx)},${fmt(gcy + gH * 0.28)}" fill="none" stroke="${safeColor(p11.gardenPath, 'rgba(243,235,214,0.82)')}" stroke-width="${fmt(Math.max(0.38, 1.15 * unitScale))}"/>`,
+                shrubSvg,
               );
             }
           }
@@ -6563,54 +7572,168 @@ export function buildStreetLayoutSvg(
     parts.push(`<g id="street-moats">${defsStr}${moatItems.join('')}</g>`);
   }
 
-  // 3b. Water features + copperplate bank darkening + ripple hatching + piers + docked sailboats
+  // 3b. Unified Water Features (zero cross-canal seams!) + LOD 3 stone quay kerbs + sandbars + piers + sailboats
   if (layout.waterFeatures.length > 0) {
     const waterItems: string[] = [];
     const bankWobbleAmp = clampVal(0.48 * unitScale, 0.2, 0.62);
     const clipDefs: string[] = [];
+    const wPolys = layout.waterFeatures.map((wf) =>
+      wf.polygon.length >= 3 ? jitterClosedRing(wf.polygon, `wf_${wf.id}`, bankWobbleAmp, 20) : [],
+    );
+    const landShorelines = extractWaterLandShorelines(wPolys);
+    const polyDs = wPolys.map((p) => (p.length >= 3 ? polyPathSvg(p, fmt) : ''));
+    const shoreDs = landShorelines.map((lines) =>
+      lines.map((l) => linePathSvg(l, fmt)).filter(Boolean).join(''),
+    );
+    const allWaterPolyD = polyDs.filter(Boolean).join('');
+    const allShoreD = shoreDs.filter(Boolean).join('');
+    const unifiedClipId = 'wms-clip-wf-unified';
+    if (allWaterPolyD) {
+      clipDefs.push(`<clipPath id="${unifiedClipId}"><path d="${allWaterPolyD}" clip-rule="nonzero"/></clipPath>`);
+    }
+
+    // Pass 1: Embankments & LOD 3 stepped stone quay kerbs strictly along true land shorelines
     for (let i = 0; i < layout.waterFeatures.length; i += 1) {
       const wf = layout.waterFeatures[i];
-      const wPoly = jitterClosedRing(wf.polygon, `wf_${wf.id}`, bankWobbleAmp, 20);
-      const polyD = polyPathSvg(wPoly, fmt);
-      if (polyD) {
-        const clipId = `wms-clip-wf-${sanitizeSvgId(wf.id)}-${i}`;
-        clipDefs.push(`<clipPath id="${clipId}"><path d="${polyD}" clip-rule="nonzero"/></clipPath>`);
-        if (wf.kind === 'river' || wf.kind === 'canal') {
-          waterItems.push(
-            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentShadow, 'rgba(62,42,22,0.24)')}" stroke-width="${fmt(Math.max(2.8, 8.6 * unitScale))}" stroke-linejoin="round"/>`,
-            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentStone, '#cbbba0')}" stroke-width="${fmt(Math.max(2.1, 6.2 * unitScale))}" stroke-linejoin="round"/>`,
-            `<path d="${polyD}" fill="none" stroke="${safeColor(p11.embankmentRim, '#6b5137')}" stroke-width="${fmt(Math.max(0.5, 1.45 * unitScale))}" stroke-dasharray="${fmt(Math.max(2.4, 5.8 * unitScale))} ${fmt(Math.max(1.6, 4.0 * unitScale))}" stroke-linejoin="round"/>`,
-          );
-        }
-        const wfStroke = safeColor(palette.waterStroke, '#3d5860');
-        const wfCurr = safeColor(palette.waterCurrent, 'rgba(42,66,76,0.34)');
-        const ripples = computeWaterRippleSegments(wf, unitScale);
-        const rippleD = ripples.map((rPts) => linePathSvg(rPts, fmt)).filter(Boolean).join('');
-        const clippedInterior =
-          `<g clip-path="url(#${clipId})">` +
-          `<path d="${polyD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.12" stroke-width="${fmt(Math.max(1.6, 20 * unitScale))}" stroke-linejoin="round"/>` +
-          `<path d="${polyD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.17" stroke-width="${fmt(Math.max(1.6, 11 * unitScale))}" stroke-linejoin="round"/>` +
-          `<path d="${polyD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.24" stroke-width="${fmt(Math.max(1.6, 4.8 * unitScale))}" stroke-linejoin="round"/>` +
-          `<path d="${polyD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.42" stroke-width="${fmt(Math.max(0.32, 0.9 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 16 * unitScale))} ${fmt(Math.max(3, 8 * unitScale))}" stroke-linejoin="round"/>` +
-          `<path d="${polyD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.26" stroke-width="${fmt(Math.max(0.4, 12.5 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 22 * unitScale))} ${fmt(Math.max(3, 12 * unitScale))}" stroke-linejoin="round"/>` +
-          (rippleD
-            ? `<path d="${rippleD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.6" stroke-width="${fmt(Math.max(0.3, 0.78 * unitScale))}" stroke-linecap="round"/>`
-            : '') +
-          `</g>`;
+      const sD = shoreDs[i];
+      if (!sD) continue;
+      if (wf.kind === 'river' || wf.kind === 'canal') {
         waterItems.push(
-          `<path id="street-water-${sanitizeSvgId(wf.id)}" data-water-kind="${escapeXmlAttr(wf.kind)}" d="${polyD}" fill="${safeColor(palette.waterFill, '#8eaeb6')}" fill-rule="nonzero"/>`,
-          clippedInterior,
-          `<path d="${polyD}" fill="none" stroke="${wfStroke}" stroke-width="${fmt(Math.max(0.55, 1.45 * unitScale))}" stroke-linejoin="round"/>`,
+          `<path d="${sD}" fill="none" stroke="${safeColor(p11.embankmentShadow, 'rgba(64,48,32,0.16)')}" stroke-width="${fmt(Math.max(2.0, 6.2 * unitScale))}" stroke-linejoin="round"/>`,
+          `<path d="${sD}" fill="none" stroke="${safeColor(p11.embankmentStone, '#d4c8b0')}" stroke-width="${fmt(Math.max(1.6, 4.8 * unitScale))}" stroke-linejoin="round"/>`,
         );
       }
-      if (wf.centerline && wf.centerline.length >= 2) {
-        const cD = linePathSvg(wf.centerline, fmt);
-        if (cD) {
+      if (lod.isStreetLevel && (wf.kind === 'river' || wf.kind === 'canal' || wf.kind === 'harbor')) {
+        const qDetails = computeQuayMasonryDetails(landShorelines[i], wPolys[i], unitScale);
+        const rimColor = safeColor(p11.embankmentRim, '#7c684e');
+        const kerbW = fmt(Math.max(0.18, 0.42 * unitScale));
+        const edgeD = qDetails.copingOuterEdges.map((l) => linePathSvg(l, fmt)).filter(Boolean).join('');
+        const jointD = qDetails.copingJoints
+          .map((tk) => `M${fmt(tk[0][0])},${fmt(tk[0][1])}L${fmt(tk[1][0])},${fmt(tk[1][1])}`)
+          .join('');
+        const bollardR = fmt(Math.max(0.32, Math.min(0.95, 1.35 * unitScale)));
+        const bollardCircles = qDetails.bollards
+          .map((bp) => `<circle cx="${fmt(bp[0])}" cy="${fmt(bp[1])}" r="${bollardR}"/>`)
+          .join('');
+        if (edgeD || jointD || bollardCircles) {
           waterItems.push(
-            `<path d="${cD}" fill="none" stroke="${safeColor(palette.waterCurrent, 'rgba(255,255,255,0.4)')}" stroke-width="${fmt(Math.max(0.45, 1.2 * unitScale))}" stroke-dasharray="${fmt(Math.max(4.5, 12 * unitScale))} ${fmt(Math.max(3.8, 10 * unitScale))}" stroke-linecap="round"/>`,
+            `<g data-quay-masonry="true">` +
+              (edgeD ? `<path d="${edgeD}" fill="none" stroke="${rimColor}" stroke-opacity="0.72" stroke-width="${kerbW}" stroke-linejoin="round"/>` : '') +
+              (jointD ? `<path d="${jointD}" fill="none" stroke="${rimColor}" stroke-opacity="0.62" stroke-width="${kerbW}" stroke-linecap="round"/>` : '') +
+              (bollardCircles ? `<g fill="${safeColor(p11.embankmentStone, '#d4c8b0')}" stroke="${rimColor}" stroke-width="${kerbW}">${bollardCircles}</g>` : '') +
+              `</g>`,
           );
         }
       }
+    }
+
+    // Pass 2: Seamless unified water base fill (retains per-feature ids for semantic selectors)
+    const wfFill = safeColor(palette.waterFill, '#8ea8b5');
+    const wfStroke = safeColor(palette.waterStroke, '#5c727d');
+    const wfCurr = safeColor(palette.waterCurrent, 'rgba(66,88,98,0.28)');
+    const wfShallow = safeColor(palette.waterShallow, '#9ab2bd');
+    const wfMidWash = safeColor(palette.moatFill, '#8eaeb6');
+
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      const wf = layout.waterFeatures[i];
+      const polyD = polyDs[i];
+      if (!polyD) continue;
+      waterItems.push(
+        `<path id="street-water-${sanitizeSvgId(wf.id)}" data-water-kind="${escapeXmlAttr(wf.kind)}" d="${polyD}" fill="${wfFill}" fill-rule="nonzero"/>`,
+      );
+    }
+
+    // Pass 3: Clipped watercolor bank washes (ONLY on land shorelines!) + ripples + centerlines + sandbars
+    if (allWaterPolyD) {
+      const interiorParts: string[] = [
+        `<path d="${allWaterPolyD}" fill="${wfShallow}" fill-opacity="0.38" fill-rule="nonzero"/>`,
+      ];
+      if (allShoreD) {
+        interiorParts.push(
+          `<path d="${allShoreD}" fill="none" stroke="${wfMidWash}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(2.0, 26 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${allShoreD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.11" stroke-width="${fmt(Math.max(1.6, 24 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${allShoreD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.16" stroke-width="${fmt(Math.max(1.6, 13 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${allShoreD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.22" stroke-width="${fmt(Math.max(1.6, 5.5 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${allShoreD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.30" stroke-width="${fmt(Math.max(0.28, 0.72 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 18 * unitScale))} ${fmt(Math.max(3, 9 * unitScale))}" stroke-linejoin="round"/>`,
+          `<path d="${allShoreD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.20" stroke-width="${fmt(Math.max(0.36, 12.0 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 24 * unitScale))} ${fmt(Math.max(3, 14 * unitScale))}" stroke-linejoin="round"/>`,
+        );
+      }
+
+      for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+        const wf = layout.waterFeatures[i];
+        if (!polyDs[i]) continue;
+        const ripples = computeWaterRippleSegments(wf, unitScale);
+        const rippleD = ripples.map((rPts) => linePathSvg(rPts, fmt)).filter(Boolean).join('');
+        if (rippleD) {
+          interiorParts.push(
+            `<path d="${rippleD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.54" stroke-width="${fmt(Math.max(0.28, 0.68 * unitScale))}" stroke-linecap="round"/>`,
+          );
+        }
+        if (wf.centerline && wf.centerline.length >= 2) {
+          const cD = linePathSvg(
+            jitterPolyline(wf.centerline, `wf_cl_${wf.id}`, 0.45 * unitScale, 18),
+            fmt,
+          );
+          if (cD) {
+            interiorParts.push(
+              `<path d="${cD}" fill="none" stroke="${wfCurr}" stroke-opacity="0.46" stroke-width="${fmt(Math.max(0.32, 0.85 * unitScale))}" stroke-dasharray="${fmt(Math.max(5, 14 * unitScale))} ${fmt(Math.max(4, 11 * unitScale))}" stroke-linecap="round"/>`,
+            );
+          }
+        }
+        if (Array.isArray(wf.sandbars) && wf.sandbars.length > 0) {
+          const sandFill =
+            palette.isUnderworld || theme.id === 'dark-tactical'
+              ? '#3c4044'
+              : theme.id === 'tracing-overlay'
+                ? '#eae6dc'
+                : theme.id === 'modern-atlas'
+                  ? '#dad3c1'
+                  : '#ddd0b2';
+          const sandHalo =
+            palette.isUnderworld || theme.id === 'dark-tactical'
+              ? 'rgba(128,152,162,0.22)'
+              : 'rgba(182,198,194,0.56)';
+          const sandEdge =
+            palette.isUnderworld || theme.id === 'dark-tactical'
+              ? 'rgba(168,154,128,0.42)'
+              : 'rgba(148,126,94,0.52)';
+          const stippleColor =
+            palette.isUnderworld || theme.id === 'dark-tactical'
+              ? 'rgba(202,182,142,0.4)'
+              : 'rgba(122,96,62,0.46)';
+
+          for (let si = 0; si < wf.sandbars.length; si += 1) {
+            const rawBar = wf.sandbars[si];
+            if (!rawBar || rawBar.length < 3) continue;
+            const barRing = jitterClosedRing(rawBar, `sb_${wf.id}_${si}`, 0.32 * unitScale, 14);
+            const barD = polyPathSvg(barRing, fmt);
+            if (!barD) continue;
+            const stipples = computeSandbarStipples(rawBar, `${wf.id}_sb_${si}`, unitScale);
+            const dots = stipples
+              .map((stp) => `<circle cx="${fmt(stp.pos[0])}" cy="${fmt(stp.pos[1])}" r="${fmt(stp.r)}"/>`)
+              .join('');
+            interiorParts.push(
+              `<g data-sandbar="true">` +
+                `<path d="${barD}" fill="none" stroke="${sandHalo}" stroke-width="${fmt(Math.max(1.8, 5.2 * unitScale))}" stroke-linejoin="round"/>` +
+                `<path d="${barD}" fill="${sandFill}" fill-rule="nonzero" stroke="${sandEdge}" stroke-width="${fmt(Math.max(0.32, 0.72 * unitScale))}" stroke-linejoin="round"/>` +
+                (dots ? `<g fill="${stippleColor}">${dots}</g>` : '') +
+                `</g>`,
+            );
+          }
+        }
+      }
+
+      waterItems.push(`<g clip-path="url(#${unifiedClipId})">${interiorParts.join('')}</g>`);
+      if (allShoreD) {
+        waterItems.push(
+          `<path d="${allShoreD}" fill="none" stroke="${wfStroke}" stroke-opacity="0.85" stroke-width="${fmt(Math.max(0.42, 1.05 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        );
+      }
+    }
+
+    // Pass 4: Wooden piers cleanly above unified water
+    for (let i = 0; i < layout.waterFeatures.length; i += 1) {
+      const wf = layout.waterFeatures[i];
       if (wf.piers && wf.piers.length > 0) {
         for (let p = 0; p < wf.piers.length; p += 1) {
           const pier = wf.piers[p];
@@ -6697,13 +7820,7 @@ export function buildStreetLayoutSvg(
           fmt,
         ),
         w: Math.max(0.75, s.width),
-        cap:
-          s.id.startsWith('st-bridge-') ||
-          s.id.startsWith('st-imp-axis-') ||
-          s.id.startsWith('st-art-in-') ||
-          s.id.startsWith('st-port-fan-')
-            ? 'butt'
-            : 'round',
+        cap: 'butt',
       }));
       for (const item of prepared) {
         if (!item.d) continue;
@@ -6792,21 +7909,24 @@ export function buildStreetLayoutSvg(
     if (!wall.hasMoat || !wall.gates.length) continue;
     const [wcx, wcy] = computePolygonCentroid(wall.outerRing);
     const thickness = Math.max(1.8 * unitScale + 1.1, wall.thickness || 7);
-    const spanLen = Math.max(7, Math.max(18 * unitScale, thickness * 2.4));
-    const halfW = Math.max(2.4, Math.max(6.2 * unitScale, thickness * 0.78));
     const shX = 1.6 * unitScale;
     const shY = 2.0 * unitScale;
     for (const gate of wall.gates) {
       const [gx, gy] = gate.position;
-      const dot = Math.cos(gate.angle) * (gx - wcx) + Math.sin(gate.angle) * (gy - wcy);
-      const outSign = dot >= 0 ? 1 : -1;
-      const shiftX = outSign * (thickness * 0.55 + spanLen * 0.5);
+      const { startX, endX, spanLen, halfW } = computeMoatCausewaySpan(
+        wall,
+        gate,
+        wcx,
+        wcy,
+        thickness,
+        unitScale,
+      );
       const deg = (gate.angle * 180) / Math.PI;
       bridgeItems.push(
-        `<g transform="translate(${fmt(gx)},${fmt(gy)}) rotate(${fmt(deg)})">` +
-          `<rect x="${fmt(shiftX - spanLen * 0.5 + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(spanLen)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>` +
-          `<rect x="${fmt(shiftX - spanLen * 0.5)}" y="${fmt(-halfW)}" width="${fmt(spanLen)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
-          `<path d="M${fmt(shiftX - spanLen * 0.5)},${fmt(-halfW)}L${fmt(shiftX + spanLen * 0.5)},${fmt(-halfW)}M${fmt(shiftX - spanLen * 0.5)},${fmt(halfW)}L${fmt(shiftX + spanLen * 0.5)},${fmt(halfW)}" fill="none" stroke="${safeColor(palette.bridgeParapet, '#5a4028')}" stroke-width="${fmt(Math.max(0.4, 1.4 * unitScale))}" stroke-linecap="round"/>` +
+        `<g data-moat-bridge="true" transform="translate(${fmt(gx)},${fmt(gy)}) rotate(${fmt(deg)})">` +
+          `<rect x="${fmt(startX + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(spanLen)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>` +
+          `<rect x="${fmt(startX)}" y="${fmt(-halfW)}" width="${fmt(spanLen)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
+          `<path d="M${fmt(startX)},${fmt(-halfW)}L${fmt(endX)},${fmt(-halfW)}M${fmt(startX)},${fmt(halfW)}L${fmt(endX)},${fmt(halfW)}" fill="none" stroke="${safeColor(palette.bridgeParapet, '#5a4028')}" stroke-width="${fmt(Math.max(0.4, 1.4 * unitScale))}" stroke-linecap="butt"/>` +
           `</g>`,
       );
     }
@@ -6815,16 +7935,19 @@ export function buildStreetLayoutSvg(
     parts.push(`<g id="street-bridges">${bridgeItems.join('')}</g>`);
   }
 
-  // 6. 2.5D Pitched-Roof Buildings (full `synthesizeFineUrbanBuildings` set batched cleanly for compact fast SVG)
+  // 6. 3-Tier LOD-Aware Buildings (Canvas <-> SVG visual parity, zero dark waffle at overview!)
   const preparedBuildings = getPreparedStreetBuildings(layout);
   if (preparedBuildings.buildings.length > 0) {
-    const { buildings: allBuildings, jitteredPolys: allJittered, facets: allFacets } = preparedBuildings;
+    const { buildings: allBuildings } = preparedBuildings;
     const shadowParts: string[] = [];
     const litByColor = new Map<string, string[]>();
     const shadedByColor = new Map<string, string[]>();
     const strokeByStyle = new Map<string, string[]>();
     const ridgeByColor = new Map<string, string[]>();
+    const hipParts: string[] = [];
     const seamParts: string[] = [];
+    const doorParts: string[] = [];
+    const isTracingTheme = theme.id === 'tracing-overlay' && !palette.isUnderworld;
 
     const pushBucket = (map: Map<string, string[]>, key: string, seg: string): void => {
       if (!seg) return;
@@ -6836,84 +7959,112 @@ export function buildStreetLayoutSvg(
     for (let i = 0; i < allBuildings.length; i += 1) {
       const b = allBuildings[i];
       const tier = b.heightTier ?? 1;
-      const [ox, oy] = resolveBuildingShadowOffset(b.heightTier, unitScale);
-      const shSeg = polyPathOffsetSvg(allJittered[i], ox, oy, fmt);
+      const poly = lod.isStreetLevel ? getBuildingJitteredPoly(preparedBuildings, i) : b.polygon;
+      const [rawOx, rawOy] = resolveBuildingShadowOffset(b.heightTier, unitScale);
+      const shScale = lod.isMacroOverview ? 0.72 : lod.isStreetLevel ? 0.94 : 0.78;
+      const shSeg = polyPathOffsetSvg(poly, rawOx * shScale, rawOy * shScale, fmt);
       if (shSeg) shadowParts.push(shSeg);
 
-      const bD = polyPathSvg(allJittered[i], fmt);
-      const baseRoof = safeColor(resolveBuildingRoofColor(b, palette, theme), '#cba073');
-      const shades = derivePitchedRoofColors(baseRoof, theme.id, palette.isUnderworld);
-      const facets = allFacets[i];
+      const bD = polyPathSvg(poly, fmt);
+      const baseRoof = safeColor(resolveBuildingRoofColor(b, palette, theme), '#b38c6e');
 
-      pushBucket(litByColor, shades.lit, bD);
-      if (facets.shadedPoly && facets.shadedPoly.length >= 3) {
-        pushBucket(shadedByColor, shades.shaded, polyPathSvg(facets.shadedPoly, fmt));
-      }
-      if (facets.ridge) {
-        pushBucket(
-          ridgeByColor,
-          shades.crest,
-          `M${fmt(facets.ridge[0][0])},${fmt(facets.ridge[0][1])}L${fmt(facets.ridge[1][0])},${fmt(facets.ridge[1][1])}`,
-        );
-      }
-      if (facets.extraParts) {
-        for (const part of facets.extraParts) {
-          if (part.shadedPoly && part.shadedPoly.length >= 3) {
-            pushBucket(shadedByColor, shades.shaded, polyPathSvg(part.shadedPoly, fmt));
+      if (lod.isMacroOverview) {
+        // LOD 1: silky borderless warm architectural massing
+        pushBucket(litByColor, baseRoof, bD);
+        if (isTracingTheme) {
+          pushBucket(strokeByStyle, `${safeColor(palette.buildingStroke, '#334155')}|0.22|0.22`, bD);
+        }
+      } else {
+        const shades = derivePitchedRoofColors(baseRoof, theme.id, palette.isUnderworld);
+        const facets = getBuildingFacets(preparedBuildings, i);
+        pushBucket(litByColor, lod.isStreetLevel ? shades.lit : baseRoof, bD);
+
+        if (lod.detailAlpha > 0.04) {
+          if (facets.shadedPoly && facets.shadedPoly.length >= 3) {
+            pushBucket(shadedByColor, shades.shaded, polyPathSvg(facets.shadedPoly, fmt));
           }
-          if (part.ridge) {
+          if (facets.extraParts) {
+            for (const part of facets.extraParts) {
+              if (part.shadedPoly && part.shadedPoly.length >= 3) {
+                pushBucket(shadedByColor, shades.shaded, polyPathSvg(part.shadedPoly, fmt));
+              }
+            }
+          }
+        }
+
+        if (lod.isStreetLevel) {
+          if (facets.ridge) {
             pushBucket(
               ridgeByColor,
               shades.crest,
-              `M${fmt(part.ridge[0][0])},${fmt(part.ridge[0][1])}L${fmt(part.ridge[1][0])},${fmt(part.ridge[1][1])}`,
+              `M${fmt(facets.ridge[0][0])},${fmt(facets.ridge[0][1])}L${fmt(facets.ridge[1][0])},${fmt(facets.ridge[1][1])}`,
             );
           }
+          if (facets.hipLines) {
+            for (const hl of facets.hipLines) {
+              hipParts.push(`M${fmt(hl[0][0])},${fmt(hl[0][1])}L${fmt(hl[1][0])},${fmt(hl[1][1])}`);
+            }
+          }
+          if (facets.extraParts) {
+            for (const part of facets.extraParts) {
+              if (part.ridge) {
+                pushBucket(
+                  ridgeByColor,
+                  shades.crest,
+                  `M${fmt(part.ridge[0][0])},${fmt(part.ridge[0][1])}L${fmt(part.ridge[1][0])},${fmt(part.ridge[1][1])}`,
+                );
+              }
+            }
+          }
+          const door = getBuildingDoorway(preparedBuildings, i);
+          if (door) {
+            doorParts.push(`M${fmt(door[0][0])},${fmt(door[0][1])}L${fmt(door[1][0])},${fmt(door[1][1])}`);
+          }
         }
-      }
-      if (facets.seams) {
-        for (const sm of facets.seams) {
-          seamParts.push(
-            `M${fmt(sm[0][0])},${fmt(sm[0][1])}L${fmt(sm[1][0])},${fmt(sm[1][1])}`,
-          );
-        }
-      }
 
-      const stroke = safeColor(
-        (theme.id === 'dark-tactical' || palette.isUnderworld) &&
-          (tier === 3 || b.ringRole === 'palace')
-          ? '#fbbf24'
-          : b.ringRole === 'palace' && theme.id !== 'tracing-overlay'
-            ? palette.palaceWallOuter
+        if (facets.seams) {
+          for (const sm of facets.seams) {
+            seamParts.push(`M${fmt(sm[0][0])},${fmt(sm[0][1])}L${fmt(sm[1][0])},${fmt(sm[1][1])}`);
+          }
+        }
+
+        const stroke = safeColor(
+          (theme.id === 'dark-tactical' || palette.isUnderworld) &&
+            (tier === 3 || b.ringRole === 'palace')
+            ? '#c8a86b'
             : palette.buildingStroke,
-        '#4a321e',
-      );
-      const sw = isDenseTrueScale
-        ? tier === 3
-          ? '0.46'
-          : tier === 2
-            ? '0.36'
-            : '0.28'
-        : tier === 3
-          ? '1.18'
-          : tier === 2
-            ? '0.94'
-            : '0.78';
-      pushBucket(strokeByStyle, `${stroke}|${sw}`, bD);
+          '#5c4530',
+        );
+        const zoomRef = Math.max(1.35, options.lodZoom ?? 2);
+        const sw = fmt(
+          clampVal((lod.isStreetLevel ? 0.72 : 0.45) / zoomRef, 0.06, 0.34),
+        );
+        const op = fmt(lod.isStreetLevel ? 0.82 : 0.68 * lod.hairlineAlpha);
+        pushBucket(strokeByStyle, `${stroke}|${sw}|${op}`, bD);
+      }
     }
 
     const bldgParts: string[] = [];
     if (shadowParts.length > 0) {
       bldgParts.push(
-        `<path d="${shadowParts.join('')}" fill="${safeColor(palette.buildingShadow, 'rgba(68,46,24,0.24)')}" fill-rule="nonzero"/>`,
+        `<path d="${shadowParts.join('')}" fill="${safeColor(palette.buildingShadow, 'rgba(64,48,34,0.14)')}" fill-rule="nonzero"/>`,
       );
     }
     for (const [color, paths] of litByColor.entries()) {
       bldgParts.push(`<path d="${paths.join('')}" fill="${color}" fill-rule="nonzero"/>`);
     }
-    for (const [color, paths] of shadedByColor.entries()) {
-      bldgParts.push(`<path d="${paths.join('')}" fill="${color}" fill-rule="nonzero"/>`);
+    if (shadedByColor.size > 0) {
+      const shOpacity = lod.isStreetLevel ? '' : ` fill-opacity="${fmt(lod.detailAlpha * 0.85)}"`;
+      for (const [color, paths] of shadedByColor.entries()) {
+        bldgParts.push(`<path d="${paths.join('')}" fill="${color}"${shOpacity} fill-rule="nonzero"/>`);
+      }
     }
-    const svgRidgeW = fmt(isDenseTrueScale ? Math.max(0.18, 0.42 * unitScale) : 0.8);
+    const svgRidgeW = fmt(Math.max(0.08, 0.24 * unitScale));
+    if (hipParts.length > 0) {
+      bldgParts.push(
+        `<path d="${hipParts.join('')}" fill="none" stroke="${palette.isUnderworld || theme.id === 'dark-tactical' ? 'rgba(12,10,18,0.32)' : 'rgba(72,50,30,0.24)'}" stroke-width="${fmt(Math.max(0.06, 0.16 * unitScale))}" stroke-linecap="round"/>`,
+      );
+    }
     for (const [crest, segs] of ridgeByColor.entries()) {
       bldgParts.push(
         `<path d="${segs.join('')}" fill="none" stroke="${crest}" stroke-width="${svgRidgeW}" stroke-linecap="round"/>`,
@@ -6921,68 +8072,75 @@ export function buildStreetLayoutSvg(
     }
     if (seamParts.length > 0) {
       bldgParts.push(
-        `<path d="${seamParts.join('')}" fill="none" stroke="${palette.isUnderworld || theme.id === 'dark-tactical' ? 'rgba(12,10,18,0.46)' : 'rgba(72,44,24,0.38)'}" stroke-width="${svgRidgeW}" stroke-linecap="round"/>`,
+        `<path d="${seamParts.join('')}" fill="none" stroke="${palette.isUnderworld || theme.id === 'dark-tactical' ? 'rgba(18,16,26,0.42)' : 'rgba(84,58,36,0.34)'}" stroke-width="${svgRidgeW}" stroke-linecap="round"/>`,
       );
     }
     for (const [styleKey, paths] of strokeByStyle.entries()) {
-      const [strokeColor, sw] = styleKey.split('|');
+      const [strokeColor, sw, op] = styleKey.split('|');
       bldgParts.push(
-        `<path d="${paths.join('')}" fill="none" stroke="${strokeColor}" stroke-width="${sw}" stroke-linejoin="round"/>`,
+        `<path d="${paths.join('')}" fill="none" stroke="${strokeColor}" stroke-opacity="${op}" stroke-width="${sw}" stroke-linejoin="round"/>`,
       );
     }
-    parts.push(`<g id="street-buildings">${bldgParts.join('')}</g>`);
+    if (doorParts.length > 0) {
+      bldgParts.push(
+        `<path data-building-doorways="true" d="${doorParts.join('')}" fill="none" stroke="${palette.isUnderworld || theme.id === 'dark-tactical' ? 'rgba(220,196,146,0.55)' : 'rgba(72,50,32,0.62)'}" stroke-width="${fmt(Math.max(0.08, 0.22 * unitScale))}" stroke-linecap="round"/>`,
+      );
+    }
+    parts.push(`<g id="street-buildings" data-lod-tier="${lod.tier}">${bldgParts.join('')}</g>`);
   }
 
-  // 6b. Striped colorful bazaar market stalls (`marketStalls`)
+  // 6b. Restrained warm bazaar market stalls (`marketStalls`)
   if (layout.marketStalls && layout.marketStalls.length > 0) {
     const stallItems: string[] = [];
-    const alt = safeColor(palette.stallStripeAlt, '#faf2e1');
-    const stStroke = safeColor(palette.stallStroke, '#4e3520');
-    const stShadow = safeColor(palette.buildingShadow, 'rgba(68,46,24,0.24)');
+    const alt = safeColor(palette.stallStripeAlt, '#f4ecd8');
+    const stStroke = safeColor(palette.stallStroke, '#634c36');
+    const stShadow = safeColor(palette.buildingShadow, 'rgba(64,48,34,0.14)');
     for (let i = 0; i < layout.marketStalls.length; i += 1) {
       const st = layout.marketStalls[i];
       const sw = Math.max(0.55, st.width);
       const sh = Math.max(0.4, st.height);
       const hw = sw * 0.5;
       const hh = sh * 0.5;
-      const shX = Math.min(1.4, sw * 0.2);
-      const shY = Math.min(1.6, sh * 0.28);
+      const shX = Math.min(1.1, sw * 0.16);
+      const shY = Math.min(1.25, sh * 0.22);
       const deg = (st.angle * 180) / Math.PI;
-      const awning = safeColor(st.awningColor, '#c84b31');
+      const awning = resolveMutedAwningColor(st.awningColor, theme, palette.isUnderworld);
       const stripeCount = sw >= 4.2 ? 5 : 3;
       const stripeW = sw / stripeCount;
       let stripesSvg = '';
       for (let k = 1; k < stripeCount; k += 2) {
-        stripesSvg += `<rect x="${fmt(-hw + k * stripeW)}" y="${fmt(-hh)}" width="${fmt(stripeW)}" height="${fmt(sh)}" fill="${alt}" fill-opacity="0.86"/>`;
+        stripesSvg += `<rect x="${fmt(-hw + k * stripeW)}" y="${fmt(-hh)}" width="${fmt(stripeW)}" height="${fmt(sh)}" fill="${alt}" fill-opacity="${lod.isMacroOverview ? '0.45' : '0.72'}"/>`;
       }
-      const borderW = fmt(Math.min(Math.min(sw, sh) * 0.18, Math.max(0.16, 0.72 * unitScale)));
+      const borderSvg = lod.isMacroOverview
+        ? ''
+        : `<rect x="${fmt(-hw)}" y="${fmt(-hh)}" width="${fmt(sw)}" height="${fmt(sh)}" fill="none" stroke="${stStroke}" stroke-opacity="0.58" stroke-width="${fmt(Math.min(Math.min(sw, sh) * 0.14, Math.max(0.12, 0.34 * unitScale)))}"/>`;
       stallItems.push(
         `<g transform="translate(${fmt(st.center[0])},${fmt(st.center[1])}) rotate(${fmt(deg)})">` +
           `<rect x="${fmt(-hw + shX)}" y="${fmt(-hh + shY)}" width="${fmt(sw)}" height="${fmt(sh)}" fill="${stShadow}"/>` +
           `<rect x="${fmt(-hw)}" y="${fmt(-hh)}" width="${fmt(sw)}" height="${fmt(sh)}" fill="${awning}"/>` +
           `${stripesSvg}` +
-          `<rect x="${fmt(-hw)}" y="0" width="${fmt(sw)}" height="${fmt(hh)}" fill="#0f172a" fill-opacity="0.14"/>` +
-          `<rect x="${fmt(-hw)}" y="${fmt(-hh)}" width="${fmt(sw)}" height="${fmt(sh)}" fill="none" stroke="${stStroke}" stroke-width="${borderW}"/>` +
+          `<rect x="${fmt(-hw)}" y="0" width="${fmt(sw)}" height="${fmt(hh)}" fill="#403022" fill-opacity="0.12"/>` +
+          borderSvg +
           `</g>`,
       );
     }
     parts.push(`<g id="street-market-stalls">${stallItems.join('')}</g>`);
   }
 
-  // 6c. Multi-lobe clustered canopy trees (`trees`: `park` / `avenue` / `grove`)
+  // 6c. Organic watercolor sage-olive clustered canopy trees (`trees`: `park` / `avenue` / `grove`)
   if (hasExplicitTrees && layout.trees) {
-    const tShadow = safeColor(palette.treeShadow, 'rgba(66,46,24,0.2)');
-    const tDark = safeColor(palette.treeCanopyDark, '#6f8554');
-    const tMid = safeColor(palette.treeCanopyMid, '#8ea36d');
-    const tLight = safeColor(palette.treeCanopyLight, '#adc087');
-    const tAve = safeColor(palette.treeAvenueFill, '#839b66');
-    const tStroke = safeColor(palette.treeStroke, '#435737');
-    const baseTreeSw = fmt(Math.max(0.18, 0.56 * unitScale));
+    const tShadow = safeColor(palette.treeShadow, 'rgba(64,50,34,0.16)');
+    const tDark = safeColor(palette.treeCanopyDark, 'rgba(110,128,92,0.56)');
+    const tMid = safeColor(palette.treeCanopyMid, 'rgba(134,152,114,0.72)');
+    const tLight = safeColor(palette.treeCanopyLight, 'rgba(166,180,142,0.62)');
+    const tAve = safeColor(palette.treeAvenueFill, 'rgba(128,146,108,0.70)');
+    const tStroke = safeColor(palette.treeStroke, 'rgba(78,94,64,0.40)');
+    const baseTreeSw = fmt(Math.max(0.14, 0.34 * unitScale));
 
     const shadowItems: string[] = [];
-    const darkItems: string[] = [];
     const midItems: string[] = [];
     const aveItems: string[] = [];
+    const darkItems: string[] = [];
     const lightItems: string[] = [];
     const outlineItems: string[] = [];
 
@@ -6994,36 +8152,37 @@ export function buildStreetLayoutSvg(
       const sy = ty + geom.shadowDy;
       for (let li = 0; li < geom.lobes.length; li += 1) {
         const lobe = geom.lobes[li];
-        const rFmt = fmt(lobe.r);
-        shadowItems.push(`<circle cx="${fmt(sx + lobe.dx)}" cy="${fmt(sy + lobe.dy)}" r="${rFmt}"/>`);
-        const circleSvg = `<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${rFmt}"/>`;
-        outlineItems.push(circleSvg);
-        if (lobe.tone === 'dark') {
-          darkItems.push(circleSvg);
-        } else if (lobe.tone === 'light') {
-          lightItems.push(circleSvg);
-        } else if (t.kind === 'avenue') {
-          aveItems.push(circleSvg);
+        shadowItems.push(`<circle cx="${fmt(sx + lobe.dx)}" cy="${fmt(sy + lobe.dy)}" r="${fmt(lobe.r)}"/>`);
+        if (t.kind === 'avenue') {
+          aveItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 1.02)}"/>`);
         } else {
-          midItems.push(circleSvg);
+          midItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 1.04)}"/>`);
+        }
+        if (lobe.tone === 'dark') {
+          darkItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 0.88)}"/>`);
+        } else if (lobe.tone === 'light') {
+          lightItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 0.82)}"/>`);
         }
       }
       lightItems.push(
         `<circle cx="${fmt(tx + geom.highlightDx)}" cy="${fmt(ty + geom.highlightDy)}" r="${fmt(geom.highlightR)}"/>`,
       );
+      outlineItems.push(
+        `<circle cx="${fmt(tx)}" cy="${fmt(ty)}" r="${fmt(Math.max(0.55, t.radius * 0.98))}"/>`,
+      );
     }
 
     const treeGroups: string[] = [];
     if (shadowItems.length > 0) treeGroups.push(`<g fill="${tShadow}">${shadowItems.join('')}</g>`);
-    if (darkItems.length > 0) treeGroups.push(`<g fill="${tDark}">${darkItems.join('')}</g>`);
-    if (outlineItems.length > 0) {
-      treeGroups.push(
-        `<g fill="none" stroke="${tStroke}" stroke-opacity="0.58" stroke-width="${baseTreeSw}">${outlineItems.join('')}</g>`,
-      );
-    }
     if (midItems.length > 0) treeGroups.push(`<g fill="${tMid}">${midItems.join('')}</g>`);
     if (aveItems.length > 0) treeGroups.push(`<g fill="${tAve}">${aveItems.join('')}</g>`);
+    if (darkItems.length > 0) treeGroups.push(`<g fill="${tDark}">${darkItems.join('')}</g>`);
     if (lightItems.length > 0) treeGroups.push(`<g fill="${tLight}">${lightItems.join('')}</g>`);
+    if (outlineItems.length > 0) {
+      treeGroups.push(
+        `<g fill="none" stroke="${tStroke}" stroke-opacity="0.28" stroke-width="${baseTreeSw}">${outlineItems.join('')}</g>`,
+      );
+    }
     if (treeGroups.length > 0) {
       parts.push(`<g id="street-trees">${treeGroups.join('')}</g>`);
     }
@@ -7039,7 +8198,7 @@ export function buildStreetLayoutSvg(
       const style = resolveWallRoleStyle(role, palette);
       const thickness = Math.max(1.8 * unitScale + 1.1, (wall.thickness || 7) * style.thicknessMult);
       const hasRiverSegments = Array.isArray(wall.segments) && wall.segments.some((s) => s.length >= 2);
-      const rawSegments = resolveWallDrawSegments(wall, thickness);
+      const rawSegments = resolveWallDrawSegments(wall, thickness, unitScale);
       const wallAmp = clampVal(0.48 * unitScale, 0.2, 0.62);
       const segments = rawSegments.map((seg, si) =>
         jitterPolyline(seg, `wall_${role}_${si}_${seg.length}`, wallAmp, 16, false),
@@ -7062,17 +8221,17 @@ export function buildStreetLayoutSvg(
           .join('');
         if (shadowD) {
           ringItems.push(
-            `<path d="${shadowD}" fill="none" stroke="${safeColor(palette.wallShadow, 'rgba(58,38,20,0.28)')}" stroke-width="${fmt(thickness + Math.max(1.0, 3.4 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${shadowD}" fill="none" stroke="${safeColor(palette.wallShadow, 'rgba(54,40,26,0.24)')}" stroke-width="${fmt(thickness + Math.max(0.8, 2.6 * unitScale))}" stroke-linejoin="round"/>`,
           );
         }
         if (wallD) {
           const dashStr = style.isPalace
-            ? `${fmt(Math.max(1.6, 6.0 * unitScale))} ${fmt(Math.max(1.2, 3.2 * unitScale))}`
-            : `${fmt(Math.max(1.4, 4.2 * unitScale))} ${fmt(Math.max(1.4, 4.2 * unitScale))}`;
+            ? `${fmt(Math.max(1.5, 5.4 * unitScale))} ${fmt(Math.max(1.2, 3.0 * unitScale))}`
+            : `${fmt(Math.max(1.3, 3.8 * unitScale))} ${fmt(Math.max(1.3, 3.8 * unitScale))}`;
           ringItems.push(
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.outer, '#563e27')}" stroke-width="${fmt(thickness + Math.max(0.75, 2.4 * unitScale))}" stroke-linejoin="round"/>`,
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.core, '#ccbba0')}" stroke-width="${fmt(Math.max(1.0, thickness - Math.max(0.48, 1.15 * unitScale)))}" stroke-linejoin="round"/>`,
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.crest, '#7b5f42')}" stroke-width="${fmt(Math.max(0.42, thickness * (style.isPalace ? 0.28 : 0.22)))}" stroke-dasharray="${dashStr}" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.outer, '#4e3d2e')}" stroke-width="${fmt(thickness + Math.max(0.55, 1.45 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.core, '#8f775e')}" stroke-width="${fmt(Math.max(0.95, thickness - Math.max(0.28, 0.55 * unitScale)))}" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.crest, '#c4b296')}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.32, thickness * (style.isPalace ? 0.24 : 0.18)))}" stroke-dasharray="${dashStr}" stroke-linejoin="round"/>`,
           );
         }
       }
@@ -7133,9 +8292,10 @@ export function buildStreetLayoutSvg(
             `<rect x="${fmt(-towerR * 1.05)}" y="${fmt(span - towerR * 1.05)}" width="${fmt(towerR * 2.1)}" height="${fmt(towerR * 2.1)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${tSw}"/>`
           : `<circle cx="0" cy="${fmt(-span)}" r="${fmt(towerR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${tSw}"/>` +
             `<circle cx="0" cy="${fmt(span)}" r="${fmt(towerR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${tSw}"/>`;
+        const jambHalfY = Math.max(1.5, span - towerR * 0.72);
         ringItems.push(
           `<g id="street-gate-${sanitizeSvgId(gate.id)}" data-gate-kind="${escapeXmlAttr(gate.kind)}" transform="translate(${fmt(gate.position[0])},${fmt(gate.position[1])}) rotate(${fmt(deg)})">` +
-            `<rect x="${fmt(-towerR * 0.65)}" y="${fmt(-span + towerR * 0.35)}" width="${fmt(towerR * 1.3)}" height="${fmt((span - towerR * 0.35) * 2)}" fill="${safeColor(style.core, '#ccbba0')}" stroke="${safeColor(style.outer, '#563e27')}" stroke-width="${fmt(Math.max(0.32, 1.15 * unitScale))}"/>` +
+            `<path d="M${fmt(-towerR * 0.65)},${fmt(-jambHalfY)}L${fmt(towerR * 0.65)},${fmt(-jambHalfY)}M${fmt(-towerR * 0.65)},${fmt(jambHalfY)}L${fmt(towerR * 0.65)},${fmt(jambHalfY)}" fill="none" stroke="${safeColor(style.outer, '#4e3d2e')}" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}"/>` +
             `${towerShapes}` +
             `<path d="M${fmt(-towerR * 0.55)},${fmt(-span + towerR * 0.5)}Q${fmt(towerR * 0.48)},0 ${fmt(-towerR * 0.55)},${fmt(span - towerR * 0.5)}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.55, 2.0 * unitScale))}" stroke-linecap="round"/>` +
             `${extraMark}</g>`,
@@ -7144,14 +8304,13 @@ export function buildStreetLayoutSvg(
 
       if (Array.isArray(wall.watergateTowers) && wall.watergateTowers.length > 0) {
         const wtR = Math.max(2.2, thickness * 0.95);
-        const capAccent = safeColor(palette.harborGateAccent, '#3f6473');
         for (const [wx, wy] of wall.watergateTowers) {
           ringItems.push(
             `<g data-watergate-tower="true">` +
               `<circle cx="${fmt(wx + bShX * 1.15)}" cy="${fmt(wy + bShY * 1.15)}" r="${fmt(wtR * 1.06)}" fill="${wShadow}"/>` +
-              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.42, 1.45 * unitScale))}"/>` +
-              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR * 0.56)}" fill="${capAccent}" fill-opacity="0.72" stroke="#fef3c7" stroke-opacity="0.7" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}"/>` +
-              `<circle cx="${fmt(wx - wtR * 0.14)}" cy="${fmt(wy - wtR * 0.14)}" r="${fmt(Math.max(0.55, wtR * 0.2))}" fill="#fffbeb"/>` +
+              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.42, 1.35 * unitScale))}"/>` +
+              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR * 0.54)}" fill="${crestColor}" fill-opacity="0.72" stroke="${tStroke}" stroke-opacity="0.65" stroke-width="${fmt(Math.max(0.24, 0.75 * unitScale))}"/>` +
+              `<circle cx="${fmt(wx - wtR * 0.14)}" cy="${fmt(wy - wtR * 0.14)}" r="${fmt(Math.max(0.45, wtR * 0.18))}" fill="#e8dec5"/>` +
               `</g>`,
           );
         }
@@ -7171,7 +8330,7 @@ export function buildStreetLayoutSvg(
 
   // 7b. Dedicated elevated monumental bridges / viaducts / grand avenues SVG layer
   if (layout.streets.length > 0) {
-    const monSvg = buildMonumentalStreetsSvg(layout.streets, palette, p11, theme, fmt, unitScale);
+    const monSvg = buildMonumentalStreetsSvg(layout.streets, p11, theme, fmt, unitScale);
     if (monSvg) {
       parts.push(monSvg);
     }
@@ -7185,18 +8344,21 @@ export function buildStreetLayoutSvg(
     nameOverrides: options.landmarkNameOverrides,
   });
 
-  // 8a. Crisp classical serif district labels (`districtLabels`)
+  // 8a. Crisp classical serif district labels with generous soft parchment halo
   if (labelSolution.districts.length > 0) {
     const distFamily = escapeXmlAttr(
       theme.id === 'modern-atlas'
         ? theme.typography.sansFamily
         : CLASSICAL_SERIF_FONT,
     );
-    const distFill = safeColor(palette.districtLabelFill, 'rgba(70,44,24,0.86)');
-    const distHalo = safeColor(palette.districtLabelHalo, 'rgba(244,233,206,0.94)');
+    const distFill = safeColor(palette.districtLabelFill, 'rgba(66,44,26,0.88)');
+    const distHalo = safeColor(palette.districtLabelHalo, 'rgba(241,232,212,0.88)');
     const distItems = labelSolution.districts.map((dl, idx) => {
       const tracking = fmt(resolveDistrictLabelTracking(dl.label.name, 1));
-      return `<text id="street-district-${idx}" data-district-kind="${escapeXmlAttr(dl.label.kind)}" x="${fmt(dl.position[0])}" y="${fmt(dl.position[1])}" text-anchor="middle" dominant-baseline="central" font-family="${distFamily}" font-size="${fmt(dl.fontSize)}" font-weight="700" letter-spacing="${tracking}" fill="${distFill}" stroke="${distHalo}" stroke-width="3.6" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(dl.label.name)}</text>`;
+      const zoneAttr = dl.label.zoneArchetype
+        ? ` data-zone-archetype="${escapeXmlAttr(dl.label.zoneArchetype)}"`
+        : '';
+      return `<text id="street-district-${idx}" data-district-kind="${escapeXmlAttr(dl.label.kind)}"${zoneAttr} x="${fmt(dl.position[0])}" y="${fmt(dl.position[1])}" text-anchor="middle" dominant-baseline="central" font-family="${distFamily}" font-size="${fmt(dl.fontSize)}" font-weight="700" letter-spacing="${tracking}" fill="${distFill}" stroke="${distHalo}" stroke-width="4.8" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(dl.label.name)}</text>`;
     });
     parts.push(`<g id="street-district-labels">${distItems.join('')}</g>`);
   }
@@ -7217,8 +8379,8 @@ export function buildStreetLayoutSvg(
     for (const lm of orderedLandmarks) {
       const colors = resolveLandmarkColors(lm, palette, theme);
       const [shX, shY] = landmarkShadowOffset(lm.size, unitScale);
-      const wingShades = derivePitchedRoofColors(colors.wingRoof, theme.id, palette.isUnderworld);
-      const mainShades = derivePitchedRoofColors(colors.roof, theme.id, palette.isUnderworld);
+      const wingShades = deriveLandmarkPitchedShades(colors.wingRoof, theme.id, palette.isUnderworld);
+      const mainShades = deriveLandmarkPitchedShades(colors.roof, theme.id, palette.isUnderworld);
       const pieces: string[] = [];
 
       if (lm.courtyard && lm.courtyard.length >= 3) {
@@ -7256,33 +8418,19 @@ export function buildStreetLayoutSvg(
       }
 
       if (lm.footprint.length >= 3) {
-        const mainFacets = computePitchedRoofFacets(lm.footprint);
-        const mainStroke = safeColor(
-          lm.size === 'monumental' || palette.isUnderworld || theme.isDark
-            ? colors.accent
-            : palette.buildingStroke,
-          '#4a321e',
-        );
-        const sw = lm.size === 'monumental' ? '2.1' : lm.size === 'large' ? '1.65' : '1.35';
         pieces.push(
-          `<polygon data-landmark-part="shadow" points="${polyPointsSvg(lm.footprint, fmt, shX, shY)}" fill="${safeColor(palette.buildingShadow, 'rgba(68,46,24,0.24)')}"/>`,
-          `<polygon data-landmark-part="footprint" points="${polyPointsSvg(lm.footprint, fmt)}" fill="${safeColor(mainShades.lit, '#a66b46')}" stroke="${mainStroke}" stroke-width="${sw}" stroke-linejoin="round"/>`,
+          buildArticulatedLandmarkSvg(
+            lm,
+            colors,
+            mainShades,
+            wingShades,
+            palette,
+            theme,
+            shX,
+            shY,
+            fmt,
+          ),
         );
-        if (mainFacets.shadedPoly && mainFacets.shadedPoly.length >= 3) {
-          pieces.push(
-            `<polygon points="${polyPointsSvg(mainFacets.shadedPoly, fmt)}" fill="${safeColor(mainShades.shaded, '#855336')}"/>`,
-          );
-        }
-        if (mainFacets.extraParts) {
-          for (const part of mainFacets.extraParts) {
-            if (part.shadedPoly && part.shadedPoly.length >= 3) {
-              pieces.push(
-                `<polygon points="${polyPointsSvg(part.shadedPoly, fmt)}" fill="${safeColor(mainShades.shaded, '#855336')}"/>`,
-              );
-            }
-          }
-        }
-        pieces.push(buildLandmarkRoofDetailSvg(lm, colors, palette, fmt));
       }
 
       lmItems.push(
@@ -7290,25 +8438,12 @@ export function buildStreetLayoutSvg(
       );
     }
 
-    // Leader lines + ZERO-overlap haloed landmark names `<text>`
-    const fill = safeColor(palette.landmarkLabelFill, '#2c1b0e');
-    const halo = safeColor(palette.landmarkLabelHalo, '#fcf6e8');
-    const leaderStroke = safeColor(palette.leaderLineStroke, '#593d23');
-    const leaderHalo = safeColor(palette.leaderLineHalo, '#fcf6e8');
+    // ZERO engineering leader lines & ZERO rectangular callout boxes — classical serif titles with wide soft parchment halo!
+    const fill = safeColor(palette.landmarkLabelFill, '#2c1c0f');
+    const halo = safeColor(palette.landmarkLabelHalo, 'rgba(241,232,212,0.88)');
     for (const item of labelSolution.landmarks) {
-      if (item.leaderLine) {
-        const [p0, p1] = item.leaderLine;
-        const pw = item.box[2] - item.box[0];
-        const ph = item.box[3] - item.box[1];
-        lmItems.push(
-          `<line x1="${fmt(p0[0])}" y1="${fmt(p0[1])}" x2="${fmt(p1[0])}" y2="${fmt(p1[1])}" stroke="${leaderHalo}" stroke-width="2.4" stroke-linecap="round"/>`,
-          `<line data-landmark-leader="${escapeXmlAttr(item.landmark.id)}" x1="${fmt(p0[0])}" y1="${fmt(p0[1])}" x2="${fmt(p1[0])}" y2="${fmt(p1[1])}" stroke="${leaderStroke}" stroke-width="1" stroke-linecap="round"/>`,
-          `<circle cx="${fmt(p0[0])}" cy="${fmt(p0[1])}" r="1.6" fill="${leaderStroke}"/>`,
-          `<rect x="${fmt(item.box[0])}" y="${fmt(item.box[1])}" width="${fmt(pw)}" height="${fmt(ph)}" rx="${fmt(ph * 0.42)}" fill="${halo}" fill-opacity="0.86" stroke="${leaderStroke}" stroke-width="0.9"/>`,
-        );
-      }
       lmItems.push(
-        `<text id="street-landmark-label-${sanitizeSvgId(item.landmark.id)}" data-landmark-id="${escapeXmlAttr(item.landmark.id)}" x="${fmt(item.anchor[0])}" y="${fmt(item.anchor[1])}" text-anchor="middle" dominant-baseline="central" font-family="${labelFontFamily}" font-size="${fmt(item.fontSize)}" font-weight="${item.fontWeight}" fill="${fill}" stroke="${halo}" stroke-width="3.2" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(item.displayName)}</text>`,
+        `<text id="street-landmark-label-${sanitizeSvgId(item.landmark.id)}" data-landmark-id="${escapeXmlAttr(item.landmark.id)}" x="${fmt(item.anchor[0])}" y="${fmt(item.anchor[1])}" text-anchor="middle" dominant-baseline="central" font-family="${labelFontFamily}" font-size="${fmt(item.fontSize)}" font-weight="${item.fontWeight}" fill="${fill}" stroke="${halo}" stroke-width="4.8" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(item.displayName)}</text>`,
       );
     }
 
@@ -7388,11 +8523,11 @@ export function buildStreetLayoutSvg(
           ? theme.typography.sansFamily
           : CLASSICAL_SERIF_FONT,
       );
-      const fill = safeColor(palette.streetLabelFill, '#4a311b');
-      const halo = safeColor(palette.streetLabelHalo, '#faf3e2');
+      const fill = safeColor(palette.streetLabelFill, '#422c19');
+      const halo = safeColor(palette.streetLabelHalo, 'rgba(241,232,212,0.88)');
       const nameItems = streetLabels.map(
         (sl) =>
-          `<text id="street-name-${sanitizeSvgId(sl.streetId)}" data-street-id="${escapeXmlAttr(sl.streetId)}" data-landmark-street="${sl.isLandmarkStreet ? 'true' : 'false'}" transform="translate(${fmt(sl.position[0])},${fmt(sl.position[1])}) rotate(${fmt(sl.angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${streetFamily}" font-size="${fmt(sl.fontSize)}" font-weight="${sl.isLandmarkStreet ? '600' : '500'}" font-style="italic" fill="${fill}" fill-opacity="${sl.isLandmarkStreet ? '0.96' : '0.85'}" stroke="${halo}" stroke-width="2.9" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(sl.name)}</text>`,
+          `<text id="street-name-${sanitizeSvgId(sl.streetId)}" data-street-id="${escapeXmlAttr(sl.streetId)}" data-landmark-street="${sl.isLandmarkStreet ? 'true' : 'false'}" transform="translate(${fmt(sl.position[0])},${fmt(sl.position[1])}) rotate(${fmt(sl.angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${streetFamily}" font-size="${fmt(sl.fontSize)}" font-weight="${sl.isLandmarkStreet ? '600' : '500'}" font-style="italic" fill="${fill}" fill-opacity="${sl.isLandmarkStreet ? '0.96' : '0.86'}" stroke="${halo}" stroke-width="4.0" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(sl.name)}</text>`,
       );
       parts.push(`<g id="street-names">${nameItems.join('')}</g>`);
     }

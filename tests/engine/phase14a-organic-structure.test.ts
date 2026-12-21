@@ -631,13 +631,18 @@ describe('Phase 14A — Overhaul 2: Asymmetric walls, gates, anti-star hubs, cur
 
   for (const presetId of NON_IMPERIAL_PRESETS) {
     it(
-      `${presetId}: emits encircling palace ring plaza (st-core-ring-plaza) & zero ultra-thin sliver buildings`,
+      `${presetId}: replaces circular st-core-ring-plaza with non-circular forecourt plazas & zero ultra-thin sliver buildings`,
       () => {
         const built = getPreset(presetId);
-        const hasRingPlaza = built.layout.streets.some((st) => st.id === 'st-core-ring-plaza');
+        // Phase 15 intentionally bans circular lollipop `st-core-ring-plaza` in favor of open stone forecourt plazas
+        const hasCircularRingPlaza = built.layout.streets.some((st) => st.id === 'st-core-ring-plaza');
         expect(
-          hasRingPlaza,
-          `${presetId} must emit st-core-ring-plaza encircling the central palace/core landmark`,
+          hasCircularRingPlaza,
+          `${presetId} must NOT emit circular lollipop roundabout st-core-ring-plaza`,
+        ).toBe(false);
+        expect(
+          built.layout.blocks.some((b) => b.kind === 'plaza'),
+          `${presetId} must emit open stone forecourt plaza block(s)`,
         ).toBe(true);
 
         const mpu = built.layout.metersPerUnit ?? 1;

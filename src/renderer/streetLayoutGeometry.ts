@@ -10,6 +10,7 @@ import type {
   BBox,
   CityLandmarkRingHint,
   CityLandmarkSize,
+  CityUrbanZoneArchetype,
   RenderedCityLandmark,
   StreetBuildingFootprint,
   StreetDistrictLabel,
@@ -96,6 +97,104 @@ export function blendHexColors(hexA: string, hexB: string, weightB: number): str
     a.g * inv + b.g * t,
     a.b * inv + b.b * t,
   );
+}
+
+/**
+ * Computes WCAG sRGB relative luminance (`0..1`) for any CSS hex color.
+ * Returns `0.5` for unparseable colors.
+ */
+export function computeHexRelativeLuminance(hex: string): number {
+  const rgb = parseCssHexRgb(hex);
+  if (!rgb) return 0.5;
+  const toLin = (c: number): number => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLin(rgb.r) + 0.7152 * toLin(rgb.g) + 0.0722 * toLin(rgb.b);
+}
+
+/**
+ * Guarantees a light-theme vintage copperplate fill never falls into dark jet-black,
+ * dark-slate, or muddy liver-brown territory (`L < 0.35`).
+ */
+export function enforceCopperplateLightLuminance(
+  hex: string,
+  fallbackWarmHex = '#baa184',
+  minLuminance = 0.35,
+): string {
+  const rgb = parseCssHexRgb(hex);
+  if (!rgb) return fallbackWarmHex;
+  const lum = computeHexRelativeLuminance(hex);
+  if (lum >= minLuminance) return hex;
+  // Blend progressively toward warm limestone fallback until strictly >= minLuminance
+  for (let step = 1; step <= 8; step += 1) {
+    const cand = blendHexColors(hex, fallbackWarmHex, step / 8);
+    if (computeHexRelativeLuminance(cand) >= minLuminance) {
+      return cand;
+    }
+  }
+  return fallbackWarmHex;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3-Tier Cartographic Zoom LOD Generalization Helper                         */
+/* -------------------------------------------------------------------------- */
+
+export interface StreetZoomLodState {
+  tier: 1 | 2 | 3;
+  /** Smooth [0..1] opacity multiplier for ultra-fine sepia hairlines in LOD 2..3. */
+  hairlineAlpha: number;
+  /** Smooth [0..1] opacity multiplier for pitched roof facets, ridge crests & street craft. */
+  detailAlpha: number;
+  /** True at LOD 1 (`zoom < 1.35`): borderless muted-solid architectural massing. */
+  isMacroOverview: boolean;
+  /** True at LOD 3 (`zoom >= 3.0`): full crisp pitched facets, jitter, doorways & quay craft. */
+  isStreetLevel: boolean;
+}
+
+function smoothstepLod(edge0: number, edge1: number, x: number): number {
+  if (x <= edge0) return 0;
+  if (x >= edge1) return 1;
+  const t = (x - edge0) / (edge1 - edge0);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Resolves the 3-tier cartographic LOD state from viewport zoom scale:
+ *   - LOD 1 (`zoom < 1.35`): borderless warm architectural massing (zero black waffle!)
+ *   - LOD 2 (`1.35 <= zoom < 3.0`): smooth alpha fade-in of ultra-fine warm sepia hairlines
+ *   - LOD 3 (`zoom >= 3.0` to `20.0`): full pitched roofs, micro-jitter, doorways & stone quays
+ */
+export function resolveStreetZoomLod(viewportScale: number | undefined): StreetZoomLodState {
+  const zoom =
+    typeof viewportScale === 'number' && Number.isFinite(viewportScale) && viewportScale > 0
+      ? viewportScale
+      : 1;
+  if (zoom < 1.35) {
+    return {
+      tier: 1,
+      hairlineAlpha: 0,
+      detailAlpha: 0,
+      isMacroOverview: true,
+      isStreetLevel: false,
+    };
+  }
+  if (zoom < 3.0) {
+    return {
+      tier: 2,
+      hairlineAlpha: 0.25 + 0.75 * smoothstepLod(1.35, 2.45, zoom),
+      detailAlpha: smoothstepLod(2.05, 3.0, zoom),
+      isMacroOverview: false,
+      isStreetLevel: false,
+    };
+  }
+  return {
+    tier: 3,
+    hairlineAlpha: 1,
+    detailAlpha: 1,
+    isMacroOverview: false,
+    isStreetLevel: true,
+  };
 }
 
 /**
@@ -317,6 +416,8 @@ export interface PitchedRoofFacetGeometry {
   shadedPoly: Vec2[] | null;
   /** Crisp ridge crest line segment running along the roof spine. */
   ridge: [Vec2, Vec2] | null;
+  /** Optional 4-slope hipped roof corner crease lines from ridge ends to roof eaves (LOD 3 craft). */
+  hipLines?: Array<[Vec2, Vec2]>;
   /**
    * L-shape / courtyard compound roofs: every additional convex wing beyond the first
    * carries its own shaded SE slope + ridge so each wing reads as a distinct gable.
@@ -577,18 +678,30 @@ function computeConvexPitchedRoofFacets(
     const p1 = uniqueCrossings[1];
     const ridgeLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
     let ridge: [Vec2, Vec2] | null = null;
+    let hipLines: Array<[Vec2, Vec2]> | undefined;
+    const aspect = spanL / Math.max(0.1, spanW);
+    const isHippedQuad = n === 4 && ridgeLen >= 2.1 && spanW >= 1.45 && aspect <= 3.4;
     if (ridgeLen >= 1.3 && spanW >= 0.95) {
-      // Slight gable hip inset so ridge crest looks architectural at any physical scale
-      const inset = ridgeLen >= 14 ? 0.08 : ridgeLen >= 4 ? 0.05 : 0.03;
-      ridge = [
-        [p0[0] + (p1[0] - p0[0]) * inset, p0[1] + (p1[1] - p0[1]) * inset],
-        [p1[0] - (p1[0] - p0[0]) * inset, p1[1] - (p1[1] - p0[1]) * inset],
-      ];
+      // Slight gable hip inset (deeper on 4-slope hipped quads so ridge meets 4 corner hip creases)
+      const inset = isHippedQuad ? Math.min(0.26, Math.max(0.14, (spanW * 0.42) / ridgeLen)) : ridgeLen >= 14 ? 0.08 : ridgeLen >= 4 ? 0.05 : 0.03;
+      const r0: Vec2 = [p0[0] + (p1[0] - p0[0]) * inset, p0[1] + (p1[1] - p0[1]) * inset];
+      const r1: Vec2 = [p1[0] - (p1[0] - p0[0]) * inset, p1[1] - (p1[1] - p0[1]) * inset];
+      ridge = [r0, r1];
+      if (isHippedQuad) {
+        hipLines = [];
+        for (let ci = 0; ci < 4; ci += 1) {
+          const corner = pts[ci];
+          const d0 = Math.hypot(corner[0] - r0[0], corner[1] - r0[1]);
+          const d1 = Math.hypot(corner[0] - r1[0], corner[1] - r1[1]);
+          hipLines.push([d0 <= d1 ? r0 : r1, corner]);
+        }
+      }
     }
     const shadedArea = Math.abs(signedRingAreaScreenYDown(cleanShaded));
     return {
       shadedPoly: cleanShaded.length >= 3 && shadedArea > 0.2 ? cleanShaded : null,
       ridge,
+      hipLines,
     };
   }
 
@@ -732,37 +845,66 @@ export function computeDockedSailboats(
         const alongFrac = desiredCount === 2 ? (bi === 0 ? -0.22 : 0.24) : 0.08;
         const alongShift = pierLen * alongFrac;
 
-        // Try preferred side, fall back to opposite side if preferred side hits shore
-        let chosenPos: Vec2 | null = null;
-        for (const trySide of [sideSign, -sideSign]) {
-          const cand: Vec2 = [
-            pcx + cosA * alongShift + nx * sideOffset * trySide,
-            pcy + sinA * alongShift + ny * sideOffset * trySide,
-          ];
-          if (!pointInRing(cand, waterRing)) continue;
-          const overlapsPier = wf.piers.some((other) => pointInRing(cand, other));
-          if (overlapsPier) continue;
-          const tooClose = boats.some(
-            (b) =>
-              Math.hypot(b.position[0] - cand[0], b.position[1] - cand[1]) < 15.5 * unitScale,
-          );
-          if (tooClose) continue;
-          chosenPos = cand;
-          break;
-        }
-        if (!chosenPos) continue;
-
         const bh = hashText(`${wf.id}_boat_${pi}_${bi}`);
         const yawJitter = (((bh & 31) / 31) - 0.5) * 0.24;
         const length = (11.5 + ((bh >> 5) & 7) * 0.55) * unitScale;
         const beam = (4.6 + ((bh >> 8) & 3) * 0.45) * unitScale;
         const hasSail = ((bh >> 10) % 10) < 7;
         const sailFlip: 1 | -1 = ((bh >> 14) & 1) === 0 ? 1 : -1;
+        const boatAngle = angle + yawJitter;
+        const bCos = Math.cos(boatAngle);
+        const bSin = Math.sin(boatAngle);
+        const bNx = -bSin;
+        const bNy = bCos;
+        const hullClearL = length * 0.62 + 1.8 * unitScale;
+        const hullClearW = beam * 0.68 + 1.6 * unitScale;
+
+        const boatFitsInWater = (pt: Vec2): boolean => {
+          if (!pointInRing(pt, waterRing)) return false;
+          // Verify bow, stern, port, starboard + shore margin stay strictly inside open water
+          const probes: Vec2[] = [
+            [pt[0] + bCos * hullClearL, pt[1] + bSin * hullClearL],
+            [pt[0] - bCos * hullClearL, pt[1] - bSin * hullClearL],
+            [pt[0] + bNx * hullClearW, pt[1] + bNy * hullClearW],
+            [pt[0] - bNx * hullClearW, pt[1] - bNy * hullClearW],
+            [pt[0] + bCos * (hullClearL * 0.65) + bNx * (hullClearW * 0.7), pt[1] + bSin * (hullClearL * 0.65) + bNy * (hullClearW * 0.7)],
+            [pt[0] - bCos * (hullClearL * 0.65) - bNx * (hullClearW * 0.7), pt[1] - bSin * (hullClearL * 0.65) - bNy * (hullClearW * 0.7)],
+          ];
+          for (let k = 0; k < probes.length; k += 1) {
+            if (!pointInRing(probes[k], waterRing)) return false;
+            for (let op = 0; op < wf.piers!.length; op += 1) {
+              if (pointInRing(probes[k], wf.piers![op])) return false;
+            }
+          }
+          return true;
+        };
+
+        // Try preferred side (and subtle outward waterward nudge if pier sits close to bank)
+        let chosenPos: Vec2 | null = null;
+        const waterNudges = [0, 3.2 * unitScale, -3.2 * unitScale, 6.0 * unitScale];
+        for (const trySide of [sideSign, -sideSign]) {
+          for (const alongDelta of waterNudges) {
+            const cand: Vec2 = [
+              pcx + cosA * (alongShift + alongDelta) + nx * (sideOffset + 1.2 * unitScale) * trySide,
+              pcy + sinA * (alongShift + alongDelta) + ny * (sideOffset + 1.2 * unitScale) * trySide,
+            ];
+            if (!boatFitsInWater(cand)) continue;
+            const tooClose = boats.some(
+              (b) =>
+                Math.hypot(b.position[0] - cand[0], b.position[1] - cand[1]) < 15.5 * unitScale,
+            );
+            if (tooClose) continue;
+            chosenPos = cand;
+            break;
+          }
+          if (chosenPos) break;
+        }
+        if (!chosenPos) continue;
 
         boats.push({
           id: `${wf.id}_b_${pi}_${bi}`,
           position: chosenPos,
-          angle: angle + yawJitter,
+          angle: boatAngle,
           length,
           beam,
           hasSail,
@@ -1173,6 +1315,42 @@ export function orientedLabelHitsWater(
   return false;
 }
 
+/** True when a straight connector segment `[a, b]` crosses any non-moat river/canal/harbor polygon. */
+export function segmentCrossesWater(
+  field: LabelObstacleField,
+  a: Vec2,
+  b: Vec2,
+): boolean {
+  if (field.waters.length === 0) return false;
+  const dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  if (dist < 1.5) return false;
+  const segBox: BBox = [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[0], b[0]),
+    Math.max(a[1], b[1]),
+  ];
+  const steps = Math.max(4, Math.min(24, Math.ceil(dist / 7)));
+  for (let i = 0; i < field.waters.length; i += 1) {
+    const w = field.waters[i];
+    if (w.innerRing && w.innerRing.length >= 3) continue; // skip outer moat ring
+    if (
+      w.box[2] < segBox[0] ||
+      w.box[0] > segBox[2] ||
+      w.box[3] < segBox[1] ||
+      w.box[1] > segBox[3]
+    ) {
+      continue;
+    }
+    for (let s = 1; s < steps; s += 1) {
+      const t = s / steps;
+      const pt: Vec2 = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+      if (pointInRing(pt, w.ring)) return true;
+    }
+  }
+  return false;
+}
+
 /** Counts landmark roof footprints (excluding `excludeId`) that the oriented label box touches. */
 export function orientedLabelRoofHits(
   field: LabelObstacleField,
@@ -1356,6 +1534,92 @@ export function solveMegacityLabels(
     ]);
   }
 
+  // Reserve elevated monumental bridge deck label boxes in `hardBoxes` so neither landmark/district
+  // titles nor adjacent minor street names collide with monumental bridge titles!
+  const mpu = layout.metersPerUnit;
+  const unitScale =
+    typeof mpu === 'number' && Number.isFinite(mpu) && mpu > 0
+      ? Math.max(0.34, Math.min(1.35, 2.0 / mpu))
+      : 1;
+  for (let i = 0; i < layout.streets.length; i += 1) {
+    const seg = layout.streets[i];
+    if (!isElevatedMonumentalStreet(seg) || seg.points.length < 2) continue;
+    const cleanName = (seg.name ?? '').trim();
+    if (!cleanName) continue;
+    const deckW = Math.max(6.5, Number.isFinite(seg.width) ? seg.width : 8);
+    const geom = computeMonumentalBridgeGeometry(seg.points, deckW, unitScale);
+    if (geom.totalLength < 24) continue;
+    const fs = Math.max(1.6, Math.max(9.8, Math.min(13.5, deckW * 0.72)) * scaleComp);
+    const tw = estimateTextWidth(cleanName, fs, false, 0.3 * scaleComp) + 10 * scaleComp;
+    const th = fs * 1.4 + 6 * scaleComp;
+    const cos = Math.abs(Math.cos(geom.angleRad));
+    const sin = Math.abs(Math.sin(geom.angleRad));
+    const hw = (tw * cos + th * sin) * 0.5;
+    const hh = (tw * sin + th * cos) * 0.5;
+    hardBoxes.push([
+      geom.midpoint[0] - hw,
+      geom.midpoint[1] - hh,
+      geom.midpoint[0] + hw,
+      geom.midpoint[1] + hh,
+    ]);
+  }
+
+  // Flat Float32Array of ordinary urban building bboxes so landmark titles avoid sitting
+  // directly on dense ordinary residential roofs whenever open plaza/street space exists!
+  let ordBldgCount = 0;
+  for (let bi = 0; bi < layout.blocks.length; bi += 1) {
+    ordBldgCount += layout.blocks[bi].buildings.length;
+  }
+  const ordBldgBoxes = new Float32Array(ordBldgCount * 4);
+  let ordWrite = 0;
+  for (let bi = 0; bi < layout.blocks.length; bi += 1) {
+    const blist = layout.blocks[bi].buildings;
+    for (let k = 0; k < blist.length; k += 1) {
+      const poly = blist[k].polygon;
+      if (poly.length < 3) continue;
+      const bb = computeRingBBox(poly);
+      ordBldgBoxes[ordWrite] = bb[0];
+      ordBldgBoxes[ordWrite + 1] = bb[1];
+      ordBldgBoxes[ordWrite + 2] = bb[2];
+      ordBldgBoxes[ordWrite + 3] = bb[3];
+      ordWrite += 4;
+    }
+  }
+
+  const countOrdinaryRoofOverlaps = (box: BBox): number => {
+    let hits = 0;
+    const x0 = box[0];
+    const y0 = box[1];
+    const x1 = box[2];
+    const y1 = box[3];
+    for (let idx = 0; idx < ordWrite; idx += 4) {
+      if (
+        ordBldgBoxes[idx + 2] > x0 &&
+        ordBldgBoxes[idx] < x1 &&
+        ordBldgBoxes[idx + 3] > y0 &&
+        ordBldgBoxes[idx + 1] < y1
+      ) {
+        hits += 1;
+        if (hits >= 10) break;
+      }
+    }
+    return hits;
+  };
+
+  // Outermost closed city wall ring used to strictly contain urban district labels inside the city
+  const wallRings = resolveStreetWallRings(layout);
+  let outerWallRing: Vec2[] | null = null;
+  let outerWallArea = 0;
+  for (let wi = 0; wi < wallRings.length; wi += 1) {
+    const cleaned = cleanOpenRing(wallRings[wi].outerRing);
+    if (cleaned.length < 3) continue;
+    const area = Math.abs(signedRingAreaScreenYDown(cleaned));
+    if (area > outerWallArea) {
+      outerWallArea = area;
+      outerWallRing = cleaned;
+    }
+  }
+
   // Collect major arterial & rail segments as soft avoidance obstacles
   const arterialSegs: Array<[Vec2, Vec2]> = [];
   for (let i = 0; i < layout.streets.length; i += 1) {
@@ -1454,13 +1718,23 @@ export function solveMegacityLabels(
         hardOverlap += 140;
       }
 
-      let softPenalty = slotBias;
-      // Strongly prefer dry land over river/canal/harbor water for landmark titles
+      // Strictly keep landmark titles off river/canal/harbor/moat water AND NEVER leap across a canal/river!
       if (
         obstacleField.waters.length > 0 &&
-        orientedLabelHitsWater(obstacleField, lbox, 1.2 * scaleComp)
+        (orientedLabelHitsWater(obstacleField, lbox, 1.8 * scaleComp) ||
+          segmentCrossesWater(obstacleField, center, cand))
       ) {
-        softPenalty += 110;
+        hardOverlap += 220;
+      }
+
+      let softPenalty = slotBias;
+
+      // Stay tightly anchored near the owning landmark & avoid sitting atop dense ordinary residential roofs
+      const driftDist = Math.hypot(cand[0] - center[0], cand[1] - center[1]);
+      softPenalty += driftDist * 0.24;
+      const ordRoofHits = countOrdinaryRoofOverlaps(box);
+      if (ordRoofHits > 0) {
+        softPenalty += ordRoofHits * 34;
       }
 
       // Stay cleanly inside canvas & below top floating bar / north signposts
@@ -1502,7 +1776,7 @@ export function solveMegacityLabels(
       return { box, hardOverlap, softPenalty };
     };
 
-    // Ring 1: 8 compass positions (S, N, E, W, SE, SW, NE, NW)
+    // Ring 1: 8 compass positions + tight N/S wedge nudges (so narrow canal/wall wedges never leap far!)
     const closeCandidates: Array<{ pos: Vec2; bias: number }> = [
       { pos: [center[0], center[1] + southDrop], bias: 0 },
       { pos: [center[0], center[1] - northLift], bias: 4 },
@@ -1512,6 +1786,10 @@ export function solveMegacityLabels(
       { pos: [center[0] - westShift * 0.78, center[1] + southDrop * 0.84], bias: 15 },
       { pos: [center[0] + eastShift * 0.78, center[1] - northLift * 0.84], bias: 18 },
       { pos: [center[0] - westShift * 0.78, center[1] - northLift * 0.84], bias: 19 },
+      { pos: [center[0] - 14 * scaleComp, center[1] + southDrop * 1.15], bias: 22 },
+      { pos: [center[0] + 14 * scaleComp, center[1] + southDrop * 1.15], bias: 23 },
+      { pos: [center[0] - 14 * scaleComp, center[1] - northLift * 1.15], bias: 24 },
+      { pos: [center[0] + 14 * scaleComp, center[1] - northLift * 1.15], bias: 25 },
     ];
 
     let chosenPos: Vec2 = closeCandidates[0].pos;
@@ -1552,13 +1830,18 @@ export function solveMegacityLabels(
       }
     }
 
-    // Ring 2..5 outward expansion with crisp leader line when all 8 close slots collide
+    // Ring 2..5 outward expansion: prefer tight <= 88u rings first so real-city landmarks
+    // NEVER leap across canals or drift far; only expand past 88u as a final zero-overlap rescue
+    // for extreme synthetic 16-landmark pileups!
     if (!foundZeroOverlap) {
-      const expansionRings: ReadonlyArray<{ mult: number; steps: number }> = [
-        { mult: 1.5, steps: 12 },
-        { mult: 2.1, steps: 16 },
-        { mult: 2.8, steps: 20 },
-        { mult: 3.6, steps: 24 },
+      const maxTightLeap = Math.max(46, Math.min(88, 88 * Math.max(0.75, scaleComp)));
+      const expansionRings: ReadonlyArray<{ mult: number; steps: number; cap: number }> = [
+        { mult: 1.35, steps: 16, cap: maxTightLeap },
+        { mult: 1.75, steps: 20, cap: maxTightLeap },
+        { mult: 2.25, steps: 24, cap: maxTightLeap },
+        { mult: 2.85, steps: 28, cap: maxTightLeap },
+        { mult: 3.1, steps: 24, cap: Infinity },
+        { mult: 3.9, steps: 28, cap: Infinity },
       ];
       const rxBase = Math.max(eastShift, westShift);
       const ryBase = Math.max(southDrop, northLift);
@@ -1567,14 +1850,21 @@ export function solveMegacityLabels(
         const ring = expansionRings[rIdx];
         let ringZeroFound = false;
         let ringBestPenalty = Infinity;
+        const rBaseX = Number.isFinite(ring.cap) ? Math.min(ring.cap * 0.55, rxBase) : rxBase;
+        const rBaseY = Number.isFinite(ring.cap) ? Math.min(ring.cap * 0.55, ryBase) : ryBase;
 
         for (let s = 0; s < ring.steps; s += 1) {
           // Start from South (+PI/2) and sweep around
           const ang = Math.PI * 0.5 + (s / ring.steps) * Math.PI * 2;
-          const pos: Vec2 = [
-            center[0] + Math.cos(ang) * rxBase * ring.mult,
-            center[1] + Math.sin(ang) * ryBase * ring.mult,
-          ];
+          let offX = Math.cos(ang) * rBaseX * ring.mult;
+          let offY = Math.sin(ang) * rBaseY * ring.mult;
+          const dist = Math.hypot(offX, offY);
+          if (dist > ring.cap) {
+            const k = ring.cap / dist;
+            offX *= k;
+            offY *= k;
+          }
+          const pos: Vec2 = [center[0] + offX, center[1] + offY];
           const evalRes = evaluateCandidate(pos, 32 + rIdx * 28 + s * 0.25);
           if (evalRes.hardOverlap <= 0.001) {
             if (!ringZeroFound || evalRes.softPenalty < ringBestPenalty) {
@@ -1719,6 +2009,25 @@ export function solveMegacityLabels(
     const halfH = th * 0.5 + 2.5 * scaleComp;
 
     const [dx0, dy0] = dl.position;
+    // Urban districts must NEVER escape outside the outermost city wall into farmland!
+    const enforceOuterWall =
+      outerWallRing !== null &&
+      dl.kind !== 'farm' &&
+      (pointInRing([dx0, dy0], outerWallRing) || dl.ringRole !== undefined);
+
+    const isInsideOuterWall = (pt: Vec2, b: BBox): boolean => {
+      if (!enforceOuterWall || !outerWallRing) return true;
+      if (!pointInRing(pt, outerWallRing)) return false;
+      const insetX = Math.min(halfW * 0.6, 12 * scaleComp);
+      const insetY = Math.min(halfH * 0.6, 5 * scaleComp);
+      return (
+        pointInRing([b[0] + insetX, b[1] + insetY], outerWallRing) &&
+        pointInRing([b[2] - insetX, b[1] + insetY], outerWallRing) &&
+        pointInRing([b[0] + insetX, b[3] - insetY], outerWallRing) &&
+        pointInRing([b[2] - insetX, b[3] - insetY], outerWallRing)
+      );
+    };
+
     const shifts: Vec2[] = [
       [dx0, dy0],
       [dx0, dy0 + 18 * scaleComp],
@@ -1733,7 +2042,7 @@ export function solveMegacityLabels(
       [dx0, dy0 - 36 * scaleComp],
     ];
     // Wider deterministic probe rings (floored in world units so 300% zoom can still escape
-    // wide rivers/canals and monumental bridges cleanly onto dry district blocks).
+    // wide rivers/canals and monumental bridges cleanly onto dry district blocks inside the city).
     const probeScale = Math.max(0.85, scaleComp);
     for (const radius of [46, 68, 96, 132]) {
       const dirs = radius >= 96 ? 12 : 8;
@@ -1748,6 +2057,9 @@ export function solveMegacityLabels(
 
     let chosenPos: Vec2 | null = null;
     let chosenBox: BBox | null = null;
+    let fallbackInWallPos: Vec2 | null = null;
+    let fallbackInWallBox: BBox | null = null;
+    let fallbackInWallScore = Infinity;
 
     for (let s = 0; s < shifts.length; s += 1) {
       const cand = shifts[s];
@@ -1760,38 +2072,60 @@ export function solveMegacityLabels(
       if (box[1] < northSafeY || box[0] < 18 || box[2] > sceneW - 18 || box[3] > sceneH - 18) {
         continue;
       }
-      let collides = false;
+      if (!isInsideOuterWall(cand, box)) {
+        continue;
+      }
+      // Keep district labels on the same side of rivers/canals as their anchor when possible
+      if (
+        obstacleField.waters.length > 0 &&
+        segmentCrossesWater(obstacleField, [dx0, dy0], cand)
+      ) {
+        continue;
+      }
+      let hardCollided = false;
       for (let b = 0; b < hardBoxes.length; b += 1) {
         if (boxesOverlapBBox(inflateBox(box, 1.2 * scaleComp), hardBoxes[b])) {
-          collides = true;
+          hardCollided = true;
           break;
         }
       }
-      if (!collides) {
-        // District names stay off brick walls, elevated monumental bridges, water, and roofs
-        const dbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
-        if (
-          orientedLabelHitsWall(obstacleField, dbox, 2.2 * scaleComp) ||
-          orientedLabelHitsBridge(obstacleField, dbox, 3.0 * scaleComp) ||
-          orientedLabelHitsWater(obstacleField, dbox, 2.5 * scaleComp) ||
-          orientedLabelRoofHits(obstacleField, dbox, 1.5 * scaleComp) > 0
-        ) {
-          collides = true;
-        }
-      }
-      if (!collides) {
+      if (!hardCollided) {
         for (let b = 0; b < districtBoxes.length; b += 1) {
           if (boxesOverlapBBox(box, districtBoxes[b])) {
-            collides = true;
+            hardCollided = true;
             break;
           }
         }
       }
-      if (!collides) {
+      const dbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
+      if (!hardCollided) {
+        if (
+          orientedLabelHitsWall(obstacleField, dbox, 2.2 * scaleComp) ||
+          orientedLabelHitsBridge(obstacleField, dbox, 3.0 * scaleComp) ||
+          orientedLabelHitsWater(obstacleField, dbox, 2.5 * scaleComp)
+        ) {
+          hardCollided = true;
+        }
+      }
+      if (hardCollided) continue;
+
+      const lmRoofHits = orientedLabelRoofHits(obstacleField, dbox, 1.5 * scaleComp);
+      if (lmRoofHits === 0) {
         chosenPos = cand;
         chosenBox = box;
         break;
       }
+      const score = lmRoofHits * 50 + Math.hypot(cand[0] - dx0, cand[1] - dy0) * 0.2;
+      if (score < fallbackInWallScore) {
+        fallbackInWallScore = score;
+        fallbackInWallPos = cand;
+        fallbackInWallBox = box;
+      }
+    }
+
+    if (!chosenPos && fallbackInWallPos && fallbackInWallBox) {
+      chosenPos = fallbackInWallPos;
+      chosenBox = fallbackInWallBox;
     }
 
     if (chosenPos && chosenBox) {
@@ -1936,33 +2270,68 @@ export function resolveDistrictLabelTracking(name: string, scaleComp: number): n
 }
 
 /* -------------------------------------------------------------------------- */
-/* Warm Varied Atlas Roof Palette Modulation                                  */
+/* 6-Zone Earth-Tone Copperplate Roof Palette Modulation                      */
 /* -------------------------------------------------------------------------- */
 
-// Aged low-saturation Braun & Hogenberg 1572 copperplate watercolor roof palette:
-// oxblood, warm umber, muted terracotta, dusty ochre, slate-taupe
-const PARCHMENT_ROOF_SWATCHES = {
-  palace: ['#8f483b', '#9b5542', '#7f4036', '#a05e46'] as const,
-  inner: ['#7e5b49', '#6e6a65', '#8a5d47', '#78665a', '#916248', '#745e53'] as const,
-  middle: ['#a16044', '#ab6e4c', '#92563e', '#a77854', '#ad6746', '#866450'] as const,
-  outer: ['#b27d58', '#a36a48', '#ba8b61', '#9a7153', '#ad6b49', '#90765c'] as const,
-  workshop: ['#7b6858', '#6d655f', '#866f5b', '#696560'] as const,
-  dock: ['#7b6754', '#6c6963', '#897057', '#73665b'] as const,
-} as const;
+/**
+ * Distinct muted earth-tone copperplate roof palettes for the 6 urban zone archetypes
+ * (`parchment-fantasy`). Designed so neighborhood morphology reads cleanly at LOD 1
+ * macro overview without heavy borders or neon saturation.
+ */
+export const PARCHMENT_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
+  slum_tenement: ['#9a8774', '#8b7a68', '#938170', '#867564', '#9e8b78'],
+  noble_wealthy: ['#a5a7a4', '#b8afa0', '#aeb1ad', '#bfb6a6', '#a0a4a1'],
+  commercial_bustling: ['#b57f61', '#c48e6c', '#ac7659', '#bd8665', '#c89472'],
+  royal_civic: ['#c2a57c', '#b58d67', '#cab088', '#ba9670', '#c6aa82'],
+  workshop_harbor: ['#8f7561', '#856c59', '#967c67', '#7f6857', '#927864'],
+  residential_middle: ['#b38c6e', '#a67e61', '#ba9374', '#ac8467', '#b68f71'],
+};
 
-const MODERN_ROOF_SWATCHES = {
-  palace: ['#b06c55', '#a6604d', '#bc785d', '#9e5d4a'] as const,
-  inner: ['#7b8693', '#8f7b6d', '#6e7e8f', '#9c7862', '#84868c'] as const,
-  middle: ['#c47d58', '#cf9066', '#b67350', '#c9986d', '#b88363', '#8b929a'] as const,
-  outer: ['#d19b72', '#c7875e', '#d6a67a', '#be8f68', '#c88c62', '#989fa6'] as const,
-  workshop: ['#919aa5', '#8d837a', '#9c938a', '#85909c'] as const,
-  dock: ['#9c8773', '#88949e', '#a99178', '#908c84'] as const,
-} as const;
+const MODERN_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
+  slum_tenement: ['#a59889', '#988b7d', '#9f9283', '#928578'],
+  noble_wealthy: ['#b4bbb8', '#c4bdb0', '#bcc2be', '#c9c2b6'],
+  commercial_bustling: ['#c48c6d', '#d09b79', '#bc8465', '#cb9474'],
+  royal_civic: ['#ceb48d', '#c39e7a', '#d4bc96', '#c7a682'],
+  workshop_harbor: ['#998879', '#8f847a', '#a19081', '#8c867f'],
+  residential_middle: ['#c19b7e', '#b58e71', '#c7a285', '#ba9477'],
+};
+
+const DARK_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
+  slum_tenement: ['#3d3838', '#363234', '#423c3b', '#3a3536'],
+  noble_wealthy: ['#4e5964', '#585a60', '#485460', '#545b63'],
+  commercial_bustling: ['#63493e', '#6d5144', '#5c443a', '#694d41'],
+  royal_civic: ['#6b5c46', '#61523f', '#73634c', '#675743'],
+  workshop_harbor: ['#443c39', '#3d3737', '#4a413d', '#403a38'],
+  residential_middle: ['#52443e', '#4b3e39', '#584942', '#4e413b'],
+};
+
+const TRACING_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
+  slum_tenement: ['#dcd8d2', '#d5d1cb', '#dfdbd5'],
+  noble_wealthy: ['#e2e6e4', '#e8e5df', '#dfe4e2'],
+  commercial_bustling: ['#e8dfd8', '#ecdfd6', '#e5dad2'],
+  royal_civic: ['#ece6da', '#e7e0d2', '#efe9de'],
+  workshop_harbor: ['#d9d8d6', '#d3d4d4', '#dedcd9'],
+  residential_middle: ['#e5e1dc', '#dfdbd5', '#e8e4df'],
+};
 
 /**
- * Helper to resolve building ring-aware roof base color across all 4 themes
- * while keeping warm varied terracotta / ochre / muted slate harmony and
- * respecting explicit custom `building.roofColor` (lightly warmed if overly muddy dark).
+ * Infers a sensible `CityUrbanZoneArchetype` when a legacy building or block omits it.
+ */
+export function inferBuildingZoneArchetype(
+  building: Pick<StreetBuildingFootprint, 'zoneArchetype' | 'kind' | 'ringRole'>,
+): CityUrbanZoneArchetype {
+  if (building.zoneArchetype) return building.zoneArchetype;
+  if (building.ringRole === 'palace' || building.kind === 'core') return 'royal_civic';
+  if (building.kind === 'workshop' || building.kind === 'dock') return 'workshop_harbor';
+  if (building.kind === 'commercial') return 'commercial_bustling';
+  if (building.ringRole === 'inner') return 'noble_wealthy';
+  return 'residential_middle';
+}
+
+/**
+ * Resolves a cohesive zone-archetype earth-tone roof base color across all 4 themes.
+ * Strictly prioritizes `building.zoneArchetype` so all 6 urban zones read effortlessly
+ * at LOD 1 macro overview while rescuing overly dark/muddy legacy overrides.
  */
 export function resolveRingAwareRoofColor(
   building: StreetBuildingFootprint,
@@ -1975,88 +2344,48 @@ export function resolveRingAwareRoofColor(
   },
   safeColorFn: (c: string | undefined, fb: string) => string,
 ): string {
-  const ring = building.ringRole;
-  const h = hashText(building.id || `${ring ?? 'r'}_${building.kind}`);
+  const zone = inferBuildingZoneArchetype(building);
+  const h = hashText(building.id || `${zone}_${building.kind}`);
 
   if (theme.id === 'tracing-overlay' && !isUnderworld) {
-    if (ring === 'palace') return h % 2 === 0 ? '#c7cfd9' : '#d0c7bf';
-    if (ring === 'inner') return h % 2 === 0 ? '#d2dae4' : '#dcd5cd';
-    if (ring === 'middle') return h % 2 === 0 ? '#dde4ec' : '#e4ddd5';
-    if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
-    if (building.kind === 'dock') return fallbackPalette.roofDock;
-    const tier = building.heightTier ?? 1;
-    return fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
+    const sw = TRACING_ZONE_ROOF_SWATCHES[zone];
+    return sw[h % sw.length];
   }
 
   if (isUnderworld || theme.id === 'dark-tactical') {
-    let base: string;
-    if (ring === 'palace') {
-      base = isUnderworld ? '#7a4b40' : '#8b5548';
-    } else if (ring === 'inner') {
-      base = isUnderworld ? '#4f425e' : '#4a5f78';
-    } else if (ring === 'middle') {
-      base = isUnderworld ? '#483b52' : '#42566e';
-    } else if (building.kind === 'workshop') {
-      base = fallbackPalette.roofWorkshop;
-    } else if (building.kind === 'dock') {
-      base = fallbackPalette.roofDock;
-    } else {
-      const tier = building.heightTier ?? 1;
-      base = fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
-    }
-    if (building.roofColor) {
+    const sw = DARK_ZONE_ROOF_SWATCHES[zone];
+    const base = sw[h % sw.length];
+    if (building.roofColor && !building.zoneArchetype) {
       const safe = safeColorFn(building.roofColor, '');
       if (safe && parseCssHexRgb(safe)) {
-        return blendHexColors(base, safe, isUnderworld ? 0.28 : 0.34);
+        return blendHexColors(base, safe, isUnderworld ? 0.24 : 0.28);
       }
     }
-    // Subtle deterministic hue warmth variance so nocturnal roofs don't flatten into clones
-    return blendHexColors(
-      base,
-      h % 3 === 0 ? '#9c6a4a' : h % 3 === 1 ? '#5c728a' : '#8c7258',
-      0.16,
-    );
+    return base;
   }
 
-  // Light cartographic themes (`parchment-fantasy`, `modern-atlas`):
-  // Warm varied terracotta / ochre / muted slate tiles — never dead dark-gray/black boxes!
-  const swatches = theme.id === 'modern-atlas' ? MODERN_ROOF_SWATCHES : PARCHMENT_ROOF_SWATCHES;
-  let warmTarget: string;
-  if (ring === 'palace') {
-    warmTarget = swatches.palace[h % swatches.palace.length];
-  } else if (building.kind === 'workshop') {
-    warmTarget = swatches.workshop[h % swatches.workshop.length];
-  } else if (building.kind === 'dock') {
-    warmTarget = swatches.dock[h % swatches.dock.length];
-  } else if (ring === 'inner') {
-    warmTarget = swatches.inner[h % swatches.inner.length];
-  } else if (ring === 'middle') {
-    warmTarget = swatches.middle[h % swatches.middle.length];
-  } else if (ring === 'outer') {
-    warmTarget = swatches.outer[h % swatches.outer.length];
-  } else if (building.kind === 'commercial' || building.kind === 'core') {
-    warmTarget = swatches.middle[h % swatches.middle.length];
-  } else {
-    warmTarget = swatches.outer[h % swatches.outer.length];
+  const swatches =
+    theme.id === 'modern-atlas' ? MODERN_ZONE_ROOF_SWATCHES : PARCHMENT_ZONE_ROOF_SWATCHES;
+  const zoneList = swatches[zone] ?? swatches.residential_middle;
+  const zoneColor = zoneList[h % zoneList.length];
+
+  // When explicit zoneArchetype is present, preserve clean distinct zone earth-tones!
+  if (building.zoneArchetype) {
+    return zoneColor;
   }
 
   if (building.roofColor) {
     const safe = safeColorFn(building.roofColor, '');
-    if (safe) {
-      const rgb = parseCssHexRgb(safe);
-      if (rgb) {
-        const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-        // Rescue overly muddy/dark-gray boxes into sunlit atlas terracotta/ochre/slate
-        if (lum < 92) {
-          return blendHexColors(warmTarget, safe, 0.22);
-        }
-        return blendHexColors(safe, warmTarget, 0.34);
+    if (safe && parseCssHexRgb(safe)) {
+      const lum = computeHexRelativeLuminance(safe);
+      if (lum < 0.24) {
+        return zoneColor;
       }
-      return safe;
+      return blendHexColors(zoneColor, safe, 0.25);
     }
   }
 
-  return warmTarget;
+  return zoneColor || fallbackPalette.roofByTier[building.heightTier ?? 1];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2432,11 +2761,25 @@ export function computeWaterRippleSegments(
           const v = ly + Math.sin(t * Math.PI * 2 + phase) * waveAmp;
           const wx = cx + u * cosA - v * sinA;
           const wy = cy + u * sinA + v * cosA;
-          if (!pointInRing([wx, wy], ring)) {
+          const pt: Vec2 = [wx, wy];
+          if (!pointInRing(pt, ring)) {
             allInside = false;
             break;
           }
-          pts.push([wx, wy]);
+          if (wf.sandbars && wf.sandbars.length > 0) {
+            let onSandbar = false;
+            for (let si = 0; si < wf.sandbars.length; si += 1) {
+              if (wf.sandbars[si].length >= 3 && pointInRing(pt, wf.sandbars[si])) {
+                onSandbar = true;
+                break;
+              }
+            }
+            if (onSandbar) {
+              allInside = false;
+              break;
+            }
+          }
+          pts.push(pt);
         }
         if (allInside && pts.length >= 3) {
           waves.push(pts);
@@ -2456,8 +2799,8 @@ export interface OrchardTreeDot {
 }
 
 /**
- * Deterministically selects orchard tree positions inside roughly 1/3 of outer
- * farm parcels so agricultural transition rings match Braun & Hogenberg's 1572 Paris.
+ * Deterministically scatters organic Poisson-clustered woodland copses inside ~1/3
+ * of outer farm parcels (ZERO military-parade rows or columns!).
  */
 export function computeFarmOrchardTrees(
   polygon: readonly Vec2[],
@@ -2469,54 +2812,57 @@ export function computeFarmOrchardTrees(
   const h = hashText(blockId);
   if ((h % 3) !== 0) return [];
 
-  const [cx, cy] = computeAreaCentroid(ring);
-  const angle = longestEdgeAngle(ring);
-  const cosA = Math.cos(angle);
-  const sinA = Math.sin(angle);
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minV = Infinity;
-  let maxV = -Infinity;
-  for (let i = 0; i < ring.length; i += 1) {
-    const dx = ring[i][0] - cx;
-    const dy = ring[i][1] - cy;
-    const u = dx * cosA + dy * sinA;
-    const v = -dx * sinA + dy * cosA;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (v < minV) minV = v;
-    if (v > maxV) maxV = v;
-  }
-
+  const [minX, minY, maxX, maxY] = computeRingBBox(ring);
+  const w = maxX - minX;
+  const ht = maxY - minY;
   const safeScale = Math.max(0.45, Math.min(1.2, unitScale));
-  const stepU = Math.max(10, 18 * safeScale);
-  const stepV = Math.max(10, 16 * safeScale);
-  if (maxU - minU < stepU * 1.4 || maxV - minV < stepV * 1.4) return [];
+  if (w < 18 * safeScale || ht < 18 * safeScale) return [];
 
+  const [cx, cy] = computeAreaCentroid(ring);
+  const clusterCount = 1 + (h % 3); // 1–3 organic copses per chosen parcel
   const out: OrchardTreeDot[] = [];
-  const inset = Math.max(5, 7 * safeScale);
-  let ri = 0;
-  for (let v = minV + inset; v <= maxV - inset && out.length < 18; v += stepV) {
-    ri += 1;
-    let ci = 0;
-    for (let u = minU + inset; u <= maxU - inset && out.length < 18; u += stepU) {
-      ci += 1;
-      const th = hashIntMix(h, ri, ci);
-      if ((th % 5) === 0) continue;
-      const ju = (((th >> 4) & 7) / 7 - 0.5) * stepU * 0.24;
-      const jv = (((th >> 8) & 7) / 7 - 0.5) * stepV * 0.24;
-      const wx = cx + (u + ju) * cosA - (v + jv) * sinA;
-      const wy = cy + (u + ju) * sinA + (v + jv) * cosA;
+  const baseR = Math.max(2.1, 3.2 * safeScale);
+
+  for (let c = 0; c < clusterCount && out.length < 18; c += 1) {
+    const ch = hashIntMix(h, c + 1, 31);
+    // Anchor copse organically inside the parcel away from uniform grid lines
+    const ang = ((ch & 1023) / 1023) * Math.PI * 2;
+    const radFrac = 0.08 + (((ch >> 10) & 255) / 255) * 0.28;
+    const anchorX = cx + Math.cos(ang) * w * radFrac;
+    const anchorY = cy + Math.sin(ang) * ht * radFrac;
+    if (!pointInRing([anchorX, anchorY], ring)) continue;
+
+    const clusterSize = 3 + ((ch >> 18) % 5); // 3–7 varied overlapping crowns
+    let placedInCluster = 0;
+    for (let attempt = 0; attempt < clusterSize * 3 && placedInCluster < clusterSize && out.length < 18; attempt += 1) {
+      const th = hashIntMix(ch, attempt + 1, 73);
+      const tAng = ((th & 1023) / 1023) * Math.PI * 2;
+      const spread = placedInCluster === 0 ? 0 : baseR * (0.95 + (((th >> 10) & 255) / 255) * 2.4);
+      const wx = anchorX + Math.cos(tAng) * spread;
+      const wy = anchorY + Math.sin(tAng) * spread;
       if (!pointInRing([wx, wy], ring)) continue;
-      const r = Math.max(1.9, (2.7 + ((th >> 12) & 3) * 0.45) * safeScale);
+
+      const r = baseR * (0.72 + (((th >> 18) & 63) / 63) * 0.68);
+      // Soft Poisson spacing: allow organic canopy overlap without stacking concentric twins
+      const minGap = r * 0.72;
+      let tooClose = false;
+      for (let k = 0; k < out.length; k += 1) {
+        if (Math.hypot(out[k].pos[0] - wx, out[k].pos[1] - wy) < minGap) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
       out.push({ pos: [wx, wy], r });
+      placedInCluster += 1;
     }
   }
   return out;
 }
 
 /**
- * Computes delicate muted hedgerow bush dots hugging farm parcel boundaries.
+ * Computes delicate organic hedgerow copse washes hugging farm parcel boundaries
+ * (varied clumped shrubs, never uniform bead rows).
  */
 export function computeFarmHedgerowDots(
   polygon: readonly Vec2[],
@@ -2527,26 +2873,324 @@ export function computeFarmHedgerowDots(
   if (ring.length < 3) return [];
   const h = hashText(blockId);
   const safeScale = Math.max(0.45, Math.min(1.2, unitScale));
-  const spacing = Math.max(9, 15 * safeScale);
   const out: OrchardTreeDot[] = [];
 
-  for (let i = 0; i < ring.length && out.length < 28; i += 1) {
+  for (let i = 0; i < ring.length && out.length < 22; i += 1) {
     const a = ring[i];
     const b = ring[(i + 1) % ring.length];
     const dx = b[0] - a[0];
     const dy = b[1] - a[1];
     const len = Math.hypot(dx, dy);
-    if (len < spacing * 1.1) continue;
-    const steps = Math.max(1, Math.min(7, Math.floor(len / spacing)));
-    for (let k = 0; k < steps && out.length < 28; k += 1) {
-      const th = hashIntMix(h, i, k + 11);
-      if ((th % 4) === 0) continue;
-      const t = (k + 0.35 + ((th & 7) / 7) * 0.3) / steps;
-      const r = Math.max(1.1, (1.45 + ((th >> 5) & 3) * 0.32) * safeScale);
-      out.push({ pos: [a[0] + dx * t, a[1] + dy * t], r });
+    if (len < 16 * safeScale) continue;
+    const edgeHash = hashIntMix(h, i + 3, 19);
+    if ((edgeHash % 3) === 0) continue; // leave natural open field edges
+    const clumps = Math.min(3, 1 + Math.floor(len / (42 * safeScale)));
+    const nx = -dy / len;
+    const ny = dx / len;
+    for (let c = 0; c < clumps && out.length < 22; c += 1) {
+      const ch = hashIntMix(edgeHash, c + 1, 53);
+      const tBase = (c + 0.25 + (((ch & 255) / 255) * 0.5)) / clumps;
+      const count = 2 + (ch % 3);
+      for (let k = 0; k < count && out.length < 22; k += 1) {
+        const kh = hashIntMix(ch, k + 1, 97);
+        const dt = (((kh & 63) / 63) - 0.5) * Math.min(0.18, (8 * safeScale) / len);
+        const t = Math.max(0.06, Math.min(0.94, tBase + dt));
+        const offN = ((((kh >> 6) & 31) / 31) - 0.5) * 2.4 * safeScale;
+        const r = Math.max(1.1, (1.35 + (((kh >> 12) & 15) / 15) * 1.15) * safeScale);
+        out.push({
+          pos: [a[0] + dx * t + nx * offN, a[1] + dy * t + ny * offN],
+          r,
+        });
+      }
     }
   }
   return out;
+}
+
+/**
+ * Generates deterministic copperplate stipple dots inside a river `sandbar` shoal polygon
+ * (organic non-grid scattering, strictly inside `sandbarRing`). Shared 1:1 Canvas <-> SVG.
+ */
+export function computeSandbarStipples(
+  sandbarRing: readonly Vec2[],
+  seed: string,
+  unitScale = 1,
+): OrchardTreeDot[] {
+  const ring = cleanOpenRing(sandbarRing);
+  if (ring.length < 3) return [];
+  const [minX, minY, maxX, maxY] = computeRingBBox(ring);
+  const w = maxX - minX;
+  const ht = maxY - minY;
+  if (w < 2.5 || ht < 2.5) return [];
+
+  const safeScale = Math.max(0.35, Math.min(1.2, unitScale));
+  const area = Math.abs(signedRingAreaScreenYDown(ring));
+  const target = Math.max(8, Math.min(44, Math.round(area / Math.max(6, 20 * safeScale * safeScale))));
+  const s = seedToInt(seed);
+  const out: OrchardTreeDot[] = [];
+  const minDist = Math.max(1.1, 2.2 * safeScale);
+
+  for (let attempt = 0; attempt < target * 4 && out.length < target; attempt += 1) {
+    const h1 = hashIntMix(s, attempt + 1, 13);
+    const h2 = hashIntMix(s, attempt + 1, 29);
+    const px = minX + ((h1 & 65535) / 65535) * w;
+    const py = minY + ((h2 & 65535) / 65535) * ht;
+    if (!pointInRing([px, py], ring)) continue;
+    let tooClose = false;
+    for (let k = 0; k < out.length; k += 1) {
+      if (Math.hypot(out[k].pos[0] - px, out[k].pos[1] - py) < minDist) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+    const r = Math.max(0.32, (0.48 + (((h1 >> 16) & 7) / 7) * 0.42) * safeScale);
+    out.push({ pos: [px, py], r });
+  }
+  return out;
+}
+
+/**
+ * Computes a crisp doorway / courtyard threshold recess tick along a building's primary
+ * facade edge for LOD 3 (`zoom >= 3.0`) street-level architectural craft.
+ */
+export function computeBuildingDoorwayTick(
+  polygon: readonly Vec2[],
+  seed: string,
+): [Vec2, Vec2] | null {
+  const n = polygon.length;
+  if (n < 3) return null;
+  let bestIdx = -1;
+  let bestLen = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % n];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len > bestLen) {
+      bestLen = len;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0 || bestLen < 1.9) return null;
+  const a = polygon[bestIdx];
+  const b = polygon[(bestIdx + 1) % n];
+  const h = hashText(seed);
+  const t = 0.36 + ((h & 31) / 31) * 0.28;
+  const mx = a[0] + (b[0] - a[0]) * t;
+  const my = a[1] + (b[1] - a[1]) * t;
+  const dx = (b[0] - a[0]) / bestLen;
+  const dy = (b[1] - a[1]) / bestLen;
+  // Determine inward normal pointing toward centroid
+  const [cx, cy] = computeAreaCentroid(polygon);
+  let inx = -dy;
+  let iny = dx;
+  if (inx * (cx - mx) + iny * (cy - my) < 0) {
+    inx = -inx;
+    iny = -iny;
+  }
+  const halfDoor = Math.min(0.42, bestLen * 0.14);
+  const inset = Math.min(0.24, halfDoor * 0.55);
+  return [
+    [mx - dx * halfDoor + inx * inset, my - dy * halfDoor + iny * inset],
+    [mx + dx * halfDoor + inx * inset, my + dy * halfDoor + iny * inset],
+  ];
+}
+
+/**
+ * Splits each water polygon's closed boundary ring into pure **land shoreline polylines**
+ * by stripping edge segments that pass inside any OTHER water body (e.g. N-S branch canals
+ * intersecting an E-W Grand Canal). Eliminates cross-water bank outlines & embankment seams!
+ */
+export function extractWaterLandShorelines(
+  waterPolys: readonly (readonly Vec2[])[],
+): Vec2[][][] {
+  const count = waterPolys.length;
+  if (count === 0) return [];
+  const cleaned = waterPolys.map((p) => cleanOpenRing(p));
+  const bboxes = cleaned.map((r) => (r.length >= 3 ? computeRingBBox(r) : null));
+  const result: Vec2[][][] = new Array(count);
+
+  const isInsideOtherWater = (pt: Vec2, selfIdx: number): boolean => {
+    for (let j = 0; j < count; j += 1) {
+      if (j === selfIdx) continue;
+      const bb = bboxes[j];
+      if (!bb) continue;
+      if (pt[0] < bb[0] || pt[0] > bb[2] || pt[1] < bb[1] || pt[1] > bb[3]) continue;
+      if (pointInRing(pt, cleaned[j])) return true;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < count; i += 1) {
+    const ring = cleaned[i];
+    if (ring.length < 3) {
+      result[i] = [];
+      continue;
+    }
+    if (count === 1) {
+      result[i] = [[...ring, ring[0]]];
+      continue;
+    }
+
+    const lines: Vec2[][] = [];
+    let cur: Vec2[] = [];
+    const flush = (): void => {
+      if (cur.length >= 2) lines.push(cur);
+      cur = [];
+    };
+
+    const n = ring.length;
+    for (let e = 0; e < n; e += 1) {
+      const a = ring[e];
+      const b = ring[(e + 1) % n];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (len < 1e-4) continue;
+      const steps = Math.max(1, Math.min(10, Math.ceil(len / 4.5)));
+      for (let s = 0; s < steps; s += 1) {
+        const t0 = s / steps;
+        const t1 = (s + 1) / steps;
+        const p0: Vec2 = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+        const p1: Vec2 = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+        const mid: Vec2 = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
+        if (isInsideOtherWater(mid, i)) {
+          flush();
+        } else if (cur.length === 0) {
+          cur.push(p0, p1);
+        } else {
+          cur.push(p1);
+        }
+      }
+    }
+    flush();
+
+    // Merge wrap-around polyline if start and end touch seamlessly on land
+    if (lines.length >= 2) {
+      const first = lines[0];
+      const last = lines[lines.length - 1];
+      const ep = last[last.length - 1];
+      const sp = first[0];
+      if (Math.hypot(ep[0] - sp[0], ep[1] - sp[1]) <= 0.35) {
+        lines[0] = [...last.slice(0, -1), ...first];
+        lines.pop();
+      }
+    }
+
+    result[i] = lines;
+  }
+
+  return result;
+}
+
+export interface QuayMasonryDetails {
+  /** Stepped stone coping outer edge polylines offset onto land behind the water edge. */
+  copingOuterEdges: Vec2[][];
+  /** Crisp perpendicular ashlar stone block mortar joints along the quay coping ledge. */
+  copingJoints: Array<[Vec2, Vec2]>;
+  /** Rhythmic stone mooring bollards lining the quay edge at LOD 3. */
+  bollards: Vec2[];
+}
+
+/**
+ * Generates dressed-stone quay coping kerb ledges, perpendicular ashlar masonry joints,
+ * and rhythmic mooring bollards strictly along jittered **land shoreline polylines**
+ * (zero canal-crossing seams, zero stray unjittered off-bank ticks, zero 600-tick cutoff).
+ */
+export function computeQuayMasonryDetails(
+  shorelines: readonly (readonly Vec2[])[],
+  waterRing: readonly Vec2[],
+  unitScale = 1,
+): QuayMasonryDetails {
+  const ring = cleanOpenRing(waterRing);
+  if (ring.length < 3 || shorelines.length === 0) {
+    return { copingOuterEdges: [], copingJoints: [], bollards: [] };
+  }
+  const safeScale = Math.max(0.35, Math.min(1.2, unitScale));
+  const kerbInner = Math.max(0.35, 0.75 * safeScale);
+  const kerbOuter = Math.max(1.8, 4.1 * safeScale);
+  const blockSpacing = Math.max(2.4, 5.4 * safeScale);
+  const bollardSpacing = Math.max(15, 34 * safeScale);
+  const areaSign = signedRingAreaScreenYDown(ring) >= 0 ? 1 : -1;
+
+  const copingOuterEdges: Vec2[][] = [];
+  const copingJoints: Array<[Vec2, Vec2]> = [];
+  const bollards: Vec2[] = [];
+
+  for (let li = 0; li < shorelines.length; li += 1) {
+    const line = shorelines[li];
+    if (line.length < 2) continue;
+    const outerPts: Vec2[] = [];
+    let accumBlock = 0;
+    let accumBollard = bollardSpacing * 0.45;
+
+    for (let i = 0; i + 1 < line.length; i += 1) {
+      const a = line[i];
+      const b = line[i + 1];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy);
+      if (len < 0.25) continue;
+      // Outward normal pointing strictly away from water onto the stone quay
+      let onx = (dy / len) * areaSign;
+      let ony = (-dx / len) * areaSign;
+      const midX = (a[0] + b[0]) * 0.5;
+      const midY = (a[1] + b[1]) * 0.5;
+      if (pointInRing([midX + onx * kerbOuter, midY + ony * kerbOuter], ring)) {
+        onx = -onx;
+        ony = -ony;
+      }
+
+      if (outerPts.length === 0) {
+        outerPts.push([a[0] + onx * kerbOuter, a[1] + ony * kerbOuter]);
+      }
+      outerPts.push([b[0] + onx * kerbOuter, b[1] + ony * kerbOuter]);
+
+      // Emit regular perpendicular ashlar stone joints along arc length
+      let cursor = blockSpacing - accumBlock;
+      while (cursor <= len) {
+        const t = cursor / len;
+        const px = a[0] + dx * t;
+        const py = a[1] + dy * t;
+        copingJoints.push([
+          [px + onx * kerbInner, py + ony * kerbInner],
+          [px + onx * kerbOuter, py + ony * kerbOuter],
+        ]);
+        cursor += blockSpacing;
+      }
+      accumBlock = (accumBlock + len) % blockSpacing;
+
+      // Emit rhythmic stone mooring bollards centered on the coping ledge
+      let bCursor = bollardSpacing - accumBollard;
+      while (bCursor <= len) {
+        const t = bCursor / len;
+        const px = a[0] + dx * t;
+        const py = a[1] + dy * t;
+        const midOff = (kerbInner + kerbOuter) * 0.52;
+        bollards.push([px + onx * midOff, py + ony * midOff]);
+        bCursor += bollardSpacing;
+      }
+      accumBollard = (accumBollard + len) % bollardSpacing;
+    }
+
+    if (outerPts.length >= 2) {
+      copingOuterEdges.push(outerPts);
+    }
+  }
+
+  return { copingOuterEdges, copingJoints, bollards };
+}
+
+/**
+ * Generates dressed-stone quay ashlar masonry joint ticks along river/canal embankments
+ * for LOD 3 (`zoom >= 3.0`) street-level detail.
+ */
+export function computeQuayMasonryTicks(
+  waterPoly: readonly Vec2[],
+  unitScale = 1,
+): Array<[Vec2, Vec2]> {
+  const ring = cleanOpenRing(waterPoly);
+  if (ring.length < 3) return [];
+  const details = computeQuayMasonryDetails([[...ring, ring[0]]], ring, unitScale);
+  return details.copingJoints;
 }
 
 /**

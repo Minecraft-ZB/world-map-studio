@@ -1875,10 +1875,18 @@ export function exportToSvg(
       const anchorFont = hasStreetLayout && activeTheme.id !== 'modern-atlas'
         ? CLASSICAL_SERIF_FONT
         : activeTheme.typography.sansFamily;
-      anchorShapes.push(
-        `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${anchorStroke}" stroke-opacity="0.58" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>`,
-        `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.92" stroke="${anchorStroke}" stroke-width="1.2"/>`,
-      );
+      if (hasStreetLayout) {
+        const plaqueBg = activeTheme.isDark ? '#141a26' : '#f1e8d4';
+        const plaqueBorder = activeTheme.isDark ? '#c8a566' : '#6c5035';
+        anchorShapes.push(
+          `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="4" fill="${plaqueBg}" fill-opacity="0.92" stroke="${plaqueBorder}" stroke-width="1.1"/>`,
+        );
+      } else {
+        anchorShapes.push(
+          `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${anchorStroke}" stroke-opacity="0.58" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>`,
+          `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.92" stroke="${anchorStroke}" stroke-width="1.2"/>`,
+        );
+      }
       decorationTextParts.push(
         `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(anchorFont)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
       );

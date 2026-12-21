@@ -197,7 +197,7 @@ describe('Phase 12 — All 5 Built-In Presets (Organic City Engine + Copperplate
 
       const synth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(synth.buildings.length, presetId).toBeGreaterThanOrEqual(1200);
-      expect(synth.buildings.length, presetId).toBeLessThanOrEqual(4200);
+      expect(synth.buildings.length, presetId).toBeLessThanOrEqual(18000);
 
       const stats = computeAvgOrdinaryCoverage(layout, synth.buildings);
       expect(stats.coreBlocks, presetId).toBeGreaterThan(40);

@@ -18,7 +18,7 @@ import type {
 export const DEFAULT_MIN_SCALE = 0.25;
 export const DEFAULT_MAX_SCALE = 8;
 export const DEFAULT_BACKDROP_MAX_SCALE = 16;
-export const DEFAULT_CITY_MAX_SCALE = 16;
+export const DEFAULT_CITY_MAX_SCALE = 20;
 
 export interface BackdropZoomDescriptor {
   width?: number;

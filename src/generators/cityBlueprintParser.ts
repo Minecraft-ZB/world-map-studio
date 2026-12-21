@@ -15,6 +15,7 @@ import {
   ALL_CITY_PROSPERITY_TIERS,
   ALL_CITY_SCALE_TIERS,
   ALL_CITY_STACK_MODES,
+  ALL_CITY_URBAN_ZONE_ARCHETYPES,
   ALL_CITY_WALL_RING_COUNTS,
   ALL_CITY_WATER_FEATURE_MODES,
   type CityBlueprintPreset,
@@ -30,6 +31,7 @@ import {
   type CityScaleTier,
   type CityStackMode,
   type CityTierSpec,
+  type CityUrbanZoneArchetype,
   type CityWallRingCount,
   type CityWaterFeatureMode,
   type MonumentalStreetStyle,
@@ -188,6 +190,24 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
       waterFeatureMode: 'through_river',
       cityScale: 'megacity',
       prosperity: 'metropolis',
+      districts: [
+        '紫曜宫廷区',
+        '高庭白银苑邸区',
+        '东关金麦商贸区',
+        '河畔港务工坊区',
+        '南城暗渠贫民区',
+        '北关居民坊',
+        '西厢民居区',
+      ],
+      districtZones: {
+        紫曜宫廷区: 'royal_civic',
+        高庭白银苑邸区: 'noble_wealthy',
+        东关金麦商贸区: 'commercial_bustling',
+        河畔港务工坊区: 'workshop_harbor',
+        南城暗渠贫民区: 'slum_tenement',
+        北关居民坊: 'residential_middle',
+        西厢民居区: 'residential_middle',
+      },
       presetId: 'triple-ring-imperial-metropolis',
       rawPrompt:
         '一座寸土寸金的三重城墙大帝都，有穿城大河。外城有冒险者公会、东关大集市、铜杯老酒馆、两家旅店、百炼铁匠铺和河畔货栈码头，以及老酒馆街和银币商道；内城有炼金术师公会、皇家奥术学院、星穹大图书馆和晨光大教堂；宫城有紫曜帝宫、御苑星坛和帝国凯旋大道。',
@@ -375,6 +395,24 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
       waterFeatureMode: 'moat_ring',
       cityScale: 'megacity',
       prosperity: 'metropolis',
+      districts: [
+        '中枢皇廷区',
+        '北苑高庭贵族坊',
+        '东市金麦商贸坊',
+        '西市百工锻造坊',
+        '南隅下城棚户坊',
+        '朱雀居民坊',
+        '北阙居民坊',
+      ],
+      districtZones: {
+        中枢皇廷区: 'royal_civic',
+        北苑高庭贵族坊: 'noble_wealthy',
+        东市金麦商贸坊: 'commercial_bustling',
+        西市百工锻造坊: 'workshop_harbor',
+        南隅下城棚户坊: 'slum_tenement',
+        朱雀居民坊: 'residential_middle',
+        北阙居民坊: 'residential_middle',
+      },
       presetId: 'eastern-imperial-grid-capital',
       rawPrompt:
         '一座棋盘坊市布局的东方仪仗皇城，双重城墙配环形护城河，寸土寸金的大帝都。内城有太极紫宸殿、皇家国子监、天文秘藏阁、镇国大祀殿和太医院署；外城有东市万国商会、西市百工坊、镇远冒险公会、醉仙楼酒肆、迎宾鸿胪驿，以及朱雀御街、东西长安大道和东市绸缎街。',
@@ -540,6 +578,22 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
       waterFeatureMode: 'auto',
       cityScale: 'grand_city',
       prosperity: 'bustling',
+      districts: [
+        '星辉宫廷区',
+        '白银贵族苑邸区',
+        '东街金麦商贸区',
+        '西区百炼工坊区',
+        '南隅暗渠贫民区',
+        '北门居民坊',
+      ],
+      districtZones: {
+        星辉宫廷区: 'royal_civic',
+        白银贵族苑邸区: 'noble_wealthy',
+        东街金麦商贸区: 'commercial_bustling',
+        西区百炼工坊区: 'workshop_harbor',
+        南隅暗渠贫民区: 'slum_tenement',
+        北门居民坊: 'residential_middle',
+      },
       presetId: 'fantasy-three-tier-capital',
       rawPrompt:
         '一座分三层的阶梯奇幻王都。底层是外城平民层，有冒险者公会、老酒馆街、两家旅店和外城卫戍营；中层是商业与公会层，有白银商业大道、炼金术师公会、黄金商会和铁匠铺；顶层是星辉王宫层，有星辉王宫、皇家圣殿、皇家花园和星穹图书馆。',
@@ -736,6 +790,22 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
       waterFeatureMode: 'coastal_harbor',
       cityScale: 'grand_city',
       prosperity: 'bustling',
+      districts: [
+        '观海宫廷高台区',
+        '东山白银苑邸区',
+        '海贸商栈集市区',
+        '白帆港务船坞区',
+        '西隅雾礁棚户区',
+        '北关居民坊',
+      ],
+      districtZones: {
+        观海宫廷高台区: 'royal_civic',
+        东山白银苑邸区: 'noble_wealthy',
+        海贸商栈集市区: 'commercial_bustling',
+        白帆港务船坞区: 'workshop_harbor',
+        西隅雾礁棚户区: 'slum_tenement',
+        北关居民坊: 'residential_middle',
+      },
       presetId: 'crescent-harbor-trade-port',
       rawPrompt:
         '一座繁华的弯月海湾贸易港都，带单城墙与防波堤码头。有深水白帆总港、万国海贸交易所、自由风冒险者公会、断锚酒馆、海风驿站、船坞铁匠铺、观海总督府和雾礁黑市，以及白帆海滨大道、老酒馆街和雾灯暗巷。',
@@ -874,6 +944,22 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
       waterFeatureMode: 'river_island',
       cityScale: 'grand_city',
       prosperity: 'bustling',
+      districts: [
+        '圣岛王庭区',
+        '北岸白银水苑区',
+        '拱桥商贸集市区',
+        '西渠船坞工坊区',
+        '南渠下城贫民区',
+        '东岸民居坊',
+      ],
+      districtZones: {
+        圣岛王庭区: 'royal_civic',
+        北岸白银水苑区: 'noble_wealthy',
+        拱桥商贸集市区: 'commercial_bustling',
+        西渠船坞工坊区: 'workshop_harbor',
+        南渠下城贫民区: 'slum_tenement',
+        东岸民居坊: 'residential_middle',
+      },
       presetId: 'river-island-canal-venice',
       rawPrompt:
         '一座繁华的河心岛运河水城，大河绕河心岛分流并有纵横运河网与外城墙。有圣岛总督宫、水上圣辉大教堂、贡多拉总码头、玻璃炼金工坊、拱桥大商市、运河冒险者行会、水镜旅店和假面歌剧院，以及黄金大运河岸街、拱桥商街和钟楼水巷。',
@@ -1002,6 +1088,46 @@ const VALID_WATER_FEATURE_MODE_SET = new Set<string>(ALL_CITY_WATER_FEATURE_MODE
 const VALID_CITY_SCALE_SET = new Set<string>(ALL_CITY_SCALE_TIERS);
 const VALID_PROSPERITY_SET = new Set<string>(ALL_CITY_PROSPERITY_TIERS);
 const VALID_RING_HINT_SET = new Set<string>(ALL_CITY_LANDMARK_RING_HINTS);
+const VALID_URBAN_ZONE_ARCHETYPE_SET = new Set<string>(ALL_CITY_URBAN_ZONE_ARCHETYPES);
+
+const ZONE_SLUM_RE =
+  /(?:贫民|下城|黑市|棚户|暗渠|贫窟|鼠道|流民|苦力|旧巷|棚屋|贫巷|slum|tenement|shanty|underworld|rookery|lower\s*ward)/i;
+const ZONE_ROYAL_CIVIC_RE =
+  /(?:宫廷|王庭|皇廷|宫城|皇城|圣殿|学府|法政|皇宫|王宫|帝宫|大教堂|神殿|学院|书院|太学|学者|中枢|政务|议政|圣岛|观海高台|典籍|royal|civic|palace|cathedral|academy|scholar|citadel|temple|chancery)/i;
+const ZONE_NOBLE_WEALTHY_RE =
+  /(?:贵族|庄园|富人|高庭|苑邸|白银|御苑|花苑|水苑|豪宅|华邸|别苑|贵胄|王公|侯府|公爵|伯爵|上流|noble|wealthy|estate|manor|patrician|mansion|silver\s*(?:quarter|ward|garden))/i;
+const ZONE_WORKSHOP_HARBOR_RE =
+  /(?:工坊|锻造|重工|码头|港务|船坞|铁匠|百工|匠作|熔炉|炼金|船厂|海港|河岸货栈|河畔货栈|港口|白帆港|西市|workshop|forge|foundry|harbor|harbour|dock|shipyard|industrial|artisan|warehouse)/i;
+const ZONE_COMMERCIAL_BUSTLING_RE =
+  /(?:商业|集市|商栈|金麦|商贸|交易|市场|市集|商会|商行|商街|货栈|百货|银币|绸缎|酒馆|茶楼|钱庄|银行|东市|繁华|commercial|market|bazaar|trade|merchant|exchange|guildhall)/i;
+
+function classifyZoneFromSingleText(text: string): CityUrbanZoneArchetype | null {
+  if (!text) return null;
+  if (ZONE_SLUM_RE.test(text)) return 'slum_tenement';
+  if (ZONE_ROYAL_CIVIC_RE.test(text)) return 'royal_civic';
+  if (ZONE_NOBLE_WEALTHY_RE.test(text)) return 'noble_wealthy';
+  if (ZONE_WORKSHOP_HARBOR_RE.test(text)) return 'workshop_harbor';
+  if (ZONE_COMMERCIAL_BUSTLING_RE.test(text)) return 'commercial_bustling';
+  return null;
+}
+
+/**
+ * Classifies a district name (and optional descriptive summary) into one of the
+ * 6 canonical `CityUrbanZoneArchetype`s so district names align 100% with their
+ * underlying block, building, street, and greenery morphology.
+ */
+export function inferUrbanZoneArchetype(
+  districtName: string,
+  summary?: string,
+): CityUrbanZoneArchetype {
+  const fromName = classifyZoneFromSingleText(districtName.trim());
+  if (fromName) return fromName;
+  if (summary && summary.trim().length > 0) {
+    const fromSummary = classifyZoneFromSingleText(summary.trim());
+    if (fromSummary) return fromSummary;
+  }
+  return 'residential_middle';
+}
 const VALID_LANDMARK_SIZES = new Set<CityLandmarkSize>([
   'monumental',
   'large',
@@ -2049,10 +2175,16 @@ function splitTextOutsideParens(raw: string): string[] {
   return out;
 }
 
-function extractDistrictsFromPrompt(rawPrompt: string): string[] {
+function extractDistrictsFromPrompt(rawPrompt: string): {
+  districts: string[];
+  districtZones: Record<string, CityUrbanZoneArchetype>;
+} {
   const out: string[] = [];
+  const districtZones: Record<string, CityUrbanZoneArchetype> = {};
   const seen = new Set<string>();
-  const push = (raw: string) => {
+  const push = (raw: string, extraContext?: string) => {
+    const parenMatches = raw.match(/[（(]([^()（）]{1,120})[）)]/g) ?? [];
+    const parenDesc = parenMatches.map((p) => p.slice(1, -1).trim()).join(' ');
     const cleaned = raw
       .replace(/^(?:\d+\s*[.、)）]\s*|[一二三四五六七八九十]+\s*[、.．]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)/, '')
       .replace(/[（(][^()（）]{0,120}[）)]/g, '')
@@ -2065,41 +2197,109 @@ function extractDistrictsFromPrompt(rawPrompt: string): string[] {
       return;
     }
     const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
+    const combinedDesc = [parenDesc, extraContext ?? ''].filter(Boolean).join(' ');
+    const inferred = inferUrbanZoneArchetype(cleaned, combinedDesc);
+    if (seen.has(key)) {
+      if (districtZones[cleaned] === 'residential_middle' && inferred !== 'residential_middle') {
+        districtZones[cleaned] = inferred;
+      }
+      return;
+    }
     seen.add(key);
     out.push(cleaned);
+    districtZones[cleaned] = inferred;
   };
 
-  // 1. Explicit `城区有：...` / `主要街区与环带：...` / `城区：...`
+  const DISTRICT_CONJUNCTION_LEFT_SUFFIX_RE =
+    /(?:区|坊|环|苑|邸|港|园|带|厢|城|市|窟|坞|岛|台|关|湾|郭|户|栈|里)$/;
+  const splitDistrictConjunctions = (part: string): string[] => {
+    const pieces: string[] = [];
+    let buf = '';
+    let depth = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (ch === '(' || ch === '（' || ch === '[' || ch === '【' || ch === '「' || ch === '『') {
+        depth += 1;
+        buf += ch;
+        continue;
+      }
+      if (ch === ')' || ch === '）' || ch === ']' || ch === '】' || ch === '」' || ch === '』') {
+        depth = Math.max(0, depth - 1);
+        buf += ch;
+        continue;
+      }
+      if (depth === 0) {
+        const isYiji = ch === '以' && part[i + 1] === '及';
+        const isHeYu = ch === '和' || ch === '与';
+        if (isYiji || isHeYu) {
+          const leftClean = buf
+            .replace(/[（(][^()（）]{0,120}[）)]/g, '')
+            .replace(/[[【\]】「『」』“”"'`\s]/g, '')
+            .trim();
+          const conjLen = isYiji ? 2 : 1;
+          const rightClean = part
+            .slice(i + conjLen)
+            .replace(/[（(][^()（）]{0,120}[）)]/g, '')
+            .replace(/[[【\]】「『」』“”"'`\s]/g, '')
+            .trim();
+          if (
+            leftClean.length >= 2 &&
+            rightClean.length >= 2 &&
+            (isYiji || DISTRICT_CONJUNCTION_LEFT_SUFFIX_RE.test(leftClean))
+          ) {
+            const piece = buf.trim();
+            if (piece) pieces.push(piece);
+            buf = '';
+            if (isYiji) i += 1;
+            continue;
+          }
+        }
+      }
+      buf += ch;
+    }
+    const tail = buf.trim();
+    if (tail) pieces.push(tail);
+    return pieces;
+  };
+
+  // 1. Explicit `城区有：...` / `主要街区与环带：...` / `城区：...` / `分设XX区、YY坊与ZZ窟`
   const listFieldRe =
-    /(?:城区有|主要城区|主要街区与环带|主要街区|行政区|街区|分区|城区)\s*[:：]\s*([^。\r\n]+)/g;
+    /(?:(?:城区有|主要城区|主要街区与环带|主要街区|行政区|街区|分区|城区)\s*[:：]|(?:分设|划分为))\s*([^。\r\n]+)/g;
   let m: RegExpExecArray | null;
   while ((m = listFieldRe.exec(rawPrompt)) !== null) {
     for (const part of splitTextOutsideParens(m[1])) {
-      push(part);
+      for (const sub of splitDistrictConjunctions(part)) {
+        push(sub);
+      }
     }
   }
 
   // 2. Numbered/bracketed district headings: `1. 【XX区（...）】`, `【2. XX区】`, `一、XX区`, `### XX区`
   const lines = rawPrompt.split(/\r?\n/);
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li].trim();
     const hm =
-      /^(?:[-*•·]\s*)?(?:\d+\s*[.、)）]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)?[[【]\s*([^\]】]{2,80}?)\s*[\]】]/.exec(
+      /^(?:[-*•·]\s*)?(?:\d+\s*[.、)）]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)?[[【]\s*([^\]】]{2,80}?)\s*[\]】]\s*[:：\-—]?\s*(.*)$/.exec(
         line,
       ) ??
-      /^(?:[一二三四五六七八九十]{1,2}\s*[、.．]\s*)([^:：。]{2,64}(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|带))/.exec(
+      /^(?:[一二三四五六七八九十]{1,2}\s*[、.．]\s*)([^:：。]{2,64}(?:区|环|坊|园|苑|邸|港|关|厢|湾|岛|台|城|带|窟))\s*[:：]?\s*(.*)$/.exec(
         line,
       ) ??
-      /^#{2,6}\s*(?:\d+[.、)）]\s*)?([^#]{2,64}(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|带))/.exec(
+      /^#{2,6}\s*(?:\d+[.、)）]\s*)?([^#]{2,64}(?:区|环|坊|园|苑|邸|港|关|厢|湾|岛|台|城|带|窟))\s*(.*)$/.exec(
         line,
       );
     if (hm?.[1]) {
-      push(hm[1]);
+      const nextLine = li + 1 < lines.length ? lines[li + 1].trim().slice(0, 120) : '';
+      push(hm[1], `${hm[2] ?? ''} ${nextLine}`);
     }
   }
 
-  return out.slice(0, 32);
+  const sliced = out.slice(0, 32);
+  const trimmedZones: Record<string, CityUrbanZoneArchetype> = {};
+  for (const d of sliced) {
+    trimmedZones[d] = districtZones[d] ?? inferUrbanZoneArchetype(d);
+  }
+  return { districts: sliced, districtZones: trimmedZones };
 }
 
 function detectCityScaleFromPrompt(
@@ -2317,7 +2517,9 @@ export function parseCityBlueprintPrompt(
     detectedCityScale,
     settlementKind,
   );
-  const extractedDistricts = extractDistrictsFromPrompt(rawPrompt);
+  const extractedDistrictInfo = extractDistrictsFromPrompt(rawPrompt);
+  const extractedDistricts = extractedDistrictInfo.districts;
+  const extractedDistrictZones = extractedDistrictInfo.districtZones;
 
   const landmarks: CityLandmarkSpec[] = [];
   const namedStreets: CityNamedStreetSpec[] = [];
@@ -2650,6 +2852,7 @@ export function parseCityBlueprintPrompt(
       landmarks,
       namedStreets,
       ...(extractedDistricts.length > 0 ? { districts: extractedDistricts } : {}),
+      ...(Object.keys(extractedDistrictZones).length > 0 ? { districtZones: extractedDistrictZones } : {}),
       ...(rawPrompt.length > 0 ? { rawPrompt } : {}),
     },
     { title, settlementKind },
@@ -3042,6 +3245,31 @@ export function normalizeCityBlueprintSpec(
     }
   }
 
+  let districtZones: Record<string, CityUrbanZoneArchetype> | undefined;
+  const rawZones = isRecord(rec.districtZones) ? rec.districtZones : null;
+  const promptExtractedZones = rawPrompt ? extractDistrictsFromPrompt(rawPrompt).districtZones : {};
+  const normalizedZones: Record<string, CityUrbanZoneArchetype> = {};
+  if (rawZones) {
+    for (const [k, v] of Object.entries(rawZones)) {
+      if (UNSAFE_KEYS.has(k)) continue;
+      const cleanK = k.trim().slice(0, 24);
+      if (cleanK.length < 2) continue;
+      if (typeof v === 'string' && VALID_URBAN_ZONE_ARCHETYPE_SET.has(v)) {
+        normalizedZones[cleanK] = v as CityUrbanZoneArchetype;
+      }
+    }
+  }
+  if (districts) {
+    for (const d of districts) {
+      if (!normalizedZones[d]) {
+        normalizedZones[d] = promptExtractedZones[d] ?? inferUrbanZoneArchetype(d);
+      }
+    }
+  }
+  if (Object.keys(normalizedZones).length > 0) {
+    districtZones = normalizedZones;
+  }
+
   return {
     ...(rawTitle !== undefined ? { title: rawTitle } : {}),
     ...(rawSettlementKind !== undefined ? { settlementKind: rawSettlementKind } : {}),
@@ -3055,6 +3283,7 @@ export function normalizeCityBlueprintSpec(
     landmarks,
     namedStreets,
     ...(districts !== undefined ? { districts } : {}),
+    ...(districtZones !== undefined ? { districtZones } : {}),
     ...(rawPrompt !== undefined ? { rawPrompt } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
   };

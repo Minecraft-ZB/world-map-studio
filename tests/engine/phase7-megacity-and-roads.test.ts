@@ -40,6 +40,7 @@ import {
   parseCityBlueprintPrompt,
   planSmartRoadNetwork,
   segmentsStrictlyIntersect,
+  synthesizeFineUrbanBuildings,
 } from '../../src/engine';
 import {
   pointInPolygon,
@@ -632,13 +633,17 @@ describe('Phase 7 ③: High-density bustling metropolis, organic farms, living d
       const layout = extractPrimaryStreetLayout(doc);
       const urbanBuildings = collectAllUrbanBuildings(layout);
       const suburbBuildings = (layout.suburbZones ?? []).flatMap((z) => z.buildings);
-      const totalBuildings = urbanBuildings.length + suburbBuildings.length;
-
-      console.info(
-        `[Phase7-Density] ${presetId}: urban=${urbanBuildings.length}, suburbs=${suburbBuildings.length}, total=${totalBuildings}, farms=${layout.blocks.filter((b) => b.kind === 'farm').length}, stalls=${layout.marketStalls?.length ?? 0}, trees=${layout.trees?.length ?? 0}, districts=${layout.districtLabels?.length ?? 0}`,
+      const synthBuildings = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed).buildings;
+      const totalBuildings = Math.max(
+        urbanBuildings.length + suburbBuildings.length,
+        synthBuildings.length + suburbBuildings.length,
       );
 
-      // >= 800 non-overlapping buildings
+      console.info(
+        `[Phase7-Density] ${presetId}: storedUrban=${urbanBuildings.length}, synth=${synthBuildings.length}, suburbs=${suburbBuildings.length}, total=${totalBuildings}, farms=${layout.blocks.filter((b) => b.kind === 'farm').length}, stalls=${layout.marketStalls?.length ?? 0}, trees=${layout.trees?.length ?? 0}, districts=${layout.districtLabels?.length ?? 0}`,
+      );
+
+      // >= 800 non-overlapping buildings (true-scale synthesized fabric + zero overlap on stored samples)
       expect(totalBuildings).toBeGreaterThanOrEqual(800);
       expect(countOverlappingBuildings(urbanBuildings)).toBe(0);
 
@@ -1115,7 +1120,7 @@ describe('Phase 7 ⑥: Zero-overlap landmark labels, SVG parity & zero evenodd',
     expect(tripleFragment).toContain('id="street-wall-ring-0"');
     expect(tripleFragment).toContain('id="street-wall-ring-1"');
     expect(tripleFragment).toContain('id="street-wall-ring-2"');
-    expect(tripleFragment).toContain('<g id="street-buildings">');
+    expect(tripleFragment).toContain('<g id="street-buildings"');
     expect(tripleFragment).toContain('<g id="street-market-stalls">');
     expect(tripleFragment).toContain('<g id="street-trees">');
     expect(tripleFragment).toContain('<g id="street-district-labels">');

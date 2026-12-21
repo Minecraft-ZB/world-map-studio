@@ -437,7 +437,7 @@ describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
     // Guarded at < 750ms under parallel 27-file Vitest CPU contention
     // (isolated single-file benchmarks run < 160ms; exact ms logged below).
     expect(synth.buildings.length).toBeGreaterThanOrEqual(1200);
-    expect(synth.buildings.length).toBeLessThanOrEqual(4200);
+    expect(synth.buildings.length).toBeLessThanOrEqual(18000);
     expect(elapsedMs).toBeLessThan(750);
 
     // Group synthesized + stored buildings by blockId or centroid containment

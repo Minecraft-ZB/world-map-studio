@@ -203,6 +203,16 @@ export type CityProsperityTier = (typeof ALL_CITY_PROSPERITY_TIERS)[number];
 export const ALL_CITY_LANDMARK_RING_HINTS = ['outer', 'middle', 'inner', 'palace'] as const;
 export type CityLandmarkRingHint = (typeof ALL_CITY_LANDMARK_RING_HINTS)[number];
 
+export const ALL_CITY_URBAN_ZONE_ARCHETYPES = [
+  'slum_tenement',
+  'noble_wealthy',
+  'commercial_bustling',
+  'royal_civic',
+  'workshop_harbor',
+  'residential_middle',
+] as const;
+export type CityUrbanZoneArchetype = (typeof ALL_CITY_URBAN_ZONE_ARCHETYPES)[number];
+
 export type StreetBlockKind =
   | 'core'
   | 'commercial'
@@ -221,6 +231,7 @@ export interface StreetBuildingFootprint {
   heightTier?: 1 | 2 | 3;
   ringRole?: CityLandmarkRingHint;
   ridgeAngle?: number;
+  zoneArchetype?: CityUrbanZoneArchetype;
 }
 
 export interface StreetBlockZone {
@@ -233,6 +244,7 @@ export interface StreetBlockZone {
   courtyard?: Vec2[];
   /** True when the interior courtyard should render lush green lawn / garden shading. */
   hasCourtyardGarden?: boolean;
+  zoneArchetype?: CityUrbanZoneArchetype;
 }
 
 export interface StreetWallGate {
@@ -265,6 +277,7 @@ export interface StreetDistrictLabel {
   position: Vec2;
   kind: StreetBlockKind;
   ringRole?: string;
+  zoneArchetype?: CityUrbanZoneArchetype;
 }
 
 export interface StreetMarketStall {
@@ -279,6 +292,7 @@ export interface StreetTreeDot {
   position: Vec2;
   radius: number;
   kind: 'park' | 'avenue' | 'grove';
+  clusterId?: string;
 }
 
 export interface StreetBridgeSpec {
@@ -301,6 +315,8 @@ export interface StreetWaterFeature {
   centerline?: Vec2[];
   bridges?: StreetBridgeSpec[];
   piers?: Vec2[][];
+  sandbars?: Vec2[][];
+  riverWidths?: number[];
 }
 
 export const ALL_CITY_STACK_MODES = [
@@ -397,6 +413,7 @@ export interface CityBlueprintSpec {
   cityScale?: CityScaleTier;
   prosperity?: CityProsperityTier;
   districts?: string[];
+  districtZones?: Record<string, CityUrbanZoneArchetype>;
 }
 
 export interface CityBlueprintPreset {

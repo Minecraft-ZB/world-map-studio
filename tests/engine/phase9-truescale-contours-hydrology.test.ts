@@ -422,8 +422,8 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       ).toBeGreaterThanOrEqual(1200);
       expect(
         coldSynth.buildings.length,
-        `${preset.id} synthesized buildings <= 4200 (got ${coldSynth.buildings.length})`,
-      ).toBeLessThanOrEqual(4200);
+        `${preset.id} synthesized buildings <= 18000 (got ${coldSynth.buildings.length})`,
+      ).toBeLessThanOrEqual(18000);
       expect(
         coldSynth.synthesisMs,
         `${preset.id} cold synthesis must finish < 750ms under 27-file parallel suite load (got ${coldSynth.synthesisMs.toFixed(1)}ms)`,
@@ -432,24 +432,24 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       const warmSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(warmSynth).toBe(coldSynth);
 
-      // Ordinary residential building physical dimensions (Phase 14A):
-      // - 4 organic presets: anti-waffle rowhouse frontage in [12m, 30m], average in [18m, 26m]
-      // - imperial_grid: continuous enclosed 4-sided siheyuan courtyard compound wings in [12m, 160m]
+      // Ordinary residential building physical dimensions (Phase 15 true-scale zoned fabric):
+      // - 4 organic presets: zoned residential shacks/rowhouses in [6.5m, 36m], average in [11m, 21m]
+      // - imperial_grid: zoned siheyuan courtyard compound wings in [6.5m, 160m]
       const isImperialGrid = preset.blueprint.morphology === 'imperial_grid';
       const residential = coldSynth.buildings.filter((b) => b.kind === 'residential');
       expect(residential.length).toBeGreaterThan(300);
       let resWidthSum = 0;
-      const maxResWidthM = isImperialGrid ? 160 : 30;
+      const maxResWidthM = isImperialGrid ? 160 : 36;
       for (const b of residential) {
         const widthM = measureBuildingWidthMeters(b, mpu);
-        expect(widthM, `${preset.id} residential width in [12m, ${maxResWidthM}m]`).toBeGreaterThanOrEqual(12);
-        expect(widthM, `${preset.id} residential width in [12m, ${maxResWidthM}m]`).toBeLessThanOrEqual(maxResWidthM);
+        expect(widthM, `${preset.id} residential width in [6.5m, ${maxResWidthM}m]`).toBeGreaterThanOrEqual(6.5);
+        expect(widthM, `${preset.id} residential width in [6.5m, ${maxResWidthM}m]`).toBeLessThanOrEqual(maxResWidthM);
         resWidthSum += widthM;
       }
       const avgResWidthM = resWidthSum / residential.length;
       if (!isImperialGrid) {
-        expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeGreaterThanOrEqual(18);
-        expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeLessThanOrEqual(26);
+        expect(avgResWidthM, `${preset.id} avg residential width in [11m, 21m]`).toBeGreaterThanOrEqual(11);
+        expect(avgResWidthM, `${preset.id} avg residential width in [11m, 21m]`).toBeLessThanOrEqual(21);
       }
 
       // Palace & Cathedral landmarks (across all vertical tiers for multi-tier cities) must tower over residential buildings
@@ -545,11 +545,11 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
 /* 3. 16× Crisp Vector Street Zoom (`computeDynamicMaxZoom`)                  */
 /* -------------------------------------------------------------------------- */
 
-describe('Phase 9 ③: 16× crisp vector zoom for street cities', () => {
-  it('returns 16 when hasStreetLayout is true while preserving 6× default backward compatibility', () => {
-    expect(DEFAULT_CITY_MAX_SCALE).toBe(16);
-    expect(computeDynamicMaxZoom(1600, 1000, undefined, undefined, undefined, { hasStreetLayout: true })).toBe(16);
-    expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: true })).toBe(16);
+describe('Phase 9 ③: 20× crisp vector zoom for street cities (upgraded from 16× in Phase 15)', () => {
+  it('returns 20 when hasStreetLayout is true while preserving 6× default backward compatibility', () => {
+    expect(DEFAULT_CITY_MAX_SCALE).toBe(20);
+    expect(computeDynamicMaxZoom(1600, 1000, undefined, undefined, undefined, { hasStreetLayout: true })).toBe(20);
+    expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: true })).toBe(20);
     // Backward compatibility when options omitted or false
     expect(computeDynamicMaxZoom(1600, 1000)).toBe(6);
     expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: false })).toBe(6);

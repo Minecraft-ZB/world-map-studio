@@ -29,6 +29,7 @@ import type {
   SculptBiomeZone,
   SculptElevationAnchor,
 } from '../engine';
+import { inferUrbanZoneArchetype } from '../generators/cityBlueprintParser';
 import type {
   BBox,
   BiomeId,
@@ -38,6 +39,7 @@ import type {
   CityNamedStreetSpec,
   CityProsperityTier,
   CityScaleTier,
+  CityUrbanZoneArchetype,
   CityWallRingCount,
   CityWaterFeatureMode,
   MapScaleConfig,
@@ -197,6 +199,8 @@ export interface WorldbookCityQueryResult {
   suggestedCityScale?: CityScaleTier;
   suggestedProsperity?: CityProsperityTier;
   districts: string[];
+  /** Optional mapping from each extracted district name to its urban zone archetype. */
+  districtZones?: Record<string, CityUrbanZoneArchetype>;
   streets: string[];
   /** Rich structured street & monumental-bridge metadata aligned 1:1 with `streets`. */
   namedStreetHints?: WorldbookCityStreetHint[];
@@ -2207,13 +2211,20 @@ function cleanCityFeatureName(
     }
 
     const curLower = current.toLowerCase();
+    // Preserve 2-char bare generic landmark nouns (e.g. keep '云澜王宫', never reduce to bare '王宫'),
+    // while still stripping redundant city stems from 3+ char proper/official names (e.g. '银澜议政厅' -> '议政厅')
+    const BARE_TWO_CHAR_LANDMARK_RE =
+      /^(?:王宫|皇宫|帝宫|宫殿|书院|学院|圣殿|神殿|神庙|教堂|集市|市场|广场|港口|码头|船坞|酒馆|旅店|客栈|工坊|兵营|黑市|车站|医馆|钟楼|城门|高塔|塔楼)$/;
     for (const cLower of cityLowers) {
       if (curLower.startsWith(cLower) && current.length - cLower.length >= minRem) {
         const rem = current
           .slice(cLower.length)
           .replace(/^[\s\-—–·：:/／的之]+/, '')
           .trim();
-        if (rem.length >= minRem) {
+        if (
+          rem.length >= minRem &&
+          !(mode === 'landmark' && rem.length === 2 && BARE_TWO_CHAR_LANDMARK_RE.test(rem))
+        ) {
           current = rem;
           break;
         }
@@ -2318,6 +2329,7 @@ export function queryWorldbookForCity(
       aggregatedText: '',
       promptForBlueprint: '',
       districts: [],
+      districtZones: {},
       streets: [],
       namedStreetHints: [],
       landmarks: [],
@@ -2416,14 +2428,50 @@ export function queryWorldbookForCity(
 
   // Infer parent polity from worldbook anchors when available (helps strip polity prefixes cleanly)
   const targetKeySet = new Set(queryTargets.map((t) => t.key));
+  const targetStemKeySet = new Set<string>();
+  for (const t of queryTargets) {
+    targetStemKeySet.add(t.key);
+    for (const st of t.stems) {
+      const sk = normalizeNameKey(st);
+      if (sk.length >= 2) targetStemKeySet.add(sk);
+    }
+  }
+  const isTargetRelatedName = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    const clean = stripCityMapSuffixes(stripParentheticalTags(raw)).trim();
+    if (!clean) return false;
+    const key = normalizeNameKey(clean);
+    if (key && targetKeySet.has(key)) return true;
+    const lower = clean.toLowerCase();
+    for (const t of queryTargets) {
+      if (lower === t.lower || lower.includes(t.lower)) return true;
+      for (const st of t.stems) {
+        const sl = st.toLowerCase();
+        if (
+          sl.length >= 2 &&
+          (lower === sl ||
+            lower.startsWith(`${sl}-`) ||
+            lower.startsWith(`${sl}—`) ||
+            lower.startsWith(`${sl}·`) ||
+            lower.startsWith(`${sl}都`) ||
+            lower.startsWith(`${sl}城`) ||
+            lower.startsWith(`${sl}港`))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const excludedFullKeys = new Set<string>();
   const excludedBaseKeys = new Set<string>();
-  for (const rawExcl of options?.excludeSettlementNames ?? []) {
-    if (typeof rawExcl !== 'string') continue;
+  const registerExcludedSettlement = (rawExcl: string) => {
+    if (typeof rawExcl !== 'string') return;
     const strippedExcl = stripCityMapSuffixes(stripParentheticalTags(rawExcl)).trim();
-    if (!strippedExcl) continue;
+    if (!strippedExcl || isTargetRelatedName(strippedExcl)) return;
     const fullKey = normalizeNameKey(strippedExcl);
-    if (!fullKey || fullKey.length < 2 || targetKeySet.has(fullKey)) continue;
+    if (!fullKey || fullKey.length < 2 || targetKeySet.has(fullKey)) return;
     excludedFullKeys.add(fullKey);
     if (SETTLEMENT_SUFFIX_RE.test(strippedExcl) && strippedExcl.length >= 3) {
       const base = strippedExcl.slice(0, -1).trim();
@@ -2431,10 +2479,52 @@ export function queryWorldbookForCity(
       if (
         baseKey.length >= 2 &&
         !targetKeySet.has(baseKey) &&
+        !targetStemKeySet.has(baseKey) &&
         !GENERIC_NON_PLACE_WORDS.has(base)
       ) {
         excludedBaseKeys.add(baseKey);
       }
+    }
+  };
+
+  for (const rawExcl of options?.excludeSettlementNames ?? []) {
+    registerExcludedSettlement(rawExcl);
+  }
+
+  // Auto-populate sibling non-target worldbook settlements from anchors & city entries
+  // so external towns/villages/cities never leak into the active city even without caller options
+  const SIBLING_SETTLEMENT_ANCHOR_KINDS = new Set<WorldbookAnchorKind>([
+    'capital',
+    'city',
+    'town',
+    'village',
+    'fortress',
+    'port',
+  ]);
+  for (const anchor of index.anchors) {
+    if (!SIBLING_SETTLEMENT_ANCHOR_KINDS.has(anchor.kind)) continue;
+    if (isTargetRelatedName(anchor.name) || isTargetRelatedName(anchor.parentName)) continue;
+    registerExcludedSettlement(anchor.name);
+  }
+  const DISTRICT_OR_LM_TAG_RE = /^[[【]\s*(?:分区|城区|街区|地标|建筑|区域|街道)/;
+  const SIBLING_CITY_ENTRY_SUFFIX_RE = /(?:城|镇|村|港|堡|都|乡|县|郡|省)$/;
+  for (const entry of index.buckets.cities) {
+    if (DISTRICT_OR_LM_TAG_RE.test(entry.title.trim())) continue;
+    if (isTargetRelatedName(entry.cleanTitle) || isTargetRelatedName(entry.parentName)) continue;
+    const rawClean = stripCityMapSuffixes(stripParentheticalTags(entry.cleanTitle)).trim();
+    if (!rawClean) continue;
+    const parts = rawClean
+      .split(/\s*[-—–·：:/／|｜]\s*/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0 && !TRAILING_META_SEGMENT_RE.test(p));
+    const candidate = parts.length > 0 ? parts[parts.length - 1] : rawClean;
+    if (
+      candidate.length >= 2 &&
+      candidate.length <= 12 &&
+      SIBLING_CITY_ENTRY_SUFFIX_RE.test(candidate) &&
+      !isTargetRelatedName(candidate)
+    ) {
+      registerExcludedSettlement(candidate);
     }
   }
 
@@ -2645,6 +2735,7 @@ export function queryWorldbookForCity(
       aggregatedText: '',
       promptForBlueprint: '',
       districts: [],
+      districtZones: {},
       streets: [],
       namedStreetHints: [],
       landmarks: [],
@@ -2759,7 +2850,8 @@ export function queryWorldbookForCity(
   // Extract distinct districts, streets, and landmarks (with strict noise exclusion & verbose prefix cleaning)
   const districts: string[] = [];
   const seenDistrictKeys = new Set<string>();
-  const addDistrict = (raw: string) => {
+  const districtContextByKey = new Map<string, string>();
+  const addDistrict = (raw: string, contextText?: string) => {
     const clean = cleanCityFeatureName(raw, {
       cityNames: allCityPrefixVariants,
       parentPolity: inferredParentPolity,
@@ -2780,9 +2872,17 @@ export function queryWorldbookForCity(
     if (
       !key ||
       targetKeySet.has(key) ||
-      isExcludedExternalName(clean) ||
-      seenDistrictKeys.has(key)
+      isExcludedExternalName(clean)
     ) {
+      return;
+    }
+    if (contextText && contextText.trim().length > 0) {
+      const prevCtx = districtContextByKey.get(key) ?? '';
+      if (prevCtx.length < 240) {
+        districtContextByKey.set(key, `${prevCtx} ${contextText.trim()}`.trim().slice(0, 320));
+      }
+    }
+    if (seenDistrictKeys.has(key)) {
       return;
     }
     seenDistrictKeys.add(key);
@@ -2880,7 +2980,7 @@ export function queryWorldbookForCity(
       });
       return;
     }
-    if (isExcludedExternalName(cleanedName)) {
+    if (isExcludedExternalName(cleanedName) || /(?:镇|村|乡|县|郡|省)$/.test(cleanedName)) {
       return;
     }
     const hasPhysicalBuildingSuffix =
@@ -3053,12 +3153,22 @@ export function queryWorldbookForCity(
     // Pattern D: `**1. XX区（...）**` / `**XX区**`
     const mBold =
       /^(?:[-*•·]\s*)?\*\*\s*(?:\d+[.、)）]\s*)?([^*]{2,48}?)\s*\*\*\s*[:：]?\s*$/.exec(trimmed);
+    // Pattern E: `- 紫宸宫廷区：描述...` / `- 南渠贫民窟：描述...` (bullet-colon district line)
+    const mBulletDistrict =
+      /^(?:[-*•·]\s+)(?:\d+[.、)）]\s*)?([^:：\s]{2,18}(?:区|环|坊|园|苑|邸|港|关|厢|湾|岛|台|城|市|带|郭|坞|棚户|市集|窟))\s*[:：]\s*(.+)$/.exec(
+        trimmed,
+      );
 
     const rawCandidate =
-      mNumBracket?.[1] ?? mCnNum?.[1] ?? mMd?.[1] ?? mBold?.[1] ?? null;
+      mNumBracket?.[1] ?? mCnNum?.[1] ?? mMd?.[1] ?? mBold?.[1] ?? mBulletDistrict?.[1] ?? null;
     if (!rawCandidate) return null;
     const isExplicitDistrictShape = Boolean(
-      mNumBracket || mCnNum || /(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|市|带)$/.test(stripParentheticalTags(rawCandidate)),
+      mNumBracket ||
+        mCnNum ||
+        mBulletDistrict ||
+        /(?:区|环|坊|园|苑|邸|港|关|厢|湾|岛|台|城|市|带|坞|棚户|市集|窟)$/.test(
+          stripParentheticalTags(rawCandidate),
+        ),
     );
     if (!isExplicitDistrictShape) return null;
 
@@ -3072,6 +3182,7 @@ export function queryWorldbookForCity(
     const parenMatches = inner.match(/[（(]([^()（）]*)[）)]/g) ?? [];
     const descriptorParts = parenMatches.map((p) => p.slice(1, -1).trim());
     if (mNumBracket?.[2]) descriptorParts.push(mNumBracket[2].trim());
+    if (mBulletDistrict?.[2]) descriptorParts.push(mBulletDistrict[2].trim());
     const descriptor = descriptorParts.join(' ');
 
     const cleanName = stripParentheticalTags(inner)
@@ -3096,7 +3207,7 @@ export function queryWorldbookForCity(
 
     // Must either look like a district name suffix OR be explicitly numbered bracket heading
     const hasDistrictSuffix =
-      /(?:区|环|城|坊|园|苑|港|关|厢|湾|岛|台|殿|署|院|街|带|市|郭)$/.test(cleanName);
+      /(?:区|环|城|坊|园|苑|邸|港|关|厢|湾|岛|台|殿|署|院|街|带|市|郭|坞|棚户|市集|窟)$/.test(cleanName);
     const hasLeadingOrdinal =
       /^(?:\d+\s*[.、)）]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]|[一二三四五六七八九十]+\s*[、.．]|【\s*\d+\s*[.、])/.test(
         trimmed,
@@ -3107,9 +3218,9 @@ export function queryWorldbookForCity(
   };
 
   const STRUCTURED_LANDMARK_FIELD_RE =
-    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:核心地标|特色地标|标志地标|主要地标|特殊地点|重要地点|代表地点|主要建筑|代表建筑|核心建筑|标志建筑|代表性建筑|重点建筑|主要场所|关键地点|地标建筑|地点|地标|建筑)(?:\*\*)?\s*[:：]\s*(.+)$/;
+    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:(?:城内|城中|区内|本城|全城|内城|外城|主要)\s*)?(?:核心地标|特色地标|标志地标|主要地标|特殊地点|重要地点|代表地点|主要建筑|代表建筑|核心建筑|标志建筑|代表性建筑|重点建筑|主要场所|关键地点|地标建筑|地点|地标|建筑)(?:\*\*)?\s*[:：]\s*(.+)$/;
   const STRUCTURED_STREET_FIELD_RE =
-    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:街道举例|代表街道|主要街道|著名街道|核心街道|道路举例|主要道路|常见街道|街巷举例|街道|街巷|道路)(?:\*\*)?\s*[:：]\s*(.+)$/;
+    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:(?:城内|城中|区内|本城|全城|内城|外城)\s*)?(?:街道举例|代表街道|主要街道|著名街道|核心街道|道路举例|主要道路|常见街道|街巷举例|街道|街巷|道路)(?:\*\*)?\s*[:：]\s*(.+)$/;
   const STRUCTURED_HYDRO_FIELD_RE =
     /^(?:[-*•·+]\s*)?(?:\*\*)?(?:地理与水利|地形与水利|水系与地理|地理水系|水系|水利|地理|地形|地势|位置与地形)(?:\*\*)?\s*[:：]\s*(.+)$/;
 
@@ -3185,7 +3296,7 @@ export function queryWorldbookForCity(
             sourceEntryUid: entry.uid,
           });
         } else if (/(?:区|环|城|坊|巷|港|关|厢|市|原|湾|岛)$/.test(childDistrictName)) {
-          addDistrict(childDistrictName);
+          addDistrict(childDistrictName, entry.content.slice(0, 260));
         } else {
           // Could be a landmark placed inside the cities bucket
           const cat = inferLandmarkCategory(childLandmarkName, entry.content);
@@ -3198,7 +3309,7 @@ export function queryWorldbookForCity(
               sourceEntryUid: entry.uid,
             });
           } else {
-            addDistrict(childDistrictName);
+            addDistrict(childDistrictName, entry.content.slice(0, 260));
           }
         }
       }
@@ -3237,7 +3348,7 @@ export function queryWorldbookForCity(
             sourceEntryUid: entry.uid,
           });
         } else if (/(?:区|环|坊|街区|城区)$/.test(childDistrictName)) {
-          addDistrict(childDistrictName);
+          addDistrict(childDistrictName, entry.content.slice(0, 260));
         } else if (childLandmarkName.length >= 2 && childLandmarkName.length <= 10) {
           addLandmark({
             name: childLandmarkName,
@@ -3262,7 +3373,7 @@ export function queryWorldbookForCity(
       // 1) District heading line (e.g. `1. 【XX区（...）】`, `【2. XX区】`, `一、XX区`, `### XX区`)
       const districtHeading = parseDistrictHeadingLine(lineTrimmed);
       if (districtHeading) {
-        addDistrict(districtHeading.cleanName);
+        addDistrict(districtHeading.cleanName, districtHeading.descriptor);
         currentDistrictName = districtHeading.cleanName;
         currentDistrictRing =
           inferDistrictRingFromSemantics(
@@ -3272,6 +3383,20 @@ export function queryWorldbookForCity(
           inferLandmarkRingHint(districtHeading.cleanName, districtHeading.descriptor) ??
           ringHint;
         continue;
+      }
+
+      // Accumulate first descriptive line(s) under a district heading for accurate zone archetype mapping
+      if (
+        currentDistrictName &&
+        !STRUCTURED_LANDMARK_FIELD_RE.test(lineTrimmed) &&
+        !STRUCTURED_STREET_FIELD_RE.test(lineTrimmed) &&
+        !STRUCTURED_HYDRO_FIELD_RE.test(lineTrimmed)
+      ) {
+        const dk = normalizeNameKey(currentDistrictName);
+        const prev = districtContextByKey.get(dk) ?? '';
+        if (prev.length < 220) {
+          districtContextByKey.set(dk, `${prev} ${lineTrimmed.slice(0, 120)}`.trim().slice(0, 320));
+        }
       }
 
       // 2) Structured Landmark field (`核心地标:` / `特殊地点:` / `主要建筑:` / `代表建筑:` / `地点:` / `地标:`)
@@ -3593,8 +3718,30 @@ export function queryWorldbookForCity(
   if (byRing.palace.length > 0) {
     promptSegments.push(`宫城有${byRing.palace.join('、')}。`);
   }
+  const districtZones: Record<string, CityUrbanZoneArchetype> = {};
+  const ZONE_CUE_ZH: Record<CityUrbanZoneArchetype, string> = {
+    slum_tenement: '贫民棚户',
+    noble_wealthy: '贵族庄园',
+    commercial_bustling: '商业集市',
+    royal_civic: '宫廷学府',
+    workshop_harbor: '工坊码头',
+    residential_middle: '居民坊',
+  };
+  for (const d of districts) {
+    const dk = normalizeNameKey(d);
+    const ctxText = districtContextByKey.get(dk);
+    districtZones[d] = inferUrbanZoneArchetype(d, ctxText);
+  }
   if (districts.length > 0) {
-    promptSegments.push(`城区有：${districts.slice(0, 24).join('、')}。`);
+    const formattedDistricts = districts.slice(0, 24).map((d) => {
+      const zone = districtZones[d];
+      const nameOnlyZone = inferUrbanZoneArchetype(d);
+      if (zone && zone !== 'residential_middle' && zone !== nameOnlyZone) {
+        return `${d}（${ZONE_CUE_ZH[zone]}）`;
+      }
+      return d;
+    });
+    promptSegments.push(`城区有：${formattedDistricts.join('、')}。`);
   }
 
   return {
@@ -3609,6 +3756,7 @@ export function queryWorldbookForCity(
     suggestedCityScale,
     suggestedProsperity,
     districts,
+    districtZones,
     streets,
     namedStreetHints,
     landmarks,

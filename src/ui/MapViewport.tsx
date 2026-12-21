@@ -69,6 +69,7 @@ import {
 } from '../renderer';
 import type {
   BBox,
+  CityUrbanZoneArchetype,
   MapScaleUnit,
   TerrainPointSample,
   Vec2,
@@ -111,6 +112,48 @@ interface DragRouteVertexState {
 
 const ROUTE_HANDLE_HIT_PX = 12;
 const ALL_CALIBRATION_UNITS: readonly MapScaleUnit[] = ['m', 'km', 'mi', 'leagues'];
+
+const CITY_URBAN_ZONE_LEGEND_ITEMS: ReadonlyArray<{
+  id: CityUrbanZoneArchetype;
+  label: string;
+  swatch: string;
+}> = [
+  { id: 'royal_civic', label: '宫廷政务', swatch: '#c2a57c' },
+  { id: 'noble_wealthy', label: '贵族庄园', swatch: '#a5a7a4' },
+  { id: 'commercial_bustling', label: '繁华商市', swatch: '#b57f61' },
+  { id: 'residential_middle', label: '市民坊里', swatch: '#b38c6e' },
+  { id: 'workshop_harbor', label: '工坊港务', swatch: '#8f7561' },
+  { id: 'slum_tenement', label: '贫民棚户', swatch: '#9a8774' },
+];
+
+const CITY_URBAN_ZONE_META: Record<
+  CityUrbanZoneArchetype,
+  { label: string; swatch: string }
+> = {
+  royal_civic: { label: '宫廷政务', swatch: '#c2a57c' },
+  noble_wealthy: { label: '贵族庄园', swatch: '#a5a7a4' },
+  commercial_bustling: { label: '繁华商市', swatch: '#b57f61' },
+  residential_middle: { label: '市民坊里', swatch: '#b38c6e' },
+  workshop_harbor: { label: '工坊港务', swatch: '#8f7561' },
+  slum_tenement: { label: '贫民棚户', swatch: '#9a8774' },
+};
+
+function pointInPolygonSimple(pt: Vec2, ring: readonly Vec2[]): boolean {
+  const n = ring.length;
+  if (n < 3) return false;
+  const px = pt[0];
+  const py = pt[1];
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const hit = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
 
 function buildCircleBrushRing(center: Vec2, radius: number, segments = 16): Vec2[] {
   const ring: Vec2[] = [];
@@ -661,6 +704,11 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [dragRouteVertex, setDragRouteVertex] = useState<DragRouteVertexState | null>(null);
   const [bathymetryHover, setBathymetryHover] = useState<BathymetryHoverInfo | null>(null);
   const [terrainHover, setTerrainHover] = useState<TerrainPointSample | null>(null);
+  const [cityZoneHover, setCityZoneHover] = useState<{
+    districtName: string | null;
+    zone: CityUrbanZoneArchetype;
+  } | null>(null);
+  const [cityZoneLegendOpen, setCityZoneLegendOpen] = useState<boolean>(false);
   const [aiCropDraft, setAiCropDraft] = useState<BBox | null>(null);
   const [canvasImageDragOver, setCanvasImageDragOver] = useState<boolean>(false);
   const [calibDistDraft, setCalibDistDraft] = useState<string>('500');
@@ -672,6 +720,54 @@ export function MapViewport({ studio }: MapViewportProps) {
   const calibInputRef = useRef<HTMLInputElement | null>(null);
   const provinceBrushAutoIdRef = useRef<string | null>(null);
   const lastTerrainHoverTimeRef = useRef<number>(0);
+  const lastCityZoneHoverTimeRef = useRef<number>(0);
+
+  const shouldShowCityZonePill =
+    !isEmbed &&
+    !panelsHidden &&
+    Boolean(scene.streetLayout) &&
+    !aiCropMode &&
+    !twoPointCalibration.active;
+
+  const indexedCityZoneBlocks = useMemo(() => {
+    const sl = scene.streetLayout;
+    if (!sl) return [];
+    const list: Array<{
+      zone: CityUrbanZoneArchetype;
+      name: string | null;
+      polygon: readonly Vec2[];
+      minX: number;
+      minY: number;
+      maxX: number;
+      maxY: number;
+    }> = [];
+    const allBlks = [...sl.blocks, ...(sl.suburbZones ?? [])];
+    for (let i = 0; i < allBlks.length; i += 1) {
+      const blk = allBlks[i];
+      if (!blk.zoneArchetype || blk.polygon.length < 3) continue;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let k = 0; k < blk.polygon.length; k += 1) {
+        const [px, py] = blk.polygon[k];
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      list.push({
+        zone: blk.zoneArchetype,
+        name: blk.name?.trim() || null,
+        polygon: blk.polygon,
+        minX,
+        minY,
+        maxX,
+        maxY,
+      });
+    }
+    return list;
+  }, [scene.streetLayout]);
 
   const shouldShowTerrainHover =
     !isEmbed &&
@@ -723,6 +819,13 @@ export function MapViewport({ studio }: MapViewportProps) {
       setTerrainHover(null);
     }
   }, [shouldShowTerrainHover]);
+
+  useEffect(() => {
+    if (!shouldShowCityZonePill) {
+      setCityZoneHover(null);
+      setCityZoneLegendOpen(false);
+    }
+  }, [shouldShowCityZonePill]);
 
   useEffect(() => {
     if (!aiCropMode) {
@@ -2130,6 +2233,55 @@ export function MapViewport({ studio }: MapViewportProps) {
               });
             }
           }
+
+          if (shouldShowCityZonePill && indexedCityZoneBlocks.length > 0) {
+            const nowZone = performance.now();
+            if (nowZone - lastCityZoneHoverTimeRef.current >= 55) {
+              lastCityZoneHoverTimeRef.current = nowZone;
+              let matched: { districtName: string | null; zone: CityUrbanZoneArchetype } | null = null;
+              for (let i = 0; i < indexedCityZoneBlocks.length; i += 1) {
+                const blk = indexedCityZoneBlocks[i];
+                if (
+                  worldPt[0] < blk.minX ||
+                  worldPt[0] > blk.maxX ||
+                  worldPt[1] < blk.minY ||
+                  worldPt[1] > blk.maxY
+                ) {
+                  continue;
+                }
+                if (pointInPolygonSimple(worldPt, blk.polygon)) {
+                  let distName = blk.name;
+                  if (!distName && scene.streetLayout?.districtLabels) {
+                    let bestD = 220;
+                    for (const dl of scene.streetLayout.districtLabels) {
+                      if (dl.zoneArchetype && dl.zoneArchetype !== blk.zone) continue;
+                      const d = Math.hypot(
+                        dl.position[0] - worldPt[0],
+                        dl.position[1] - worldPt[1],
+                      );
+                      if (d < bestD) {
+                        bestD = d;
+                        distName = dl.name;
+                      }
+                    }
+                  }
+                  matched = { districtName: distName, zone: blk.zone };
+                  break;
+                }
+              }
+              setCityZoneHover((prev) => {
+                if (!matched) return prev ? null : prev;
+                if (
+                  prev &&
+                  prev.zone === matched.zone &&
+                  prev.districtName === matched.districtName
+                ) {
+                  return prev;
+                }
+                return matched;
+              });
+            }
+          }
         }
       }
     },
@@ -2146,10 +2298,12 @@ export function MapViewport({ studio }: MapViewportProps) {
       findHitZLayerSettlement,
       getLocalScreenPoint,
       hoveredEntityId,
+      indexedCityZoneBlocks,
       mode,
       scene,
       setHoveredEntityId,
       setViewportDirect,
+      shouldShowCityZonePill,
       shouldShowTerrainHover,
       spacePressed,
       toolSettings.realmToolMode,
@@ -3033,6 +3187,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         setHoveredEntityId(null);
         setBathymetryHover(null);
         setTerrainHover(null);
+        setCityZoneHover(null);
       }}
       onContextMenu={handleContextMenu}
     >
@@ -4212,6 +4367,84 @@ export function MapViewport({ studio }: MapViewportProps) {
           <span className="shrink-0 font-semibold text-[var(--wms-accent)]">
             {BATHYMETRY_ZONE_LABELS[bathymetryHover.zone]}
           </span>
+        </div>
+      )}
+
+      {/* Tiny Unobtrusive Collapsible 6-Zone City Legend & Hover Readout Pill (top-right, zero ToastBanner collision) */}
+      {shouldShowCityZonePill && (
+        <div
+          role="region"
+          aria-label="城市功能分区图例"
+          data-testid="city-zone-legend-pill"
+          onPointerDown={(e) => e.stopPropagation()}
+          className={`pointer-events-auto absolute z-20 hidden flex-col items-end gap-1.5 transition-[right] duration-150 sm:flex ${topBannerOffsetClass} ${
+            selection !== null || layersSearchOpen ? 'right-3 md:right-[316px]' : 'right-3 md:right-4'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => setCityZoneLegendOpen((v) => !v)}
+            aria-expanded={cityZoneLegendOpen}
+            title="点击展开 / 收起六类城市功能分区图例"
+            className="wms-glass inline-flex items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11px] font-medium text-[var(--wms-text)] shadow-xs transition-colors hover:bg-[var(--wms-surface-hover)]"
+          >
+            {cityZoneHover && !isPanning && !dragSettlement?.active ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/20"
+                  style={{ backgroundColor: CITY_URBAN_ZONE_META[cityZoneHover.zone].swatch }}
+                />
+                <span className="max-w-[168px] truncate">
+                  {cityZoneHover.districtName
+                    ? `${cityZoneHover.districtName} · ${CITY_URBAN_ZONE_META[cityZoneHover.zone].label}`
+                    : CITY_URBAN_ZONE_META[cityZoneHover.zone].label}
+                </span>
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true" className="flex items-center -space-x-0.5">
+                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#c2a57c]" />
+                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#a5a7a4]" />
+                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#b57f61]" />
+                </span>
+                <span>分区图例</span>
+              </>
+            )}
+          </button>
+
+          {cityZoneLegendOpen && (
+            <div className="wms-glass-elevated flex w-[174px] flex-col gap-1 rounded-xl border border-[var(--wms-border-strong)] p-2 text-[11px] text-[var(--wms-text)] shadow-md">
+              <div className="mb-0.5 flex items-center justify-between text-[10.5px] font-semibold text-[var(--wms-text-muted)]">
+                <span>功能分区色标</span>
+                <button
+                  type="button"
+                  onClick={() => setCityZoneLegendOpen(false)}
+                  aria-label="收起分区图例"
+                  className="flex h-4 w-4 items-center justify-center rounded hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                {CITY_URBAN_ZONE_LEGEND_ITEMS.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`flex items-center gap-1.5 rounded px-1 py-0.5 ${
+                      cityZoneHover?.zone === item.id ? 'bg-[var(--wms-accent-soft)] font-semibold' : ''
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="h-2.5 w-2.5 shrink-0 rounded-sm border border-black/20"
+                      style={{ backgroundColor: item.swatch }}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

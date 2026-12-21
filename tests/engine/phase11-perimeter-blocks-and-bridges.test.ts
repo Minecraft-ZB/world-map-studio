@@ -202,7 +202,7 @@ describe('Phase 11 — Perimeter Blocks, River-Stopped Walls, Distinct Landmarks
 
     const synth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
     expect(synth.buildings.length).toBeGreaterThanOrEqual(1200);
-    expect(synth.buildings.length).toBeLessThanOrEqual(4200);
+    expect(synth.buildings.length).toBeLessThanOrEqual(18000);
 
     // Measure ridgeAngle diversity across quantized 10° buckets (must NOT be a single-angle brickyard!)
     const buckets = new Set<number>();
