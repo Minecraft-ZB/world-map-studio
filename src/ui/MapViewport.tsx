@@ -50,7 +50,9 @@ import {
   ZOOM_LOD_LABELS_ZH,
   buildInteractiveOverlayModel,
   buildStarPolygon,
+  computeDisplayZoomPercent,
   computeDynamicMaxZoom,
+  computeNative1to1Scale,
   getZoomLodTier,
   panViewport,
   screenToWorld,
@@ -144,7 +146,6 @@ function findNearestRouteHandle(
 
 const MIN_ZOOM = 0.35;
 const BASE_MAX_ZOOM = 6;
-const BACKDROP_MAX_ZOOM_CAP = 16;
 const DRAG_THRESHOLD_PX = 5;
 const TERRAIN_BRUSH_THROTTLE_MS = 18;
 const REALM_BRUSH_THROTTLE_MS = 72;
@@ -634,6 +635,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     setViewportDirect,
     handleViewportResize,
     zoomByFactor,
+    zoomToScale,
     fitToScreen,
     runMutation,
     beginBrushStroke,
@@ -821,6 +823,11 @@ export function MapViewport({ studio }: MapViewportProps) {
     };
   }, []);
 
+  const viewportDpr =
+    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
+
   const dynamicMaxZoom = useMemo(
     () =>
       computeDynamicMaxZoom(
@@ -828,10 +835,10 @@ export function MapViewport({ studio }: MapViewportProps) {
         scene.height,
         activeBackdrop,
         BASE_MAX_ZOOM,
-        BACKDROP_MAX_ZOOM_CAP,
-        { hasStreetLayout: Boolean(scene.streetLayout) },
+        undefined,
+        { hasStreetLayout: Boolean(scene.streetLayout), dpr: viewportDpr },
       ),
-    [activeBackdrop, scene.height, scene.streetLayout, scene.width],
+    [activeBackdrop, scene.height, scene.streetLayout, scene.width, viewportDpr],
   );
   const maxZoomRef = useRef<number>(dynamicMaxZoom);
   maxZoomRef.current = dynamicMaxZoom;
@@ -2426,7 +2433,40 @@ export function MapViewport({ studio }: MapViewportProps) {
   }, [aiCropDraft, viewport]);
 
   const showZoomControls = !(isEmbed && controls === 'none');
-  const zoomPercent = Math.round(viewport.scale * 100);
+  const native1to1Scale = computeNative1to1Scale(scene.width, activeBackdrop, viewportDpr);
+  const zoomPercent = computeDisplayZoomPercent(
+    viewport.scale,
+    scene.width,
+    activeBackdrop,
+    viewportDpr,
+  );
+  const isNearNative1to1 =
+    native1to1Scale !== null &&
+    (Math.abs(zoomPercent - 100) <= 3 ||
+      Math.abs(viewport.scale - native1to1Scale) / Math.max(0.01, native1to1Scale) <= 0.04);
+  const handleZoomCapsuleClick = () => {
+    if (native1to1Scale !== null) {
+      if (isNearNative1to1) {
+        fitToScreen(true);
+      } else {
+        zoomToScale(native1to1Scale, true);
+      }
+      return;
+    }
+    fitToScreen(true);
+  };
+  const zoomCapsuleTitle =
+    native1to1Scale !== null
+      ? isNearNative1to1
+        ? `当前为原图 100%（1 原图像素 = 1 屏幕像素），点击切回「适配全图」（快捷键 0）`
+        : `当前为原图物理像素 ${zoomPercent}%（100% = 1 原图像素 : 1 屏幕像素），点击切至「原图 100%（1:1）」（快捷键 0 适配全图）`
+      : '点击适配全图 (快捷键 0)';
+  const zoomCapsuleAriaLabel =
+    native1to1Scale !== null
+      ? isNearNative1to1
+        ? `当前原图 100% 物理像素，点击适配全图`
+        : `当前原图物理像素 ${zoomPercent}%，点击切换至原图 100%（1:1）`
+      : '重置缩放并适配全图 (0)';
   const zoomLodTier = getZoomLodTier(viewport.scale);
   const zoomLodLabel = ZOOM_LOD_LABELS_ZH[zoomLodTier];
 
@@ -4054,9 +4094,9 @@ export function MapViewport({ studio }: MapViewportProps) {
           </button>
           <button
             type="button"
-            onClick={() => fitToScreen(true)}
-            aria-label="重置缩放并适配全图 (0)"
-            title="点击适配全图 (快捷键 0)"
+            onClick={handleZoomCapsuleClick}
+            aria-label={zoomCapsuleAriaLabel}
+            title={zoomCapsuleTitle}
             className="min-w-[46px] whitespace-nowrap rounded-full px-1.5 py-0.5 text-center font-mono text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:min-w-[54px] md:px-2 md:py-1 md:text-[13px]"
           >
             {zoomPercent}%

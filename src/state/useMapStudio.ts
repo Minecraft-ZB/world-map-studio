@@ -1211,6 +1211,7 @@ export interface UseMapStudioReturn {
   setViewportDirect: (next: ViewportTransform) => void;
   handleViewportResize: (width: number, height: number) => void;
   zoomByFactor: (factor: number, focalScreenPoint?: Vec2) => void;
+  zoomToScale: (targetScale: number, animate?: boolean) => void;
   fitToScreen: (animate?: boolean) => void;
   focusEntity: (
     layer: 'regions' | 'realms' | 'provinces' | 'settlements' | 'routes' | 'annotations',
@@ -1912,18 +1913,45 @@ export function useMapStudio(): UseMapStudioReturn {
         activeLayer.kind === 'surface'
           ? docRef.current.view.backdrop ?? null
           : activeLayer.backdrop ?? null;
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
       const maxZoom = computeDynamicMaxZoom(
         sceneRef.current.width,
         sceneRef.current.height,
         currentBackdrop,
         6,
-        16,
-        { hasStreetLayout: Boolean(sceneRef.current.streetLayout) },
+        undefined,
+        { hasStreetLayout: Boolean(sceneRef.current.streetLayout), dpr },
       );
       const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
       commitViewport(next, true);
     },
     [cancelViewportAnimation, commitViewport],
+  );
+
+  const zoomToScale = useCallback(
+    (targetScale: number, animate = true) => {
+      if (!Number.isFinite(targetScale) || targetScale <= 0) return;
+      const vp = viewportRef.current;
+      const focal: Vec2 = [vp.viewportWidth * 0.5, vp.viewportHeight * 0.5];
+      const activeLayer = resolveActiveZLayer(docRef.current);
+      const currentBackdrop =
+        activeLayer.kind === 'surface'
+          ? docRef.current.view.backdrop ?? null
+          : activeLayer.backdrop ?? null;
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const maxZoom = computeDynamicMaxZoom(
+        sceneRef.current.width,
+        sceneRef.current.height,
+        currentBackdrop,
+        6,
+        undefined,
+        { hasStreetLayout: Boolean(sceneRef.current.streetLayout), dpr },
+      );
+      const factor = targetScale / Math.max(0.01, vp.scale);
+      const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
+      animateViewportTo(next, animate);
+    },
+    [animateViewportTo],
   );
 
   const focusEntity = useCallback(
@@ -8287,6 +8315,7 @@ export function useMapStudio(): UseMapStudioReturn {
     setViewportDirect,
     handleViewportResize,
     zoomByFactor,
+    zoomToScale,
     fitToScreen,
     focusEntity,
     activeTool,

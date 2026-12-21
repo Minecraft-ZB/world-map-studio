@@ -11,6 +11,8 @@ export {
   DEFAULT_MAX_SCALE,
   DEFAULT_CITY_MAX_SCALE,
   DEFAULT_BACKDROP_MAX_SCALE,
+  computeNative1to1Scale,
+  computeDisplayZoomPercent,
   computeDynamicMaxZoom,
   ZOOM_LOD_THRESHOLDS,
   ZOOM_LOD_LABELS_ZH,
@@ -30,6 +32,7 @@ export {
   formatScaleDistance,
   formatScaleArea,
   computeScaleBarMetrics,
+  type BackdropZoomDescriptor,
   type ScaleBarMetrics,
   type ZoomLodTier,
 } from './viewport';

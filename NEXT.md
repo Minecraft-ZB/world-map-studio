@@ -11,7 +11,8 @@
    - 校准 `getSettlementMetersPerUnit(settlementKind, scaleKind, cityScale?)`：`rural_village` `1.4 m/u`、`town`/`fortress` `2.0 m/u`、`grand_city`（`city`/`port`）`3.0 m/u`、`megacity`（`capital` / 大帝都）`5.0 m/u`（全城跨度 `5.5~8.5 km`）；
    - 全要素尺寸严格按「真实物理米数 ÷ `metersPerUnit`」换算：普通民宅 `10.5~17.8m × 8.2~13.5m`、商铺/工坊 `18~33m`、贵族府邸 `33~62m`、RPG 地标 `small 36m / medium 66m / large 114~140m / monumental 236m`（王宫比普通民宅宽 `15~18×`、面积 `176~248×`）、城墙厚 `14~20m`（硬上限 `<= 28m`）、护城河宽 `30~40m`、主干御道 `26~36m` / 次街 `14~16m` / 小巷 `6.5~7.2m`、市集小彩篷 `4.3~5.7m`（硬上限 `<= 8m`）；
    - 5 种城市骨架全部加深至 **`192~414` 块精细街坊**（外城 3~5 圈纵深、内城 2~3 圈纵深）；采用轻量存盘骨架（JSON `207~545 KB < 800 KB`）+ 纯 TS 确定性 `WeakMap` 合成器 `synthesizeFineUrbanBuildings(layout, seed?)` 在 **`16~48ms`** 内按真实米制沿街密排 **`4,296~9,200` 栋** 0 重叠双坡屋脊建筑；
-   - `computeDynamicMaxZoom(..., { hasStreetLayout: true })` 解锁程序城图 **`16×`（`1600%`）** 最大缩放，`ensureHighZoomDetailCache` 按视口裁剪真 `scale * dpr`（`<= 3072px`）矢量重绘，`600%~1600%` 裁剪渲染耗时 `< 2ms` 且锐度恒定 `1.0000`。
+   - `computeDynamicMaxZoom(..., { hasStreetLayout: true })` 解锁程序城图 **`16×`（`1600%`）** 最大缩放，`ensureHighZoomDetailCache` 按视口裁剪真 `scale * dpr`（`<= 3072px`）矢量重绘，`600%~1600%` 裁剪渲染耗时 `< 2ms` 且锐度恒定 `1.0000`；
+   - **导入底图真实 1:1 像素倍率显示与上限校准（补充项）**：保持底层 `viewport.scale` 逻辑坐标系 100% 不变，新增纯函数 `computeNative1to1Scale` 与 `computeDisplayZoomPercent(viewportScale, sceneWidth, backdrop, dpr)`，有导入底图时以「1 原图物理像素 = 1 屏幕设备像素」为 `100%`（无底图纯矢量图沿用画布百分比）；高分底图上限动态放开至 `Math.max(16, Math.ceil(native1to1Scale * 2.2))`（稳稳覆盖原图 `200%+` 物理像素）；右下角倍率胶囊点击可在「适配全图 ↔ 原图 100%（1:1）」间快捷切换并带中文 tooltip 说明。
 2. **世界书城池后缀修复、噪音过滤与真设定自动落地（Phase 9 · 交付 2）**：
    - 新增 `stripCityMapSuffixes` 递归剥离 `内部详图 / 街道详图 / 街道图 / 城池图 / 平面图 / 内部图 / 详图 / 地图` 后缀，支持联合父图原名 `parentSettlementName` 及层级前缀（`·`/`-`）精准匹配；
    - 过滤跨国对比、房产价格表、总览汇编等非单城专属噪音条目，清洗地标与街道名中的冗长政权/城池/街区前缀，保留干净简洁真实名（`2~10` 字）；
@@ -43,7 +44,7 @@
 - `git diff -- package.json`：**严格 0 字节改动**
 - `npm run typecheck`（`tsc --noEmit`）：通过（0 errors）
 - `npm run lint`（`eslint --max-warnings=0 .`）：通过（0 errors, 0 warnings）
-- `npm test`（`vitest run`）：**23 个测试文件 / 210 项单测 210/210 全绿**（新增通用开源虚构样例套件 `tests/engine/phase9-truescale-contours-hydrology.test.ts` 7 项与 `tests/adapters/phase9-worldbook-suffix-and-hydrology.test.ts` 4 项，覆盖真物理米制比例尺、5 套范本 `>= 4,000` 栋合成与 `>= 4×` 地标反差、`< 800 KB` JSON、`16×` 缩放、海拔分色与 100% 严格下坡示坡线、单调非递增下坡河流、后缀递归剥离与噪音/前缀清洗）
+- `npm test`（`vitest run`）：**23 个测试文件 / 211 项单测 211/211 全绿**（新增通用开源虚构样例套件 `tests/engine/phase9-truescale-contours-hydrology.test.ts` 8 项，含导入底图 1:1 真实物理像素倍率显示、`DPR=1/2` 与 `>= 200%` 上限校准专项断言，以及 `tests/adapters/phase9-worldbook-suffix-and-hydrology.test.ts` 4 项）
 - `npm run hygiene`（`node scripts/check-hygiene.mjs`）：通过（144 files / 0 违规）且全仓隐私防火墙扫描 **0 处**私有路径、私有作品名或私有地名残留
 - `npm run build` + `build:runtime`：通过，产出 `dist/index.html`、`dist/assets/tileSlice.worker-*.js`、`dist/world-map-runtime.mjs`（`657.22 kB`，核验 **0 React 引用**）、`dist/world-map-runtime.css`、`dist/examples/worldloom-bridge-demo.html`。
 

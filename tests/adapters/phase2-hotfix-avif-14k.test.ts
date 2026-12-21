@@ -415,13 +415,13 @@ describe('Phase 2 Hotfix ③: Sharp Level Selection (>=1.0), Fallback, Aspect Bo
     const portrait = resolveBackdropBounds({ width: 1000, height: 2000 }, 1600, 1000);
     expect(portrait).toEqual([550, 0, 1050, 1000]);
 
-    // Dynamic max zoom
+    // Dynamic max zoom (high-res backdrops unlock >= Math.max(16, native1to1Scale * 2.2) to cover 200%+ native pixels)
     expect(computeDynamicMaxZoom(1600, 1000, null)).toBe(6);
     expect(
       computeDynamicMaxZoom(1600, 1000, { width: 14594, height: 8322, bounds: wideA }),
-    ).toBeGreaterThanOrEqual(12);
+    ).toBeGreaterThanOrEqual(20);
     expect(
       computeDynamicMaxZoom(1600, 1000, { width: 32000, height: 20000 }),
-    ).toBe(16);
+    ).toBeGreaterThanOrEqual(44);
   });
 });

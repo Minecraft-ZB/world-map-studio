@@ -20,52 +20,144 @@ export const DEFAULT_MAX_SCALE = 8;
 export const DEFAULT_BACKDROP_MAX_SCALE = 16;
 export const DEFAULT_CITY_MAX_SCALE = 16;
 
+export interface BackdropZoomDescriptor {
+  width?: number;
+  height?: number;
+  bounds?: BBox;
+}
+
+/**
+ * Computes the logical `viewport.scale` where 1 original backdrop image pixel
+ * maps to exactly 1 physical screen device pixel (`100%` native pixel zoom).
+ * Returns `null` when no valid raster backdrop image is active.
+ */
+export function computeNative1to1Scale(
+  sceneWidth: number,
+  backdrop?: BackdropZoomDescriptor | null,
+  dpr = 1,
+): number | null {
+  if (
+    !backdrop ||
+    typeof backdrop.width !== 'number' ||
+    !Number.isFinite(backdrop.width) ||
+    backdrop.width <= 0
+  ) {
+    return null;
+  }
+  const safeSceneW = Number.isFinite(sceneWidth) && sceneWidth > 0 ? sceneWidth : 1600;
+  const bw =
+    backdrop.bounds &&
+    backdrop.bounds.length === 4 &&
+    Number.isFinite(backdrop.bounds[0]) &&
+    Number.isFinite(backdrop.bounds[2]) &&
+    backdrop.bounds[2] > backdrop.bounds[0]
+      ? backdrop.bounds[2] - backdrop.bounds[0]
+      : safeSceneW;
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const scaleX = backdrop.width / (Math.max(1, bw) * safeDpr);
+
+  if (
+    typeof backdrop.height === 'number' &&
+    Number.isFinite(backdrop.height) &&
+    backdrop.height > 0 &&
+    backdrop.bounds &&
+    backdrop.bounds.length === 4 &&
+    Number.isFinite(backdrop.bounds[1]) &&
+    Number.isFinite(backdrop.bounds[3]) &&
+    backdrop.bounds[3] > backdrop.bounds[1]
+  ) {
+    const bh = backdrop.bounds[3] - backdrop.bounds[1];
+    const scaleY = backdrop.height / (Math.max(1, bh) * safeDpr);
+    return Math.max(scaleX, scaleY);
+  }
+
+  return scaleX;
+}
+
+/**
+ * Computes the user-facing zoom percentage displayed in the zoom capsule without
+ * altering the underlying logical `viewport.scale` coordinate contract:
+ * - When an imported raster backdrop is active: `100%` equals exact 1:1 physical
+ *   pixels (`1 original pixel = 1 screen device pixel`), so full-map overview
+ *   displays realistic percentages (e.g. `12%`, `25%`) and `> 100%` means zooming
+ *   past native 1:1 resolution.
+ * - On pure vector maps (no backdrop): preserves logical canvas percentage
+ *   (`Math.round(viewportScale * 100)`).
+ */
+export function computeDisplayZoomPercent(
+  viewportScale: number,
+  sceneWidth: number,
+  backdrop?: BackdropZoomDescriptor | null,
+  dpr = 1,
+): number {
+  const safeScale = Number.isFinite(viewportScale) && viewportScale > 0 ? viewportScale : 1;
+  const native1to1 = computeNative1to1Scale(sceneWidth, backdrop, dpr);
+  if (native1to1 !== null && Number.isFinite(native1to1) && native1to1 > 0) {
+    return Math.max(1, Math.round((safeScale / native1to1) * 100));
+  }
+  return Math.max(1, Math.round(safeScale * 100));
+}
+
 /**
  * Dynamically widens maximum zoom ceiling when a super-HD backdrop image OR
- * a structured true-scale street layout is active (e.g. a 14K backdrop or a
- * 10,000-roof megacity street plan unlocking up to `DEFAULT_CITY_MAX_SCALE` = 16x
- * for lossless native-vector inspection).
+ * a structured true-scale street layout is active:
+ * - For imported high-res backdrops: dynamically unlocks to at least
+ *   `Math.max(16, native1to1Scale * 2.2)` so users can comfortably inspect up to
+ *   and beyond `200%` native 1:1 image pixels even on 14K–32K artwork.
+ * - For procedural street layouts (without backdrop): unlocks `DEFAULT_CITY_MAX_SCALE` (16×).
  */
 export function computeDynamicMaxZoom(
   sceneWidth: number,
   sceneHeight: number,
-  backdrop?: {
-    width?: number;
-    height?: number;
-    bounds?: BBox;
-  } | null,
+  backdrop?: BackdropZoomDescriptor | null,
   baseMaxZoom = 6,
-  capMaxZoom = DEFAULT_BACKDROP_MAX_SCALE,
-  options?: { hasStreetLayout?: boolean },
+  capMaxZoom?: number,
+  options?: { hasStreetLayout?: boolean; dpr?: number },
 ): number {
   const safeBase = Math.max(1, Number.isFinite(baseMaxZoom) ? baseMaxZoom : 6);
-  const safeCap = Math.max(
-    safeBase,
-    Number.isFinite(capMaxZoom) ? capMaxZoom : DEFAULT_BACKDROP_MAX_SCALE,
-  );
+  const explicitCap =
+    typeof capMaxZoom === 'number' && Number.isFinite(capMaxZoom) && capMaxZoom > 0
+      ? Math.max(safeBase, capMaxZoom)
+      : null;
+
+  let target = safeBase;
+
   if (options?.hasStreetLayout === true) {
-    return Math.max(safeBase, Math.min(safeCap, DEFAULT_CITY_MAX_SCALE));
+    const cityCeiling =
+      explicitCap !== null ? Math.min(explicitCap, DEFAULT_CITY_MAX_SCALE) : DEFAULT_CITY_MAX_SCALE;
+    target = Math.max(target, cityCeiling);
   }
-  if (!backdrop || !backdrop.width || !backdrop.height) {
-    return safeBase;
+
+  if (backdrop && backdrop.width && backdrop.height) {
+    const bw =
+      backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[2] > backdrop.bounds[0]
+        ? backdrop.bounds[2] - backdrop.bounds[0]
+        : Math.max(1, sceneWidth);
+    const bh =
+      backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[3] > backdrop.bounds[1]
+        ? backdrop.bounds[3] - backdrop.bounds[1]
+        : Math.max(1, sceneHeight);
+    const safeDpr =
+      typeof options?.dpr === 'number' && Number.isFinite(options.dpr) && options.dpr > 0
+        ? options.dpr
+        : 1;
+    const nativeScaleX = backdrop.width / (Math.max(1, bw) * safeDpr);
+    const nativeScaleY = backdrop.height / (Math.max(1, bh) * safeDpr);
+    const native1to1Scale = Math.max(nativeScaleX, nativeScaleY);
+    if (Number.isFinite(native1to1Scale) && native1to1Scale > 0) {
+      // Guarantee at least 16x logical zoom AND >= 220% native 1:1 pixel ratio (> 200% native pixels)
+      const backdropCeiling = Math.max(
+        DEFAULT_BACKDROP_MAX_SCALE,
+        Math.ceil(native1to1Scale * 2.2),
+      );
+      target = Math.max(
+        target,
+        explicitCap !== null ? Math.min(explicitCap, backdropCeiling) : backdropCeiling,
+      );
+    }
   }
-  const bw =
-    backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[2] > backdrop.bounds[0]
-      ? backdrop.bounds[2] - backdrop.bounds[0]
-      : Math.max(1, sceneWidth);
-  const bh =
-    backdrop.bounds && backdrop.bounds.length === 4 && backdrop.bounds[3] > backdrop.bounds[1]
-      ? backdrop.bounds[3] - backdrop.bounds[1]
-      : Math.max(1, sceneHeight);
-  const nativeScaleX = backdrop.width / Math.max(1, bw);
-  const nativeScaleY = backdrop.height / Math.max(1, bh);
-  const nativeScale = Math.max(nativeScaleX, nativeScaleY);
-  if (!Number.isFinite(nativeScale) || nativeScale <= 0) {
-    return safeBase;
-  }
-  // Allow 1.5x over 1:1 native pixel ratio so fine text and coastline details inspect comfortably
-  const recommended = Math.ceil(nativeScale * 1.5);
-  return Math.max(safeBase, Math.min(safeCap, recommended));
+
+  return target;
 }
 
 export type ZoomLodTier = 'world' | 'region' | 'detail';

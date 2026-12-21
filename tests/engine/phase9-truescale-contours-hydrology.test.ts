@@ -37,7 +37,9 @@ import {
 } from '../../src/engine/geometry';
 import {
   DEFAULT_CITY_MAX_SCALE,
+  computeDisplayZoomPercent,
   computeDynamicMaxZoom,
+  computeNative1to1Scale,
   exportToSvg,
   resolveBathymetryContourColor,
   resolveElevationContourColor,
@@ -522,6 +524,40 @@ describe('Phase 9 ③: 16× crisp vector zoom for street cities', () => {
     // Backward compatibility when options omitted or false
     expect(computeDynamicMaxZoom(1600, 1000)).toBe(6);
     expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: false })).toBe(6);
+  });
+
+  it('computes 1:1 physical pixel zoom percentage for imported backdrops and unlocks >= 200% native max zoom', () => {
+    // 1. Pure vector maps (no backdrop) preserve classic logical canvas percentage
+    expect(computeNative1to1Scale(1600, null, 1)).toBeNull();
+    expect(computeDisplayZoomPercent(0.85, 1600, null, 1)).toBe(85);
+    expect(computeDisplayZoomPercent(8.36, 1600, undefined, 2)).toBe(836);
+
+    // 2. 14K imported backdrop (14594×8322 fitted to width 1600, height 912.37) at DPR = 1
+    const hdBackdrop = { width: 14594, height: 8322, bounds: [0, 43.815, 1600, 956.185] as [number, number, number, number] };
+    const native1x = computeNative1to1Scale(1600, hdBackdrop, 1)!;
+    expect(native1x).toBeCloseTo(14594 / 1600, 3); // ~9.12125
+    // Overview fit (~0.85) displays realistic low percentage (~9%), not misleading 85%
+    expect(computeDisplayZoomPercent(0.85, 1600, hdBackdrop, 1)).toBe(9);
+    expect(computeDisplayZoomPercent(native1x * 0.25, 1600, hdBackdrop, 1)).toBe(25);
+    // Exact 1 original pixel = 1 screen device pixel displays 100%
+    expect(computeDisplayZoomPercent(native1x, 1600, hdBackdrop, 1)).toBe(100);
+    // Oversampling to 2x native pixels displays 200%
+    expect(computeDisplayZoomPercent(native1x * 2, 1600, hdBackdrop, 1)).toBe(200);
+
+    // 3. Retina DPR = 2 halves logical scale required for 1:1 physical device pixels
+    const native2x = computeNative1to1Scale(1600, hdBackdrop, 2)!;
+    expect(native2x).toBeCloseTo(native1x / 2, 4);
+    expect(computeDisplayZoomPercent(native2x, 1600, hdBackdrop, 2)).toBe(100);
+
+    // 4. Dynamic max zoom covers >= Math.max(16, native1to1Scale * 2.2) (> 200% native pixels)
+    const maxZoom14kDpr1 = computeDynamicMaxZoom(1600, 1000, hdBackdrop, 6, undefined, { dpr: 1 });
+    expect(maxZoom14kDpr1).toBeGreaterThanOrEqual(Math.max(16, Math.ceil(native1x * 2.2)));
+    expect(computeDisplayZoomPercent(maxZoom14kDpr1, 1600, hdBackdrop, 1)).toBeGreaterThanOrEqual(220);
+
+    // Moderate 3200×2000 backdrop still gets >= 16x floor
+    const medBackdrop = { width: 3200, height: 2000, bounds: [0, 0, 1600, 1000] as [number, number, number, number] };
+    expect(computeDynamicMaxZoom(1600, 1000, medBackdrop, 6, undefined, { dpr: 1 })).toBeGreaterThanOrEqual(16);
+    expect(computeDisplayZoomPercent(2.0, 1600, medBackdrop, 1)).toBe(100);
   });
 });
 
