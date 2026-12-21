@@ -32,7 +32,9 @@ import {
   extractContourSegments,
   getBathymetryZonePalette,
   getHypsometricLandPalette,
+  resolveBathymetryContourColor,
   resolveCellBathymetryZone,
+  resolveElevationContourColor,
   resolveHypsometricBandIndex,
   resolveLabelColor,
   resolveLabelFontFamily,
@@ -60,6 +62,7 @@ import {
   selectMajorRiverLabels,
 } from './drawSymbols';
 import {
+  estimateTextWidth,
   getLabelLetterSpacing,
   layoutVisibleLabels,
   type PositionedLabel,
@@ -1101,14 +1104,47 @@ export function exportToSvg(
   /* ---------------------------------------------------------------------- */
   const biomeParts: string[] = [];
   const showFarmland = visibility.farmland !== false;
+  const contoursActive = visibility.contours === true;
+  const hasLandCellsForWash =
+    scene.hasSculptedTerrain || scene.cells.some((cell) => cell.isLand);
+  const subtleBackdropContourWash =
+    !hypsometricActive && isBackdropTracingSvg && contoursActive && hasLandCellsForWash;
+
   if (
     !hasStreetLayout &&
     scene.cells.length > 0 &&
-    (hypsometricActive || (!isBackdropTracingSvg && visibility.biomes))
+    (hypsometricActive || subtleBackdropContourWash || (!isBackdropTracingSvg && visibility.biomes))
   ) {
-    if (hypsometricActive) {
+    if (hypsometricActive || subtleBackdropContourWash) {
       const hypsoPalette = getHypsometricLandPalette(activeTheme);
-      const hypsoOpacity = isBackdropTracingSvg ? '0.44' : '1';
+      const hypsoOpacity = subtleBackdropContourWash
+        ? '0.24'
+        : isBackdropTracingSvg
+          ? '0.36'
+          : '1';
+      if (isBackdropTracingSvg) {
+        const bathyPalette = getBathymetryZonePalette(activeTheme, 'hypsometric');
+        const oceanOpacity = subtleBackdropContourWash ? '0.16' : '0.24';
+        const byZone = new Map<string, string[]>();
+        for (const cell of scene.cells) {
+          if (cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+          const d = polygonRingToPath(cell.polygon, fmt);
+          if (!d) continue;
+          const zone = resolveCellBathymetryZone(cell, scene.seaLevel);
+          const list = byZone.get(zone);
+          if (list) list.push(d);
+          else byZone.set(zone, [d]);
+        }
+        const zoneOrder = ['trench', 'basin', 'slope', 'shelf', 'shoal'] as const;
+        for (const z of zoneOrder) {
+          const paths = byZone.get(z);
+          if (!paths || paths.length === 0) continue;
+          const zFill = sanitizeColor(bathyPalette[z], activeTheme.ocean.mid);
+          biomeParts.push(
+            `<path data-bathymetry-wash="${z}" d="${paths.join('')}" fill="${zFill}" fill-opacity="${oceanOpacity}"/>`,
+          );
+        }
+      }
       const byBand = new Map<number, string[]>();
       for (const cell of scene.cells) {
         if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
@@ -1124,8 +1160,11 @@ export function exportToSvg(
         const paths = byBand.get(band);
         if (!paths || paths.length === 0) continue;
         const fill = sanitizeColor(hypsoPalette[band], activeTheme.land.base);
+        const seamAttr = isBackdropTracingSvg
+          ? ''
+          : ` stroke="${fill}" stroke-opacity="${hypsoOpacity}" stroke-width="0.65"`;
         biomeParts.push(
-          `<path data-hypsometric-band="${band}" d="${paths.join('')}" fill="${fill}" fill-opacity="${hypsoOpacity}" stroke="${fill}" stroke-opacity="${hypsoOpacity}" stroke-width="0.65"/>`,
+          `<path data-hypsometric-band="${band}" d="${paths.join('')}" fill="${fill}" fill-opacity="${hypsoOpacity}"${seamAttr}/>`,
         );
       }
     } else if (!isBackdropTracingSvg && visibility.biomes) {
@@ -1153,7 +1192,7 @@ export function exportToSvg(
     }
 
     // Plowed-field furrow stripe textures for `'farmland'` biome cells
-    if (showFarmland) {
+    if (showFarmland && !subtleBackdropContourWash) {
       const furrows = collectFarmlandFurrows(scene.cells);
       const furrowOpacity = hypsometricActive ? '0.55' : '0.92';
       if (furrows.wheatLines.length > 0) {
@@ -1193,37 +1232,35 @@ export function exportToSvg(
   /* 3. layer-terrain (multi-level contours + hand-drawn vegetation symbols)*/
   /* ---------------------------------------------------------------------- */
   const terrainParts: string[] = [];
-  const contoursActive = visibility.contours === true;
   if (!hasStreetLayout) {
     if (contoursActive) {
-      // 5-tier Ocean Bathymetry contours alongside land elevation contours (works over backdrop too)
+      const isTracingTheme = activeTheme.id === 'tracing-overlay' || isBackdropTracingSvg;
+      const contrastHalo = activeTheme.isDark ? '#060b16' : '#fffdf8';
+
+      // Graduated marine-blue ocean bathymetry isobaths alongside land contours
       if (scene.bathymetry?.contourSegments && scene.bathymetry.contourSegments.length > 0) {
-        let minorIsoD = '';
-        let majorIsoD = '';
+        const bathyParts: string[] = [];
         for (let c = 0; c < scene.bathymetry.contourSegments.length; c += 1) {
           const lvl = scene.bathymetry.contourSegments[c];
+          if (!lvl.segments.length) continue;
           const isMajor = c % 2 === 0 || lvl.depthMeters >= 2000;
-          for (const [a, b] of lvl.segments) {
-            const segD = `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
-            if (isMajor) majorIsoD += segD;
-            else minorIsoD += segD;
-          }
-        }
-        const bathyParts: string[] = [];
-        if (minorIsoD) {
-          const s = activeTheme.isDark
-            ? 'rgba(56, 189, 248, 0.32)'
-            : 'rgba(42, 102, 144, 0.34)';
-          bathyParts.push(
-            `<path data-contour-tier="bathymetry-minor" d="${minorIsoD}" fill="none" stroke="${s}" stroke-width="0.72" stroke-linecap="round"/>`,
+          const bandColor = sanitizeColor(
+            resolveBathymetryContourColor(lvl.depthMeters, activeTheme.isDark),
+            '#0284c7',
           );
-        }
-        if (majorIsoD) {
-          const s = activeTheme.isDark
-            ? 'rgba(125, 211, 252, 0.56)'
-            : 'rgba(20, 74, 116, 0.56)';
+          let segD = '';
+          for (const [a, b] of lvl.segments) {
+            segD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+          }
+          if (!segD) continue;
+          const sw = isMajor ? (isTracingTheme ? 1.65 : 1.55) : (isTracingTheme ? 1.0 : 0.92);
+          if (isMajor && (isTracingTheme || activeTheme.isDark)) {
+            bathyParts.push(
+              `<path data-contour-tier="bathymetry-halo" d="${segD}" fill="none" stroke="${contrastHalo}" stroke-opacity="0.62" stroke-width="${fmt(sw + 1.4)}" stroke-linecap="round"/>`,
+            );
+          }
           bathyParts.push(
-            `<path data-contour-tier="bathymetry-major" d="${majorIsoD}" fill="none" stroke="${s}" stroke-width="1.2" stroke-linecap="round"/>`,
+            `<path data-contour-tier="${isMajor ? 'bathymetry-major' : 'bathymetry-minor'}" data-depth-meters="${Math.round(Math.abs(lvl.depthMeters))}" d="${segD}" fill="none" stroke="${bandColor}" stroke-opacity="${isMajor ? '0.94' : '0.78'}" stroke-width="${fmt(sw)}" stroke-linecap="round"/>`,
           );
         }
         if (bathyParts.length > 0) {
@@ -1233,41 +1270,98 @@ export function exportToSvg(
         }
       }
 
-      // Smoothed multi-level land elevation contours (minor thin + bold index lines)
+      // Color-coded smoothed multi-level land elevation contours + downhill hachure ticks (`示坡线`)
       const landContours = scene.elevationContours;
-      const minorStroke = activeTheme.isDark
-        ? 'rgba(154, 208, 248, 0.34)'
-        : activeTheme.id === 'tracing-overlay'
-          ? 'rgba(71, 85, 105, 0.46)'
-          : 'rgba(104, 68, 36, 0.44)';
-      const majorStroke = activeTheme.isDark
-        ? 'rgba(204, 234, 255, 0.72)'
-        : activeTheme.id === 'tracing-overlay'
-          ? 'rgba(30, 41, 59, 0.78)'
-          : 'rgba(76, 46, 20, 0.78)';
-
       if (landContours && landContours.length > 0) {
-        let minorD = '';
-        let majorD = '';
+        const elevParts: string[] = [];
+
+        // Pass A: Minor elevation contours per band
+        const minorSw = isTracingTheme ? 1.08 : 0.98;
         for (const lvl of landContours) {
+          if (lvl.isIndex || lvl.polylines.length === 0) continue;
+          let levelD = '';
           for (const poly of lvl.polylines) {
             const pD = polylineToPath(poly, fmt);
-            if (!pD) continue;
-            if (lvl.isIndex) majorD += pD;
-            else minorD += pD;
+            if (pD) levelD += pD;
           }
-        }
-        const elevParts: string[] = [];
-        if (minorD) {
+          if (!levelD) continue;
+          const bandColor = sanitizeColor(
+            resolveElevationContourColor(lvl.elevationMeters, activeTheme.isDark),
+            '#c9581a',
+          );
+          const isAlpine = lvl.elevationMeters > 2700;
+          if (isTracingTheme || isAlpine) {
+            elevParts.push(
+              `<path data-contour-tier="minor-halo" d="${levelD}" fill="none" stroke="${contrastHalo}" stroke-opacity="0.6" stroke-width="${fmt(minorSw + 1.25)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+            );
+          }
           elevParts.push(
-            `<path data-contour-tier="minor" d="${minorD}" fill="none" stroke="${minorStroke}" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<path data-contour-tier="minor" data-elevation-meters="${Math.round(lvl.elevationMeters)}" d="${levelD}" fill="none" stroke="${bandColor}" stroke-opacity="${isTracingTheme ? '0.88' : '0.84'}" stroke-width="${fmt(minorSw)}" stroke-linecap="round" stroke-linejoin="round"/>`,
           );
         }
-        if (majorD) {
+
+        // Pass B: Bold index elevation contours per band (with crisp halo on tracing/dark/alpine)
+        for (const lvl of landContours) {
+          if (!lvl.isIndex || lvl.polylines.length === 0) continue;
+          let levelD = '';
+          for (const poly of lvl.polylines) {
+            const pD = polylineToPath(poly, fmt);
+            if (pD) levelD += pD;
+          }
+          if (!levelD) continue;
+          const bandColor = sanitizeColor(
+            resolveElevationContourColor(lvl.elevationMeters, activeTheme.isDark),
+            '#8e2a1b',
+          );
+          const isAlpine = lvl.elevationMeters > 2700;
+          const indexSw = isAlpine
+            ? 2.1
+            : lvl.elevationMeters >= 1500
+              ? 1.95
+              : isTracingTheme
+                ? 1.85
+                : 1.7;
+          if (isTracingTheme || activeTheme.isDark || isAlpine) {
+            elevParts.push(
+              `<path data-contour-tier="index-halo" d="${levelD}" fill="none" stroke="${contrastHalo}" stroke-opacity="0.88" stroke-width="${fmt(indexSw + (isAlpine ? 2.2 : 1.7))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+            );
+          }
           elevParts.push(
-            `<path data-contour-tier="index" d="${majorD}" fill="none" stroke="${majorStroke}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<path data-contour-tier="index" data-elevation-meters="${Math.round(lvl.elevationMeters)}" d="${levelD}" fill="none" stroke="${bandColor}" stroke-opacity="0.98" stroke-width="${fmt(indexSw)}" stroke-linecap="round" stroke-linejoin="round"/>`,
           );
         }
+
+        // Pass C: Downhill hachure ticks (`示坡线`) pointing strictly along `downhillAngle`
+        for (const lvl of landContours) {
+          const hachures = lvl.downhillHachures;
+          if (!hachures || hachures.length === 0) continue;
+          const isAlpine = lvl.elevationMeters > 2700;
+          const tickLen = isAlpine ? 5.8 : lvl.isIndex ? 5.2 : 4.4;
+          const tickSw = lvl.isIndex ? 1.35 : 1.05;
+          let hachureD = '';
+          for (let h = 0; h < hachures.length; h += 1) {
+            const tick = hachures[h];
+            const x0 = tick.position[0];
+            const y0 = tick.position[1];
+            const x1 = x0 + Math.cos(tick.downhillAngle) * tickLen;
+            const y1 = y0 + Math.sin(tick.downhillAngle) * tickLen;
+            hachureD += `M${fmt(x0)},${fmt(y0)}L${fmt(x1)},${fmt(y1)}`;
+          }
+          if (!hachureD) continue;
+          const bandColor = sanitizeColor(
+            resolveElevationContourColor(lvl.elevationMeters, activeTheme.isDark),
+            '#8e2a1b',
+          );
+          if (isTracingTheme || activeTheme.isDark || isAlpine) {
+            elevParts.push(
+              `<path data-contour-tier="hachures-halo" d="${hachureD}" fill="none" stroke="${contrastHalo}" stroke-opacity="0.86" stroke-width="${fmt(tickSw + 1.4)}" stroke-linecap="round"/>`,
+            );
+          }
+          elevParts.push(
+            `<path data-contour-tier="hachures" data-elevation-meters="${Math.round(lvl.elevationMeters)}" d="${hachureD}" fill="none" stroke="${bandColor}" stroke-opacity="0.96" stroke-width="${fmt(tickSw)}" stroke-linecap="round"/>`,
+          );
+        }
+
         if (elevParts.length > 0) {
           terrainParts.push(
             `<g id="terrain-elevation-contours">${elevParts.join('')}</g>`,
@@ -1282,8 +1376,12 @@ export function exportToSvg(
             fallbackD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
           }
           if (fallbackD) {
+            const fallbackStroke = sanitizeColor(
+              resolveElevationContourColor(1200, activeTheme.isDark),
+              '#c9581a',
+            );
             terrainParts.push(
-              `<g id="terrain-elevation-contours"><path data-contour-tier="index" d="${fallbackD}" fill="none" stroke="${majorStroke}" stroke-width="1" stroke-linecap="round"/></g>`,
+              `<g id="terrain-elevation-contours"><path data-contour-tier="index" d="${fallbackD}" fill="none" stroke="${fallbackStroke}" stroke-width="1.25" stroke-linecap="round"/></g>`,
             );
           }
         }
@@ -1828,28 +1926,35 @@ export function exportToSvg(
     }
   }
 
-  // Inline upright collision-avoided elevation & bathymetry contour labels (consolidated in layer-labels!)
+  // Inline upright collision-avoided elevation & bathymetry contour labels with band-colored pills (consolidated in layer-labels!)
   if (contoursActive && visibility.labels && !hasStreetLayout) {
     const contourLabels = selectContourElevationLabels(
       scene.elevationContours,
       scene.bathymetry?.contourSegments,
       { viewportScale: 1, maxLabels: 44 },
     );
-    const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
-    const landContourTextFill = sanitizeColor(
-      activeTheme.isDark
-        ? '#dbeafe'
-        : activeTheme.id === 'tracing-overlay'
-          ? '#1e293b'
-          : '#4a2e16',
-      '#4a2e16',
-    );
-    const bathyContourTextFill = sanitizeColor(activeTheme.typography.waterColor, '#3b6070');
+    const pillFill = activeTheme.isDark ? '#090f1c' : '#fffdf8';
+    const fontSize = 10;
     for (let i = 0; i < contourLabels.length; i += 1) {
       const cl = contourLabels[i];
-      const fill = cl.isBathymetry ? bathyContourTextFill : landContourTextFill;
+      const bandColor = sanitizeColor(
+        cl.isBathymetry
+          ? resolveBathymetryContourColor(cl.elevationMeters, activeTheme.isDark)
+          : resolveElevationContourColor(cl.elevationMeters, activeTheme.isDark),
+        '#8e2a1b',
+      );
+      const textW = Math.max(
+        estimateTextWidth(cl.text, fontSize) * 0.92,
+        cl.text.length * 6.0,
+      );
+      const pillW = textW + 7.2;
+      const pillH = fontSize + 3.6;
+      const rx = pillH * 0.42;
       labelParts.push(
-        `<text id="label-contour-${i}" data-label-style="contour" data-elevation-meters="${Math.round(cl.elevationMeters)}" transform="translate(${fmt(cl.position[0])},${fmt(cl.position[1])}) rotate(${fmt(cl.angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.monoFamily)}" font-size="9.5" font-weight="600" fill="${fill}" fill-opacity="0.92" stroke="${halo}" stroke-width="${fmt(activeTheme.typography.haloWidth * 0.88)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(cl.text)}</text>`,
+        `<g transform="translate(${fmt(cl.position[0])},${fmt(cl.position[1])}) rotate(${fmt(cl.angleDeg)})">` +
+          `<rect x="${fmt(-pillW * 0.5)}" y="${fmt(-pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="${fmt(rx)}" fill="${pillFill}" fill-opacity="0.93" stroke="${bandColor}" stroke-opacity="0.86" stroke-width="1"/>` +
+          `<text id="label-contour-${i}" data-label-style="contour" data-elevation-meters="${Math.round(cl.elevationMeters)}" x="0" y="0" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.monoFamily)}" font-size="${fmt(fontSize)}" font-weight="700" fill="${bandColor}">${escapeXml(cl.text)}</text>` +
+          `</g>`,
       );
     }
   }
@@ -1885,7 +1990,7 @@ export function exportToSvg(
   // Place decoration text cleanly inside layer-labels so 100% of <text> nodes sit in layer-labels
   labelParts.push(...decorationTextParts);
 
-  const biomesVisible = visibility.biomes || hypsometricActive;
+  const biomesVisible = visibility.biomes || hypsometricActive || subtleBackdropContourWash;
   const biomeGroupOpen =
     landmassCombinedD && !isBackdropTracingSvg
       ? `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'} clip-path="url(#wms-landmass-clip)">`

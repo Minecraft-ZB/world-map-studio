@@ -29,9 +29,11 @@ import {
   indexWorldbookText,
   ingestBackdropImage,
   planAiExtractMergeMutations,
+  queryWorldbookForCity,
   runAutoAiGeographyExtraction,
   runAutoAiMapExtraction,
   sanitizeDownloadFilename,
+  stripCityMapSuffixes,
   triggerWorldMapFileOpen,
   type AiAutoExtractionMode,
   type AiExtractMergePlan,
@@ -42,6 +44,7 @@ import {
   type RunAutoAiMapExtractionSummary,
   type TileImageCache,
   type WorldMapImportResult,
+  type WorldbookCityQueryResult,
   type WorldbookGeoIndex,
 } from '../adapters';
 import {
@@ -78,6 +81,7 @@ import {
   listMaterializedNodes,
   materializeChildNode,
   normalizeCityBlueprintSpec,
+  parseCityBlueprintPrompt,
   planSmartRoadNetwork,
   populateEraRuralSettlements,
   sculptGeographyFromFeatures,
@@ -126,6 +130,8 @@ import {
   type BackdropImageConfig,
   type CityBlueprintSpec,
   type CityLandmarkCategory,
+  type CityLandmarkSpec,
+  type CityNamedStreetSpec,
   type CityStackMode,
   type CityTierSpec,
   type CreateSnapshotInput,
@@ -711,6 +717,167 @@ function resolveProceduralCityTheme(
   return eraPreset === 'modern' ? 'modern-atlas' : 'parchment-fantasy';
 }
 
+function pickPreferredTierIdForWorldbookLandmark(
+  tiers: readonly CityTierSpec[],
+  category: CityLandmarkCategory,
+): string {
+  if (tiers.length === 0) return 'floor-1f';
+  const sortedAsc = [...tiers].sort((a, b) => a.zIndex - b.zIndex);
+  const aboveGround = sortedAsc.filter((t) => t.zIndex >= 0);
+  const underground = sortedAsc.filter((t) => t.zIndex < 0);
+  const ground = aboveGround[0] ?? sortedAsc[0];
+  const top = aboveGround[aboveGround.length - 1] ?? sortedAsc[sortedAsc.length - 1];
+  const mid =
+    aboveGround.length >= 3
+      ? aboveGround[Math.floor(aboveGround.length / 2)]
+      : aboveGround[aboveGround.length - 1] ?? ground;
+
+  if (category === 'black_market' && underground.length > 0) {
+    return underground[underground.length - 1].id;
+  }
+  if (category === 'palace' || category === 'cathedral') {
+    return top.id;
+  }
+  if (
+    category === 'alchemy_guild' ||
+    category === 'academy' ||
+    category === 'library' ||
+    category === 'market'
+  ) {
+    return mid.id;
+  }
+  return ground.id;
+}
+
+/**
+ * Builds a clean, lore-authentic `CityBlueprintSpec` directly from a matched
+ * `WorldbookCityQueryResult` with ZERO fake built-in preset names (`presetId` cleared).
+ */
+export function buildCityBlueprintFromWorldbookQuery(
+  queryRes: WorldbookCityQueryResult,
+  options: {
+    cityTitle: string;
+    settlementKind: SettlementKind;
+    preferredStackMode?: CityStackMode;
+  },
+): CityBlueprintSpec {
+  const cleanTitle =
+    stripCityMapSuffixes(options.cityTitle) ||
+    options.cityTitle.trim() ||
+    queryRes.cityName;
+  const displayTitle = options.cityTitle.trim() || cleanTitle;
+  const nextPrompt = queryRes.promptForBlueprint || queryRes.aggregatedText;
+  const parsed = parseCityBlueprintPrompt(nextPrompt, {
+    title: cleanTitle,
+    settlementKind: options.settlementKind,
+    preferredStackMode: options.preferredStackMode ?? 'single',
+  });
+
+  // Populate landmarks strictly from real worldbook entries (never fallback to fake preset names)
+  const realLandmarks: CityLandmarkSpec[] = [];
+  const seenLmKeys = new Set<string>();
+  let lmSeq = 1;
+
+  for (const lm of queryRes.landmarks) {
+    const cleanName = lm.name.trim();
+    const key = cleanName.toLowerCase();
+    if (!cleanName || seenLmKeys.has(key)) continue;
+    seenLmKeys.add(key);
+    const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
+    realLandmarks.push({
+      id: `wb_lm_${lmSeq++}`,
+      name: cleanName,
+      category: lm.category,
+      tierId: pickPreferredTierIdForWorldbookLandmark(parsed.tiers, lm.category),
+      size: meta?.defaultSize ?? 'medium',
+      districtHint: meta?.defaultDistrict,
+      ...(lm.ringHint ? { ringHint: lm.ringHint } : {}),
+      summary: lm.summary ?? meta?.defaultSummary,
+    });
+  }
+
+  // Only if worldbook yielded no explicit landmarks, adopt parsed landmarks that literally appear in the worldbook prompt
+  if (realLandmarks.length === 0 && nextPrompt) {
+    const promptLower = nextPrompt.toLowerCase();
+    for (const plm of parsed.landmarks) {
+      const cleanName = plm.name.trim();
+      const key = cleanName.toLowerCase();
+      if (!cleanName || seenLmKeys.has(key) || !promptLower.includes(key)) continue;
+      seenLmKeys.add(key);
+      realLandmarks.push({
+        ...plm,
+        id: `wb_lm_${lmSeq++}`,
+      });
+    }
+  }
+
+  const realStreets: CityNamedStreetSpec[] = [];
+  const seenStreetKeys = new Set<string>();
+  const groundTierId =
+    (parsed.tiers.find((t) => t.zIndex === 0) ?? parsed.tiers[0])?.id ?? 'floor-1f';
+  let stSeq = 1;
+
+  for (const stName of queryRes.streets) {
+    const clean = stName.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seenStreetKeys.has(key)) continue;
+    seenStreetKeys.add(key);
+    realStreets.push({
+      id: `wb_st_${stSeq++}`,
+      name: clean,
+      tierId: groundTierId,
+      kind: realStreets.length === 0 ? 'arterial' : 'street',
+    });
+  }
+
+  const normalized = normalizeCityBlueprintSpec(
+    {
+      title: displayTitle,
+      settlementKind: options.settlementKind,
+      stackMode: parsed.stackMode,
+      tiers: parsed.tiers,
+      morphology: queryRes.suggestedMorphology ?? parsed.morphology,
+      wallRings:
+        queryRes.suggestedWallRings !== undefined
+          ? queryRes.suggestedWallRings
+          : parsed.wallRings,
+      waterFeatureMode: queryRes.suggestedWaterMode ?? parsed.waterFeatureMode,
+      cityScale: queryRes.suggestedCityScale ?? parsed.cityScale,
+      prosperity: queryRes.suggestedProsperity ?? parsed.prosperity,
+      landmarks: realLandmarks,
+      namedStreets: realStreets,
+      rawPrompt: nextPrompt,
+    },
+    {
+      title: displayTitle,
+      settlementKind: options.settlementKind,
+    },
+  );
+  delete normalized.presetId;
+  return normalized;
+}
+
+function resolveParentSettlementNameForNode(
+  manifest: AtlasManifest,
+  nodeId: string,
+  allNodes: Record<string, MapDocumentV1>,
+): string | null {
+  const stub = manifest.nodes[nodeId];
+  if (!stub?.parentNodeId || stub.parentAnchorRef?.layer !== 'settlements') {
+    return null;
+  }
+  const parentDoc = allNodes[stub.parentNodeId];
+  if (!parentDoc) return null;
+  const entityId = stub.parentAnchorRef.entityId;
+  const surfaceMatch = parentDoc.layers.settlements.find((s) => s.id === entityId);
+  if (surfaceMatch?.name) return surfaceMatch.name;
+  for (const zl of parentDoc.zLayers ?? []) {
+    const zMatch = (zl.settlements ?? []).find((s) => s.id === entityId);
+    if (zMatch?.name) return zMatch.name;
+  }
+  return null;
+}
+
 const ROAD_DENSITY_TOAST_LABELS: Record<RoadDensityTier, string> = {
   sparse: '精简主干',
   standard: '标准路网',
@@ -795,6 +962,7 @@ export interface UseMapStudioReturn {
   // Infinite Atlas Tree & Lazy Drill-down
   atlasManifest: AtlasManifest;
   activeNodeId: string;
+  activeParentSettlementName: string | null;
   atlasBreadcrumb: MapNodeStub[];
   materializedNodes: MapNodeStub[];
   nodesById: Record<string, MapDocumentV1>;
@@ -818,6 +986,7 @@ export interface UseMapStudioReturn {
   navigateToParentNode: () => void;
   rerollStreetLayout: () => boolean;
   rerollChildCityNode: (childNodeId: string) => boolean;
+  rebuildCurrentCityFromWorldbook: () => boolean;
   cityBlueprintModalState: CityBlueprintModalState;
   openCityBlueprintModal: (opts: {
     mode: CityBlueprintModalMode;
@@ -1402,6 +1571,10 @@ export function useMapStudio(): UseMapStudioReturn {
     () => getNodeBreadcrumb(atlasManifest, activeNodeId),
     [activeNodeId, atlasManifest],
   );
+  const activeParentSettlementName = useMemo(
+    () => resolveParentSettlementNameForNode(atlasManifest, activeNodeId, nodesById),
+    [activeNodeId, atlasManifest, nodesById],
+  );
   const materializedNodes = useMemo(
     () => listMaterializedNodes(atlasManifest),
     [atlasManifest],
@@ -1745,6 +1918,7 @@ export function useMapStudio(): UseMapStudioReturn {
         currentBackdrop,
         6,
         16,
+        { hasStreetLayout: Boolean(sceneRef.current.streetLayout) },
       );
       const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
       commitViewport(next, true);
@@ -3435,11 +3609,13 @@ export function useMapStudio(): UseMapStudioReturn {
       ? resolveBackdropBounds(curBackdrop, curScene.width, curScene.height)
       : undefined;
 
+    const hasBackdrop = Boolean(curDoc.view.backdrop || curBackdrop);
     const plan = buildGeographySculptPlanFromWorldbook(
       wb,
       curScene.width,
       curScene.height,
       backdropBounds,
+      { hasBackdrop },
     );
 
     const sculptInputWithScale = {
@@ -3556,13 +3732,14 @@ export function useMapStudio(): UseMapStudioReturn {
       }
     }
 
-    // Automatically turn ON contours so the user immediately sees sculpted topography
+    // Automatically turn ON contours (and translucent hypsometric wash on backdrops) so sculpted relief pops immediately
     const finalDoc = deepClone(workingDoc);
     finalDoc.view = {
       ...finalDoc.view,
       layerVisibility: {
         ...finalDoc.view.layerVisibility,
         contours: true,
+        ...(hasBackdrop ? { hypsometric: true } : {}),
       },
     };
     const waterFeaturesAdded = sculpted.riversAdded + sculpted.lakesAdded;
@@ -5408,6 +5585,35 @@ export function useMapStudio(): UseMapStudioReturn {
               )
             : parentDoc.view.themeId;
 
+        let resolvedCityBlueprint = options?.cityBlueprint;
+        if (
+          !resolvedCityBlueprint &&
+          resolvedChildGeneratorId === 'settlement-street' &&
+          mountedWorldbookRef.current
+        ) {
+          const anchorSettlement =
+            anchorRef.layer === 'settlements'
+              ? parentDoc.layers.settlements.find((s) => s.id === anchorRef.entityId) ??
+                (resolveActiveZLayer(parentDoc).settlements ?? []).find(
+                  (s) => s.id === anchorRef.entityId,
+                )
+              : undefined;
+          const queryTargetTitle = options?.title?.trim() || anchorSettlement?.name || '';
+          if (queryTargetTitle || anchorSettlement?.name) {
+            const wbCity = queryWorldbookForCity(
+              mountedWorldbookRef.current,
+              queryTargetTitle || anchorSettlement!.name,
+              { parentSettlementName: anchorSettlement?.name },
+            );
+            if (wbCity.totalMatchedCount > 0) {
+              resolvedCityBlueprint = buildCityBlueprintFromWorldbookQuery(wbCity, {
+                cityTitle: options?.title?.trim() || anchorSettlement?.name || wbCity.cityName,
+                settlementKind: anchorSettlement?.kind ?? 'city',
+              });
+            }
+          }
+        }
+
         const materialized = materializeChildNode(
           atlasManifestRef.current,
           parentDoc,
@@ -5425,8 +5631,8 @@ export function useMapStudio(): UseMapStudioReturn {
             scaleKind: options?.scaleKind,
             themeId: resolvedChildThemeId,
             backdrop: ingestedBackdrop,
-            cityBlueprint: options?.cityBlueprint,
-            settlementKind: options?.cityBlueprint?.settlementKind,
+            cityBlueprint: resolvedCityBlueprint,
+            settlementKind: resolvedCityBlueprint?.settlementKind,
             activate: true,
           },
         );
@@ -5815,6 +6021,68 @@ export function useMapStudio(): UseMapStudioReturn {
     [rebuildCityNodeInPlace],
   );
 
+  const rebuildCurrentCityFromWorldbook = useCallback((): boolean => {
+    const wb = mountedWorldbookRef.current;
+    if (!wb) {
+      showToast('请先挂载世界书后再使用世界书重建城池', 'warning');
+      return false;
+    }
+
+    const curNodeId = activeNodeIdRef.current;
+    const curDoc = docRef.current;
+    const curScene = sceneRef.current;
+    const parentSettlementName = resolveParentSettlementNameForNode(
+      atlasManifestRef.current,
+      curNodeId,
+      nodesByIdRef.current,
+    );
+
+    const queryRes = queryWorldbookForCity(wb, curDoc.meta.title, {
+      parentSettlementName: parentSettlementName ?? undefined,
+    });
+    if (queryRes.totalMatchedCount === 0) {
+      showToast(
+        `在世界书「${wb.sourceName}」中未找到与「${stripCityMapSuffixes(curDoc.meta.title) || curDoc.meta.title}」匹配的城池设定`,
+        'warning',
+      );
+      return false;
+    }
+
+    const curStub = atlasManifestRef.current.nodes[curNodeId];
+    const parentDoc = curStub?.parentNodeId
+      ? nodesByIdRef.current[curStub.parentNodeId]
+      : undefined;
+    const parentSettlement =
+      parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
+        ? parentDoc.layers.settlements.find((s) => s.id === curStub.parentAnchorRef?.entityId)
+        : undefined;
+    const prevLayout = curDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
+      | { settlementKind?: SettlementKind }
+      | undefined;
+    const settlementKind: SettlementKind =
+      curScene.streetLayout?.settlementKind ??
+      prevLayout?.settlementKind ??
+      parentSettlement?.kind ??
+      'city';
+
+    const wbBlueprint = buildCityBlueprintFromWorldbookQuery(queryRes, {
+      cityTitle: curDoc.meta.title,
+      settlementKind,
+    });
+
+    const ok = rebuildCityNodeInPlace(curNodeId, {
+      blueprint: wbBlueprint,
+      isReroll: false,
+    });
+    if (ok) {
+      showToast(
+        `已按世界书「${wb.sourceName}」${queryRes.totalMatchedCount} 条设定重建「${queryRes.cityName}」（${wbBlueprint.landmarks.length} 处地标 · ${wbBlueprint.namedStreets.length} 条街，按 Ctrl+Z 可一键撤销）`,
+        'success',
+      );
+    }
+    return ok;
+  }, [rebuildCityNodeInPlace, showToast]);
+
   const openCityBlueprintModal = useCallback(
     (opts: {
       mode: CityBlueprintModalMode;
@@ -5936,6 +6204,17 @@ export function useMapStudio(): UseMapStudioReturn {
           : cur[layerId as LayerId] !== false;
       const nextVal = value !== undefined ? value : !currentVal;
       const nextVis: LayerVisibility = { ...cur, [layerId]: nextVal };
+      if (
+        layerId === 'contours' &&
+        nextVal === true &&
+        (docRef.current.view.themeId === 'tracing-overlay' ||
+          Boolean(
+            resolveActiveBackdrop(docRef.current, resolveActiveZLayer(docRef.current)),
+          )) &&
+        cur.hypsometric !== true
+      ) {
+        nextVis.hypsometric = true;
+      }
       const nextDoc: MapDocumentV1 = {
         ...docRef.current,
         view: {
@@ -7866,6 +8145,7 @@ export function useMapStudio(): UseMapStudioReturn {
     hasManualEdits,
     atlasManifest,
     activeNodeId,
+    activeParentSettlementName,
     atlasBreadcrumb,
     materializedNodes,
     nodesById,
@@ -7877,6 +8157,7 @@ export function useMapStudio(): UseMapStudioReturn {
     navigateToParentNode,
     rerollStreetLayout,
     rerollChildCityNode,
+    rebuildCurrentCityFromWorldbook,
     cityBlueprintModalState,
     openCityBlueprintModal,
     closeCityBlueprintModal,

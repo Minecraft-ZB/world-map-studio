@@ -18,11 +18,13 @@ import type {
 export const DEFAULT_MIN_SCALE = 0.25;
 export const DEFAULT_MAX_SCALE = 8;
 export const DEFAULT_BACKDROP_MAX_SCALE = 16;
+export const DEFAULT_CITY_MAX_SCALE = 16;
 
 /**
- * Dynamically widens maximum zoom ceiling when a super-HD backdrop image is active
- * (e.g. a 14K 14594×8322 image fitted into 1600×912 needs ~9.1x for 1:1 native detail,
- * allowing up to `capMaxZoom` = 16x for crisp inspection).
+ * Dynamically widens maximum zoom ceiling when a super-HD backdrop image OR
+ * a structured true-scale street layout is active (e.g. a 14K backdrop or a
+ * 10,000-roof megacity street plan unlocking up to `DEFAULT_CITY_MAX_SCALE` = 16x
+ * for lossless native-vector inspection).
  */
 export function computeDynamicMaxZoom(
   sceneWidth: number,
@@ -34,9 +36,16 @@ export function computeDynamicMaxZoom(
   } | null,
   baseMaxZoom = 6,
   capMaxZoom = DEFAULT_BACKDROP_MAX_SCALE,
+  options?: { hasStreetLayout?: boolean },
 ): number {
   const safeBase = Math.max(1, Number.isFinite(baseMaxZoom) ? baseMaxZoom : 6);
-  const safeCap = Math.max(safeBase, Number.isFinite(capMaxZoom) ? capMaxZoom : DEFAULT_BACKDROP_MAX_SCALE);
+  const safeCap = Math.max(
+    safeBase,
+    Number.isFinite(capMaxZoom) ? capMaxZoom : DEFAULT_BACKDROP_MAX_SCALE,
+  );
+  if (options?.hasStreetLayout === true) {
+    return Math.max(safeBase, Math.min(safeCap, DEFAULT_CITY_MAX_SCALE));
+  }
   if (!backdrop || !backdrop.width || !backdrop.height) {
     return safeBase;
   }
@@ -266,7 +275,7 @@ export function focusBoundsInViewport(
     scale = Math.min(safeMaxZoom, sx, sy);
   }
 
-  scale = clamp(scale, DEFAULT_MIN_SCALE, DEFAULT_MAX_SCALE);
+  scale = clamp(scale, DEFAULT_MIN_SCALE, Math.max(DEFAULT_MAX_SCALE, safeMaxZoom));
 
   return {
     tx: vw * 0.5 - cx * scale,
@@ -285,13 +294,15 @@ export function focusPointInViewport(
   scale: number,
   viewportWidth: number,
   viewportHeight: number,
+  maxScale = DEFAULT_CITY_MAX_SCALE,
 ): ViewportTransform {
   const vw = safePositive(viewportWidth, 1280);
   const vh = safePositive(viewportHeight, 720);
+  const safeMax = Math.max(DEFAULT_MAX_SCALE, safePositive(maxScale, DEFAULT_CITY_MAX_SCALE));
   const clampedScale = clamp(
     safePositive(scale, 1),
     DEFAULT_MIN_SCALE,
-    DEFAULT_MAX_SCALE,
+    safeMax,
   );
   return {
     tx: vw * 0.5 - worldPoint[0] * clampedScale,
@@ -325,12 +336,14 @@ export function viewportStateToTransform(
   state: ViewportState,
   viewportWidth: number,
   viewportHeight: number,
+  maxScale = DEFAULT_CITY_MAX_SCALE,
 ): ViewportTransform {
   return focusPointInViewport(
     state.center,
     state.zoom,
     viewportWidth,
     viewportHeight,
+    maxScale,
   );
 }
 

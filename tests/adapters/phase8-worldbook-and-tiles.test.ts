@@ -411,7 +411,8 @@ describe('Phase 8 ①: Generic 320-entry SillyTavern Worldbook Geo Indexer, Deep
     expect(plan.sculptInput.baseLandFill).toBe(true);
     expect((plan.sculptInput.elevationAnchors ?? []).length).toBeGreaterThan(10);
     expect((plan.sculptInput.biomeZones ?? []).length).toBeGreaterThan(5);
-    expect((plan.sculptInput.rivers ?? []).length).toBeGreaterThanOrEqual(1);
+    expect((plan.sculptInput.rivers ?? []).length).toBe(0);
+    expect((plan.sculptInput.riverSeedAnchors ?? []).length).toBeGreaterThanOrEqual(1);
     expect((plan.sculptInput.lakes ?? []).length).toBeGreaterThanOrEqual(1);
     expect(plan.settlementsToCreate.length).toBeGreaterThanOrEqual(6);
     expect(plan.preferredRoutePairs.length).toBeGreaterThanOrEqual(8);

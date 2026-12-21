@@ -7,7 +7,10 @@
  * timeline snapshots, 50-step Undo/Redo manager, and precision hit-testing.
  */
 
-import type { WorldEngineAPI } from '../schema/engine-contract';
+import type {
+  FineUrbanBuildingSynthesisResult,
+  WorldEngineAPI,
+} from '../schema/engine-contract';
 import {
   computeBoundaryAnchors,
   createAtlasManifest,
@@ -40,6 +43,7 @@ import {
   generateSettlementStreetMap,
   getSettlementMetersPerUnit,
   resolveStreetStyle,
+  synthesizeFineUrbanBuildings,
 } from '../generators/settlementStreetGenerator';
 import {
   BATHYMETRY_ZONE_THRESHOLDS,
@@ -174,6 +178,7 @@ export {
   generateSettlementStreetMap,
   getSettlementMetersPerUnit,
   resolveStreetStyle,
+  synthesizeFineUrbanBuildings,
   // Multi-Tier City Blueprint Parser & RPG Presets
   CITY_BLUEPRINT_PRESETS,
   CITY_LANDMARK_CATEGORY_META,
@@ -271,4 +276,5 @@ export type {
   CityLandmarkCategoryMeta,
   ParseCityBlueprintOptions,
   NormalizeCityBlueprintFallback,
+  FineUrbanBuildingSynthesisResult,
 };

@@ -191,14 +191,14 @@ export function cleanOpenRing(ring: readonly Vec2[]): Vec2[] {
   for (let i = 0; i < ring.length; i += 1) {
     const p = ring[i];
     const prev = out[out.length - 1];
-    if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 0.2) {
+    if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 0.05) {
       out.push([p[0], p[1]]);
     }
   }
   if (out.length >= 2) {
     const first = out[0];
     const last = out[out.length - 1];
-    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.45) {
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.08) {
       out.pop();
     }
   }
@@ -362,7 +362,7 @@ export function computePitchedRoofFacets(
 
   const spanL = maxU - minU;
   const spanW = maxV - minV;
-  if (spanL < 4.5 || spanW < 3.5) {
+  if (spanL < 1.0 || spanW < 0.75) {
     return { shadedPoly: null, ridge: null };
   }
 
@@ -392,11 +392,21 @@ export function computePitchedRoofFacets(
     }
   }
 
-  // Deduplicate near-identical crossing points
+  // Deduplicate near-identical crossing points (true-scale 10m houses at 5m/u are ~2u wide)
   const uniqueCrossings: Vec2[] = [];
   for (let i = 0; i < crossings.length; i += 1) {
     const c = crossings[i];
-    if (!uniqueCrossings.some((u) => Math.hypot(u[0] - c[0], u[1] - c[1]) < 0.6)) {
+    let duplicate = false;
+    for (let j = 0; j < uniqueCrossings.length; j += 1) {
+      const u = uniqueCrossings[j];
+      const dx = u[0] - c[0];
+      const dy = u[1] - c[1];
+      if (dx * dx + dy * dy < 0.0225) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) {
       uniqueCrossings.push(c);
     }
   }
@@ -407,9 +417,9 @@ export function computePitchedRoofFacets(
     const p1 = uniqueCrossings[1];
     const ridgeLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
     let ridge: [Vec2, Vec2] | null = null;
-    if (ridgeLen >= 6.5 && spanW >= 4.2) {
-      // Slight gable hip inset so ridge crest looks architectural
-      const inset = ridgeLen >= 16 ? 0.08 : 0.04;
+    if (ridgeLen >= 1.3 && spanW >= 0.95) {
+      // Slight gable hip inset so ridge crest looks architectural at any physical scale
+      const inset = ridgeLen >= 14 ? 0.08 : ridgeLen >= 4 ? 0.05 : 0.03;
       ridge = [
         [p0[0] + (p1[0] - p0[0]) * inset, p0[1] + (p1[1] - p0[1]) * inset],
         [p1[0] - (p1[0] - p0[0]) * inset, p1[1] - (p1[1] - p0[1]) * inset],
@@ -417,13 +427,13 @@ export function computePitchedRoofFacets(
     }
     const shadedArea = Math.abs(signedRingAreaScreenYDown(cleanShaded));
     return {
-      shadedPoly: cleanShaded.length >= 3 && shadedArea > 2.5 ? cleanShaded : null,
+      shadedPoly: cleanShaded.length >= 3 && shadedArea > 0.2 ? cleanShaded : null,
       ridge,
     };
   }
 
   // Fallback for complex/concave footprints: crisp ridge spine only (no bridge artifacts)
-  if (spanL >= 10 && spanW >= 5) {
+  if (spanL >= 3.0 && spanW >= 1.6) {
     const halfSpan = spanL * 0.34;
     return {
       shadedPoly: null,
@@ -502,7 +512,12 @@ function hashText(text: string): number {
  */
 export function computeDockedSailboats(
   waterFeatures: readonly StreetWaterFeature[],
+  metersPerUnit?: number,
 ): DockedSailboat[] {
+  const unitScale =
+    typeof metersPerUnit === 'number' && Number.isFinite(metersPerUnit) && metersPerUnit > 0
+      ? Math.max(0.36, Math.min(1.35, 2.0 / metersPerUnit))
+      : 1;
   const boats: DockedSailboat[] = [];
   for (let wi = 0; wi < waterFeatures.length; wi += 1) {
     const wf = waterFeatures[wi];
@@ -544,13 +559,13 @@ export function computeDockedSailboats(
 
       const pierLen = maxU - minU;
       const pierW = maxV - minV;
-      if (pierLen < 14) continue;
+      if (pierLen < 14 * unitScale) continue;
 
       const h = hashText(`${wf.id}_pier_${pi}`);
-      const desiredCount = pierLen >= 42 ? 2 : 1;
+      const desiredCount = pierLen >= 42 * unitScale ? 2 : 1;
       const nx = -sinA;
       const ny = cosA;
-      const sideOffset = pierW * 0.5 + 6.2;
+      const sideOffset = pierW * 0.5 + 6.2 * unitScale;
 
       for (let bi = 0; bi < desiredCount; bi += 1) {
         const sideSign = ((h >> bi) & 1) === 0 ? 1 : -1;
@@ -568,7 +583,8 @@ export function computeDockedSailboats(
           const overlapsPier = wf.piers.some((other) => pointInRing(cand, other));
           if (overlapsPier) continue;
           const tooClose = boats.some(
-            (b) => Math.hypot(b.position[0] - cand[0], b.position[1] - cand[1]) < 15.5,
+            (b) =>
+              Math.hypot(b.position[0] - cand[0], b.position[1] - cand[1]) < 15.5 * unitScale,
           );
           if (tooClose) continue;
           chosenPos = cand;
@@ -578,8 +594,8 @@ export function computeDockedSailboats(
 
         const bh = hashText(`${wf.id}_boat_${pi}_${bi}`);
         const yawJitter = (((bh & 31) / 31) - 0.5) * 0.24;
-        const length = 11.5 + ((bh >> 5) & 7) * 0.55;
-        const beam = 4.6 + ((bh >> 8) & 3) * 0.45;
+        const length = (11.5 + ((bh >> 5) & 7) * 0.55) * unitScale;
+        const beam = (4.6 + ((bh >> 8) & 3) * 0.45) * unitScale;
         const hasSail = ((bh >> 10) % 10) < 7;
         const sailFlip: 1 | -1 = ((bh >> 14) & 1) === 0 ? 1 : -1;
 
@@ -703,7 +719,7 @@ export function resolveLandmarkBadgeRadius(size: CityLandmarkSize, scaleComp: nu
 export function resolveLandmarkTitleFontSize(size: CityLandmarkSize, scaleComp: number): number {
   const base =
     size === 'monumental' ? 12.5 : size === 'large' ? 11.4 : size === 'medium' ? 10.6 : 9.8;
-  return Math.max(9.2, base * scaleComp);
+  return Math.max(1.4, base * scaleComp);
 }
 
 export function resolveLandmarkAnchorPoint(lm: RenderedCityLandmark): Vec2 {
@@ -741,22 +757,23 @@ function computeLeaderLineEndpoints(
   badgeR: number,
   labelCenter: Vec2,
   labelBox: BBox,
+  scaleComp = 1,
 ): [Vec2, Vec2] | null {
   const dx = labelCenter[0] - badgePos[0];
   const dy = labelCenter[1] - badgePos[1];
   const dist = Math.hypot(dx, dy);
-  if (dist < badgeR + 6) return null;
+  if (dist < badgeR + 6 * scaleComp) return null;
 
   const ux = dx / dist;
   const uy = dy / dist;
   const start: Vec2 = [
-    badgePos[0] + ux * (badgeR + 2.2),
-    badgePos[1] + uy * (badgeR + 2.2),
+    badgePos[0] + ux * (badgeR + 2.2 * scaleComp),
+    badgePos[1] + uy * (badgeR + 2.2 * scaleComp),
   ];
 
   // Intersect ray from labelCenter back toward badgePos with the label bounding box
-  const halfW = (labelBox[2] - labelBox[0]) * 0.5 + 1.5;
-  const halfH = (labelBox[3] - labelBox[1]) * 0.5 + 1.5;
+  const halfW = (labelBox[2] - labelBox[0]) * 0.5 + 1.5 * scaleComp;
+  const halfH = (labelBox[3] - labelBox[1]) * 0.5 + 1.5 * scaleComp;
   const tx = Math.abs(ux) > 1e-6 ? halfW / Math.abs(ux) : Infinity;
   const ty = Math.abs(uy) > 1e-6 ? halfH / Math.abs(uy) : Infinity;
   const backDist = Math.min(tx, ty);
@@ -765,7 +782,7 @@ function computeLeaderLineEndpoints(
     labelCenter[1] - uy * backDist,
   ];
 
-  if (Math.hypot(end[0] - start[0], end[1] - start[1]) < 4) return null;
+  if (Math.hypot(end[0] - start[0], end[1] - start[1]) < 4 * scaleComp) return null;
   return [start, end];
 }
 
@@ -821,10 +838,10 @@ export function solveMegacityLabels(
     const badgeR = resolveLandmarkBadgeRadius(lm.size, scaleComp);
     landmarkCenters.push(center);
     hardBoxes.push([
-      center[0] - badgeR - 3,
-      center[1] - badgeR - 3,
-      center[0] + badgeR + 3,
-      center[1] + badgeR + 3,
+      center[0] - badgeR - 3 * scaleComp,
+      center[1] - badgeR - 3 * scaleComp,
+      center[0] + badgeR + 3 * scaleComp,
+      center[1] + badgeR + 3 * scaleComp,
     ]);
     if (lm.footprint.length >= 3) {
       footprintObstacles.push({ id: lm.id, box: computeRingBBox(lm.footprint) });
@@ -834,7 +851,12 @@ export function solveMegacityLabels(
   for (let i = 0; i < rawVerticalLinks.length; i += 1) {
     const [vx, vy] = rawVerticalLinks[i].position;
     const vr = 9.2 * scaleComp;
-    hardBoxes.push([vx - vr - 2.5, vy - vr - 2.5, vx + vr + 2.5, vy + vr + 2.5]);
+    hardBoxes.push([
+      vx - vr - 2.5 * scaleComp,
+      vy - vr - 2.5 * scaleComp,
+      vx + vr + 2.5 * scaleComp,
+      vy + vr + 2.5 * scaleComp,
+    ]);
   }
 
   // Collect major arterial & rail segments as soft avoidance obstacles
@@ -872,20 +894,20 @@ export function solveMegacityLabels(
         : [center[0], center[1], center[0], center[1]];
 
     const southDrop = Math.max(
-      badgeR + halfH + 4,
-      Math.min(badgeR + halfH + 17, fpMaxY - center[1] + halfH + 3.5),
+      badgeR + halfH + 4 * scaleComp,
+      Math.min(badgeR + halfH + 17 * scaleComp, fpMaxY - center[1] + halfH + 3.5 * scaleComp),
     );
     const northLift = Math.max(
-      badgeR + halfH + 4.5,
-      Math.min(badgeR + halfH + 17, center[1] - fpMinY + halfH + 3.5),
+      badgeR + halfH + 4.5 * scaleComp,
+      Math.min(badgeR + halfH + 17 * scaleComp, center[1] - fpMinY + halfH + 3.5 * scaleComp),
     );
     const eastShift = Math.max(
-      badgeR + halfW + 5,
-      Math.min(badgeR + halfW + 18, fpMaxX - center[0] + halfW + 3.5),
+      badgeR + halfW + 5 * scaleComp,
+      Math.min(badgeR + halfW + 18 * scaleComp, fpMaxX - center[0] + halfW + 3.5 * scaleComp),
     );
     const westShift = Math.max(
-      badgeR + halfW + 5,
-      Math.min(badgeR + halfW + 18, center[0] - fpMinX + halfW + 3.5),
+      badgeR + halfW + 5 * scaleComp,
+      Math.min(badgeR + halfW + 18 * scaleComp, center[0] - fpMinX + halfW + 3.5 * scaleComp),
     );
 
     const evaluateCandidate = (
@@ -899,7 +921,7 @@ export function solveMegacityLabels(
         cand[1] + halfH,
       ];
       // Enforce 2px breathing gutter against already-placed labels so text pills never touch
-      const gutterBox = inflateBox(box, 1.8);
+      const gutterBox = inflateBox(box, 1.8 * scaleComp);
       let hardOverlap = 0;
       for (let b = 0; b < placedLabelBoxes.length; b += 1) {
         hardOverlap += boxOverlapAreaBBox(gutterBox, placedLabelBoxes[b]);
@@ -1043,7 +1065,7 @@ export function solveMegacityLabels(
     }
 
     const leaderLine = chosenNeedsLeader
-      ? computeLeaderLineEndpoints(center, badgeR, chosenPos, chosenBox)
+      ? computeLeaderLineEndpoints(center, badgeR, chosenPos, chosenBox, scaleComp)
       : null;
 
     placedLabelBoxes.push(chosenBox);
@@ -1068,7 +1090,7 @@ export function solveMegacityLabels(
     const [x, y] = link.position;
     const r = 9.2 * scaleComp;
     const caption = formatVerticalLinkLabel(link);
-    const fs = Math.max(8.5, 9.2 * scaleComp);
+    const fs = Math.max(1.4, 9.2 * scaleComp);
     const pillW = estimateTextWidth(caption, fs) + 10 * scaleComp;
     const pillH = fs + 5 * scaleComp;
     const halfW = pillW * 0.5;
@@ -1146,24 +1168,24 @@ export function solveMegacityLabels(
     if (seenDistrictNames.has(key)) continue;
 
     const fs = Math.max(
-      10,
+      1.6,
       (dl.ringRole === 'palace' ? 12.2 : dl.ringRole === 'inner' ? 11.4 : 10.8) * scaleComp,
     );
     const tracking = 2.2 * scaleComp;
     const tw = estimateTextWidth(clean, fs, false, tracking);
     const th = fs * 1.25;
-    const halfW = tw * 0.5 + 4;
-    const halfH = th * 0.5 + 3;
+    const halfW = tw * 0.5 + 4 * scaleComp;
+    const halfH = th * 0.5 + 3 * scaleComp;
 
     const [dx0, dy0] = dl.position;
     const shifts: Vec2[] = [
       [dx0, dy0],
-      [dx0, dy0 + 18],
-      [dx0, dy0 - 18],
-      [dx0 + 26, dy0],
-      [dx0 - 26, dy0],
-      [dx0, dy0 + 34],
-      [dx0, dy0 - 34],
+      [dx0, dy0 + 18 * scaleComp],
+      [dx0, dy0 - 18 * scaleComp],
+      [dx0 + 26 * scaleComp, dy0],
+      [dx0 - 26 * scaleComp, dy0],
+      [dx0, dy0 + 34 * scaleComp],
+      [dx0, dy0 - 34 * scaleComp],
     ];
 
     let chosenPos: Vec2 | null = null;

@@ -453,7 +453,10 @@ describe('Phase 5 ①: On-Demand Settlement & Rural Street Generator (settlement
     });
 
     expect(validateDocument(doc).ok).toBe(true);
-    expect(doc.coordinateSystem.scale).toEqual({ units: 'm', unitsPerLogicalUnit: 8 });
+    expect(doc.coordinateSystem.scale).toEqual({
+      units: 'm',
+      unitsPerLogicalUnit: getSettlementMetersPerUnit('port', 'settlement'),
+    });
 
     const scene = buildRenderScene(doc);
     const layout = scene.streetLayout!;

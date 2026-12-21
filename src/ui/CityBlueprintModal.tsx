@@ -38,6 +38,7 @@ import {
   planCityBlueprintWithAi,
   queryWorldbookForCity,
   saveAiVisionConfig,
+  stripCityMapSuffixes,
   type AiVisionProviderConfig,
   type SavedAiVisionProfile,
   type WorldbookCityQueryResult,
@@ -76,7 +77,11 @@ import {
   type SettlementKind,
   type StreetLayoutScene,
 } from '../schema';
-import { generateRandomSeed, type UseMapStudioReturn } from '../state';
+import {
+  buildCityBlueprintFromWorldbookQuery,
+  generateRandomSeed,
+  type UseMapStudioReturn,
+} from '../state';
 
 interface CityBlueprintModalProps {
   studio: UseMapStudioReturn;
@@ -186,6 +191,30 @@ const QUICK_ADD_LANDMARK_CHIPS: ReadonlyArray<{
 
 const SYSTEM_WORLDBOOK_TITLE_RE =
   /(?:状态栏|属性栏|提示词|写作规则|输出格式|规则说明|更新日志|思维链|系统提示|变量|正则|前端|美化|mvu|ooc|system|prompt|rules?|template|regex)/i;
+
+const BUILTIN_PRESET_ID_SET = new Set(CITY_BLUEPRINT_PRESETS.map((p) => p.id));
+const BUILTIN_PRESET_LANDMARK_NAMES = new Set(
+  CITY_BLUEPRINT_PRESETS.flatMap((p) => p.blueprint.landmarks.map((l) => l.name.trim())),
+);
+
+function isBuiltInOrUntailoredBlueprint(
+  bp: CityBlueprintSpec,
+  hasAppliedWorldbook: boolean,
+): boolean {
+  if (bp.presetId && BUILTIN_PRESET_ID_SET.has(bp.presetId)) {
+    return true;
+  }
+  if (hasAppliedWorldbook) {
+    return false;
+  }
+  if (bp.landmarks.length === 0) {
+    return true;
+  }
+  const presetHitCount = bp.landmarks.filter((l) =>
+    BUILTIN_PRESET_LANDMARK_NAMES.has(l.name.trim()),
+  ).length;
+  return presetHitCount >= 2;
+}
 
 function makeLocalId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -427,7 +456,7 @@ function extractCityLoreFromWorldbookFile(
         }
       }
 
-      const cityKey = cityName.trim().toLowerCase();
+      const cityKey = (stripCityMapSuffixes(cityName) || cityName.trim()).toLowerCase();
       const scored: Array<{ score: number; text: string }> = [];
 
       for (const entry of rawEntries) {
@@ -487,6 +516,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     document: doc,
     scene,
     activeZLayer,
+    activeParentSettlementName,
     nodesById,
     getNodeDocument,
     cityBlueprintModalState,
@@ -541,6 +571,10 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         targetSettlement?.kind ??
         'city')
       : targetSettlement?.kind ?? 'city';
+
+  const effectiveParentSettlementName = isReshapeCurrent
+    ? activeParentSettlementName ?? undefined
+    : targetSettlement?.name ?? undefined;
 
   const [cityTitle, setCityTitle] = useState<string>(initialCityTitle);
   const [promptText, setPromptText] = useState<string>('');
@@ -619,7 +653,44 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       setBlueprint(initialBp);
       setPromptText(initialBp.rawPrompt ?? '');
     } else {
-      // Pick a fitting default preset based on settlement kind
+      // Auto-hydrate directly from mounted worldbook whenever it matches this city (ZERO fake presets!)
+      if (mountedWorldbook) {
+        const autoQuery = queryWorldbookForCity(mountedWorldbook, initialCityTitle, {
+          parentSettlementName: effectiveParentSettlementName,
+        });
+        if (autoQuery.totalMatchedCount > 0) {
+          const wbBp = buildCityBlueprintFromWorldbookQuery(autoQuery, {
+            cityTitle: initialCityTitle,
+            settlementKind: initialSettlementKind,
+          });
+          setBlueprint(wbBp);
+          setPromptText(wbBp.rawPrompt ?? autoQuery.promptForBlueprint);
+          setWorldbookName(mountedWorldbook.sourceName);
+          setWorldbookExcerpt(autoQuery.aggregatedText);
+          const featureParts: string[] = [];
+          if (autoQuery.suggestedWallRings !== undefined) {
+            featureParts.push(`${autoQuery.suggestedWallRings} 环城墙`);
+          }
+          if (autoQuery.districts.length > 0) {
+            featureParts.push(`${autoQuery.districts.length} 处街区`);
+          }
+          if (wbBp.landmarks.length > 0) {
+            featureParts.push(`${wbBp.landmarks.length} 处地标`);
+          }
+          if (wbBp.namedStreets.length > 0) {
+            featureParts.push(`${wbBp.namedStreets.length} 条街道`);
+          }
+          setPlannerNotice({
+            tone: 'success',
+            message: `已自动从当前世界书「${mountedWorldbook.sourceName}」载入「${autoQuery.cityName}」真实设定 ${autoQuery.totalMatchedCount} 条${
+              featureParts.length > 0 ? `（含 ${featureParts.join(' / ')}）` : ''
+            }，已跳过默认预设模板。`,
+          });
+          return;
+        }
+      }
+
+      // Pick a fitting default preset based on settlement kind ONLY when no worldbook lore matches
       const defaultPreset =
         (initialSettlementKind === 'port'
           ? CITY_BLUEPRINT_PRESETS.find(
@@ -681,8 +752,18 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
 
   const mountedCityQuery = useMemo<WorldbookCityQueryResult | null>(() => {
     if (!isOpen || !mountedWorldbook || !effectiveTargetCityName) return null;
-    return queryWorldbookForCity(mountedWorldbook, effectiveTargetCityName);
-  }, [effectiveTargetCityName, isOpen, mountedWorldbook]);
+    return queryWorldbookForCity(mountedWorldbook, effectiveTargetCityName, {
+      parentSettlementName: effectiveParentSettlementName,
+    });
+  }, [effectiveParentSettlementName, effectiveTargetCityName, isOpen, mountedWorldbook]);
+
+  const showReplacePresetWithWorldbookCta = Boolean(
+    isReshape &&
+      mountedWorldbook &&
+      mountedCityQuery &&
+      mountedCityQuery.totalMatchedCount > 0 &&
+      isBuiltInOrUntailoredBlueprint(blueprint, Boolean(worldbookName)),
+  );
 
   if (!isOpen) {
     return null;
@@ -809,86 +890,18 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
   const applyWorldbookCityQueryResult = (
     queryRes: WorldbookCityQueryResult,
     sourceLabel: string,
-  ) => {
+  ): CityBlueprintSpec => {
     const targetName = cityTitle.trim() || initialCityTitle;
-    const nextPrompt = queryRes.promptForBlueprint || queryRes.aggregatedText;
-    setWorldbookName(sourceLabel);
-    setWorldbookExcerpt(queryRes.aggregatedText);
-    setPromptText(nextPrompt);
-
-    const parsed = parseCityBlueprintPrompt(nextPrompt, {
-      title: targetName,
+    const wbBlueprint = buildCityBlueprintFromWorldbookQuery(queryRes, {
+      cityTitle: targetName,
       settlementKind: initialSettlementKind,
       preferredStackMode: blueprint.stackMode,
     });
-
-    setBlueprint((prev) => {
-      const mergedLandmarks: CityLandmarkSpec[] = [...parsed.landmarks];
-      const existingLmNames = new Set(
-        mergedLandmarks.map((l) => l.name.trim().toLowerCase()),
-      );
-      for (const lm of queryRes.landmarks) {
-        const cleanName = lm.name.trim();
-        const key = cleanName.toLowerCase();
-        if (!cleanName || existingLmNames.has(key)) continue;
-        existingLmNames.add(key);
-        const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
-        mergedLandmarks.push({
-          id: makeLocalId('wb_lm'),
-          name: cleanName,
-          category: lm.category,
-          tierId: getPreferredTierIdForCategory(parsed.tiers, lm.category),
-          size: meta?.defaultSize ?? 'medium',
-          districtHint: meta?.defaultDistrict,
-          ringHint: lm.ringHint,
-          summary: lm.summary ?? meta?.defaultSummary,
-        });
-      }
-
-      const mergedStreets: CityNamedStreetSpec[] = [...parsed.namedStreets];
-      const existingStreetNames = new Set(
-        mergedStreets.map((st) => st.name.trim().toLowerCase()),
-      );
-      const groundTierId =
-        (parsed.tiers.find((t) => t.zIndex === 0) ?? parsed.tiers[0])?.id ?? 'floor-1f';
-      for (const stName of queryRes.streets) {
-        const clean = stName.trim();
-        const key = clean.toLowerCase();
-        if (!clean || existingStreetNames.has(key)) continue;
-        existingStreetNames.add(key);
-        mergedStreets.push({
-          id: makeLocalId('wb_st'),
-          name: clean,
-          tierId: groundTierId,
-          kind: mergedStreets.length === 0 ? 'arterial' : 'street',
-        });
-      }
-
-      return normalizeCityBlueprintSpec(
-        {
-          ...parsed,
-          morphology: queryRes.suggestedMorphology ?? parsed.morphology ?? prev.morphology,
-          wallRings:
-            queryRes.suggestedWallRings !== undefined
-              ? queryRes.suggestedWallRings
-              : (parsed.wallRings ?? prev.wallRings),
-          waterFeatureMode:
-            queryRes.suggestedWaterMode ??
-            parsed.waterFeatureMode ??
-            prev.waterFeatureMode,
-          cityScale: queryRes.suggestedCityScale ?? parsed.cityScale ?? prev.cityScale,
-          prosperity:
-            queryRes.suggestedProsperity ?? parsed.prosperity ?? prev.prosperity,
-          landmarks: mergedLandmarks,
-          namedStreets: mergedStreets,
-          rawPrompt: nextPrompt,
-        },
-        {
-          title: targetName,
-          settlementKind: initialSettlementKind,
-        },
-      );
-    });
+    const nextPrompt = wbBlueprint.rawPrompt ?? queryRes.promptForBlueprint ?? queryRes.aggregatedText;
+    setWorldbookName(sourceLabel);
+    setWorldbookExcerpt(queryRes.aggregatedText);
+    setPromptText(nextPrompt);
+    setBlueprint(wbBlueprint);
 
     setAiMissingKeyHint(false);
     const featureParts: string[] = [];
@@ -898,8 +911,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     if (queryRes.districts.length > 0) {
       featureParts.push(`${queryRes.districts.length} 处街区`);
     }
-    if (queryRes.landmarks.length > 0) {
-      featureParts.push(`${queryRes.landmarks.length} 处地标`);
+    if (wbBlueprint.landmarks.length > 0) {
+      featureParts.push(`${wbBlueprint.landmarks.length} 处地标`);
+    }
+    if (wbBlueprint.namedStreets.length > 0) {
+      featureParts.push(`${wbBlueprint.namedStreets.length} 条街道`);
     }
     setPlannerNotice({
       tone: 'success',
@@ -907,6 +923,23 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         featureParts.length > 0 ? `（含 ${featureParts.join(' / ')}）` : ''
       }，可直接生成或点击「✨ AI 深度规划」深度扩写。`,
     });
+    return wbBlueprint;
+  };
+
+  const handleReplacePresetAndRebuildFromWorldbook = async () => {
+    if (submitting || aiPlanning || !mountedWorldbook || !mountedCityQuery) return;
+    setSubmitting(true);
+    try {
+      const wbBlueprint = applyWorldbookCityQueryResult(
+        mountedCityQuery,
+        mountedWorldbook.sourceName,
+      );
+      await generateCityFromBlueprint(wbBlueprint, {
+        seed: customSeed.trim() || undefined,
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   /* ---- Worldbook Drop / Upload ---- */
@@ -920,6 +953,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         const cityRes = queryWorldbookForCity(
           mounted,
           cityTitle.trim() || initialCityTitle,
+          { parentSettlementName: effectiveParentSettlementName },
         );
         if (cityRes.totalMatchedCount > 0) {
           applyWorldbookCityQueryResult(cityRes, mounted.sourceName);
@@ -1349,6 +1383,41 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               className="min-w-0 flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
             />
           </div>
+
+          {/* Prominent 1-Click Top CTA when reshaping an untailored preset city while mounted worldbook matches */}
+          {showReplacePresetWithWorldbookCta && mountedWorldbook && mountedCityQuery && (
+            <div
+              role="region"
+              aria-label="用世界书真实设定替换当前预设"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/45 bg-emerald-500/12 px-3.5 py-2.5 text-[12.5px] text-[var(--wms-text)] shadow-xs"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-[var(--wms-text)]">
+                    检测到世界书「{mountedWorldbook.sourceName}」含「{mountedCityQuery.cityName}」真实设定（{mountedCityQuery.totalMatchedCount} 条）
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--wms-text-muted)]">
+                    当前城池仍在使用内置预设，可一键替换为世界书真实的城墙、街区、地标与街道（Ctrl+Z 可撤销）。
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submitting || aiPlanning}
+                onClick={() => void handleReplacePresetAndRebuildFromWorldbook()}
+                aria-label="用世界书真实设定替换当前预设并重建"
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                )}
+                用世界书真实设定替换当前预设并重建
+              </button>
+            </div>
+          )}
 
           {/* ---------- TOP ZONE: Stack Mode 3 Cards + 3 One-Click RPG Presets ---------- */}
           <section className="flex flex-col gap-2.5">

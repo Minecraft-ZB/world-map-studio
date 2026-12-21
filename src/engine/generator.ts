@@ -208,11 +208,116 @@ function samplePointAlongPolyline(
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 }
 
+function computeLocalDownhillAngle(
+  mesh: MeshData,
+  elevation: Float64Array,
+  pos: Vec2,
+  tangentAngle: number,
+): number | null {
+  const centerCell = mesh.findCell(pos[0], pos[1]);
+  if (centerCell < 0 || centerCell >= mesh.cellCount) return null;
+
+  // Gather 1-ring + 2-ring Voronoi neighborhood for smooth local elevation-plane gradient fit
+  const sampleCells = new Set<number>([centerCell]);
+  const ring1 = mesh.cellNeighbors[centerCell];
+  for (let i = 0; i < ring1.length; i += 1) {
+    const nb = ring1[i];
+    sampleCells.add(nb);
+    const ring2 = mesh.cellNeighbors[nb];
+    for (let j = 0; j < ring2.length; j += 1) {
+      sampleCells.add(ring2[j]);
+    }
+  }
+
+  const avgCellSpacing = Math.sqrt((mesh.width * mesh.height) / Math.max(100, mesh.cellCount));
+  const sigma = Math.max(24, avgCellSpacing * 1.45);
+  const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+
+  let wSum = 0;
+  let mx = 0;
+  let my = 0;
+  let me = 0;
+  const cellsArr = Array.from(sampleCells);
+  const weights = new Float64Array(cellsArr.length);
+
+  for (let i = 0; i < cellsArr.length; i += 1) {
+    const cid = cellsArr[i];
+    const cx = mesh.points[cid * 2];
+    const cy = mesh.points[cid * 2 + 1];
+    const dx = cx - pos[0];
+    const dy = cy - pos[1];
+    const w = Math.exp(-(dx * dx + dy * dy) * invTwoSigmaSq);
+    weights[i] = w;
+    wSum += w;
+    mx += w * cx;
+    my += w * cy;
+    me += w * elevation[cid];
+  }
+
+  if (wSum > 1e-9) {
+    mx /= wSum;
+    my /= wSum;
+    me /= wSum;
+
+    let sxx = 0;
+    let sxy = 0;
+    let syy = 0;
+    let sxe = 0;
+    let sye = 0;
+    for (let i = 0; i < cellsArr.length; i += 1) {
+      const cid = cellsArr[i];
+      const w = weights[i];
+      const dx = mesh.points[cid * 2] - mx;
+      const dy = mesh.points[cid * 2 + 1] - my;
+      const de = elevation[cid] - me;
+      sxx += w * dx * dx;
+      sxy += w * dx * dy;
+      syy += w * dy * dy;
+      sxe += w * dx * de;
+      sye += w * dy * de;
+    }
+
+    const det = sxx * syy - sxy * sxy;
+    if (Math.abs(det) > 1e-10) {
+      const gx = (syy * sxe - sxy * sye) / det;
+      const gy = (sxx * sye - sxy * sxe) / det;
+      if (Math.hypot(gx, gy) > 1e-8) {
+        // Strictly downhill direction: negative of weighted local elevation-plane gradient (gx, gy).
+        // Return directly so gentle slopes are never flipped uphill by noisy single-cell discrete probes.
+        return Math.atan2(-gy, -gx);
+      }
+    }
+  }
+
+  // Fallback ONLY when local plane fit is flat/degenerate: probe contour normals against Voronoi elevations
+  const probeStep = Math.max(16, avgCellSpacing * 0.95);
+  const sampleElevAlong = (ang: number, step: number): number | null => {
+    const px = clamp(pos[0] + Math.cos(ang) * step, 1, mesh.width - 1);
+    const py = clamp(pos[1] + Math.sin(ang) * step, 1, mesh.height - 1);
+    const cid = mesh.findCell(px, py, centerCell);
+    return cid >= 0 && cid < mesh.cellCount ? elevation[cid] : null;
+  };
+
+  const n1 = tangentAngle + Math.PI * 0.5;
+  const n2 = tangentAngle - Math.PI * 0.5;
+  for (const mult of [1, 1.85]) {
+    const e1 = sampleElevAlong(n1, probeStep * mult);
+    const e2 = sampleElevAlong(n2, probeStep * mult);
+    if (e1 !== null && e2 !== null && Math.abs(e1 - e2) > 1e-5) {
+      return e1 < e2 ? n1 : n2;
+    }
+  }
+
+  return n1;
+}
+
 function stitchAndSmoothElevationContours(
   buckets: ReadonlyArray<ReadonlyArray<{ from: Vec2; to: Vec2; fromKey: string; toKey: string }>>,
   thresholds: readonly number[],
   width: number,
   height: number,
+  mesh?: MeshData,
+  elevation?: Float64Array,
 ): ElevationContourLevel[] {
   const levels: ElevationContourLevel[] = [];
 
@@ -432,12 +537,88 @@ function stitchAndSmoothElevationContours(
       }
     }
 
+    // Compute downhill hachure ticks (`示坡线`) on every index contour >= 600m using true Voronoi elevation gradient
+    const downhillHachures: Array<{ position: Vec2; downhillAngle: number }> = [];
+    if (isIndex && elevationMeters >= 600 && polylines.length > 0 && mesh && elevation) {
+      const minTickGapSq = 28 * 28;
+      const minLabelClearanceSq = 20 * 20;
+      const maxLevelTicks = 220;
+      const placedTicks: Vec2[] = [];
+
+      for (let p = 0; p < polylines.length && downhillHachures.length < maxLevelTicks; p += 1) {
+        const line = polylines[p];
+        if (line.length < 4) continue;
+        const cumLen: number[] = new Array(line.length);
+        cumLen[0] = 0;
+        let totalLen = 0;
+        for (let k = 0; k < line.length - 1; k += 1) {
+          totalLen += dist(line[k], line[k + 1]);
+          cumLen[k + 1] = totalLen;
+        }
+        if (totalLen < 48) continue;
+
+        const isClosed = polylineIsClosed[p];
+        const tickCount = clamp(Math.floor(totalLen / 62), isClosed ? 3 : 2, 18);
+        const edgeMargin = isClosed ? 0 : Math.min(24, totalLen * 0.14);
+        const span = Math.max(10, totalLen - edgeMargin * 2);
+
+        for (let t = 0; t < tickCount && downhillHachures.length < maxLevelTicks; t += 1) {
+          const frac = isClosed ? (t + 0.5) / tickCount : (t + 0.5) / tickCount;
+          const s = isClosed ? totalLen * frac : edgeMargin + span * frac;
+          const pos = samplePointAlongPolyline(line, cumLen, s);
+
+          if (pos[0] < 14 || pos[0] > width - 14 || pos[1] < 14 || pos[1] > height - 14) {
+            continue;
+          }
+
+          let blockedByLabel = false;
+          for (let q = 0; q < labelAnchors.length; q += 1) {
+            if (distSq(pos, labelAnchors[q].position) < minLabelClearanceSq) {
+              blockedByLabel = true;
+              break;
+            }
+          }
+          if (blockedByLabel) continue;
+
+          let tooClose = false;
+          for (let q = 0; q < placedTicks.length; q += 1) {
+            if (distSq(pos, placedTicks[q]) < minTickGapSq) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+
+          const tanDelta = Math.min(10, totalLen * 0.08);
+          const sPrev = isClosed
+            ? (s - tanDelta + totalLen) % totalLen
+            : Math.max(0, s - tanDelta);
+          const sNext = isClosed
+            ? (s + tanDelta) % totalLen
+            : Math.min(totalLen, s + tanDelta);
+          const pPrev = samplePointAlongPolyline(line, cumLen, sPrev);
+          const pNext = samplePointAlongPolyline(line, cumLen, sNext);
+          const tangentAngle = Math.atan2(pNext[1] - pPrev[1], pNext[0] - pPrev[0]);
+
+          const downhillAngle = computeLocalDownhillAngle(mesh, elevation, pos, tangentAngle);
+          if (downhillAngle === null || !Number.isFinite(downhillAngle)) continue;
+
+          placedTicks.push(pos);
+          downhillHachures.push({
+            position: [Math.round(pos[0] * 100) / 100, Math.round(pos[1] * 100) / 100],
+            downhillAngle: Math.round(downhillAngle * 10000) / 10000,
+          });
+        }
+      }
+    }
+
     levels.push({
       elevationMeters,
       normalizedElevation,
       isIndex,
       polylines,
       labelAnchors,
+      ...(isIndex && elevationMeters >= 600 ? { downhillHachures } : {}),
     });
   }
 
@@ -1210,6 +1391,8 @@ function getOrBuildHydroCoreStage(
         elevContourThresholds,
         width,
         height,
+        mesh,
+        elevation,
       );
 
   // Shallow sea detection: ocean cells within 2 hops of land (or high seafloor)
@@ -3908,6 +4091,14 @@ export function buildRenderScene(
           angle: a.angle,
           text: a.text,
         })),
+        ...(lvl.downhillHachures
+          ? {
+              downhillHachures: lvl.downhillHachures.map((h) => ({
+                position: [h.position[0], h.position[1]] as Vec2,
+                downhillAngle: h.downhillAngle,
+              })),
+            }
+          : {}),
       }));
 
   const scene: RenderScene = {
@@ -4429,8 +4620,486 @@ export interface GeographySculptInput {
   elevationAnchors?: SculptElevationAnchor[];
   biomeZones?: SculptBiomeZone[];
   rivers?: Array<{ name?: string; points: Vec2[]; width?: number }>;
+  /**
+   * Optional river midpoint/corridor seed anchors (e.g. from worldbook entries).
+   * When `!skipSyntheticRivers`, traced strictly downhill via Priority-Flood steepest-descent
+   * over the sculpted Voronoi elevation field (NEVER climbing uphill across mountains).
+   */
+  riverSeedAnchors?: Array<{ name?: string; position: Vec2 }>;
+  /**
+   * When true (e.g. sculpting over an imported artwork backdrop), skips synthetic river tracing
+   * from `riverSeedAnchors` so user artwork is never painted over by generated river paths.
+   */
+  skipSyntheticRivers?: boolean;
   lakes?: Array<{ name?: string; polygon: Vec2[] }>;
   scaleOverride?: { units: MapScaleUnit; unitsPerLogicalUnit: number };
+}
+
+interface TracedDownhillRiverResult {
+  rivers: Array<{ name?: string; points: Vec2[]; width: number }>;
+  carvedCells: number[];
+}
+
+/**
+ * Traces physically valid, strictly downhill rivers across a sculpted Voronoi elevation field
+ * using Priority-Flood depression filling + steepest-descent neighbor hops.
+ *
+ * Guarantees:
+ *  - Every hop follows the steepest strictly-lower neighbor in Priority-Flood `filledElev`.
+ *  - Never climbs an uphill mountain wall (terminates cleanly at basin floor or sea/lake mouth).
+ *  - Gently carves minor valley sills (<= 0.14) and snaps any Chaikin bend vertices that clip
+ *    a higher valley-wall cell back onto the river channel so sampled elevation along EVERY point
+ *    of the final polyline is strictly monotonically non-increasing!
+ */
+function traceDownhillRiversFromElevation(
+  mesh: MeshData,
+  targetElev: Float64Array,
+  seaLevel: number,
+  riverSeedAnchors: ReadonlyArray<{ name?: string; position: Vec2 }>,
+  lakePolygons: readonly Vec2[][],
+): TracedDownhillRiverResult {
+  const n = mesh.cellCount;
+  const width = mesh.width;
+  const height = mesh.height;
+  const rivers: Array<{ name?: string; points: Vec2[]; width: number }> = [];
+  const carvedCells: number[] = [];
+
+  if (n === 0 || riverSeedAnchors.length === 0) {
+    return { rivers, carvedCells };
+  }
+
+  // 1. Classify land vs ocean/lake sinks (including sculpted lake polygons)
+  const lakeBBoxes = lakePolygons.map((poly) => computeBBox(poly));
+  const isWater = new Uint8Array(n);
+  const isOcean = new Uint8Array(n);
+  const isLake = new Uint8Array(n);
+  const isLand = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  let qHead = 0;
+  let qTail = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    let inCustomLake = false;
+    if (lakePolygons.length > 0) {
+      const px = mesh.points[i * 2];
+      const py = mesh.points[i * 2 + 1];
+      for (let lk = 0; lk < lakePolygons.length; lk += 1) {
+        const bb = lakeBBoxes[lk];
+        if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) continue;
+        if (pointInPolygon([px, py], lakePolygons[lk])) {
+          inCustomLake = true;
+          break;
+        }
+      }
+    }
+
+    const water =
+      inCustomLake ||
+      (seaLevel >= 1 ? true : seaLevel <= 0 ? false : targetElev[i] < seaLevel);
+    if (water) {
+      isWater[i] = 1;
+      if (inCustomLake) {
+        isLake[i] = 1;
+      } else if (mesh.cellIsBoundary[i] === 1) {
+        isOcean[i] = 1;
+        queue[qTail++] = i;
+      }
+    } else {
+      isLand[i] = 1;
+    }
+  }
+
+  while (qHead < qTail) {
+    const u = queue[qHead++];
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j += 1) {
+      const nb = nbs[j];
+      if (isWater[nb] === 1 && isOcean[nb] === 0 && isLake[nb] === 0) {
+        isOcean[nb] = 1;
+        queue[qTail++] = nb;
+      }
+    }
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (isWater[i] === 1 && isOcean[i] === 0) {
+      isLake[i] = 1;
+    }
+  }
+
+  // 2. Priority-Flood depression filling (strictly cycle-free downhill DAG)
+  const filledElev = new Float64Array(n);
+  const downhill = new Int32Array(n).fill(-1);
+  const visited = new Uint8Array(n);
+  const heap = new MinHeap(n);
+
+  for (let i = 0; i < n; i += 1) {
+    if (isOcean[i] === 1 || isLake[i] === 1) {
+      visited[i] = 1;
+      filledElev[i] = Math.min(targetElev[i], seaLevel - 0.01);
+      heap.push(i, filledElev[i]);
+    }
+  }
+  if (heap.size === 0) {
+    for (let i = 0; i < n; i += 1) {
+      if (mesh.cellIsBoundary[i] === 1) {
+        visited[i] = 1;
+        filledElev[i] = targetElev[i];
+        heap.push(i, targetElev[i]);
+      }
+    }
+  }
+
+  const FILL_EPS = 1e-4;
+  while (heap.size > 0) {
+    const u = heap.pop();
+    const uElev = filledElev[u];
+    const nbs = mesh.cellNeighbors[u];
+    for (let j = 0; j < nbs.length; j += 1) {
+      const v = nbs[j];
+      if (visited[v] === 0) {
+        visited[v] = 1;
+        const vElev = Math.max(targetElev[v], uElev + FILL_EPS);
+        filledElev[v] = vElev;
+        downhill[v] = u;
+        heap.push(v, vElev);
+      }
+    }
+  }
+
+  // Refine downhill pointer to steepest strictly-lower neighbor in filledElev
+  const landCells: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    if (isLand[i] === 0) continue;
+    landCells.push(i);
+    const myElev = filledElev[i];
+    const nbs = mesh.cellNeighbors[i];
+    let bestNb = downhill[i];
+    let bestSlope = -1;
+    const ix = mesh.points[i * 2];
+    const iy = mesh.points[i * 2 + 1];
+    for (let j = 0; j < nbs.length; j += 1) {
+      const nb = nbs[j];
+      const drop = myElev - filledElev[nb];
+      if (drop > 0) {
+        const d = Math.hypot(mesh.points[nb * 2] - ix, mesh.points[nb * 2 + 1] - iy);
+        const slope = drop / Math.max(1e-3, d);
+        if (slope > bestSlope) {
+          bestSlope = slope;
+          bestNb = nb;
+        }
+      }
+    }
+    downhill[i] = bestNb;
+  }
+
+  if (landCells.length === 0) {
+    return { rivers, carvedCells };
+  }
+
+  // 3. Precompute drainage accumulation & optimal uphill headwater chain in descending filledElev order
+  landCells.sort((a, b) => filledElev[b] - filledElev[a]);
+  const drainArea = new Float64Array(n);
+  const bestUpScore = new Float64Array(n);
+  const bestUpChild = new Int32Array(n).fill(-1);
+  const bestUpSteps = new Int32Array(n);
+
+  for (let i = 0; i < landCells.length; i += 1) {
+    const cid = landCells[i];
+    drainArea[cid] += 1;
+    bestUpScore[cid] = Math.max(bestUpScore[cid], targetElev[cid] * 2.2);
+
+    const target = downhill[cid];
+    if (target >= 0) {
+      drainArea[target] += drainArea[cid];
+      if (isLand[target] === 1 && targetElev[target] <= targetElev[cid] + 0.08) {
+        const candScore = bestUpScore[cid] + 0.045;
+        if (candScore > bestUpScore[target]) {
+          bestUpScore[target] = candScore;
+          bestUpChild[target] = cid;
+          bestUpSteps[target] = bestUpSteps[cid] + 1;
+        }
+      }
+    }
+  }
+
+  const MAX_SILL_CARVE = 0.14;
+  const claimedRiverCells = new Uint8Array(n);
+  const carvedSet = new Set<number>();
+  const floor4 = (v: number): number => Math.floor(clamp01(v) * 10000) / 10000;
+  const tracedChains: Array<{ name?: string; chain: number[] }> = [];
+
+  for (let aIdx = 0; aIdx < riverSeedAnchors.length; aIdx += 1) {
+    const anchor = riverSeedAnchors[aIdx];
+    if (
+      !anchor ||
+      !Array.isArray(anchor.position) ||
+      !Number.isFinite(anchor.position[0]) ||
+      !Number.isFinite(anchor.position[1])
+    ) {
+      continue;
+    }
+
+    let seedCell = mesh.findCell(anchor.position[0], anchor.position[1]);
+    if (seedCell < 0 || seedCell >= n) continue;
+
+    // If anchor sits just offshore or in a lake, snap to the highest-drainage nearby land cell (<= 3 hops)
+    if (isLand[seedCell] === 0) {
+      const seenBfs = new Set<number>([seedCell]);
+      let frontier = [seedCell];
+      let bestLand = -1;
+      let bestDrain = -1;
+      for (let hop = 0; hop < 3 && frontier.length > 0; hop += 1) {
+        const nextFrontier: number[] = [];
+        for (const u of frontier) {
+          for (const nb of mesh.cellNeighbors[u]) {
+            if (seenBfs.has(nb)) continue;
+            seenBfs.add(nb);
+            if (isLand[nb] === 1 && downhill[nb] >= 0) {
+              const score = drainArea[nb] + bestUpSteps[nb] * 2;
+              if (score > bestDrain) {
+                bestDrain = score;
+                bestLand = nb;
+              }
+            }
+            nextFrontier.push(nb);
+          }
+        }
+        frontier = nextFrontier;
+        if (bestLand >= 0) break;
+      }
+      if (bestLand < 0) continue;
+      seedCell = bestLand;
+    }
+
+    // If seedCell sits on a tiny local ridge with < 2 upstream steps, prefer a nearby 1-ring valley cell
+    if (bestUpSteps[seedCell] < 2) {
+      let betterSeed = seedCell;
+      let betterMetric = bestUpSteps[seedCell] * 4 + drainArea[seedCell];
+      const nbs = mesh.cellNeighbors[seedCell];
+      for (let j = 0; j < nbs.length; j += 1) {
+        const nb = nbs[j];
+        if (isLand[nb] === 0 || downhill[nb] < 0) continue;
+        const metric = bestUpSteps[nb] * 4 + drainArea[nb];
+        if (bestUpSteps[nb] >= 2 && metric > betterMetric) {
+          betterMetric = metric;
+          betterSeed = nb;
+        }
+      }
+      seedCell = betterSeed;
+    }
+
+    // 4. Walk upstream along true reverse-DAG headwater chain to find upland source
+    let headCell = seedCell;
+    const upVisited = new Set<number>([headCell]);
+    for (let step = 0; step < 32; step += 1) {
+      const up = bestUpChild[headCell];
+      if (up < 0 || upVisited.has(up) || isLand[up] === 0) break;
+      upVisited.add(up);
+      headCell = up;
+    }
+
+    // 5. Trace strictly downhill along Priority-Flood steepest-descent `downhill[]` hops
+    const chain: number[] = [];
+    const seen = new Set<number>();
+    let curr = headCell;
+    let runningRawElev = targetElev[curr];
+
+    while (curr >= 0 && !seen.has(curr) && chain.length < 96) {
+      if (chain.length > 0 && isLand[curr] === 1) {
+        const rawE = targetElev[curr];
+        // Never climb over a steep mountain barrier; terminate cleanly before any tall uphill ridge!
+        if (rawE - runningRawElev > MAX_SILL_CARVE) {
+          break;
+        }
+        // Never carve or step uphill onto an already-claimed trunk river cell
+        if (claimedRiverCells[curr] === 1 && rawE > runningRawElev) {
+          break;
+        }
+        runningRawElev = Math.min(runningRawElev, rawE);
+      }
+
+      seen.add(curr);
+      chain.push(curr);
+
+      if (isLand[curr] === 0) {
+        break; // Reached ocean or lake mouth!
+      }
+      if (claimedRiverCells[curr] === 1 && chain.length >= 4) {
+        break; // Cleanly joined existing trunk at confluence!
+      }
+      curr = downhill[curr];
+    }
+
+    if (chain.length < 3) continue;
+
+    // Require genuine overall downhill drop from headwater to mouth
+    const headRawElev = targetElev[chain[0]];
+    const tailCell = chain[chain.length - 1];
+    const tailRawElev =
+      isLand[tailCell] === 0
+        ? Math.min(targetElev[tailCell], seaLevel - 0.005)
+        : targetElev[tailCell];
+    if (headRawElev <= tailRawElev + 1e-3) continue;
+
+    // Gently carve minor sills along unclaimed land cells using 4-decimal floored elevations
+    // so every consecutive cell is strictly non-increasing and matches committed CellOverride values exactly.
+    let prevElev = targetElev[chain[0]];
+    for (let k = 1; k < chain.length; k += 1) {
+      const cid = chain[k];
+      if (isLand[cid] === 0) break;
+      if (claimedRiverCells[cid] === 1) {
+        if (targetElev[cid] > prevElev) {
+          chain.length = k;
+        }
+        break;
+      }
+      const curElev = targetElev[cid];
+      if (curElev > prevElev - 0.0004) {
+        const carved = floor4(Math.min(prevElev, Math.max(seaLevel + 0.001, prevElev - 0.0006)));
+        if (carved < curElev) {
+          targetElev[cid] = carved;
+          carvedSet.add(cid);
+        }
+      }
+      prevElev = Math.min(prevElev, targetElev[cid]);
+    }
+
+    if (chain.length < 3) continue;
+
+    for (let k = 0; k < chain.length; k += 1) {
+      if (isLand[chain[k]] === 1) {
+        claimedRiverCells[chain[k]] = 1;
+      }
+    }
+
+    tracedChains.push({
+      ...(anchor.name && anchor.name.trim() ? { name: anchor.name.trim() } : {}),
+      chain,
+    });
+  }
+
+  // 6. Phase B: after ALL valley carving has finalized `targetElev`, smooth and strictly validate every river
+  for (let rIdx = 0; rIdx < tracedChains.length; rIdx += 1) {
+    const { name, chain } = tracedChains[rIdx];
+    const rawPts: Vec2[] = chain.map((cid) => [mesh.points[cid * 2], mesh.points[cid * 2 + 1]]);
+    const smoothed = chaikinSmoothOpen(rawPts, 1, width, height);
+    if (smoothed.length < 3) continue;
+
+    const buildMonotonicPolyline = (candidatePts: readonly Vec2[]): Vec2[] => {
+      const validated: Vec2[] = [];
+      let monoElev = targetElev[chain[0]];
+      let chainCursor = 0;
+
+      for (let k = 0; k < candidatePts.length; k += 1) {
+        let pt: Vec2 = [
+          Math.round(candidatePts[k][0] * 100) / 100,
+          Math.round(candidatePts[k][1] * 100) / 100,
+        ];
+
+        if (k === 0) {
+          const cid0 = mesh.findCell(pt[0], pt[1]);
+          if (cid0 >= 0) {
+            monoElev = targetElev[cid0];
+          }
+          validated.push(pt);
+          continue;
+        }
+
+        const approxChainIdx = Math.max(
+          chainCursor,
+          clamp(
+            Math.round((k / Math.max(1, candidatePts.length - 1)) * (chain.length - 1)),
+            0,
+            chain.length - 1,
+          ),
+        );
+
+        const cid = mesh.findCell(pt[0], pt[1]);
+        const ptElev = cid >= 0 ? targetElev[cid] : monoElev;
+
+        if (cid >= 0 && ptElev > monoElev) {
+          // Pull vertex cleanly back toward the Voronoi channel centerline
+          const anchorPt = rawPts[approxChainIdx];
+          let resolved = false;
+          for (const pull of [0.5, 0.8, 1.0]) {
+            const cand: Vec2 = [
+              Math.round((pt[0] + (anchorPt[0] - pt[0]) * pull) * 100) / 100,
+              Math.round((pt[1] + (anchorPt[1] - pt[1]) * pull) * 100) / 100,
+            ];
+            const cId = mesh.findCell(cand[0], cand[1]);
+            if (cId >= 0 && targetElev[cId] <= monoElev) {
+              pt = cand;
+              resolved = true;
+              break;
+            }
+          }
+
+          // If the centerline cell is still higher than `monoElev` (e.g. previous vertex dipped into a low pocket),
+          // advance downstream along `chain` to find the next cell with elevation <= `monoElev`.
+          if (!resolved) {
+            for (let j = approxChainIdx + 1; j < chain.length; j += 1) {
+              if (targetElev[chain[j]] <= monoElev) {
+                pt = [
+                  Math.round(rawPts[j][0] * 100) / 100,
+                  Math.round(rawPts[j][1] * 100) / 100,
+                ];
+                chainCursor = j;
+                resolved = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // HARD MONOTONIC INVARIANT GATE: never emit ANY vertex whose cell elevation exceeds `monoElev`
+        const finalCid = mesh.findCell(pt[0], pt[1]);
+        if (finalCid < 0) continue;
+        const finalElev = targetElev[finalCid];
+        if (finalElev > monoElev) {
+          continue;
+        }
+
+        const prevPt = validated[validated.length - 1];
+        if (!prevPt || Math.hypot(pt[0] - prevPt[0], pt[1] - prevPt[1]) > 0.5) {
+          validated.push(pt);
+          monoElev = finalElev;
+          chainCursor = Math.max(chainCursor, approxChainIdx);
+        }
+
+        // Once the river enters an ocean or lake cell, terminate cleanly at the mouth
+        if (isLand[finalCid] === 0) {
+          break;
+        }
+      }
+
+      return validated;
+    };
+
+    let validatedPts = buildMonotonicPolyline(smoothed);
+    if (validatedPts.length < 3) {
+      validatedPts = buildMonotonicPolyline(rawPts);
+    }
+    if (validatedPts.length < 3) continue;
+
+    // Require genuine net downhill drop across the emitted polyline
+    const startCid = mesh.findCell(validatedPts[0][0], validatedPts[0][1]);
+    const endPt = validatedPts[validatedPts.length - 1];
+    const endCid = mesh.findCell(endPt[0], endPt[1]);
+    if (startCid < 0 || endCid < 0) continue;
+    if (targetElev[startCid] <= targetElev[endCid] + 1e-3) continue;
+
+    const riverWidth = Math.round(clamp(1.6 + Math.sqrt(chain.length) * 0.24, 1.8, 3.6) * 10) / 10;
+    rivers.push({
+      ...(name ? { name } : {}),
+      points: validatedPts,
+      width: riverWidth,
+    });
+  }
+
+  for (const cid of carvedSet) {
+    carvedCells.push(cid);
+  }
+  return { rivers, carvedCells };
 }
 
 export interface GeographySculptResult {
@@ -4679,12 +5348,13 @@ export function sculptGeographyFromFeatures(
   );
   applyAnchorGroup(anchors.filter((a) => a.kind === 'basin' || a.kind === 'valley'));
 
-  // Commit sculpted elevation overrides
+  // Commit sculpted elevation overrides and sync `targetElev` to exact 4-decimal committed values
   let modifiedCells = 0;
   for (let i = 0; i < n; i += 1) {
     if (touched[i] === 0 && Math.abs(targetElev[i] - origElev[i]) <= 1e-4) continue;
     const key = String(i);
     const rounded = Math.round(clamp01(targetElev[i]) * 10000) / 10000;
+    targetElev[i] = rounded;
     const prev = nextDoc.overrides.cells[key];
     const nextOv: CellOverride = prev ? { ...prev, elevation: rounded } : { elevation: rounded };
     delete nextOv.elevationDelta;
@@ -4831,6 +5501,46 @@ export function sculptGeographyFromFeatures(
       if (lk.name && lk.name.trim().length > 0) entity.name = lk.name.trim();
       mergedLakes.push(entity);
       lakesAdded += 1;
+    }
+  }
+
+  // 8b. Trace true steepest-descent downhill rivers from `riverSeedAnchors` unless skipped (e.g. backdrop artwork)
+  if (
+    input.skipSyntheticRivers !== true &&
+    input.riverSeedAnchors &&
+    input.riverSeedAnchors.length > 0
+  ) {
+    const traced = traceDownhillRiversFromElevation(
+      mesh,
+      targetElev,
+      seaLevel,
+      input.riverSeedAnchors,
+      mergedLakes.map((lk) => lk.polygon),
+    );
+    for (let i = 0; i < traced.carvedCells.length; i += 1) {
+      const cid = traced.carvedCells[i];
+      const key = String(cid);
+      const rounded = Math.round(clamp01(targetElev[cid]) * 10000) / 10000;
+      const prev = nextDoc.overrides.cells[key];
+      const nextOv: CellOverride = prev ? { ...prev, elevation: rounded } : { elevation: rounded };
+      delete nextOv.elevationDelta;
+      nextDoc.overrides.cells[key] = nextOv;
+      if (touched[cid] === 0) {
+        touched[cid] = 1;
+        modifiedCells += 1;
+      }
+    }
+    for (let i = 0; i < traced.rivers.length; i += 1) {
+      const rv = traced.rivers[i];
+      const entity: CustomRiverEntity = {
+        id: nextCustomGeoId('custom_river', usedRiverIds),
+        points: rv.points,
+        width: rv.width,
+        source: 'manual',
+      };
+      if (rv.name) entity.name = rv.name;
+      mergedRivers.push(entity);
+      riversAdded += 1;
     }
   }
 

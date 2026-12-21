@@ -103,6 +103,7 @@ export interface ElevationContourLevel {
   isIndex: boolean;
   polylines: Vec2[][];
   labelAnchors: Array<{ position: Vec2; angle: number; text: string }>;
+  downhillHachures?: Array<{ position: Vec2; downhillAngle: number }>;
 }
 
 export interface TerrainPointSample {
@@ -427,6 +428,10 @@ export interface StreetLayoutScene {
   style: 'walled_city' | 'port_city' | 'rural_village';
   groundTint?: string;
   morphology?: CityMorphology;
+  metersPerUnit?: number;
+  fineBuildingSeed?: string;
+  cityScale?: CityScaleTier;
+  prosperity?: CityProsperityTier;
   wall?: StreetWallRing;
   walls?: StreetWallRing[];
   waterFeatures: StreetWaterFeature[];
@@ -439,6 +444,13 @@ export interface StreetLayoutScene {
   tierMeta?: StreetTierMeta;
   landmarks?: RenderedCityLandmark[];
   verticalLinks?: StreetVerticalLink[];
+}
+
+export interface FineUrbanBuildingSynthesisResult {
+  buildings: StreetBuildingFootprint[];
+  urbanCount: number;
+  suburbCount: number;
+  synthesisMs: number;
 }
 
 export type FeatureSymbolKind =

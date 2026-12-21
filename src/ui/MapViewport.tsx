@@ -19,6 +19,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  BookOpen,
   Check,
   Crop,
   Dices,
@@ -37,6 +38,7 @@ import {
   Waves,
   X,
 } from 'lucide-react';
+import { queryWorldbookForCity } from '../adapters';
 import {
   computeScaleFromTwoPoints,
   hitTest,
@@ -566,6 +568,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     isEmbed,
     controls,
     atlasBreadcrumb,
+    activeParentSettlementName,
     generateDrawerOpen,
     setGenerateDrawerOpen,
     layersSearchOpen,
@@ -613,6 +616,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     createAndEnterChildNode,
     enterChildNode,
     rerollStreetLayout,
+    rebuildCurrentCityFromWorldbook,
+    mountedWorldbook,
     openCityBlueprintModal,
     scalePopoverOpen,
     toggleScalePopover,
@@ -824,8 +829,9 @@ export function MapViewport({ studio }: MapViewportProps) {
         activeBackdrop,
         BASE_MAX_ZOOM,
         BACKDROP_MAX_ZOOM_CAP,
+        { hasStreetLayout: Boolean(scene.streetLayout) },
       ),
-    [activeBackdrop, scene.height, scene.width],
+    [activeBackdrop, scene.height, scene.streetLayout, scene.width],
   );
   const maxZoomRef = useRef<number>(dynamicMaxZoom);
   maxZoomRef.current = dynamicMaxZoom;
@@ -2458,6 +2464,44 @@ export function MapViewport({ studio }: MapViewportProps) {
     !showAutoRunningBar &&
     !showEmptyBackdropAiHint;
 
+  const streetWorldbookMatch = useMemo(() => {
+    if (!showStreetQuickBar || !mountedWorldbook) return null;
+    const res = queryWorldbookForCity(mountedWorldbook, doc.meta.title, {
+      parentSettlementName: activeParentSettlementName ?? undefined,
+    });
+    return res.totalMatchedCount > 0 ? res : null;
+  }, [activeParentSettlementName, doc.meta.title, mountedWorldbook, showStreetQuickBar]);
+
+  const showElevationLegend =
+    !isEmbed &&
+    !panelsHidden &&
+    !scene.streetLayout &&
+    activeZLayer.kind === 'surface' &&
+    (doc.view.layerVisibility.contours === true ||
+      doc.view.layerVisibility.hypsometric === true);
+
+  const elevationLegendStops = useMemo(
+    () =>
+      theme.isDark
+        ? [
+            { label: '深海 -3000m', shortLabel: '-3000m', color: '#1d4ed8' },
+            { label: '海岸 0m', shortLabel: '0m', color: '#38bdf8' },
+            { label: '平原 200m', shortLabel: '200m', color: '#4ade80' },
+            { label: '丘陵 600m', shortLabel: '600m', color: '#fbbf24' },
+            { label: '高原 1500m', shortLabel: '1500m', color: '#fb923c' },
+            { label: '雪峰 3500m+', shortLabel: '3500m+', color: '#f0abfc' },
+          ]
+        : [
+            { label: '深海 -3000m', shortLabel: '-3000m', color: '#1d4ed8' },
+            { label: '海岸 0m', shortLabel: '0m', color: '#0284c7' },
+            { label: '平原 200m', shortLabel: '200m', color: '#2d8a56' },
+            { label: '丘陵 600m', shortLabel: '600m', color: '#c98818' },
+            { label: '高原 1500m', shortLabel: '1500m', color: '#c9581a' },
+            { label: '雪峰 3500m+', shortLabel: '3500m+', color: '#5a1e46' },
+          ],
+    [theme.isDark],
+  );
+
   const showClickableScaleBarTrigger =
     doc.view.layerVisibility.decorations &&
     !isEmbed &&
@@ -3731,6 +3775,21 @@ export function MapViewport({ studio }: MapViewportProps) {
             <Landmark className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
             <span>重塑城池</span>
           </button>
+          {streetWorldbookMatch && (
+            <>
+              <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
+              <button
+                type="button"
+                onClick={() => rebuildCurrentCityFromWorldbook()}
+                aria-label="用世界书重建"
+                title={`按世界书「${mountedWorldbook?.sourceName}」匹配的 ${streetWorldbookMatch.totalMatchedCount} 条设定重建当前城池（Ctrl+Z 可撤销）`}
+                className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-700 transition-opacity hover:opacity-90 dark:text-emerald-300"
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                <span>用世界书重建</span>
+              </button>
+            </>
+          )}
           <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
           <button
             type="button"
@@ -3811,6 +3870,113 @@ export function MapViewport({ studio }: MapViewportProps) {
             <X className="h-3.5 w-3.5" />
             取消 (Esc)
           </button>
+        </div>
+      )}
+
+      {/* Compact Elevation Color-Band Legend (guaranteed zero-collision top-left below TopBar) */}
+      {showElevationLegend && (
+        <div
+          role="region"
+          aria-label="海拔高低色带图例"
+          data-testid="elevation-color-legend"
+          onPointerDown={(e) => e.stopPropagation()}
+          className={`wms-glass pointer-events-auto absolute z-20 flex w-[256px] max-w-[calc(100vw-164px)] flex-col gap-1.5 rounded-xl border border-[var(--wms-border-strong)] px-2.5 py-2 text-[11px] text-[var(--wms-text)] shadow-sm sm:w-[308px] ${
+            atlasBreadcrumb.length > 1
+              ? 'top-[96px] left-2 sm:left-4 md:top-[64px]'
+              : 'top-[64px] left-2 sm:left-4'
+          } ${generateDrawerOpen ? 'md:left-[332px]' : 'md:left-4'}`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 font-semibold text-[var(--wms-text)]">
+              <Mountain className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+              海拔高低色带图例
+            </span>
+            {/* Miniature colored contour line + downhill hachure tick swatch */}
+            <span
+              title="等高线短齿（示坡线）指向低海拔下坡方向"
+              className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--wms-text-muted)]"
+            >
+              <svg
+                width="30"
+                height="12"
+                viewBox="0 0 30 12"
+                aria-hidden="true"
+                className="shrink-0 overflow-visible"
+              >
+                <path
+                  d="M1 7 Q15 2 29 7"
+                  fill="none"
+                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                />
+                <line
+                  x1="7"
+                  y1="5.4"
+                  x2="5.8"
+                  y2="9.6"
+                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+                <line
+                  x1="15"
+                  y1="4.5"
+                  x2="15"
+                  y2="9.2"
+                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+                <line
+                  x1="23"
+                  y1="5.4"
+                  x2="24.2"
+                  y2="9.6"
+                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span>示坡线→低处</span>
+            </span>
+          </div>
+
+          <div
+            aria-hidden="true"
+            className="h-2 w-full rounded-full border border-black/15 dark:border-white/15"
+            style={{
+              background: theme.isDark
+                ? 'linear-gradient(90deg, #1e3a8a 0%, #1d4ed8 14%, #38bdf8 28%, #4ade80 42%, #fbbf24 58%, #fb923c 72%, #f87171 86%, #f0abfc 100%)'
+                : 'linear-gradient(90deg, #1e3a8a 0%, #0284c7 18%, #38bdf8 28%, #2d8a56 42%, #c98818 58%, #c9581a 72%, #8e2a1b 86%, #5a1e46 100%)',
+            }}
+          />
+
+          <div className="grid grid-cols-3 gap-x-1.5 gap-y-0.5 text-[10px] leading-tight text-[var(--wms-text-muted)] sm:grid-cols-6 sm:gap-x-1">
+            {elevationLegendStops.map((stop) => (
+              <div
+                key={stop.label}
+                title={stop.label}
+                className="flex items-center gap-1 whitespace-nowrap"
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 shrink-0 rounded-full border border-black/15"
+                  style={{ backgroundColor: stop.color }}
+                />
+                <span className="truncate sm:hidden">{stop.label}</span>
+                <span className="hidden truncate sm:inline">{stop.label.split(' ')[0]}</span>
+              </div>
+            ))}
+          </div>
+          <div className="hidden items-center justify-between font-mono text-[9.5px] leading-none text-[var(--wms-text-muted)] sm:flex">
+            <span>-3000m</span>
+            <span>0m</span>
+            <span>200m</span>
+            <span>600m</span>
+            <span>1500m</span>
+            <span>3500m+</span>
+          </div>
         </div>
       )}
 

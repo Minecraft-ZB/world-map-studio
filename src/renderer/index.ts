@@ -9,6 +9,7 @@
 export {
   DEFAULT_MIN_SCALE,
   DEFAULT_MAX_SCALE,
+  DEFAULT_CITY_MAX_SCALE,
   DEFAULT_BACKDROP_MAX_SCALE,
   computeDynamicMaxZoom,
   ZOOM_LOD_THRESHOLDS,
@@ -153,6 +154,8 @@ export {
   resolveHypsometricBandIndex,
   getHypsometricLandPalette,
   resolveHypsometricLandColor,
+  resolveElevationContourColor,
+  resolveBathymetryContourColor,
   resolveOnionSkinStreetLayout,
   renderGeographyBaseToContext,
   renderHypsometricBackdropOverlayToContext,
