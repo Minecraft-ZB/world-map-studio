@@ -28,7 +28,14 @@ export type StudioTool =
   | 'terrain'
   | 'realm';
 
-export type TerrainBrushMode = 'raise' | 'lower' | 'set_biome';
+export type TerrainBrushMode =
+  | 'raise'
+  | 'hill'
+  | 'plain'
+  | 'lower'
+  | 'set_biome'
+  | 'river'
+  | 'lake';
 
 export type RealmToolMode = 'brush' | 'polygon' | 'wand' | 'eraser';
 
@@ -128,6 +135,7 @@ export interface ToolSettings {
   terrainBrushRadius: number;
   terrainBrushJagged: boolean;
   terrainBrushJaggedStrength: number;
+  riverBrushWidth: number;
   realmBrushTargetId: string | null;
   realmBrushRadius: number;
   realmToolMode: RealmToolMode;
@@ -163,6 +171,18 @@ export interface AiAutoExtractionState {
   summary: RunAutoAiMapExtractionSummary | null;
   knownPlaces: string[];
   worldbookName: string | null;
+}
+
+export interface AiGeographyExtractionState {
+  running: boolean;
+  statusMessage: string | null;
+  lastResult: {
+    modifiedCells: number;
+    riversAdded: number;
+    lakesAdded: number;
+    warnings: string[];
+  } | null;
+  lastError: string | null;
 }
 
 export type CityBlueprintModalMode =

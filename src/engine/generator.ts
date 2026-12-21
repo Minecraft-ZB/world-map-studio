@@ -15,10 +15,11 @@
  *   Changing `realmCount` or `settlementDensity` NEVER alters Stages 1-3 (mesh, coastlines, lakes, rivers, biomes).
  */
 
-import type { BoundaryAnchor } from '../schema/atlas';
+import type { BoundaryAnchor, EraPresetId } from '../schema/atlas';
 import type {
   BathymetryContourLevel,
   BathymetryZone,
+  ElevationContourLevel,
   FeatureSymbolKind,
   MeshData,
   RenderScene,
@@ -31,10 +32,12 @@ import type {
   RenderedRealm,
   RenderedRiver,
   StreetLayoutScene,
+  TerrainPointSample,
 } from '../schema/engine-contract';
 import {
   ALL_ROAD_DENSITY_TIERS,
   CURRENT_SCHEMA_VERSION,
+  CUSTOM_GEOGRAPHY_EXTENSION_KEY,
   DOCUMENT_FORMAT,
   createDefaultCoordinateSystem,
   createDefaultGeneratorParams,
@@ -42,8 +45,12 @@ import {
   createEmptyOverrides,
   type BiomeId,
   type CellOverride,
+  type CustomGeographyExtension,
+  type CustomLakeEntity,
+  type CustomRiverEntity,
   type GeneratorParams,
   type MapDocumentV1,
+  type MapScaleUnit,
   type ProvinceEntity,
   type RealmEntity,
   type RealmGeometry,
@@ -63,10 +70,12 @@ import {
   chaikinSmoothOpen,
   clamp,
   clamp01,
+  closeRing,
   computeBBox,
   dist,
   distSq,
   extractBoundaryRings,
+  pointInPolygon,
   pointInPolygonWithHoles,
   pointToSegmentDistance,
   polygonArea,
@@ -91,10 +100,12 @@ import {
   normalizeContinentTemplate,
 } from './noise';
 import {
+  LandRoutePlanarGuard,
+  buildAirLaneArc,
   computePortSeaLanePlan,
   computeRoadLoopQuota,
   findTerrainPath,
-  segmentsStrictlyIntersect,
+  synthesizeNonCrossingLandPath,
   type PathfindingTerrain,
 } from './pathfinding';
 import { normalizeMultiPolygonWinding } from './polygonBoolean';
@@ -120,6 +131,318 @@ export const BATHYMETRY_ZONE_THRESHOLDS: readonly number[] = [
   0.82,
 ];
 const BATHYMETRY_CONTOUR_DEPTHS: readonly number[] = [180, 600, 2800, 5500];
+
+export const ELEVATION_CONTOUR_LEVELS_METERS: readonly number[] = [
+  100,
+  300,
+  600,
+  1000,
+  1500,
+  2500,
+  3500,
+];
+const ELEVATION_CONTOUR_INDEX_METERS = new Set<number>([600, 1500, 2500, 3500]);
+const ELEVATION_MAX_METERS = 4200;
+const ELEVATION_CURVE_EXPONENT = 1.35;
+
+/**
+ * Maps normalized land elevation `[seaLevel .. 1]` to realistic meters `[0 .. 4,200 m]`
+ * using a gentle lowland / dramatic alpine curve (`rel^1.35 * 4200`).
+ */
+export function normalizedElevationToMeters(
+  elevation: number,
+  seaLevel: number,
+): number {
+  if (seaLevel >= 0.99 || elevation <= seaLevel) return 0;
+  const rel = clamp01((elevation - seaLevel) / (1 - seaLevel));
+  return Math.round(Math.pow(rel, ELEVATION_CURVE_EXPONENT) * ELEVATION_MAX_METERS);
+}
+
+function metersToNormalizedElevation(meters: number, seaLevel: number): number {
+  if (seaLevel >= 0.99 || meters <= 0) return seaLevel;
+  const rel = Math.pow(
+    clamp01(meters / ELEVATION_MAX_METERS),
+    1 / ELEVATION_CURVE_EXPONENT,
+  );
+  return clamp01(seaLevel + rel * (1 - seaLevel));
+}
+
+interface ContourDirectedSegment {
+  from: Vec2;
+  to: Vec2;
+  fromKey: string;
+  toKey: string;
+  used: boolean;
+}
+
+function polylineArcLength(pts: readonly Vec2[]): number {
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    total += dist(pts[i], pts[i + 1]);
+  }
+  return total;
+}
+
+function samplePointAlongPolyline(
+  pts: readonly Vec2[],
+  cumLen: readonly number[],
+  targetS: number,
+): Vec2 {
+  const total = cumLen[cumLen.length - 1];
+  const s = clamp(targetS, 0, total);
+  let lo = 0;
+  let hi = cumLen.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cumLen[mid + 1] < s) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const segStart = cumLen[lo];
+  const segSpan = cumLen[lo + 1] - segStart;
+  const t = segSpan > 1e-6 ? clamp((s - segStart) / segSpan, 0, 1) : 0;
+  const a = pts[lo];
+  const b = pts[lo + 1];
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+}
+
+function stitchAndSmoothElevationContours(
+  buckets: ReadonlyArray<ReadonlyArray<{ from: Vec2; to: Vec2; fromKey: string; toKey: string }>>,
+  thresholds: readonly number[],
+  width: number,
+  height: number,
+): ElevationContourLevel[] {
+  const levels: ElevationContourLevel[] = [];
+
+  for (let lvl = 0; lvl < ELEVATION_CONTOUR_LEVELS_METERS.length; lvl += 1) {
+    const elevationMeters = ELEVATION_CONTOUR_LEVELS_METERS[lvl];
+    const normalizedElevation = Math.round(thresholds[lvl] * 10000) / 10000;
+    const isIndex = ELEVATION_CONTOUR_INDEX_METERS.has(elevationMeters);
+    const rawSegs = buckets[lvl];
+
+    if (!rawSegs || rawSegs.length === 0) {
+      levels.push({
+        elevationMeters,
+        normalizedElevation,
+        isIndex,
+        polylines: [],
+        labelAnchors: [],
+      });
+      continue;
+    }
+
+    const outgoing = new Map<string, ContourDirectedSegment[]>();
+    const inDegree = new Map<string, number>();
+    const allEdges: ContourDirectedSegment[] = new Array(rawSegs.length);
+
+    for (let i = 0; i < rawSegs.length; i += 1) {
+      const r = rawSegs[i];
+      const edge: ContourDirectedSegment = {
+        from: r.from,
+        to: r.to,
+        fromKey: r.fromKey,
+        toKey: r.toKey,
+        used: false,
+      };
+      allEdges[i] = edge;
+      let list = outgoing.get(edge.fromKey);
+      if (!list) {
+        list = [];
+        outgoing.set(edge.fromKey, list);
+      }
+      list.push(edge);
+      inDegree.set(edge.toKey, (inDegree.get(edge.toKey) ?? 0) + 1);
+    }
+
+    const traceChain = (startEdge: ContourDirectedSegment): { pts: Vec2[]; closed: boolean } => {
+      const pts: Vec2[] = [[startEdge.from[0], startEdge.from[1]]];
+      let current: ContourDirectedSegment | undefined = startEdge;
+      let closed = false;
+      let safety = allEdges.length + 4;
+
+      while (current && !current.used && safety-- > 0) {
+        current.used = true;
+        pts.push([current.to[0], current.to[1]]);
+
+        if (current.toKey === startEdge.fromKey) {
+          closed = true;
+          break;
+        }
+
+        const nextCandidates = outgoing.get(current.toKey);
+        if (!nextCandidates || nextCandidates.length === 0) break;
+
+        let chosen: ContourDirectedSegment | undefined;
+        if (nextCandidates.length === 1) {
+          chosen = nextCandidates[0].used ? undefined : nextCandidates[0];
+        } else {
+          // Pinch vertex resolution: choose sharpest interior turn to prevent self-crossing
+          const inAngle = Math.atan2(
+            current.from[1] - current.to[1],
+            current.from[0] - current.to[0],
+          );
+          let bestDelta = Infinity;
+          for (let c = 0; c < nextCandidates.length; c += 1) {
+            const cand = nextCandidates[c];
+            if (cand.used) continue;
+            const outAngle = Math.atan2(
+              cand.to[1] - cand.from[1],
+              cand.to[0] - cand.from[0],
+            );
+            let delta = outAngle - inAngle;
+            while (delta <= 0) delta += Math.PI * 2;
+            while (delta > Math.PI * 2) delta -= Math.PI * 2;
+            if (delta < bestDelta) {
+              bestDelta = delta;
+              chosen = cand;
+            }
+          }
+        }
+
+        if (!chosen) break;
+        current = chosen;
+      }
+
+      return { pts, closed };
+    };
+
+    const polylines: Vec2[][] = [];
+    const polylineIsClosed: boolean[] = [];
+
+    // Pass 1: Trace open boundary-to-boundary chains first (vertices with inDegree === 0)
+    for (let i = 0; i < allEdges.length; i += 1) {
+      const edge = allEdges[i];
+      if (edge.used) continue;
+      if ((inDegree.get(edge.fromKey) ?? 0) !== 0) continue;
+      const { pts, closed } = traceChain(edge);
+      if (closed && pts.length >= 4) {
+        if (polylineArcLength(pts) >= 32) {
+          const smoothed = chaikinSmoothClosed(pts, 2, width, height);
+          if (smoothed.length >= 4) {
+            polylines.push(smoothed);
+            polylineIsClosed.push(true);
+          }
+        }
+      } else if (!closed && pts.length >= 3) {
+        if (polylineArcLength(pts) >= 32) {
+          const smoothed = chaikinSmoothOpen(pts, 2, width, height);
+          if (smoothed.length >= 3) {
+            polylines.push(smoothed);
+            polylineIsClosed.push(false);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Trace remaining closed loops (and any residual branches)
+    for (let i = 0; i < allEdges.length; i += 1) {
+      const edge = allEdges[i];
+      if (edge.used) continue;
+      const { pts, closed } = traceChain(edge);
+      if (closed && pts.length >= 4) {
+        if (polylineArcLength(pts) >= 32) {
+          const smoothed = chaikinSmoothClosed(pts, 2, width, height);
+          if (smoothed.length >= 4) {
+            polylines.push(smoothed);
+            polylineIsClosed.push(true);
+          }
+        }
+      } else if (!closed && pts.length >= 3) {
+        if (polylineArcLength(pts) >= 32) {
+          const smoothed = chaikinSmoothOpen(pts, 2, width, height);
+          if (smoothed.length >= 3) {
+            polylines.push(smoothed);
+            polylineIsClosed.push(false);
+          }
+        }
+      }
+    }
+
+    // Compute clean, upright, non-piling label anchors along longer index polylines
+    const labelAnchors: Array<{ position: Vec2; angle: number; text: string }> = [];
+    if (isIndex && polylines.length > 0) {
+      const labelText = `${elevationMeters}m`;
+      const minAnchorGapSq = 175 * 175;
+      const placedPositions: Vec2[] = [];
+
+      for (let p = 0; p < polylines.length; p += 1) {
+        const line = polylines[p];
+        if (line.length < 4) continue;
+        const cumLen: number[] = new Array(line.length);
+        cumLen[0] = 0;
+        let totalLen = 0;
+        for (let k = 0; k < line.length - 1; k += 1) {
+          totalLen += dist(line[k], line[k + 1]);
+          cumLen[k + 1] = totalLen;
+        }
+        if (totalLen < 140) continue;
+
+        const isClosed = polylineIsClosed[p];
+        const count = clamp(Math.floor((totalLen - 60) / 340) + 1, 1, 4);
+        const margin = isClosed ? 0 : Math.min(55, totalLen * 0.2);
+        const usableSpan = Math.max(10, totalLen - margin * 2);
+
+        for (let c = 0; c < count; c += 1) {
+          const frac = isClosed ? (c + 0.35) / count : (c + 0.5) / count;
+          const s = isClosed ? totalLen * frac : margin + usableSpan * frac;
+          const pos = samplePointAlongPolyline(line, cumLen, s);
+
+          // Keep away from map edges & avoid piling up labels
+          if (
+            pos[0] < 24 ||
+            pos[0] > width - 24 ||
+            pos[1] < 18 ||
+            pos[1] > height - 18
+          ) {
+            continue;
+          }
+          let tooClose = false;
+          for (let q = 0; q < placedPositions.length; q += 1) {
+            if (distSq(pos, placedPositions[q]) < minAnchorGapSq) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+
+          // Compute smoothed local tangent over +-12 units along polyline
+          const tanDelta = Math.min(12, totalLen * 0.08);
+          const sPrev = isClosed
+            ? (s - tanDelta + totalLen) % totalLen
+            : Math.max(0, s - tanDelta);
+          const sNext = isClosed
+            ? (s + tanDelta) % totalLen
+            : Math.min(totalLen, s + tanDelta);
+          const pPrev = samplePointAlongPolyline(line, cumLen, sPrev);
+          const pNext = samplePointAlongPolyline(line, cumLen, sNext);
+          let angle = Math.atan2(pNext[1] - pPrev[1], pNext[0] - pPrev[0]);
+          // Normalize strictly to upright (-PI/2, +PI/2]
+          if (angle > Math.PI * 0.5) angle -= Math.PI;
+          else if (angle <= -Math.PI * 0.5) angle += Math.PI;
+
+          placedPositions.push(pos);
+          labelAnchors.push({
+            position: [Math.round(pos[0] * 100) / 100, Math.round(pos[1] * 100) / 100],
+            angle: Math.round(angle * 10000) / 10000,
+            text: labelText,
+          });
+        }
+      }
+    }
+
+    levels.push({
+      elevationMeters,
+      normalizedElevation,
+      isIndex,
+      polylines,
+      labelAnchors,
+    });
+  }
+
+  return levels;
+}
 
 /**
  * Classifies a normalized marine depth in [0, 1] into one of five bathymetric zones
@@ -217,7 +540,7 @@ export interface BuildRenderSceneOptions {
   skipHydrology?: boolean;
 }
 
-export interface HydrologyStageData {
+interface HydroCoreStageData {
   readonly mesh: MeshData;
   readonly seaLevel: number;
   readonly elevation: Float64Array;
@@ -230,17 +553,21 @@ export interface HydrologyStageData {
   readonly isShallow: Uint8Array;
   readonly temperature: Float64Array;
   readonly moisture: Float64Array;
-  readonly biomes: readonly BiomeId[];
   readonly waterDepthNormalized: Float64Array;
   readonly waterDepthMeters: Int32Array;
   readonly bathymetryZones: readonly (BathymetryZone | undefined)[];
   readonly bathymetry: RenderedBathymetry;
+  readonly elevationContours: readonly ElevationContourLevel[];
   readonly landmasses: readonly RenderedCoastline[];
   readonly lakes: readonly RenderedCoastline[];
   readonly shallowWaterPolygons: readonly Vec2[][];
   readonly rivers: readonly RenderedRiver[];
-  readonly featureSymbols: readonly RenderedFeatureSymbol[];
   readonly landCellCount: number;
+}
+
+export interface HydrologyStageData extends HydroCoreStageData {
+  readonly biomes: readonly BiomeId[];
+  readonly featureSymbols: readonly RenderedFeatureSymbol[];
 }
 
 interface ProceduralRealmStageData {
@@ -257,6 +584,7 @@ interface ResolvedRealmsCacheEntry {
 
 const meshCache = new LruCache<string, MeshData>(6);
 const baseElevationCache = new LruCache<string, Float64Array>(6);
+const hydroCoreCache = new LruCache<string, HydroCoreStageData>(6);
 const hydroCache = new LruCache<string, HydrologyStageData>(6);
 const proceduralRealmCache = new LruCache<string, ProceduralRealmStageData>(6);
 const resolvedRealmCache = new LruCache<string, ResolvedRealmsCacheEntry>(6);
@@ -295,6 +623,7 @@ function resolveStageRevision(
 export function clearEngineCaches(): void {
   meshCache.clear();
   baseElevationCache.clear();
+  hydroCoreCache.clear();
   hydroCache.clear();
   proceduralRealmCache.clear();
   resolvedRealmCache.clear();
@@ -529,6 +858,23 @@ function fingerprintEntityLayers(doc: MapDocumentV1): string {
   });
 }
 
+function fingerprintElevationOverrides(cells: Record<string, CellOverride>): string {
+  const keys = Object.keys(cells);
+  if (keys.length === 0) return 'none';
+  keys.sort();
+  let acc = '';
+  let count = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const ov = cells[k];
+    if (ov && (ov.elevation !== undefined || ov.elevationDelta !== undefined)) {
+      acc += `${k}=${ov.elevation ?? ''},${ov.elevationDelta ?? ''};`;
+      count += 1;
+    }
+  }
+  return count === 0 ? 'none' : `${count}:${acc}`;
+}
+
 function fingerprintCellOverrides(cells: Record<string, CellOverride>): string {
   const keys = Object.keys(cells);
   if (keys.length === 0) return 'none';
@@ -599,6 +945,7 @@ function classifyBiome(
   seaLevel: number,
   temperature: number,
   moisture: number,
+  riverFlux = 0,
 ): BiomeId {
   if (isLake) return 'lake';
   if (!isLand) return isShallow ? 'shallow_sea' : 'ocean';
@@ -621,30 +968,40 @@ function classifyBiome(
   if (temperature < 0.68) {
     if (moisture > 0.76 && aboveSea < 0.18) return 'wetland';
     if (moisture < 0.28) return 'desert';
-    if (moisture < 0.5) return 'grassland';
+    if (moisture < 0.5) {
+      // Fertile river-valley lowlands naturally develop agricultural farmland belts
+      if (riverFlux >= 5 && aboveSea < 0.24 && moisture >= 0.35) {
+        return 'farmland';
+      }
+      return 'grassland';
+    }
     return 'temperate_forest';
   }
   // Warm / tropical
   if (moisture < 0.3) return 'desert';
   if (moisture > 0.8 && aboveSea < 0.15) return 'wetland';
-  if (moisture < 0.56) return 'savanna';
+  if (moisture < 0.56) {
+    if (riverFlux >= 7 && aboveSea < 0.22 && moisture >= 0.42 && temperature < 0.76) {
+      return 'farmland';
+    }
+    return 'savanna';
+  }
   return 'tropical_forest';
 }
 
-export function getOrBuildHydrologyStage(
+function getOrBuildHydroCoreStage(
   doc: MapDocumentV1,
-  options?: BuildRenderSceneOptions,
-): HydrologyStageData {
-  const skipHydrology = options?.skipHydrology === true;
+  mesh: MeshData,
+  skipHydrology: boolean,
+): HydroCoreStageData {
   const { width, height } = doc.coordinateSystem;
   const { seed, params } = doc.generator;
   const safeTemplate = normalizeContinentTemplate(params.template);
-  const mesh = getOrBuildMesh(width, height, params.cellCount, seed);
-  const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
-  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}${skipHydrology ? '|fast' : ''}`;
+  const elevOvSig = fingerprintElevationOverrides(doc.overrides.cells);
+  const coreKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${elevOvSig}${skipHydrology ? '|fast' : ''}`;
 
   if (!skipHydrology) {
-    const cached = hydroCache.get(hydroKey);
+    const cached = hydroCoreCache.get(coreKey);
     if (cached) return cached;
   }
 
@@ -751,14 +1108,27 @@ export function getOrBuildHydrologyStage(
     }
   }
 
-  // Bathymetric contour segments across Voronoi shared edges between marine depth zones
+  // Single Voronoi shared-edge pass extracts BOTH marine bathymetry contours AND 7-level land elevation contours
   const contourBuckets: Array<Array<[Vec2, Vec2]>> = BATHYMETRY_ZONE_THRESHOLDS.map(
     () => [],
   );
+  const elevContourThresholds = ELEVATION_CONTOUR_LEVELS_METERS.map((m) =>
+    metersToNormalizedElevation(m, seaLevel),
+  );
+  const elevContourBuckets: Array<
+    Array<{ from: Vec2; to: Vec2; fromKey: string; toKey: string }>
+  > = ELEVATION_CONTOUR_LEVELS_METERS.map(() => []);
+
   if (!skipHydrology) {
+    const canExtractLandContours = landCellCount > 0 && seaLevel < 0.99;
+    const waterFloorElev = seaLevel - 1e-4;
     const halfEdges = new Map<string, { cellId: number; a: Vec2; b: Vec2 }>();
+
     for (let i = 0; i < n; i++) {
-      if (isOcean[i] === 0) continue;
+      const iOcean = isOcean[i] === 1;
+      const iLand = isLand[i] === 1;
+      if (!iOcean && !canExtractLandContours) continue;
+
       const poly = mesh.cellPolygons[i];
       const plen = poly.length;
       for (let k = 0; k < plen; k++) {
@@ -771,15 +1141,46 @@ export function getOrBuildHydrologyStage(
         const mate = halfEdges.get(revKey);
         if (mate !== undefined) {
           halfEdges.delete(revKey);
-          const dA = waterDepthNormalized[i];
-          const dB = waterDepthNormalized[mate.cellId];
-          for (let tIdx = 0; tIdx < BATHYMETRY_ZONE_THRESHOLDS.length; tIdx++) {
-            const thr = BATHYMETRY_ZONE_THRESHOLDS[tIdx];
-            if ((dA < thr) !== (dB < thr)) {
-              contourBuckets[tIdx].push([
-                [a[0], a[1]],
-                [b[0], b[1]],
-              ]);
+          const j = mate.cellId;
+
+          if (iOcean && isOcean[j] === 1) {
+            const dA = waterDepthNormalized[i];
+            const dB = waterDepthNormalized[j];
+            for (let tIdx = 0; tIdx < BATHYMETRY_ZONE_THRESHOLDS.length; tIdx++) {
+              const thr = BATHYMETRY_ZONE_THRESHOLDS[tIdx];
+              if ((dA < thr) !== (dB < thr)) {
+                contourBuckets[tIdx].push([
+                  [a[0], a[1]],
+                  [b[0], b[1]],
+                ]);
+              }
+            }
+          }
+
+          if (canExtractLandContours && (iLand || isLand[j] === 1)) {
+            const eI = iLand ? elevation[i] : waterFloorElev;
+            const eJ = isLand[j] === 1 ? elevation[j] : waterFloorElev;
+            for (let lvl = 0; lvl < elevContourThresholds.length; lvl += 1) {
+              const thr = elevContourThresholds[lvl];
+              const iHigh = eI >= thr;
+              const jHigh = eJ >= thr;
+              if (iHigh !== jHigh) {
+                if (iHigh) {
+                  elevContourBuckets[lvl].push({
+                    from: [a[0], a[1]],
+                    to: [b[0], b[1]],
+                    fromKey: ka,
+                    toKey: kb,
+                  });
+                } else {
+                  elevContourBuckets[lvl].push({
+                    from: [b[0], b[1]],
+                    to: [a[0], a[1]],
+                    fromKey: kb,
+                    toKey: ka,
+                  });
+                }
+              }
             }
           }
         } else {
@@ -801,6 +1202,15 @@ export function getOrBuildHydrologyStage(
     zoneThresholds: [...BATHYMETRY_ZONE_THRESHOLDS],
     contourSegments,
   };
+
+  const elevationContours: ElevationContourLevel[] = skipHydrology
+    ? []
+    : stitchAndSmoothElevationContours(
+        elevContourBuckets,
+        elevContourThresholds,
+        width,
+        height,
+      );
 
   // Shallow sea detection: ocean cells within 2 hops of land (or high seafloor)
   const isShallow = new Uint8Array(n);
@@ -1164,6 +1574,68 @@ export function getOrBuildHydrologyStage(
     }));
   }
 
+  const coreStage: HydroCoreStageData = {
+    mesh,
+    seaLevel,
+    elevation,
+    filledElevation,
+    downhill,
+    flux,
+    isLand,
+    isOcean,
+    isLake,
+    isShallow,
+    temperature,
+    moisture,
+    waterDepthNormalized,
+    waterDepthMeters,
+    bathymetryZones,
+    bathymetry,
+    elevationContours,
+    landmasses,
+    lakes,
+    shallowWaterPolygons,
+    rivers,
+    landCellCount,
+  };
+
+  if (!skipHydrology) {
+    hydroCoreCache.set(coreKey, coreStage);
+  }
+  return coreStage;
+}
+
+export function getOrBuildHydrologyStage(
+  doc: MapDocumentV1,
+  options?: BuildRenderSceneOptions,
+): HydrologyStageData {
+  const skipHydrology = options?.skipHydrology === true;
+  const { width, height } = doc.coordinateSystem;
+  const { seed, params } = doc.generator;
+  const safeTemplate = normalizeContinentTemplate(params.template);
+  const mesh = getOrBuildMesh(width, height, params.cellCount, seed);
+  const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
+  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}${skipHydrology ? '|fast' : ''}`;
+
+  if (!skipHydrology) {
+    const cached = hydroCache.get(hydroKey);
+    if (cached) return cached;
+  }
+
+  const core = getOrBuildHydroCoreStage(doc, mesh, skipHydrology);
+  const {
+    seaLevel,
+    elevation,
+    flux,
+    isLand,
+    isLake,
+    isShallow,
+    temperature,
+    moisture,
+  } = core;
+  const n = mesh.cellCount;
+  const cellOverrides = doc.overrides.cells;
+
   // Compute biomes (applying explicit biome overrides last)
   const biomes: BiomeId[] = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -1179,6 +1651,7 @@ export function getOrBuildHydrologyStage(
         seaLevel,
         temperature[i],
         moisture[i],
+        flux[i],
       );
     }
   }
@@ -1295,29 +1768,9 @@ export function getOrBuildHydrologyStage(
   }
 
   const stage: HydrologyStageData = {
-    mesh,
-    seaLevel,
-    elevation,
-    filledElevation,
-    downhill,
-    flux,
-    isLand,
-    isOcean,
-    isLake,
-    isShallow,
-    temperature,
-    moisture,
+    ...core,
     biomes,
-    waterDepthNormalized,
-    waterDepthMeters,
-    bathymetryZones,
-    bathymetry,
-    landmasses,
-    lakes,
-    shallowWaterPolygons,
-    rivers,
     featureSymbols,
-    landCellCount,
   };
 
   if (!skipHydrology) {
@@ -1366,7 +1819,7 @@ function getOrBuildProceduralRealms(
       seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
 
     let score = 2.0;
-    if (b === 'grassland' || b === 'temperate_forest') score += 3.2;
+    if (b === 'grassland' || b === 'temperate_forest' || b === 'farmland') score += 3.2;
     else if (b === 'savanna' || b === 'taiga') score += 1.8;
     else if (b === 'tropical_forest') score += 1.2;
     else if (b === 'desert' || b === 'tundra') score -= 1.2;
@@ -1970,7 +2423,8 @@ function extractProceduralRegions(
     {
       kind: 'plains',
       match: (c) =>
-        isLand[c] === 1 && (biomes[c] === 'grassland' || biomes[c] === 'savanna'),
+        isLand[c] === 1 &&
+        (biomes[c] === 'grassland' || biomes[c] === 'savanna' || biomes[c] === 'farmland'),
       minCells: Math.max(24, Math.round(n * 0.012)),
       maxKeep: 1,
     },
@@ -2165,7 +2619,7 @@ function generateProceduralCivilization(
       const border = isBorderCell(i);
 
       let score = 1.0;
-      if (b === 'grassland' || b === 'temperate_forest') score += 2.6;
+      if (b === 'grassland' || b === 'temperate_forest' || b === 'farmland') score += 2.6;
       else if (b === 'savanna' || b === 'taiga') score += 1.6;
       else if (b === 'tropical_forest') score += 1.0;
       else if (b === 'desert' || b === 'tundra') score -= 0.8;
@@ -2209,32 +2663,52 @@ function generateProceduralCivilization(
         const cultureIdx = realmId !== null ? (realmCultureMap.get(realmId) ?? 0) : townRng.nextInt(0, 5);
         const biome = biomes[cand.cellId];
 
+        const eraPreset = doc.view.eraPreset;
         let kind: SettlementKind;
         let status: SettlementEntity['status'] = 'thriving';
         let importance = 3;
         let population = townRng.nextInt(3_500, 16_000);
 
-        if (cand.coastal && townRng.chance(0.55)) {
+        if (cand.coastal && townRng.chance(eraPreset === 'steam' ? 0.65 : 0.55)) {
           kind = 'port';
           importance = placedExtra <= Math.ceil(extraTarget * 0.35) ? 4 : 3;
           population = townRng.nextInt(12_000, 48_000);
+        } else if (
+          eraPreset === 'modern' &&
+          placedExtra > 2 &&
+          placedExtra <= Math.ceil(extraTarget * 0.34) &&
+          biome !== 'mountain' &&
+          biome !== 'snow' &&
+          biome !== 'wetland' &&
+          townRng.chance(0.38)
+        ) {
+          kind = 'airport';
+          importance = 4;
+          population = townRng.nextInt(10_000, 32_000);
         } else if (placedExtra <= Math.ceil(extraTarget * 0.25)) {
           kind = 'city';
           importance = 4;
           population = townRng.nextInt(22_000, 75_000);
         } else if (
+          eraPreset !== 'modern' &&
           (cand.border || biome === 'mountain' || biome === 'tundra') &&
-          townRng.chance(0.35)
+          townRng.chance(eraPreset === 'fantasy' ? 0.44 : 0.35)
         ) {
           kind = 'fortress';
           importance = 3;
           population = townRng.nextInt(2_000, 11_000);
-        } else if (townRng.chance(0.08)) {
+        } else if (
+          eraPreset !== 'modern' &&
+          townRng.chance(eraPreset === 'fantasy' ? 0.11 : 0.08)
+        ) {
           kind = 'ruin';
           status = 'ruined';
           importance = 2;
           population = 0;
-        } else if (placedExtra <= Math.ceil(extraTarget * 0.72)) {
+        } else if (
+          placedExtra <=
+          Math.ceil(extraTarget * (eraPreset === 'steam' ? 0.82 : eraPreset === 'modern' ? 0.86 : 0.72))
+        ) {
           kind = 'town';
           importance = 3;
           population = townRng.nextInt(4_500, 19_000);
@@ -2379,7 +2853,7 @@ function generateProceduralCivilization(
 
     const mstEdges: WorldRoadCandidate[] = [];
     const selectedPairKeys = new Set<string>();
-    const selectedLandSegments: Array<[Vec2, Vec2]> = [];
+    const plannedChordGuard = new LandRoutePlanarGuard();
 
     for (let i = 0; i < allPairs.length; i += 1) {
       const edge = allPairs[i];
@@ -2388,25 +2862,19 @@ function generateProceduralCivilization(
         selectedPairKeys.add(pk);
         mstEdges.push(edge);
         if (edge.sameLandmass) {
-          selectedLandSegments.push([
+          plannedChordGuard.addChord(
             activeNodes[edge.u].position,
             activeNodes[edge.v].position,
-          ]);
+          );
         }
       }
     }
 
-    const crossesAnySelectedLand = (u: number, v: number): boolean => {
-      const pu = activeNodes[u].position;
-      const pv = activeNodes[v].position;
-      for (let s = 0; s < selectedLandSegments.length; s += 1) {
-        const [sa, sb] = selectedLandSegments[s];
-        if (segmentsStrictlyIntersect(pu, pv, sa, sb)) {
-          return true;
-        }
-      }
-      return false;
-    };
+    const crossesAnySelectedLand = (u: number, v: number): boolean =>
+      plannedChordGuard.chordCrossesAny(
+        activeNodes[u].position,
+        activeNodes[v].position,
+      );
 
     const passesEmptyCircle = (
       edge: WorldRoadCandidate,
@@ -2468,10 +2936,10 @@ function generateProceduralCivilization(
         if (crossesAnySelectedLand(edge.u, edge.v)) continue;
 
         selectedPairKeys.add(pk);
-        selectedLandSegments.push([
+        plannedChordGuard.addChord(
           activeNodes[edge.u].position,
           activeNodes[edge.v].position,
-        ]);
+        );
         loopEdges.push(edge);
       }
 
@@ -2510,16 +2978,20 @@ function generateProceduralCivilization(
           if (crossesAnySelectedLand(edge.u, edge.v)) continue;
 
           selectedPairKeys.add(pk);
-          selectedLandSegments.push([
+          plannedChordGuard.addChord(
             activeNodes[edge.u].position,
             activeNodes[edge.v].position,
-          ]);
+          );
           loopEdges.push(edge);
         }
       }
     }
 
-    // Materialize MST edges (guaranteed connected — sea lane or fallback across islands/straits)
+    // Full-polyline segment-by-segment anti-crossing guard for procedural road network
+    const routeGuard = new LandRoutePlanarGuard();
+    const activeNodePositions = activeNodes.map((nd) => nd.position);
+
+    // Materialize MST edges (guaranteed connected — sea lane or non-crossing land A*)
     for (let eIdx = 0; eIdx < mstEdges.length; eIdx += 1) {
       const edge = mstEdges[eIdx];
       const from = activeNodes[edge.u];
@@ -2546,6 +3018,14 @@ function generateProceduralCivilization(
         }
         if (seaPath && seaPath.length >= 2) {
           routePairs.add(key);
+          routeGuard.addRoute({
+            fromId: from.id,
+            toId: to.id,
+            startPos: from.position,
+            endPos: to.position,
+            waypoints: seaPath,
+            kind: 'sea_lane',
+          });
           routes.push({
             id: `route_${routes.length}`,
             name: generateRouteName('sea_lane', from.name, to.name, routes.length + 1),
@@ -2562,22 +3042,37 @@ function generateProceduralCivilization(
 
       const wantRail = railwayEdgeIndices.has(eIdx);
       let kind: RouteEntity['kind'] = wantRail ? 'railway' : 'road';
-      let waypoints = findTerrainPath(
+      const pairHash = (edge.u * 73856093) ^ (edge.v * 19349663);
+      let waypoints = synthesizeNonCrossingLandPath(
         terrainForPath,
+        true,
+        routeGuard,
+        from.id,
+        to.id,
         from.position,
         to.position,
         kind,
-        { allowFallback: false },
+        mesh.width,
+        mesh.height,
+        pairHash,
+        { allowWaterFallback: false, settlementPositions: activeNodePositions },
       );
 
       if ((!waypoints || waypoints.length < 2) && wantRail) {
         kind = 'road';
-        waypoints = findTerrainPath(
+        waypoints = synthesizeNonCrossingLandPath(
           terrainForPath,
+          true,
+          routeGuard,
+          from.id,
+          to.id,
           from.position,
           to.position,
           'road',
-          { allowFallback: false },
+          mesh.width,
+          mesh.height,
+          pairHash,
+          { allowWaterFallback: false, settlementPositions: activeNodePositions },
         );
       }
 
@@ -2597,17 +3092,32 @@ function generateProceduralCivilization(
 
       if (!waypoints || waypoints.length < 2) {
         kind = 'road';
-        waypoints = findTerrainPath(
+        waypoints = synthesizeNonCrossingLandPath(
           terrainForPath,
+          true,
+          routeGuard,
+          from.id,
+          to.id,
           from.position,
           to.position,
           'road',
-          { allowFallback: true },
+          mesh.width,
+          mesh.height,
+          pairHash,
+          { allowWaterFallback: true, settlementPositions: activeNodePositions },
         );
       }
 
       if (waypoints && waypoints.length >= 2) {
         routePairs.add(key);
+        routeGuard.addRoute({
+          fromId: from.id,
+          toId: to.id,
+          startPos: from.position,
+          endPos: to.position,
+          waypoints,
+          kind,
+        });
         routes.push({
           id: `route_${routes.length}`,
           name: generateRouteName(kind, from.name, to.name, routes.length + 1),
@@ -2621,7 +3131,7 @@ function generateProceduralCivilization(
       }
     }
 
-    // Materialize planar-clean regional loops
+    // Materialize planar-clean regional loops (strictly zero open-terrain polyline crossings & parallel duplicates)
     for (let i = 0; i < loopEdges.length; i += 1) {
       const edge = loopEdges[i];
       const from = activeNodes[edge.u];
@@ -2629,15 +3139,35 @@ function generateProceduralCivilization(
       const key = pairKey(from.id, to.id);
       if (routePairs.has(key)) continue;
 
-      const landPath = findTerrainPath(
+      const pairHash = (edge.u * 73856093) ^ (edge.v * 19349663);
+      const landPath = synthesizeNonCrossingLandPath(
         terrainForPath,
+        true,
+        routeGuard,
+        from.id,
+        to.id,
         from.position,
         to.position,
         'road',
-        { allowFallback: false },
+        mesh.width,
+        mesh.height,
+        pairHash,
+        { allowWaterFallback: false, settlementPositions: activeNodePositions },
       );
-      if (landPath && landPath.length >= 2) {
+      if (
+        landPath &&
+        landPath.length >= 2 &&
+        !routeGuard.isParallelDuplicate(landPath, 'road', from.position, to.position)
+      ) {
         routePairs.add(key);
+        routeGuard.addRoute({
+          fromId: from.id,
+          toId: to.id,
+          startPos: from.position,
+          endPos: to.position,
+          waypoints: landPath,
+          kind: 'road',
+        });
         routes.push({
           id: `route_${routes.length}`,
           name: generateRouteName('road', from.name, to.name, routes.length + 1),
@@ -2648,6 +3178,34 @@ function generateProceduralCivilization(
           waypoints: landPath,
           source: 'generated',
         });
+      }
+    }
+
+    // In 'modern' era, connect airports via clean great-circle air lanes
+    if (doc.view.eraPreset === 'modern') {
+      const airports = activeNodes.filter((s) => s.kind === 'airport');
+      for (let a = 0; a < airports.length; a += 1) {
+        for (let b = a + 1; b < airports.length && b <= a + 2; b += 1) {
+          const from = airports[a];
+          const to = airports[b];
+          const key = pairKey(from.id, to.id);
+          if (routePairs.has(key)) continue;
+          if (dist(from.position, to.position) < 120) continue;
+          routePairs.add(key);
+          routes.push({
+            id: `route_${routes.length}`,
+            name: generateRouteName('air_lane', from.name, to.name, routes.length + 1),
+            kind: 'air_lane',
+            status: 'active',
+            fromId: from.id,
+            toId: to.id,
+            waypoints: buildAirLaneArc(from.position, to.position, {
+              width: mesh.width,
+              height: mesh.height,
+            }),
+            source: 'generated',
+          });
+        }
       }
     }
 
@@ -3009,6 +3567,161 @@ function extractBoundaryAnchorsFromDoc(
   return anchors.length > 0 ? anchors : undefined;
 }
 
+function extractCustomGeographyFromDoc(
+  doc: MapDocumentV1,
+): CustomGeographyExtension | undefined {
+  const raw = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  const rivers: CustomRiverEntity[] = [];
+  if (Array.isArray(rec.rivers)) {
+    for (const item of rec.rivers) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Partial<CustomRiverEntity>;
+      if (typeof r.id !== 'string' || !Array.isArray(r.points) || r.points.length < 2) {
+        continue;
+      }
+      const pts: Vec2[] = [];
+      for (const pt of r.points) {
+        if (
+          Array.isArray(pt) &&
+          pt.length >= 2 &&
+          Number.isFinite(pt[0]) &&
+          Number.isFinite(pt[1])
+        ) {
+          pts.push([pt[0], pt[1]]);
+        }
+      }
+      if (pts.length < 2) continue;
+      const entity: CustomRiverEntity = { id: r.id, points: pts };
+      if (typeof r.name === 'string' && r.name.trim().length > 0) entity.name = r.name;
+      if (typeof r.width === 'number' && Number.isFinite(r.width) && r.width > 0) {
+        entity.width = r.width;
+      }
+      if (r.source === 'generated' || r.source === 'edited' || r.source === 'manual') {
+        entity.source = r.source;
+      }
+      rivers.push(entity);
+    }
+  }
+
+  const lakes: CustomLakeEntity[] = [];
+  if (Array.isArray(rec.lakes)) {
+    for (const item of rec.lakes) {
+      if (!item || typeof item !== 'object') continue;
+      const l = item as Partial<CustomLakeEntity>;
+      if (typeof l.id !== 'string' || !Array.isArray(l.polygon) || l.polygon.length < 3) {
+        continue;
+      }
+      const poly: Vec2[] = [];
+      for (const pt of l.polygon) {
+        if (
+          Array.isArray(pt) &&
+          pt.length >= 2 &&
+          Number.isFinite(pt[0]) &&
+          Number.isFinite(pt[1])
+        ) {
+          poly.push([pt[0], pt[1]]);
+        }
+      }
+      if (poly.length < 3) continue;
+      const entity: CustomLakeEntity = { id: l.id, polygon: poly };
+      if (typeof l.name === 'string' && l.name.trim().length > 0) entity.name = l.name;
+      if (l.source === 'generated' || l.source === 'edited' || l.source === 'manual') {
+        entity.source = l.source;
+      }
+      lakes.push(entity);
+    }
+  }
+
+  const hasSculptedTerrain = rec.hasSculptedTerrain === true;
+  if (rivers.length === 0 && lakes.length === 0 && !hasSculptedTerrain) {
+    return undefined;
+  }
+
+  return {
+    ...(rivers.length > 0 ? { rivers } : {}),
+    ...(lakes.length > 0 ? { lakes } : {}),
+    ...(hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
+  };
+}
+
+function fingerprintCustomGeography(
+  geo: CustomGeographyExtension | undefined,
+): string {
+  if (!geo) return '';
+  return JSON.stringify({
+    s: geo.hasSculptedTerrain === true ? 1 : 0,
+    r: geo.rivers ?? [],
+    l: geo.lakes ?? [],
+  });
+}
+
+function buildRenderedCustomRivers(
+  customRivers: readonly CustomRiverEntity[],
+  width: number,
+  height: number,
+  existingIds: ReadonlySet<string>,
+): RenderedRiver[] {
+  const out: RenderedRiver[] = [];
+  for (let i = 0; i < customRivers.length; i += 1) {
+    const cr = customRivers[i];
+    if (existingIds.has(cr.id) || cr.points.length < 2) continue;
+    const pts =
+      cr.points.length >= 3
+        ? chaikinSmoothOpen(cr.points, 1, width, height)
+        : cr.points.map((p): Vec2 => [p[0], p[1]]);
+    const baseW = clamp(cr.width ?? 2.4, 0.8, 12);
+    const widths: number[] = new Array(pts.length);
+    for (let k = 0; k < pts.length; k += 1) {
+      const t = pts.length > 1 ? k / (pts.length - 1) : 0.5;
+      widths[k] = Math.round(clamp(baseW * (0.68 + 0.52 * t), 0.8, 14) * 100) / 100;
+    }
+    const rendered: RenderedRiver = {
+      id: cr.id,
+      points: pts,
+      widths,
+      flow: Math.max(15, Math.round(baseW * 28)),
+    };
+    if (cr.name !== undefined) rendered.name = cr.name;
+    out.push(rendered);
+  }
+  return out;
+}
+
+function buildRenderedCustomLakes(
+  customLakes: readonly CustomLakeEntity[],
+  width: number,
+  height: number,
+  existingIds: ReadonlySet<string>,
+): RenderedCoastline[] {
+  const out: RenderedCoastline[] = [];
+  for (let i = 0; i < customLakes.length; i += 1) {
+    const cl = customLakes[i];
+    if (existingIds.has(cl.id) || cl.polygon.length < 3) continue;
+    const open = stripClosingDuplicate(cl.polygon);
+    if (open.length < 3) continue;
+    const ring =
+      open.length < 24
+        ? chaikinSmoothClosed(open, 1, width, height)
+        : closeRing(open);
+    if (ring.length < 4) continue;
+    const area = polygonArea(ring);
+    if (area <= 1) continue;
+    out.push({
+      id: cl.id,
+      points: ring,
+      isLake: true,
+      isIsland: false,
+      area,
+      bbox: computeBBox(ring),
+    });
+  }
+  return out;
+}
+
 /**
  * Pure function building a complete headless `RenderScene` from any valid `MapDocumentV1`.
  * Does NOT mutate `doc`. Uses internal dirty-stage caches for fast incremental rebuilds.
@@ -3103,17 +3816,20 @@ export function buildRenderScene(
       : undefined) ?? extractStreetLayoutFromDoc(doc);
   const labels = buildRenderedLabels(doc, renderedRealms, renderedProvinces);
   const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
+  const customGeo = extractCustomGeographyFromDoc(doc);
+  const customGeoSig = fingerprintCustomGeography(customGeo);
   sceneRevisionCounter += 1;
 
   const provinceSig = fingerprintProvinceState(doc.layers.provinces);
   const politicalKey = `${resolvedKey}|${provinceSig}`;
 
+  const geoBaseKey = customGeoSig ? `${hydroPrefix}|cg=${customGeoSig}` : hydroPrefix;
   const geographyRevision = resolveStageRevision(
     geoRevisionCache,
     digestFingerprint(
       streetLayout || streetLayoutsByLayer
-        ? `${hydroPrefix}|z=${activeZLayerId}|sl=${JSON.stringify(streetLayout ?? null)}|sbl=${JSON.stringify(streetLayoutsByLayer ?? null)}`
-        : hydroPrefix,
+        ? `${geoBaseKey}|z=${activeZLayerId}|sl=${JSON.stringify(streetLayout ?? null)}|sbl=${JSON.stringify(streetLayoutsByLayer ?? null)}`
+        : geoBaseKey,
     ),
     () => {
       geoRevisionCounter += 1;
@@ -3139,6 +3855,61 @@ export function buildRenderScene(
     },
   );
 
+  const proceduralRivers: RenderedRiver[] = streetLayout
+    ? []
+    : hydro.rivers.map((r) => ({
+        ...r,
+        points: r.points.map((p) => [p[0], p[1]] as Vec2),
+        widths: [...r.widths],
+      }));
+  const proceduralLakes: RenderedCoastline[] = hydro.lakes.map((c) => ({
+    ...c,
+    points: c.points.map((p) => [p[0], p[1]] as Vec2),
+    bbox: [...c.bbox] as [number, number, number, number],
+  }));
+
+  const mergedRivers: RenderedRiver[] =
+    !streetLayout && customGeo?.rivers && customGeo.rivers.length > 0
+      ? [
+          ...proceduralRivers,
+          ...buildRenderedCustomRivers(
+            customGeo.rivers,
+            mesh.width,
+            mesh.height,
+            new Set(proceduralRivers.map((r) => r.id)),
+          ),
+        ]
+      : proceduralRivers;
+
+  const mergedLakes: RenderedCoastline[] =
+    !streetLayout && customGeo?.lakes && customGeo.lakes.length > 0
+      ? [
+          ...proceduralLakes,
+          ...buildRenderedCustomLakes(
+            customGeo.lakes,
+            mesh.width,
+            mesh.height,
+            new Set(proceduralLakes.map((l) => l.id)),
+          ),
+        ]
+      : proceduralLakes;
+
+  const elevationContours: ElevationContourLevel[] = streetLayout
+    ? []
+    : hydro.elevationContours.map((lvl) => ({
+        elevationMeters: lvl.elevationMeters,
+        normalizedElevation: lvl.normalizedElevation,
+        isIndex: lvl.isIndex,
+        polylines: lvl.polylines.map((line) =>
+          line.map((pt) => [pt[0], pt[1]] as Vec2),
+        ),
+        labelAnchors: lvl.labelAnchors.map((a) => ({
+          position: [a.position[0], a.position[1]] as Vec2,
+          angle: a.angle,
+          text: a.text,
+        })),
+      }));
+
   const scene: RenderScene = {
     width: mesh.width,
     height: mesh.height,
@@ -3155,21 +3926,11 @@ export function buildRenderScene(
       points: c.points.map((p) => [p[0], p[1]] as Vec2),
       bbox: [...c.bbox] as [number, number, number, number],
     })),
-    lakes: hydro.lakes.map((c) => ({
-      ...c,
-      points: c.points.map((p) => [p[0], p[1]] as Vec2),
-      bbox: [...c.bbox] as [number, number, number, number],
-    })),
+    lakes: mergedLakes,
     shallowWaterPolygons: hydro.shallowWaterPolygons.map((ring) =>
       ring.map((p) => [p[0], p[1]] as Vec2),
     ),
-    rivers: streetLayout
-      ? []
-      : hydro.rivers.map((r) => ({
-          ...r,
-          points: r.points.map((p) => [p[0], p[1]] as Vec2),
-          widths: [...r.widths],
-        })),
+    rivers: mergedRivers,
     featureSymbols: streetLayout
       ? []
       : hydro.featureSymbols.map((f) => ({
@@ -3214,6 +3975,8 @@ export function buildRenderScene(
         ),
       })),
     },
+    elevationContours,
+    hasSculptedTerrain: Boolean(customGeo?.hasSculptedTerrain),
     activeZLayerId,
   };
 
@@ -3231,13 +3994,90 @@ export function buildRenderScene(
 }
 
 /**
+ * Classifies fertile lowland cells near major settlements (capitals, cities, towns) into
+ * natural `'farmland'` patches during procedural generation, keeping elevation & realms intact.
+ */
+function applyProceduralSettlementFarmland(
+  doc: MapDocumentV1,
+  hydro: HydrologyStageData,
+  settlements: readonly SettlementEntity[],
+): void {
+  if (hydro.landCellCount === 0 || settlements.length === 0) return;
+  const { mesh, isLand, isLake, elevation, temperature, moisture, biomes, flux, seaLevel } = hydro;
+  const scaleFactor = Math.sqrt((mesh.width * mesh.height) / (1600 * 1000));
+  const farmSeedHashes = cyrb128(`${doc.generator.seed}::farmland::belts`);
+
+  for (let sIdx = 0; sIdx < settlements.length; sIdx += 1) {
+    const s = settlements[sIdx];
+    if (s.status === 'ruined') continue;
+    if (s.kind !== 'capital' && s.kind !== 'city' && s.kind !== 'town') continue;
+
+    const maxHops = s.kind === 'capital' ? 4 : s.kind === 'city' ? 3 : 2;
+    const radius =
+      (s.kind === 'capital' ? 76 : s.kind === 'city' ? 56 : 40) * scaleFactor;
+    const radiusSq = radius * radius;
+    const originCell = mesh.findCell(s.position[0], s.position[1]);
+    if (originCell < 0) continue;
+
+    const visited = new Map<number, number>([[originCell, 0]]);
+    const bfs: number[] = [originCell];
+    let head = 0;
+
+    while (head < bfs.length) {
+      const u = bfs[head++];
+      const hop = visited.get(u) ?? 0;
+
+      if (isLand[u] === 1 && isLake[u] === 0) {
+        const aboveSea =
+          seaLevel < 0.99 ? Math.max(0, (elevation[u] - seaLevel) / (1 - seaLevel)) : 0;
+        const baseBiome = biomes[u];
+        if (
+          aboveSea < 0.3 &&
+          temperature[u] >= 0.3 &&
+          temperature[u] <= 0.8 &&
+          moisture[u] >= 0.3 &&
+          moisture[u] <= 0.78 &&
+          (baseBiome === 'grassland' ||
+            baseBiome === 'temperate_forest' ||
+            baseBiome === 'savanna')
+        ) {
+          const d2 = distSq(mesh.cellCenters[u], s.position);
+          if (d2 <= radiusSq) {
+            const distRatio = Math.sqrt(d2) / Math.max(1, radius);
+            const riverBonus = flux[u] >= 5 ? 0.25 : 0;
+            const threshold = clamp(0.84 - distRatio * 0.38 + riverBonus, 0.35, 0.95);
+            if (cellHashUnit(farmSeedHashes, u, 1) < threshold) {
+              const key = String(u);
+              const existing = doc.overrides.cells[key];
+              doc.overrides.cells[key] = existing
+                ? { ...existing, biome: 'farmland' }
+                : { biome: 'farmland' };
+            }
+          }
+        }
+      }
+
+      if (hop >= maxHops) continue;
+      const nbs = mesh.cellNeighbors[u];
+      for (let j = 0; j < nbs.length; j += 1) {
+        const nb = nbs[j];
+        if (!visited.has(nb) && isLand[nb] === 1) {
+          visited.set(nb, hop + 1);
+          bfs.push(nb);
+        }
+      }
+    }
+  }
+}
+
+/**
  * Deterministically generates a full, validated `MapDocumentV1` from `seed` and optional `params`.
  * Same `(seed, params, options)` always produces 100% identical output.
  */
 export function generateDocument(
   seed: string,
   params?: Partial<GeneratorParams>,
-  options?: { title?: string; themeId?: ThemeId },
+  options?: { title?: string; themeId?: ThemeId; eraPreset?: EraPresetId },
 ): MapDocumentV1 {
   const normalizedSeed = seed.trim().length > 0 ? seed.trim() : 'avalon-42';
   const defaultParams = createDefaultGeneratorParams();
@@ -3311,6 +4151,7 @@ export function generateDocument(
         center: [coordinateSystem.width / 2, coordinateSystem.height / 2],
         zoom: 1,
       },
+      ...(options?.eraPreset ? { eraPreset: options.eraPreset } : {}),
     },
     layers: {
       regions: [],
@@ -3415,11 +4256,15 @@ export function generateDocument(
     }
   }
 
-  // Stage 5: Settlements, Routes & Regions
+  // Stage 5: Settlements, Routes, Regions & Agricultural Farmland Belts
   const civ = generateProceduralCivilization(doc, hydro, procRealms, cellRealmIds);
   doc.layers.settlements = civ.settlements;
   doc.layers.routes = civ.routes;
   doc.layers.regions = civ.regions;
+
+  if (!isBlankOcean) {
+    applyProceduralSettlementFarmland(doc, hydro, civ.settlements);
+  }
 
   // Snapshot base state into timeline.base for one-click reset to chapter 0
   doc.timeline.base.state = {
@@ -3428,6 +4273,604 @@ export function generateDocument(
   };
 
   return doc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 8: Hover Terrain Sampler & Distance-Field Natural Geography Sculptor */
+/* -------------------------------------------------------------------------- */
+
+const BIOME_LABELS_ZH: Record<BiomeId, string> = {
+  ocean: '深海',
+  shallow_sea: '浅海',
+  lake: '内陆湖泊',
+  tundra: '寒带冻原',
+  snow: '雪峰冰原',
+  taiga: '高山针叶林',
+  temperate_forest: '温带森林',
+  grassland: '温带草原',
+  desert: '沙漠戈壁',
+  savanna: '稀树草原',
+  tropical_forest: '热带雨林',
+  wetland: '沼泽湿地',
+  mountain: '山地丘陵',
+  farmland: '沃野农田',
+};
+
+const BATHYMETRY_ZONE_LABELS_ZH: Record<BathymetryZone, string> = {
+  shoal: '滨海浅滩',
+  shelf: '大陆架',
+  slope: '大陆坡',
+  basin: '深海盆地',
+  trench: '海沟深渊',
+};
+
+function formatThousandsInt(value: number): string {
+  return Math.round(Math.abs(value))
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/**
+ * Samples terrain elevation/water depth, biome, bathymetry zone, and localized Chinese readout
+ * at logical world coordinate `(x, y)` in O(1) amortized time via `scene.mesh.findCell`.
+ */
+export function sampleTerrainAtPoint(
+  scene: RenderScene,
+  x: number,
+  y: number,
+): TerrainPointSample | null {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const cellId = scene.mesh.findCell(x, y);
+  if (cellId < 0 || cellId >= scene.cells.length) return null;
+  const cell = scene.cells[cellId];
+
+  // Check if pointer sits inside a custom hand-drawn or sculpted lake polygon
+  let inLake = cell.isLake || cell.biome === 'lake';
+  if (!inLake && scene.lakes.length > 0) {
+    const pt: Vec2 = [x, y];
+    for (let i = 0; i < scene.lakes.length; i += 1) {
+      const lk = scene.lakes[i];
+      const [x0, y0, x1, y1] = lk.bbox;
+      if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+      if (pointInPolygon(pt, lk.points)) {
+        inLake = true;
+        break;
+      }
+    }
+  }
+
+  if (inLake) {
+    return {
+      isLand: false,
+      isLake: true,
+      elevationMeters: 0,
+      waterDepthMeters: 0,
+      biome: 'lake',
+      biomeLabelZh: BIOME_LABELS_ZH.lake,
+      summaryZh: '内陆湖泊',
+    };
+  }
+
+  if (!cell.isLand) {
+    const depthNorm =
+      cell.waterDepthNormalized ??
+      clamp01((scene.seaLevel - cell.elevation) / Math.max(scene.seaLevel, 0.05));
+    const classified =
+      cell.bathymetryZone !== undefined && cell.waterDepthMeters !== undefined
+        ? { zone: cell.bathymetryZone, depthMeters: cell.waterDepthMeters }
+        : classifyBathymetry(depthNorm);
+    const biomeLabelZh = BIOME_LABELS_ZH[cell.biome] ?? '海洋';
+    const zoneLabelZh = BATHYMETRY_ZONE_LABELS_ZH[classified.zone] ?? biomeLabelZh;
+    return {
+      isLand: false,
+      isLake: false,
+      elevationMeters: 0,
+      waterDepthMeters: classified.depthMeters,
+      biome: cell.biome,
+      bathymetryZone: classified.zone,
+      biomeLabelZh,
+      summaryZh: `水深 -${formatThousandsInt(classified.depthMeters)} m · ${zoneLabelZh}`,
+    };
+  }
+
+  const elevationMeters = normalizedElevationToMeters(cell.elevation, scene.seaLevel);
+  const biomeLabelZh = BIOME_LABELS_ZH[cell.biome] ?? '陆地';
+  return {
+    isLand: true,
+    isLake: false,
+    elevationMeters,
+    waterDepthMeters: 0,
+    biome: cell.biome,
+    biomeLabelZh,
+    summaryZh: `海拔 +${formatThousandsInt(elevationMeters)} m · ${biomeLabelZh}`,
+  };
+}
+
+export type SculptElevationAnchorKind =
+  | 'mountain'
+  | 'peak'
+  | 'plateau'
+  | 'hill'
+  | 'basin'
+  | 'valley'
+  | 'sea'
+  | 'continent';
+
+export interface SculptElevationAnchor {
+  name?: string;
+  position: Vec2;
+  radius: number;
+  kind: SculptElevationAnchorKind;
+  intensity?: number; // 0..1
+}
+
+export interface SculptBiomeZone {
+  name?: string;
+  position: Vec2;
+  radius: number;
+  biome: BiomeId;
+  polygon?: Vec2[];
+}
+
+export interface GeographySculptMacroSlope {
+  /** Positive = 西高东低 (west higher sloping down eastward); negative = 东高西低. */
+  westToEast?: number; // -1..1
+  /** Positive = 北高南低 (north higher sloping down southward); negative = 南高北低. */
+  northToSouth?: number; // -1..1
+  /** Positive = 中央隆起 (center higher sloping down outward). */
+  centerUplift?: number; // -1..1
+  /** When true, depresses the outer coastal perimeter smoothly below seaLevel (四周环海). */
+  coastalRing?: boolean;
+}
+
+export interface GeographySculptInput {
+  baseLandFill?: boolean;
+  macroSlope?: GeographySculptMacroSlope;
+  elevationAnchors?: SculptElevationAnchor[];
+  biomeZones?: SculptBiomeZone[];
+  rivers?: Array<{ name?: string; points: Vec2[]; width?: number }>;
+  lakes?: Array<{ name?: string; polygon: Vec2[] }>;
+  scaleOverride?: { units: MapScaleUnit; unitsPerLogicalUnit: number };
+}
+
+export interface GeographySculptResult {
+  document: MapDocumentV1;
+  scene: RenderScene;
+  modifiedCells: number;
+  riversAdded: number;
+  lakesAdded: number;
+}
+
+function nextCustomGeoId(prefix: string, used: Set<string>): string {
+  let idx = 1;
+  while (used.has(`${prefix}_${idx}`)) idx += 1;
+  const id = `${prefix}_${idx}`;
+  used.add(id);
+  return id;
+}
+
+/**
+ * Pure immutable natural geography sculptor using smooth distance-field Gaussian relief
+ * over Voronoi cells (`doc.overrides.cells`) and custom rivers/lakes (`doc.extensions['wms.geography']`).
+ *
+ * CRITICAL GUARANTEE: NEVER overwrites or deletes existing `doc.layers.realms`, `provinces`,
+ * `settlements`, `routes`, `regions`, or `annotations`!
+ */
+export function sculptGeographyFromFeatures(
+  doc: MapDocumentV1,
+  scene: RenderScene,
+  input: GeographySculptInput,
+): GeographySculptResult {
+  const nextDoc = deepClone(doc);
+  const mesh = scene.mesh;
+  const n = mesh.cellCount;
+  const width = mesh.width;
+  const height = mesh.height;
+  const seaLevel = clamp01(nextDoc.generator.params.seaLevel);
+
+  const bounds = nextDoc.view.backdrop?.bounds ?? [0, 0, width, height];
+  const bx0 = bounds[0];
+  const by0 = bounds[1];
+  const bw = Math.max(1, bounds[2] - bounds[0]);
+  const bh = Math.max(1, bounds[3] - bounds[1]);
+
+  const reliefNoise = createSimplex2D(
+    createPrng(nextDoc.generator.seed).fork('sculpt-relief'),
+  );
+
+  const origElev = new Float64Array(n);
+  const targetElev = new Float64Array(n);
+  const touched = new Uint8Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const e = scene.cells[i]?.elevation ?? Math.max(0.05, seaLevel - 0.14);
+    origElev[i] = e;
+    targetElev[i] = e;
+  }
+
+  // 1. Optional continental base land fill (lifts interior above seaLevel while tapering edges into sea)
+  if (input.baseLandFill === true) {
+    const coastalMargin = input.macroSlope?.coastalRing ? 0.14 : 0.08;
+    for (let i = 0; i < n; i += 1) {
+      const x = mesh.points[i * 2];
+      const y = mesh.points[i * 2 + 1];
+      const nx = (x - bx0) / bw;
+      const ny = (y - by0) / bh;
+      const nVal = fbm2D(reliefNoise, nx * 3.8 + 2.1, ny * 3.8 - 1.4, { octaves: 3 });
+
+      if (nx < -0.02 || nx > 1.02 || ny < -0.02 || ny > 1.02) {
+        targetElev[i] = clamp01(Math.min(targetElev[i], seaLevel - 0.14));
+        touched[i] = 1;
+        continue;
+      }
+
+      const edgeDist = Math.min(nx, 1 - nx, ny, 1 - ny);
+      const edgeTaper = clamp01((edgeDist + nVal * 0.035) / Math.max(0.02, coastalMargin));
+      const smoothEdge = edgeTaper * edgeTaper * (3 - 2 * edgeTaper);
+      const landTarget = seaLevel + 0.095 + nVal * 0.055;
+      const seaTarget = Math.max(0.06, seaLevel - 0.16 + nVal * 0.03);
+      targetElev[i] = clamp01(seaTarget + (landTarget - seaTarget) * smoothEdge);
+      touched[i] = 1;
+    }
+  }
+
+  const anchors = input.elevationAnchors ?? [];
+
+  // Helper applying a list of elevation anchors with smooth Gaussian / super-Gaussian falloff
+  const applyAnchorGroup = (group: readonly SculptElevationAnchor[]): void => {
+    for (let aIdx = 0; aIdx < group.length; aIdx += 1) {
+      const anchor = group[aIdx];
+      if (
+        !anchor ||
+        !Array.isArray(anchor.position) ||
+        !Number.isFinite(anchor.position[0]) ||
+        !Number.isFinite(anchor.position[1])
+      ) {
+        continue;
+      }
+      const [ax, ay] = anchor.position;
+      const r = Math.max(18, Number.isFinite(anchor.radius) ? anchor.radius : 120);
+      const intensity = clamp(anchor.intensity ?? 0.78, 0.05, 1.0);
+      const sigma = r * 0.56;
+      const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+      const cutoff = r * 2.35;
+      const cutoffSq = cutoff * cutoff;
+
+      for (let i = 0; i < n; i += 1) {
+        const dx = mesh.points[i * 2] - ax;
+        const dy = mesh.points[i * 2 + 1] - ay;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > cutoffSq) continue;
+
+        const d = Math.sqrt(d2);
+        const nx = (mesh.points[i * 2] - bx0) / bw;
+        const ny = (mesh.points[i * 2 + 1] - by0) / bh;
+        const nVal = fbm2D(reliefNoise, nx * 5.2 + aIdx * 3.7, ny * 5.2 - aIdx * 2.3, {
+          octaves: 3,
+        });
+        const organicD = Math.max(0, d * (1 + 0.16 * nVal));
+
+        // Smooth cubic fade to zero at cutoff radius
+        const fadeT = clamp01(1 - d / cutoff);
+        const fade = fadeT * fadeT * (3 - 2 * fadeT);
+        const gaussian = Math.exp(-(organicD * organicD) * invTwoSigmaSq) * fade;
+        if (gaussian < 1e-4) continue;
+
+        const cur = targetElev[i];
+        let next = cur;
+
+        switch (anchor.kind) {
+          case 'continent': {
+            const desired = seaLevel + (0.11 + 0.1 * intensity + nVal * 0.04) * Math.min(1, gaussian * 1.45);
+            next = cur < desired ? cur + (desired - cur) * Math.min(1, gaussian * 1.35) : cur + 0.04 * intensity * gaussian;
+            break;
+          }
+          case 'sea': {
+            const seaFloor = Math.max(0.03, seaLevel - (0.28 + 0.14 * intensity));
+            const pull = Math.min(1, gaussian * 1.45);
+            const depressed = cur - (cur - seaFloor) * pull - 0.12 * intensity * gaussian;
+            next = Math.min(cur, depressed);
+            break;
+          }
+          case 'peak': {
+            const lift = (0.48 * intensity + 0.04 * nVal) * gaussian;
+            const floorPeak = seaLevel + 0.44 * intensity * gaussian;
+            next = Math.max(cur + lift, floorPeak);
+            break;
+          }
+          case 'mountain': {
+            const lift = (0.38 * intensity + 0.035 * nVal) * gaussian;
+            const floorMtn = seaLevel + 0.34 * intensity * gaussian;
+            next = Math.max(cur + lift, floorMtn);
+            break;
+          }
+          case 'plateau': {
+            const u = organicD / Math.max(12, r * 0.78);
+            const flatTop = Math.exp(-(u * u * u)) * fade;
+            const desired = seaLevel + (0.24 + 0.14 * intensity + nVal * 0.025) * flatTop;
+            next = Math.max(cur, cur + (desired - cur) * Math.min(1, flatTop * 1.35));
+            break;
+          }
+          case 'hill': {
+            const lift = (0.19 * intensity + 0.02 * nVal) * gaussian;
+            const floorHill = seaLevel + 0.16 * intensity * gaussian;
+            next = Math.max(cur + lift, floorHill);
+            break;
+          }
+          case 'basin': {
+            const drop = 0.18 * intensity * gaussian;
+            next = cur >= seaLevel ? Math.max(seaLevel + 0.024, cur - drop) : cur - drop * 0.4;
+            break;
+          }
+          case 'valley': {
+            const drop = 0.14 * intensity * gaussian;
+            next = cur >= seaLevel ? Math.max(seaLevel + 0.018, cur - drop) : cur - drop * 0.3;
+            break;
+          }
+        }
+
+        targetElev[i] = clamp01(next);
+        touched[i] = 1;
+      }
+    }
+  };
+
+  // Order: 2. Continents -> 3. Macro slope -> 4. Seas -> 5. Highlands/Mountains -> 6. Basins/Valleys
+  applyAnchorGroup(anchors.filter((a) => a.kind === 'continent'));
+
+  if (input.macroSlope) {
+    const w2e = clamp(input.macroSlope.westToEast ?? 0, -1, 1);
+    const n2s = clamp(input.macroSlope.northToSouth ?? 0, -1, 1);
+    const centerUp = clamp(input.macroSlope.centerUplift ?? 0, -1, 1);
+    const coastalRing = input.macroSlope.coastalRing === true;
+    const hasSlope =
+      Math.abs(w2e) > 1e-4 ||
+      Math.abs(n2s) > 1e-4 ||
+      Math.abs(centerUp) > 1e-4 ||
+      coastalRing;
+
+    if (hasSlope) {
+      for (let i = 0; i < n; i += 1) {
+        const nx = clamp01((mesh.points[i * 2] - bx0) / bw);
+        const ny = clamp01((mesh.points[i * 2 + 1] - by0) / bh);
+        const rx = (nx - 0.5) * 2;
+        const ry = (ny - 0.5) * 2;
+        const radial = Math.min(1.42, Math.hypot(rx, ry));
+
+        let delta = 0;
+        // Sign convention: westToEast > 0 => 西高东低; northToSouth > 0 => 北高南低
+        if (Math.abs(w2e) > 1e-4) {
+          delta += (0.5 - nx) * w2e * 0.22;
+        }
+        if (Math.abs(n2s) > 1e-4) {
+          delta += (0.5 - ny) * n2s * 0.22;
+        }
+        if (Math.abs(centerUp) > 1e-4) {
+          delta += (0.55 - radial * 0.65) * centerUp * 0.24;
+        }
+        if (coastalRing && radial > 0.78) {
+          const rimT = clamp01((radial - 0.78) / 0.34);
+          delta -= rimT * rimT * 0.34;
+        }
+
+        if (Math.abs(delta) > 1e-4) {
+          // Gently keep existing ocean from accidentally rising above seaLevel solely from mild slope
+          const cur = targetElev[i];
+          let next = cur + delta;
+          if (!input.baseLandFill && cur < seaLevel && delta > 0 && next >= seaLevel) {
+            next = seaLevel - 0.015;
+          }
+          targetElev[i] = clamp01(next);
+          touched[i] = 1;
+        }
+      }
+    }
+  }
+
+  applyAnchorGroup(anchors.filter((a) => a.kind === 'sea'));
+  applyAnchorGroup(
+    anchors.filter(
+      (a) =>
+        a.kind === 'plateau' ||
+        a.kind === 'hill' ||
+        a.kind === 'mountain' ||
+        a.kind === 'peak',
+    ),
+  );
+  applyAnchorGroup(anchors.filter((a) => a.kind === 'basin' || a.kind === 'valley'));
+
+  // Commit sculpted elevation overrides
+  let modifiedCells = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (touched[i] === 0 && Math.abs(targetElev[i] - origElev[i]) <= 1e-4) continue;
+    const key = String(i);
+    const rounded = Math.round(clamp01(targetElev[i]) * 10000) / 10000;
+    const prev = nextDoc.overrides.cells[key];
+    const nextOv: CellOverride = prev ? { ...prev, elevation: rounded } : { elevation: rounded };
+    delete nextOv.elevationDelta;
+    nextDoc.overrides.cells[key] = nextOv;
+    modifiedCells += 1;
+  }
+
+  // 7. Apply biome zones STRICTLY onto land cells (never paint desert/forest/farmland over ocean!)
+  const biomeZones = input.biomeZones ?? [];
+  const biomeTouched = new Uint8Array(n);
+  for (let zIdx = 0; zIdx < biomeZones.length; zIdx += 1) {
+    const zone = biomeZones[zIdx];
+    if (!zone || !zone.biome) continue;
+    const isWaterBiome =
+      zone.biome === 'ocean' || zone.biome === 'shallow_sea' || zone.biome === 'lake';
+    if (isWaterBiome) continue;
+
+    const hasPoly = Array.isArray(zone.polygon) && zone.polygon.length >= 3;
+    const polyBBox = hasPoly ? computeBBox(zone.polygon!) : null;
+    const r = Math.max(16, Number.isFinite(zone.radius) ? zone.radius : 95);
+    const maxR = r * 1.22;
+    const maxRSq = maxR * maxR;
+    const [zx, zy] = zone.position;
+
+    for (let i = 0; i < n; i += 1) {
+      // Strictly land only!
+      if (targetElev[i] < seaLevel) continue;
+      const cx = mesh.points[i * 2];
+      const cy = mesh.points[i * 2 + 1];
+
+      let inside = false;
+      if (hasPoly && polyBBox) {
+        if (
+          cx >= polyBBox[0] &&
+          cx <= polyBBox[2] &&
+          cy >= polyBBox[1] &&
+          cy <= polyBBox[3] &&
+          pointInPolygon([cx, cy], zone.polygon!)
+        ) {
+          inside = true;
+        }
+      } else {
+        const dx = cx - zx;
+        const dy = cy - zy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= maxRSq) {
+          const nVal = fbm2D(
+            reliefNoise,
+            ((cx - bx0) / bw) * 6.0 + zIdx * 2.9,
+            ((cy - by0) / bh) * 6.0 - zIdx * 1.7,
+            { octaves: 2 },
+          );
+          const effR = r * (1 + 0.16 * nVal);
+          if (d2 <= effR * effR) {
+            inside = true;
+          }
+        }
+      }
+
+      if (!inside) continue;
+      const key = String(i);
+      const prev = nextDoc.overrides.cells[key];
+      nextDoc.overrides.cells[key] = prev
+        ? { ...prev, biome: zone.biome }
+        : { biome: zone.biome };
+      if (touched[i] === 0 && biomeTouched[i] === 0) {
+        biomeTouched[i] = 1;
+        modifiedCells += 1;
+      }
+    }
+  }
+
+  // 8. Merge custom rivers & lakes into doc.extensions['wms.geography'] and mark hasSculptedTerrain
+  const existingGeo = extractCustomGeographyFromDoc(nextDoc);
+  const mergedRivers: CustomRiverEntity[] = existingGeo?.rivers
+    ? deepClone(existingGeo.rivers)
+    : [];
+  const mergedLakes: CustomLakeEntity[] = existingGeo?.lakes
+    ? deepClone(existingGeo.lakes)
+    : [];
+  const usedRiverIds = new Set(mergedRivers.map((r) => r.id));
+  const usedLakeIds = new Set(mergedLakes.map((l) => l.id));
+
+  let riversAdded = 0;
+  if (input.rivers) {
+    for (let i = 0; i < input.rivers.length; i += 1) {
+      const rv = input.rivers[i];
+      if (!rv || !Array.isArray(rv.points)) continue;
+      const pts: Vec2[] = [];
+      for (const pt of rv.points) {
+        if (
+          Array.isArray(pt) &&
+          pt.length >= 2 &&
+          Number.isFinite(pt[0]) &&
+          Number.isFinite(pt[1])
+        ) {
+          const prev = pts[pts.length - 1];
+          if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-4) {
+            pts.push([pt[0], pt[1]]);
+          }
+        }
+      }
+      if (pts.length < 2) continue;
+      const entity: CustomRiverEntity = {
+        id: nextCustomGeoId('custom_river', usedRiverIds),
+        points: pts,
+        source: 'manual',
+      };
+      if (rv.name && rv.name.trim().length > 0) entity.name = rv.name.trim();
+      if (rv.width !== undefined && Number.isFinite(rv.width) && rv.width > 0) {
+        entity.width = rv.width;
+      }
+      mergedRivers.push(entity);
+      riversAdded += 1;
+    }
+  }
+
+  let lakesAdded = 0;
+  if (input.lakes) {
+    for (let i = 0; i < input.lakes.length; i += 1) {
+      const lk = input.lakes[i];
+      if (!lk || !Array.isArray(lk.polygon)) continue;
+      const pts: Vec2[] = [];
+      for (const pt of lk.polygon) {
+        if (
+          Array.isArray(pt) &&
+          pt.length >= 2 &&
+          Number.isFinite(pt[0]) &&
+          Number.isFinite(pt[1])
+        ) {
+          const prev = pts[pts.length - 1];
+          if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-4) {
+            pts.push([pt[0], pt[1]]);
+          }
+        }
+      }
+      const closed = closeRing(pts);
+      if (closed.length < 4 || polygonArea(closed) <= 1) continue;
+      const entity: CustomLakeEntity = {
+        id: nextCustomGeoId('custom_lake', usedLakeIds),
+        polygon: closed,
+        source: 'manual',
+      };
+      if (lk.name && lk.name.trim().length > 0) entity.name = lk.name.trim();
+      mergedLakes.push(entity);
+      lakesAdded += 1;
+    }
+  }
+
+  const nextGeoExt: CustomGeographyExtension = {
+    ...(mergedRivers.length > 0 ? { rivers: mergedRivers } : {}),
+    ...(mergedLakes.length > 0 ? { lakes: mergedLakes } : {}),
+    hasSculptedTerrain: true,
+  };
+  nextDoc.extensions = {
+    ...nextDoc.extensions,
+    [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeoExt as Record<string, unknown>,
+  };
+  if (!nextDoc.extensionsUsed.includes(CUSTOM_GEOGRAPHY_EXTENSION_KEY)) {
+    nextDoc.extensionsUsed = [...nextDoc.extensionsUsed, CUSTOM_GEOGRAPHY_EXTENSION_KEY].sort(
+      (a, b) => a.localeCompare(b),
+    );
+  }
+
+  // 9. Optional scale override
+  if (
+    input.scaleOverride &&
+    Number.isFinite(input.scaleOverride.unitsPerLogicalUnit) &&
+    input.scaleOverride.unitsPerLogicalUnit > 0
+  ) {
+    nextDoc.coordinateSystem.scale = {
+      units: input.scaleOverride.units,
+      unitsPerLogicalUnit: Math.max(1e-6, input.scaleOverride.unitsPerLogicalUnit),
+    };
+  }
+
+  nextDoc.meta.updatedAt = new Date().toISOString();
+  const nextScene = buildRenderScene(nextDoc);
+
+  return {
+    document: nextDoc,
+    scene: nextScene,
+    modifiedCells,
+    riversAdded,
+    lakesAdded,
+  };
 }
 
 /**

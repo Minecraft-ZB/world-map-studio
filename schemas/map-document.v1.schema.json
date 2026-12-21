@@ -119,7 +119,11 @@
             "labels": { "type": "boolean" },
             "annotations": { "type": "boolean" },
             "grid": { "type": "boolean" },
-            "decorations": { "type": "boolean" }
+            "decorations": { "type": "boolean" },
+            "contours": { "type": "boolean" },
+            "hypsometric": { "type": "boolean" },
+            "vegetation": { "type": "boolean" },
+            "farmland": { "type": "boolean" }
           }
         },
         "viewport": {
@@ -204,7 +208,7 @@
     },
     "ExtensionMap": {
       "type": "object",
-      "description": "Reverse-DNS extension map supporting camelCase namespaces such as wms.atlas, wms.streetLayout, wms.streetLayoutsByLayer, wms.cityBlueprint, and wms.landmark.",
+      "description": "Reverse-DNS extension map supporting camelCase namespaces such as wms.atlas, wms.geography, wms.streetLayout, wms.streetLayoutsByLayer, wms.cityBlueprint, and wms.landmark.",
       "patternProperties": {
         "^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$": { "type": "object" }
       },
@@ -227,7 +231,8 @@
         "savanna",
         "tropical_forest",
         "wetland",
-        "mountain"
+        "mountain",
+        "farmland"
       ]
     },
     "MapOverrides": {
@@ -527,11 +532,26 @@
                 "annotation:remove",
                 "scale:update",
                 "meta:update",
+                "geography:add_river",
+                "geography:add_lake",
+                "geography:remove",
                 "world:batch"
               ]
             }
           },
           "allOf": [
+            {
+              "if": { "properties": { "type": { "const": "geography:add_river" } } },
+              "then": { "$ref": "#/$defs/GeographyAddRiverMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "geography:add_lake" } } },
+              "then": { "$ref": "#/$defs/GeographyAddLakeMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "geography:remove" } } },
+              "then": { "$ref": "#/$defs/GeographyRemoveMutation" }
+            },
             {
               "if": { "properties": { "type": { "const": "realm:addPolygon" } } },
               "then": { "$ref": "#/$defs/RealmAddPolygonMutation" }
@@ -663,6 +683,58 @@
             "units": { "enum": ["m", "km", "mi", "leagues"] }
           }
         }
+      }
+    },
+    "GeographyAddRiverMutation": {
+      "type": "object",
+      "required": ["type", "river"],
+      "properties": {
+        "type": { "const": "geography:add_river" },
+        "river": {
+          "type": "object",
+          "required": ["points"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "maxLength": 200 },
+            "points": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "$ref": "#/$defs/Vec2" }
+            },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "source": { "$ref": "#/$defs/EntitySource" }
+          }
+        }
+      }
+    },
+    "GeographyAddLakeMutation": {
+      "type": "object",
+      "required": ["type", "lake"],
+      "properties": {
+        "type": { "const": "geography:add_lake" },
+        "lake": {
+          "type": "object",
+          "required": ["polygon"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "maxLength": 200 },
+            "polygon": {
+              "type": "array",
+              "minItems": 3,
+              "items": { "$ref": "#/$defs/Vec2" }
+            },
+            "source": { "$ref": "#/$defs/EntitySource" }
+          }
+        }
+      }
+    },
+    "GeographyRemoveMutation": {
+      "type": "object",
+      "required": ["type", "kind", "id"],
+      "properties": {
+        "type": { "const": "geography:remove" },
+        "kind": { "enum": ["river", "lake"] },
+        "id": { "type": "string", "minLength": 1 }
       }
     },
     "AssetRecord": {

@@ -97,6 +97,25 @@ export interface RenderedBathymetry {
   contourSegments?: BathymetryContourLevel[];
 }
 
+export interface ElevationContourLevel {
+  elevationMeters: number;
+  normalizedElevation: number;
+  isIndex: boolean;
+  polylines: Vec2[][];
+  labelAnchors: Array<{ position: Vec2; angle: number; text: string }>;
+}
+
+export interface TerrainPointSample {
+  isLand: boolean;
+  isLake: boolean;
+  elevationMeters: number;
+  waterDepthMeters: number;
+  biome: BiomeId;
+  bathymetryZone?: BathymetryZone;
+  biomeLabelZh: string;
+  summaryZh: string;
+}
+
 export interface RenderedBiomeCell {
   cellId: number;
   polygon: Vec2[];
@@ -496,6 +515,8 @@ export interface RenderScene {
   annotations: AnnotationEntity[];
   labels: RenderedLabel[];
   bathymetry?: RenderedBathymetry;
+  elevationContours?: ElevationContourLevel[];
+  hasSculptedTerrain?: boolean;
   boundaryAnchors?: BoundaryAnchor[];
   activeZLayerId?: string;
   streetLayout?: StreetLayoutScene;

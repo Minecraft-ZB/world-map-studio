@@ -7,9 +7,12 @@
 
 import type {
   AnnotationEntity,
+  BathymetryContourLevel,
   BBox,
   BoundaryAnchor,
+  ElevationContourLevel,
   EntitySource,
+  RenderedBiomeCell,
   RenderedFeatureSymbol,
   RenderedRealm,
   RenderedRiver,
@@ -54,6 +57,331 @@ export interface DrawRiverLabelsOptions {
   /** When true, ignores zoom LOD gating (useful for full-map exports). */
   ignoreZoomLod?: boolean;
   visibleWorldBounds?: BBox;
+}
+
+export interface FarmlandFurrowSet {
+  wheatLines: Array<[Vec2, Vec2]>;
+  cropLines: Array<[Vec2, Vec2]>;
+}
+
+export interface PlacedContourLabel {
+  position: Vec2;
+  /** Upright angle in radians strictly normalized into (-PI/2, PI/2]. */
+  angleRad: number;
+  /** Upright angle in degrees strictly normalized into (-90, +90]. */
+  angleDeg: number;
+  text: string;
+  isIndex: boolean;
+  isBathymetry: boolean;
+  elevationMeters: number;
+}
+
+export interface SelectContourLabelsOptions {
+  viewportScale?: number;
+  visibleWorldBounds?: BBox;
+  maxLabels?: number;
+}
+
+const FARMLAND_ANGLES = [-0.42, -0.14, 0.2, 0.52, 1.12] as const;
+
+/**
+ * Normalizes any tangent angle in radians into the strictly upright range (-PI/2, PI/2]
+ * (`(-90°, +90°]`) so inline topographic elevation labels are never rendered upside-down.
+ */
+export function normalizeContourAngleRad(angleRad: number): number {
+  let a = Number.isFinite(angleRad) ? angleRad : 0;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a <= -Math.PI) a += Math.PI * 2;
+  if (a > Math.PI * 0.5) {
+    a -= Math.PI;
+  } else if (a <= -Math.PI * 0.5) {
+    a += Math.PI;
+  }
+  return a;
+}
+
+/**
+ * Clips parallel plowed-field furrow lines analytically inside a Voronoi farmland cell polygon.
+ * 100% pure deterministic geometry shared between Canvas 2D and Headless SVG export.
+ */
+export function computeFarmlandCellFurrows(
+  polygon: readonly Vec2[],
+  cellId: number,
+  spacing = 4.6,
+): Array<[Vec2, Vec2]> {
+  const n = polygon.length;
+  if (n < 3) return [];
+
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < n; i += 1) {
+    cx += polygon[i][0];
+    cy += polygon[i][1];
+  }
+  cx /= n;
+  cy /= n;
+
+  let maxR2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dx = polygon[i][0] - cx;
+    const dy = polygon[i][1] - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > maxR2) maxR2 = d2;
+  }
+  const radius = Math.sqrt(maxR2);
+  if (radius < 3.5) return [];
+
+  const h = Math.imul((cellId | 0) + 17, 2654435761) >>> 0;
+  const angle = FARMLAND_ANGLES[h % FARMLAND_ANGLES.length] + (((h >>> 8) % 11) - 5) * 0.015;
+  const ux = Math.cos(angle);
+  const uy = Math.sin(angle);
+  const nx = -uy;
+  const ny = ux;
+
+  const step = Math.max(2.6, spacing);
+  const inset = 1.15;
+  const segments: Array<[Vec2, Vec2]> = [];
+  const crossings: number[] = [];
+
+  for (let off = -radius + step * 0.5; off < radius; off += step) {
+    const ox = cx + nx * off;
+    const oy = cy + ny * off;
+    crossings.length = 0;
+
+    for (let i = 0; i < n; i += 1) {
+      const a = polygon[i];
+      const b = polygon[(i + 1) % n];
+      const dA = (a[0] - ox) * nx + (a[1] - oy) * ny;
+      const dB = (b[0] - ox) * nx + (b[1] - oy) * ny;
+      if ((dA <= 0 && dB > 0) || (dB <= 0 && dA > 0)) {
+        const t = dA / (dA - dB);
+        const px = a[0] + (b[0] - a[0]) * t;
+        const py = a[1] + (b[1] - a[1]) * t;
+        crossings.push((px - ox) * ux + (py - oy) * uy);
+      }
+    }
+
+    if (crossings.length < 2) continue;
+    crossings.sort((a, b) => a - b);
+
+    for (let k = 0; k + 1 < crossings.length; k += 2) {
+      const s0 = crossings[k] + inset;
+      const s1 = crossings[k + 1] - inset;
+      if (s1 - s0 < 2.8) continue;
+      segments.push([
+        [ox + ux * s0, oy + uy * s0],
+        [ox + ux * s1, oy + uy * s1],
+      ]);
+    }
+  }
+
+  return segments;
+}
+
+/**
+ * Collects warm wheat-gold and soft-green crop furrow line batches across all `'farmland'` biome cells.
+ */
+export function collectFarmlandFurrows(
+  cells: readonly RenderedBiomeCell[],
+  clipBounds?: BBox,
+  pad = 48,
+): FarmlandFurrowSet {
+  const wheatLines: Array<[Vec2, Vec2]> = [];
+  const cropLines: Array<[Vec2, Vec2]> = [];
+
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    if (!cell.isLand || cell.isLake || cell.biome !== 'farmland' || cell.polygon.length < 3) {
+      continue;
+    }
+    if (
+      clipBounds &&
+      (cell.center[0] < clipBounds[0] - pad ||
+        cell.center[0] > clipBounds[2] + pad ||
+        cell.center[1] < clipBounds[1] - pad ||
+        cell.center[1] > clipBounds[3] + pad)
+    ) {
+      continue;
+    }
+
+    const lines = computeFarmlandCellFurrows(cell.polygon, cell.cellId, 4.7);
+    const target = (cell.cellId & 3) === 0 ? cropLines : wheatLines;
+    for (let j = 0; j < lines.length; j += 1) {
+      target.push(lines[j]);
+    }
+  }
+
+  return { wheatLines, cropLines };
+}
+
+/**
+ * Selects collision-free, strictly upright `(-90°, +90°]` inline elevation and ocean bathymetry
+ * contour labels shared between Canvas 2D and Headless SVG export.
+ */
+export function selectContourElevationLabels(
+  elevationContours: readonly ElevationContourLevel[] | undefined,
+  bathymetryContours: readonly BathymetryContourLevel[] | undefined,
+  options: SelectContourLabelsOptions = {},
+): PlacedContourLabel[] {
+  const safeScale =
+    options.viewportScale !== undefined &&
+    Number.isFinite(options.viewportScale) &&
+    options.viewportScale > 0
+      ? options.viewportScale
+      : 1;
+  const bounds = options.visibleWorldBounds;
+  const maxLabels = Math.max(1, options.maxLabels ?? 44);
+  const pad = 42 / Math.max(0.5, safeScale);
+
+  interface Candidate {
+    position: Vec2;
+    angleRad: number;
+    text: string;
+    isIndex: boolean;
+    isBathymetry: boolean;
+    elevationMeters: number;
+    priority: number;
+  }
+
+  const candidates: Candidate[] = [];
+
+  if (elevationContours && elevationContours.length > 0) {
+    for (let i = 0; i < elevationContours.length; i += 1) {
+      const level = elevationContours[i];
+      if (!level.labelAnchors || level.labelAnchors.length === 0) continue;
+      for (let j = 0; j < level.labelAnchors.length; j += 1) {
+        const anchor = level.labelAnchors[j];
+        const text = anchor.text?.trim() || `${Math.round(level.elevationMeters)}m`;
+        if (!text) continue;
+        if (
+          bounds &&
+          (anchor.position[0] < bounds[0] - pad ||
+            anchor.position[0] > bounds[2] + pad ||
+            anchor.position[1] < bounds[1] - pad ||
+            anchor.position[1] > bounds[3] + pad)
+        ) {
+          continue;
+        }
+        candidates.push({
+          position: anchor.position,
+          angleRad: normalizeContourAngleRad(anchor.angle),
+          text,
+          isIndex: level.isIndex,
+          isBathymetry: false,
+          elevationMeters: level.elevationMeters,
+          priority: (level.isIndex ? 100 : 40) + Math.min(35, level.elevationMeters / 120),
+        });
+      }
+    }
+  }
+
+  if (bathymetryContours && bathymetryContours.length > 0) {
+    for (let c = 0; c < bathymetryContours.length; c += 1) {
+      const level = bathymetryContours[c];
+      if (!level.segments.length || !(level.depthMeters > 0)) continue;
+      const isMajor = c % 2 === 0 || level.depthMeters >= 2000;
+      if (!isMajor) continue;
+
+      let bestSegLen = 0;
+      let bestPos: Vec2 | null = null;
+      let bestAngle = 0;
+      for (let s = 0; s < level.segments.length; s += 1) {
+        const [a, b] = level.segments[s];
+        const midX = (a[0] + b[0]) * 0.5;
+        const midY = (a[1] + b[1]) * 0.5;
+        if (
+          bounds &&
+          (midX < bounds[0] - pad ||
+            midX > bounds[2] + pad ||
+            midY < bounds[1] - pad ||
+            midY > bounds[3] + pad)
+        ) {
+          continue;
+        }
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (len > bestSegLen) {
+          bestSegLen = len;
+          bestPos = [midX, midY];
+          bestAngle = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        }
+      }
+      if (bestPos && bestSegLen >= 8) {
+        candidates.push({
+          position: bestPos,
+          angleRad: normalizeContourAngleRad(bestAngle),
+          text: `-${Math.round(level.depthMeters)}m`,
+          isIndex: true,
+          isBathymetry: true,
+          elevationMeters: -Math.round(level.depthMeters),
+          priority: 65 + Math.min(20, level.depthMeters / 400),
+        });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  candidates.sort(
+    (a, b) =>
+      b.priority - a.priority ||
+      a.position[1] - b.position[1] ||
+      a.position[0] - b.position[0],
+  );
+
+  // Enforce strict screen-proportional collision avoidance so labels never pile up
+  const minSepWorld = Math.max(36, 72 / Math.pow(safeScale, 0.72));
+  const minSepSq = minSepWorld * minSepWorld;
+  const placedBoxes: Array<[number, number, number, number]> = [];
+  const placedCenters: Vec2[] = [];
+  const placed: PlacedContourLabel[] = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (placed.length >= maxLabels) break;
+    const cand = candidates[i];
+    const [cx, cy] = cand.position;
+
+    let collides = false;
+    for (let k = 0; k < placedCenters.length; k += 1) {
+      const dx = cx - placedCenters[k][0];
+      const dy = cy - placedCenters[k][1];
+      if (dx * dx + dy * dy < minSepSq) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) continue;
+
+    const halfW = ((cand.text.length * 6.2 + 12) * 0.5) / Math.pow(safeScale, 0.7);
+    const halfH = 9 / Math.pow(safeScale, 0.7);
+    const box: [number, number, number, number] = [
+      cx - halfW,
+      cy - halfH,
+      cx + halfW,
+      cy + halfH,
+    ];
+    for (let k = 0; k < placedBoxes.length; k += 1) {
+      const b = placedBoxes[k];
+      if (!(box[2] <= b[0] || box[0] >= b[2] || box[3] <= b[1] || box[1] >= b[3])) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) continue;
+
+    placedCenters.push(cand.position);
+    placedBoxes.push(box);
+    placed.push({
+      position: cand.position,
+      angleRad: cand.angleRad,
+      angleDeg: (cand.angleRad * 180) / Math.PI,
+      text: cand.text,
+      isIndex: cand.isIndex,
+      isBathymetry: cand.isBathymetry,
+      elevationMeters: cand.elevationMeters,
+    });
+  }
+
+  return placed;
 }
 
 function darkenHex(hex: string, factor: number): string {
@@ -581,13 +909,14 @@ function drawPineTreeSymbol(
   const offsets: Array<[number, number, number]> =
     variant % 2 === 0
       ? [
-          [-size * 0.38, size * 0.08, 0.78],
-          [size * 0.36, size * 0.12, 0.74],
-          [0, 0, 1.0],
+          [-size * 0.4, size * 0.08, 0.78],
+          [size * 0.38, size * 0.12, 0.74],
+          [0, -size * 0.02, 1.02],
         ]
       : [
-          [-size * 0.26, size * 0.06, 0.82],
-          [size * 0.24, 0, 0.96],
+          [-size * 0.28, size * 0.08, 0.82],
+          [size * 0.24, -size * 0.02, 0.96],
+          [size * 0.52, size * 0.14, 0.66],
         ];
 
   ctx.save();
@@ -597,7 +926,7 @@ function drawPineTreeSymbol(
   for (const [ox, oy, s] of offsets) {
     const cx = x + ox;
     const cy = y + oy;
-    const th = size * 0.92 * s;
+    const th = size * 0.94 * s;
     const tw = size * 0.42 * s;
 
     ctx.beginPath();
@@ -611,12 +940,33 @@ function drawPineTreeSymbol(
     ctx.closePath();
 
     ctx.fillStyle = theme.features.treeFill;
-    ctx.globalAlpha = theme.isDark ? 0.8 : 0.76;
+    ctx.globalAlpha = theme.isDark ? 0.82 : 0.78;
+    ctx.fill();
+
+    // Shaded eastern conifer spire facet for crisp needle-leaf volume
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - th);
+    ctx.lineTo(cx + tw, cy - th * 0.15);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
+    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
+    ctx.lineTo(cx, cy + th * 0.22);
+    ctx.closePath();
+    ctx.fillStyle = theme.features.treeStroke;
+    ctx.globalAlpha = theme.isDark ? 0.22 : 0.18;
     ctx.fill();
 
     ctx.strokeStyle = theme.features.treeStroke;
     ctx.globalAlpha = 0.88;
     ctx.lineWidth = Math.max(0.7, size * 0.075);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - th);
+    ctx.lineTo(cx - tw, cy - th * 0.15);
+    ctx.lineTo(cx - tw * 0.52, cy - th * 0.15);
+    ctx.lineTo(cx - tw * 1.08, cy + th * 0.22);
+    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
+    ctx.lineTo(cx + tw, cy - th * 0.15);
+    ctx.closePath();
     ctx.stroke();
 
     // Trunk tick
@@ -637,37 +987,55 @@ function drawDeciduousTreeSymbol(
   variant: number,
   theme: ThemeTokens,
 ): void {
-  const r = size * 0.34;
-  const shift = variant % 2 === 0 ? 1 : -1;
+  const cluster: Array<[number, number, number]> =
+    variant % 2 === 0
+      ? [
+          [-size * 0.36, size * 0.08, 0.78],
+          [size * 0.38, size * 0.1, 0.74],
+          [0, -size * 0.02, 1.0],
+        ]
+      : [
+          [-size * 0.24, size * 0.06, 0.84],
+          [size * 0.26, 0, 0.94],
+        ];
+
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Trunk
-  ctx.strokeStyle = theme.features.treeStroke;
-  ctx.lineWidth = Math.max(0.9, size * 0.095);
-  ctx.globalAlpha = 0.85;
-  ctx.beginPath();
-  ctx.moveTo(x, y + r * 0.15);
-  ctx.lineTo(x, y + r * 1.15);
-  ctx.stroke();
+  for (const [ox, oy, s] of cluster) {
+    const cx = x + ox;
+    const cy = y + oy;
+    const r = size * 0.32 * s;
+    const shift = variant % 2 === 0 ? 1 : -1;
 
-  // Organic scalloped canopy
-  ctx.beginPath();
-  ctx.arc(x - r * 0.58 * shift, y - r * 0.12, r * 0.72, 0, Math.PI * 2);
-  ctx.arc(x + r * 0.56 * shift, y - r * 0.04, r * 0.68, 0, Math.PI * 2);
-  ctx.arc(x, y - r * 0.56, r * 0.84, 0, Math.PI * 2);
-  ctx.fillStyle = theme.features.treeFill;
-  ctx.globalAlpha = theme.isDark ? 0.78 : 0.75;
-  ctx.fill();
+    // Trunk
+    ctx.strokeStyle = theme.features.treeStroke;
+    ctx.lineWidth = Math.max(0.85, size * 0.085 * s);
+    ctx.globalAlpha = 0.84;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + r * 0.14);
+    ctx.lineTo(cx, cy + r * 1.12);
+    ctx.stroke();
 
-  // Delicate ink canopy arc
-  ctx.strokeStyle = theme.features.treeStroke;
-  ctx.globalAlpha = 0.86;
-  ctx.lineWidth = Math.max(0.75, size * 0.08);
-  ctx.beginPath();
-  ctx.arc(x, y - r * 0.42, r * 0.92, Math.PI * 0.92, Math.PI * 2.08);
-  ctx.stroke();
+    // Rounded broadleaf canopy puffs
+    ctx.beginPath();
+    ctx.arc(cx - r * 0.56 * shift, cy - r * 0.1, r * 0.7, 0, Math.PI * 2);
+    ctx.arc(cx + r * 0.54 * shift, cy - r * 0.04, r * 0.66, 0, Math.PI * 2);
+    ctx.arc(cx, cy - r * 0.52, r * 0.82, 0, Math.PI * 2);
+    ctx.fillStyle = theme.features.treeFill;
+    ctx.globalAlpha = theme.isDark ? 0.8 : 0.78;
+    ctx.fill();
+
+    // Delicate shaded canopy crown contour
+    ctx.strokeStyle = theme.features.treeStroke;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = Math.max(0.7, size * 0.075 * s);
+    ctx.beginPath();
+    ctx.arc(cx, cy - r * 0.4, r * 0.9, Math.PI * 0.9, Math.PI * 2.1);
+    ctx.stroke();
+  }
+
   ctx.restore();
 }
 
@@ -680,37 +1048,56 @@ function drawPalmTreeSymbol(
   theme: ThemeTokens,
 ): void {
   const dir = variant % 2 === 0 ? 1 : -1;
-  const topX = x + dir * size * 0.22;
-  const topY = y - size * 0.62;
+  const palms: Array<[number, number, number, number]> = [
+    [0, 0, 1.0, dir],
+    [-dir * size * 0.34, size * 0.1, 0.74, -dir],
+  ];
 
   ctx.save();
   ctx.lineCap = 'round';
-  ctx.strokeStyle = theme.features.treeStroke;
-  ctx.lineWidth = Math.max(0.95, size * 0.095);
-  ctx.globalAlpha = 0.88;
+  ctx.lineJoin = 'round';
 
-  // Curved trunk
+  // Tropical understory bush tuft at base
+  ctx.fillStyle = theme.features.treeFill;
+  ctx.globalAlpha = theme.isDark ? 0.65 : 0.6;
   ctx.beginPath();
-  ctx.moveTo(x, y + size * 0.24);
-  ctx.quadraticCurveTo(x + dir * size * 0.06, y - size * 0.22, topX, topY);
-  ctx.stroke();
+  ctx.arc(x - dir * size * 0.16, y + size * 0.18, size * 0.24, Math.PI, Math.PI * 2);
+  ctx.arc(x + dir * size * 0.14, y + size * 0.2, size * 0.2, Math.PI, Math.PI * 2);
+  ctx.fill();
 
-  // Radiating fronds
-  const frondAngles = [-2.55, -1.85, -1.05, -0.35, 0.25];
-  ctx.lineWidth = Math.max(0.8, size * 0.08);
-  for (const ang of frondAngles) {
-    const len = size * 0.48;
-    const fx = topX + Math.cos(ang) * len;
-    const fy = topY + Math.sin(ang) * len + size * 0.14;
+  for (const [ox, oy, s, lean] of palms) {
+    const px = x + ox;
+    const py = y + oy;
+    const topX = px + lean * size * 0.22 * s;
+    const topY = py - size * 0.64 * s;
+
+    ctx.strokeStyle = theme.features.treeStroke;
+    ctx.lineWidth = Math.max(0.9, size * 0.09 * s);
+    ctx.globalAlpha = 0.88;
+
+    // Curved tropical trunk
     ctx.beginPath();
-    ctx.moveTo(topX, topY);
-    ctx.quadraticCurveTo(
-      (topX + fx) * 0.5,
-      Math.min(topY, fy) - size * 0.14,
-      fx,
-      fy,
-    );
+    ctx.moveTo(px, py + size * 0.24 * s);
+    ctx.quadraticCurveTo(px + lean * size * 0.06 * s, py - size * 0.22 * s, topX, topY);
     ctx.stroke();
+
+    // Lush radiating palm fronds
+    const frondAngles = [-2.6, -1.9, -1.1, -0.35, 0.28];
+    ctx.lineWidth = Math.max(0.75, size * 0.078 * s);
+    for (const ang of frondAngles) {
+      const len = size * 0.48 * s;
+      const fx = topX + Math.cos(ang) * len;
+      const fy = topY + Math.sin(ang) * len + size * 0.14 * s;
+      ctx.beginPath();
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(
+        (topX + fx) * 0.5,
+        Math.min(topY, fy) - size * 0.14 * s,
+        fx,
+        fy,
+      );
+      ctx.stroke();
+    }
   }
   ctx.restore();
 }
@@ -722,23 +1109,34 @@ function drawDuneSymbol(
   size: number,
   theme: ThemeTokens,
 ): void {
-  const w = size * 1.05;
-  const h = size * 0.34;
+  const w = size * 1.08;
+  const h = size * 0.36;
   ctx.save();
   ctx.lineCap = 'round';
   ctx.strokeStyle = theme.features.duneStroke;
   ctx.lineWidth = Math.max(0.85, size * 0.085);
-  ctx.globalAlpha = 0.72;
+  ctx.globalAlpha = 0.78;
 
+  // Primary wind-swept dune crest
   ctx.beginPath();
-  ctx.moveTo(x - w * 0.6, y + h * 0.35);
-  ctx.quadraticCurveTo(x - w * 0.08, y - h * 0.9, x + w * 0.55, y + h * 0.2);
+  ctx.moveTo(x - w * 0.62, y + h * 0.36);
+  ctx.quadraticCurveTo(x - w * 0.08, y - h * 0.92, x + w * 0.56, y + h * 0.2);
   ctx.stroke();
 
-  ctx.globalAlpha = 0.45;
+  // Subtle shaded slip-face line
+  ctx.globalAlpha = 0.38;
+  ctx.lineWidth = Math.max(0.7, size * 0.065);
   ctx.beginPath();
-  ctx.moveTo(x - w * 0.25, y + h * 0.72);
-  ctx.quadraticCurveTo(x + w * 0.2, y + h * 0.08, x + w * 0.65, y + h * 0.62);
+  ctx.moveTo(x - w * 0.04, y - h * 0.32);
+  ctx.quadraticCurveTo(x + w * 0.18, y + h * 0.04, x + w * 0.52, y + h * 0.22);
+  ctx.stroke();
+
+  // Secondary foreground dune ripple
+  ctx.globalAlpha = 0.5;
+  ctx.lineWidth = Math.max(0.78, size * 0.075);
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.28, y + h * 0.74);
+  ctx.quadraticCurveTo(x + w * 0.18, y + h * 0.08, x + w * 0.66, y + h * 0.62);
   ctx.stroke();
   ctx.restore();
 }
@@ -750,31 +1148,42 @@ function drawMarshSymbol(
   size: number,
   theme: ThemeTokens,
 ): void {
-  const w = size * 0.85;
+  const w = size * 0.88;
   ctx.save();
   ctx.lineCap = 'round';
   ctx.strokeStyle = theme.water.riverStroke;
   ctx.lineWidth = Math.max(0.8, size * 0.08);
-  ctx.globalAlpha = 0.72;
+  ctx.globalAlpha = 0.74;
 
   // Water ripples
   ctx.beginPath();
-  ctx.moveTo(x - w * 0.55, y + size * 0.12);
-  ctx.lineTo(x + w * 0.55, y + size * 0.12);
-  ctx.moveTo(x - w * 0.32, y + size * 0.34);
-  ctx.lineTo(x + w * 0.38, y + size * 0.34);
+  ctx.moveTo(x - w * 0.56, y + size * 0.12);
+  ctx.lineTo(x + w * 0.56, y + size * 0.12);
+  ctx.moveTo(x - w * 0.34, y + size * 0.34);
+  ctx.lineTo(x + w * 0.4, y + size * 0.34);
   ctx.stroke();
 
-  // Sedge reed tufts
+  // Sedge reed tufts + subtle cattail heads
   ctx.strokeStyle = theme.features.treeStroke;
-  ctx.globalAlpha = 0.82;
+  ctx.globalAlpha = 0.84;
   ctx.beginPath();
-  ctx.moveTo(x - w * 0.18, y + size * 0.12);
-  ctx.lineTo(x - w * 0.28, y - size * 0.28);
-  ctx.moveTo(x, y + size * 0.12);
-  ctx.lineTo(x, y - size * 0.36);
-  ctx.moveTo(x + w * 0.18, y + size * 0.12);
-  ctx.lineTo(x + w * 0.28, y - size * 0.26);
+  ctx.moveTo(x - w * 0.22, y + size * 0.12);
+  ctx.lineTo(x - w * 0.32, y - size * 0.26);
+  ctx.moveTo(x - w * 0.04, y + size * 0.12);
+  ctx.lineTo(x - w * 0.06, y - size * 0.38);
+  ctx.moveTo(x + w * 0.12, y + size * 0.12);
+  ctx.lineTo(x + w * 0.16, y - size * 0.32);
+  ctx.moveTo(x + w * 0.26, y + size * 0.12);
+  ctx.lineTo(x + w * 0.36, y - size * 0.22);
+  ctx.stroke();
+
+  // Tiny cattail reed head accents
+  ctx.lineWidth = Math.max(1.5, size * 0.15);
+  ctx.beginPath();
+  ctx.moveTo(x - w * 0.055, y - size * 0.24);
+  ctx.lineTo(x - w * 0.06, y - size * 0.34);
+  ctx.moveTo(x + w * 0.14, y - size * 0.2);
+  ctx.lineTo(x + w * 0.155, y - size * 0.29);
   ctx.stroke();
   ctx.restore();
 }

@@ -44,6 +44,7 @@ export const PARCHMENT_FANTASY_THEME: ThemeTokens = {
     tropical_forest: '#b6cb9b',
     wetland: '#bec9ab',
     mountain: '#d1bfa0',
+    farmland: '#e2d493',
   },
   water: {
     riverStroke: '#4f7a8b',

@@ -45,6 +45,7 @@ export const MODERN_ATLAS_THEME: ThemeTokens = {
     tropical_forest: '#73ad79',
     wetland: '#8db8a4',
     mountain: '#a88463',
+    farmland: '#d7dd94',
   },
   water: {
     riverStroke: '#2672ad',

@@ -23,9 +23,11 @@ import {
 } from '../schema/atlas';
 import type { CityBlueprintSpec, RenderScene } from '../schema/engine-contract';
 import {
+  CUSTOM_GEOGRAPHY_EXTENSION_KEY,
   DEFAULT_COORDINATE_HEIGHT,
   DEFAULT_COORDINATE_WIDTH,
   type BBox,
+  type CustomGeographyExtension,
   type GeneratorParams,
   type MapDocumentV1,
   type RouteEntity,
@@ -700,11 +702,39 @@ export function computeBoundaryAnchors(
     }
   }
 
-  // 2. Scan nearby rivers from parent RenderScene
+  // 2. Scan nearby rivers from parent RenderScene AND custom `wms.geography` rivers fallback
+  const candidateRivers: Array<{ id: string; name?: string; points: Vec2[] }> = [];
+  const seenRiverIds = new Set<string>();
   if (parentScene && parentScene.rivers.length > 0) {
+    for (const river of parentScene.rivers) {
+      if (river.points.length >= 2 && !seenRiverIds.has(river.id)) {
+        seenRiverIds.add(river.id);
+        candidateRivers.push(river);
+      }
+    }
+  }
+  const customGeo = parentDoc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+    | CustomGeographyExtension
+    | undefined;
+  if (customGeo && Array.isArray(customGeo.rivers)) {
+    for (const river of customGeo.rivers) {
+      if (
+        river &&
+        typeof river.id === 'string' &&
+        Array.isArray(river.points) &&
+        river.points.length >= 2 &&
+        !seenRiverIds.has(river.id)
+      ) {
+        seenRiverIds.add(river.id);
+        candidateRivers.push(river);
+      }
+    }
+  }
+
+  if (candidateRivers.length > 0) {
     const riverTol = 42;
     let riverAnchorsAdded = 0;
-    for (const river of parentScene.rivers) {
+    for (const river of candidateRivers) {
       if (riverAnchorsAdded >= 2 || river.points.length < 2) break;
       if (distanceToPolyline(origin, river.points) > riverTol) continue;
 

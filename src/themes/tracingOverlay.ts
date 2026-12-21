@@ -49,6 +49,7 @@ export const TRACING_OVERLAY_THEME: ThemeTokens = {
     tropical_forest: '#e8f2e9',
     wetland: '#eaf2ef',
     mountain: '#f0ece4',
+    farmland: '#f7f4e2',
   },
   water: {
     riverStroke: '#2563eb',

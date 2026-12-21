@@ -40,7 +40,7 @@ export const DEFAULT_MAX_PYRAMID_BASE_EDGE = 2048;
 export const DEFAULT_OVERVIEW_QUALITY = 0.92;
 export const DEFAULT_TILE_QUALITY = 0.94;
 export const DEFAULT_TOP_TILE_QUALITY = 0.97;
-export const DEFAULT_TILE_CACHE_ENTRIES = 96;
+export const DEFAULT_TILE_CACHE_ENTRIES = 384;
 export const DEFAULT_WORKER_BATCH_SIZE = 10;
 export const DEFAULT_BLOB_BATCH_FLUSH_SIZE = 48;
 
@@ -90,6 +90,10 @@ export type TileDrawable = ImageBitmap | HTMLImageElement | TileDrawableLike;
 export interface TileImageCache {
   readonly maxEntries: number;
   get(key: string): TileDrawable | null;
+  /** Pure read-only lookup without altering LRU order or triggering side effects. */
+  peek(key: string): TileDrawable | null;
+  /** Pins currently visible viewport tile keys so LRU eviction never closes on-screen bitmaps. */
+  pinKeys(keys: ReadonlySet<string>): void;
   set(key: string, image: TileDrawable): void;
   has(key: string): boolean;
   delete(key: string): boolean;
@@ -410,13 +414,15 @@ export function createTileImageCache(maxEntries = DEFAULT_TILE_CACHE_ENTRIES): T
   const limit = Math.max(1, Math.floor(maxEntries));
   const cache = new Map<string, TileDrawable>();
   const inflight = new Map<string, Promise<TileDrawable | null>>();
+  const pinnedKeys = new Set<string>();
 
-  const evictIfNeeded = (): void => {
-    while (cache.size > limit) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = cache.get(oldestKey);
-      cache.delete(oldestKey);
+  const evictIfNeeded = (protectedKey?: string): void => {
+    if (cache.size <= limit) return;
+    for (const key of cache.keys()) {
+      if (cache.size <= limit) break;
+      if (key === protectedKey || pinnedKeys.has(key)) continue;
+      const oldest = cache.get(key);
+      cache.delete(key);
       releaseDrawable(oldest);
     }
   };
@@ -433,6 +439,18 @@ export function createTileImageCache(maxEntries = DEFAULT_TILE_CACHE_ENTRIES): T
       return existing;
     },
 
+    peek(key: string): TileDrawable | null {
+      return cache.get(key) ?? null;
+    },
+
+    pinKeys(keys: ReadonlySet<string>): void {
+      pinnedKeys.clear();
+      for (const key of keys) {
+        pinnedKeys.add(key);
+      }
+      evictIfNeeded();
+    },
+
     set(key: string, image: TileDrawable): void {
       const prev = cache.get(key);
       if (prev && prev !== image) {
@@ -440,7 +458,7 @@ export function createTileImageCache(maxEntries = DEFAULT_TILE_CACHE_ENTRIES): T
       }
       cache.delete(key);
       cache.set(key, image);
-      evictIfNeeded();
+      evictIfNeeded(key);
     },
 
     has(key: string): boolean {
@@ -461,6 +479,7 @@ export function createTileImageCache(maxEntries = DEFAULT_TILE_CACHE_ENTRIES): T
       }
       cache.clear();
       inflight.clear();
+      pinnedKeys.clear();
     },
 
     size(): number {

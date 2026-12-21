@@ -36,9 +36,11 @@ import {
   loadAiVisionConfig,
   loadSavedAiVisionProfiles,
   planCityBlueprintWithAi,
+  queryWorldbookForCity,
   saveAiVisionConfig,
   type AiVisionProviderConfig,
   type SavedAiVisionProfile,
+  type WorldbookCityQueryResult,
 } from '../adapters';
 import {
   CITY_BLUEPRINT_EXTENSION_KEY,
@@ -490,6 +492,8 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     cityBlueprintModalState,
     closeCityBlueprintModal,
     generateCityFromBlueprint,
+    mountedWorldbook,
+    mountWorldbookText,
     aiExtractOpen,
     openAiExtract,
     showToast,
@@ -673,6 +677,13 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     return map;
   }, [blueprint.tiers]);
 
+  const effectiveTargetCityName = cityTitle.trim() || initialCityTitle;
+
+  const mountedCityQuery = useMemo<WorldbookCityQueryResult | null>(() => {
+    if (!isOpen || !mountedWorldbook || !effectiveTargetCityName) return null;
+    return queryWorldbookForCity(mountedWorldbook, effectiveTargetCityName);
+  }, [effectiveTargetCityName, isOpen, mountedWorldbook]);
+
   if (!isOpen) {
     return null;
   }
@@ -793,12 +804,128 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     });
   };
 
+  /* ---- Mounted Worldbook City Load & Auto-Parse ---- */
+
+  const applyWorldbookCityQueryResult = (
+    queryRes: WorldbookCityQueryResult,
+    sourceLabel: string,
+  ) => {
+    const targetName = cityTitle.trim() || initialCityTitle;
+    const nextPrompt = queryRes.promptForBlueprint || queryRes.aggregatedText;
+    setWorldbookName(sourceLabel);
+    setWorldbookExcerpt(queryRes.aggregatedText);
+    setPromptText(nextPrompt);
+
+    const parsed = parseCityBlueprintPrompt(nextPrompt, {
+      title: targetName,
+      settlementKind: initialSettlementKind,
+      preferredStackMode: blueprint.stackMode,
+    });
+
+    setBlueprint((prev) => {
+      const mergedLandmarks: CityLandmarkSpec[] = [...parsed.landmarks];
+      const existingLmNames = new Set(
+        mergedLandmarks.map((l) => l.name.trim().toLowerCase()),
+      );
+      for (const lm of queryRes.landmarks) {
+        const cleanName = lm.name.trim();
+        const key = cleanName.toLowerCase();
+        if (!cleanName || existingLmNames.has(key)) continue;
+        existingLmNames.add(key);
+        const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
+        mergedLandmarks.push({
+          id: makeLocalId('wb_lm'),
+          name: cleanName,
+          category: lm.category,
+          tierId: getPreferredTierIdForCategory(parsed.tiers, lm.category),
+          size: meta?.defaultSize ?? 'medium',
+          districtHint: meta?.defaultDistrict,
+          ringHint: lm.ringHint,
+          summary: lm.summary ?? meta?.defaultSummary,
+        });
+      }
+
+      const mergedStreets: CityNamedStreetSpec[] = [...parsed.namedStreets];
+      const existingStreetNames = new Set(
+        mergedStreets.map((st) => st.name.trim().toLowerCase()),
+      );
+      const groundTierId =
+        (parsed.tiers.find((t) => t.zIndex === 0) ?? parsed.tiers[0])?.id ?? 'floor-1f';
+      for (const stName of queryRes.streets) {
+        const clean = stName.trim();
+        const key = clean.toLowerCase();
+        if (!clean || existingStreetNames.has(key)) continue;
+        existingStreetNames.add(key);
+        mergedStreets.push({
+          id: makeLocalId('wb_st'),
+          name: clean,
+          tierId: groundTierId,
+          kind: mergedStreets.length === 0 ? 'arterial' : 'street',
+        });
+      }
+
+      return normalizeCityBlueprintSpec(
+        {
+          ...parsed,
+          morphology: queryRes.suggestedMorphology ?? parsed.morphology ?? prev.morphology,
+          wallRings:
+            queryRes.suggestedWallRings !== undefined
+              ? queryRes.suggestedWallRings
+              : (parsed.wallRings ?? prev.wallRings),
+          waterFeatureMode:
+            queryRes.suggestedWaterMode ??
+            parsed.waterFeatureMode ??
+            prev.waterFeatureMode,
+          cityScale: queryRes.suggestedCityScale ?? parsed.cityScale ?? prev.cityScale,
+          prosperity:
+            queryRes.suggestedProsperity ?? parsed.prosperity ?? prev.prosperity,
+          landmarks: mergedLandmarks,
+          namedStreets: mergedStreets,
+          rawPrompt: nextPrompt,
+        },
+        {
+          title: targetName,
+          settlementKind: initialSettlementKind,
+        },
+      );
+    });
+
+    setAiMissingKeyHint(false);
+    const featureParts: string[] = [];
+    if (queryRes.suggestedWallRings !== undefined) {
+      featureParts.push(`${queryRes.suggestedWallRings} 环城墙`);
+    }
+    if (queryRes.districts.length > 0) {
+      featureParts.push(`${queryRes.districts.length} 处街区`);
+    }
+    if (queryRes.landmarks.length > 0) {
+      featureParts.push(`${queryRes.landmarks.length} 处地标`);
+    }
+    setPlannerNotice({
+      tone: 'success',
+      message: `已从世界书「${sourceLabel}」载入并解析「${queryRes.cityName}」专属设定 ${queryRes.totalMatchedCount} 条${
+        featureParts.length > 0 ? `（含 ${featureParts.join(' / ')}）` : ''
+      }，可直接生成或点击「✨ AI 深度规划」深度扩写。`,
+    });
+  };
+
   /* ---- Worldbook Drop / Upload ---- */
 
   const handleWorldbookFile = async (file: File | null | undefined) => {
     if (!file) return;
     try {
       const text = await file.text();
+      const mounted = mountWorldbookText(text, file.name);
+      if (mounted) {
+        const cityRes = queryWorldbookForCity(
+          mounted,
+          cityTitle.trim() || initialCityTitle,
+        );
+        if (cityRes.totalMatchedCount > 0) {
+          applyWorldbookCityQueryResult(cityRes, mounted.sourceName);
+          return;
+        }
+      }
       const extracted = extractCityLoreFromWorldbookFile(
         text,
         file.name,
@@ -1530,6 +1657,55 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 </button>
               </div>
             </div>
+
+            {/* Auto-Detected Session Mounted Worldbook City Lore Banner */}
+            {mountedWorldbook && mountedCityQuery && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--wms-accent)]/50 bg-[var(--wms-accent-soft)]/60 px-3 py-2 text-[12px]">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[var(--wms-text)]">
+                      {mountedCityQuery.totalMatchedCount > 0
+                        ? `已关联当前世界书 · 找到「${mountedCityQuery.cityName}」专属设定 ${mountedCityQuery.totalMatchedCount} 条（含多环城墙/街区/地标）`
+                        : `已关联当前世界书「${mountedWorldbook.sourceName}」（暂未匹配到「${mountedCityQuery.cityName}」同名条目，可修改上方城池名检索）`}
+                    </div>
+                    {mountedCityQuery.totalMatchedCount > 0 && (
+                      <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
+                        {mountedCityQuery.suggestedWallRings !== undefined && (
+                          <span>城墙：{mountedCityQuery.suggestedWallRings} 环</span>
+                        )}
+                        {mountedCityQuery.districts.length > 0 && (
+                          <span>街区：{mountedCityQuery.districts.length} 处</span>
+                        )}
+                        {mountedCityQuery.landmarks.length > 0 && (
+                          <span>地标：{mountedCityQuery.landmarks.length} 处</span>
+                        )}
+                        {mountedCityQuery.streets.length > 0 && (
+                          <span>街道：{mountedCityQuery.streets.length} 条</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {mountedCityQuery.totalMatchedCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={aiPlanning}
+                    onClick={() =>
+                      applyWorldbookCityQueryResult(
+                        mountedCityQuery,
+                        mountedWorldbook.sourceName,
+                      )
+                    }
+                    aria-label="载入该城全部设定并解析"
+                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                    载入该城全部设定并解析
+                  </button>
+                )}
+              </div>
+            )}
 
             <div
               onDragOver={(e) => {

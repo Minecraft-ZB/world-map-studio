@@ -13,6 +13,7 @@
 
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+  BookOpen,
   Building2,
   ChevronDown,
   ChevronRight,
@@ -20,6 +21,7 @@ import {
   Dices,
   Eye,
   EyeOff,
+  FileUp,
   Flag,
   GitBranch,
   Globe2,
@@ -37,6 +39,7 @@ import {
   Upload,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import { computeTotalMapMetrics } from '../engine';
 import {
@@ -63,6 +66,8 @@ import {
   GRID_DENSITY_PRESETS,
   LAYER_LABELS,
   MAP_SCALE_LABELS,
+  OPTIONAL_GEO_LAYER_DEFAULTS,
+  OPTIONAL_GEO_LAYER_LABELS,
   REALM_TYPE_LABELS,
   REGION_KIND_LABELS,
   ROAD_DENSITY_LABELS,
@@ -95,6 +100,111 @@ interface QuickSearchEntry {
   searchText: string;
   colorDot?: string;
   zLayerId?: string;
+}
+
+function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
+  const {
+    isReadOnly,
+    mountedWorldbook,
+    mountWorldbookFile,
+    clearMountedWorldbook,
+    applyMountedWorldbookToWorld,
+  } = studio;
+  const wbFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  if (isReadOnly) return null;
+
+  const bc = mountedWorldbook?.bucketCounts;
+
+  return (
+    <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] p-3">
+      <input
+        ref={wbFileInputRef}
+        type="file"
+        accept=".json,.txt,.md,application/json,text/plain"
+        aria-label="导入世界书文件用于地形与城池赋能"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void mountWorldbookFile(f);
+          e.currentTarget.value = '';
+        }}
+      />
+
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
+            <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+            <span>世界书地理赋能（0 费用）</span>
+          </div>
+          <p className="mt-0.5 mb-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+            一次挂载即可全站复用：一键雕刻山海等高线与坐标，进入任意城池自动检索专属设定。
+          </p>
+        </div>
+        {mountedWorldbook && (
+          <button
+            type="button"
+            onClick={clearMountedWorldbook}
+            aria-label="卸载已挂载的世界书"
+            title="卸载世界书"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-danger-soft)] hover:text-[var(--wms-danger)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+
+      {mountedWorldbook && bc && (
+        <div className="flex flex-col gap-1 rounded-xl border border-[var(--wms-accent)]/35 bg-[var(--wms-accent-soft)]/55 px-2.5 py-2 text-[11.5px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-semibold text-[var(--wms-accent)]">
+              已挂载世界书 · {mountedWorldbook.entryCount} 条
+            </span>
+            <span className="max-w-[110px] shrink-0 truncate font-mono text-[10.5px] text-[var(--wms-text-muted)]">
+              {mountedWorldbook.sourceName}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
+            <span>地形 {bc.terrain}</span>
+            <span>政权 {bc.polities}</span>
+            <span>城池 {bc.cities}</span>
+            <span>地标 {bc.landmarks}</span>
+            <span>交通 {bc.transport}</span>
+          </div>
+          {mountedWorldbook.anchors.length > 0 && (
+            <div className="font-mono text-[10.5px] text-[var(--wms-text-muted)]">
+              已解析 {mountedWorldbook.anchors.length} 处坐标锚点 ·{' '}
+              {mountedWorldbook.routes.length} 条城际交通
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => wbFileInputRef.current?.click()}
+          aria-label="导入世界书 (.json/.txt)"
+          className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+        >
+          <FileUp className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+          {mountedWorldbook ? '更换世界书 (.json/.txt)' : '导入世界书 (.json/.txt)'}
+        </button>
+
+        {mountedWorldbook && (
+          <button
+            type="button"
+            onClick={() => applyMountedWorldbookToWorld()}
+            aria-label="一键雕刻地形与坐标（0 费用）"
+            className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0" />
+            一键雕刻地形与坐标（0 费用）
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function BackdropImportTabContent({
@@ -1037,6 +1147,9 @@ export function GenerateTabContent({
           )}
         </div>
       )}
+
+      {/* Session-Wide Mounted Worldbook & 0-Cost Geography Empower Card */}
+      <WorldbookGeoEmpowerCard studio={studio} />
     </div>
   );
 }
@@ -1096,36 +1209,78 @@ export function LayersTabContent({ studio }: { studio: UseMapStudioReturn }) {
   const vis = doc.view.layerVisibility;
 
   return (
-    <div className="grid grid-cols-2 gap-1 text-[12px]">
-      {LAYER_LABELS.map((item) => {
-        const enabled = vis[item.id] !== false;
-        return (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => toggleLayerVisibility(item.id)}
-            aria-pressed={enabled}
-            className={`flex min-h-[34px] w-full items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition-colors ${
-              enabled
-                ? 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)]/80 text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
-                : 'border-transparent bg-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
-            }`}
-          >
-            <span
-              className={`truncate ${
-                enabled ? 'font-medium' : 'line-through decoration-current/40'
+    <div className="flex flex-col gap-2.5 text-[12px]">
+      <div className="grid grid-cols-2 gap-1">
+        {LAYER_LABELS.map((item) => {
+          const enabled = vis[item.id] !== false;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => toggleLayerVisibility(item.id)}
+              aria-pressed={enabled}
+              className={`flex min-h-[34px] w-full items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition-colors ${
+                enabled
+                  ? 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)]/80 text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                  : 'border-transparent bg-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
               }`}
             >
-              {item.label}
-            </span>
-            {enabled ? (
-              <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            ) : (
-              <EyeOff className="h-3.5 w-3.5 shrink-0 opacity-60" />
-            )}
-          </button>
-        );
-      })}
+              <span
+                className={`truncate ${
+                  enabled ? 'font-medium' : 'line-through decoration-current/40'
+                }`}
+              >
+                {item.label}
+              </span>
+              {enabled ? (
+                <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5 shrink-0 opacity-60" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Natural Geography & Elevation Contours Optional Toggle Group */}
+      <div className="flex flex-col gap-1.5 border-t border-[var(--wms-border)] pt-2">
+        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
+          <Mountain className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
+          自然地理与等高线
+        </span>
+        <div className="grid grid-cols-2 gap-1">
+          {OPTIONAL_GEO_LAYER_LABELS.map((item) => {
+            const enabled =
+              vis[item.id] ?? OPTIONAL_GEO_LAYER_DEFAULTS[item.id];
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => toggleLayerVisibility(item.id)}
+                aria-pressed={enabled}
+                className={`flex min-h-[34px] w-full items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition-colors ${
+                  enabled
+                    ? 'border-[var(--wms-accent)]/45 bg-[var(--wms-accent-soft)]/60 text-[var(--wms-text)] hover:bg-[var(--wms-accent-soft)]'
+                    : 'border-transparent bg-transparent text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]'
+                }`}
+              >
+                <span
+                  className={`truncate ${
+                    enabled ? 'font-medium' : 'line-through decoration-current/40'
+                  }`}
+                >
+                  {item.label}
+                </span>
+                {enabled ? (
+                  <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -1409,10 +1564,18 @@ export function LayersAndSearchContent({
     setActiveResultIdx(0);
   }, [query, category]);
 
-  const visibleLayerCount = useMemo(
-    () => LAYER_LABELS.filter((l) => doc.view.layerVisibility[l.id] !== false).length,
-    [doc.view.layerVisibility],
-  );
+  const visibleLayerCount = useMemo(() => {
+    const coreCount = LAYER_LABELS.filter(
+      (l) => doc.view.layerVisibility[l.id] !== false,
+    ).length;
+    const optCount = OPTIONAL_GEO_LAYER_LABELS.filter(
+      (l) =>
+        (doc.view.layerVisibility[l.id] ?? OPTIONAL_GEO_LAYER_DEFAULTS[l.id]) ===
+        true,
+    ).length;
+    return coreCount + optCount;
+  }, [doc.view.layerVisibility]);
+  const totalLayerCount = LAYER_LABELS.length + OPTIONAL_GEO_LAYER_LABELS.length;
 
   const handlePickEntry = (entry: QuickSearchEntry) => {
     if (entry.zLayerId && entry.zLayerId !== activeZLayerId) {
@@ -1505,7 +1668,7 @@ export function LayersAndSearchContent({
             >
               <span className="inline-flex items-center gap-1.5">
                 <Layers className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
-                图层显隐（{visibleLayerCount}/{LAYER_LABELS.length}）
+                图层显隐（{visibleLayerCount}/{totalLayerCount}）
               </span>
               <ChevronDown
                 className={`h-3.5 w-3.5 transition-transform ${

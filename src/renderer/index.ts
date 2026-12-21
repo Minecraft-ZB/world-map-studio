@@ -70,6 +70,10 @@ export {
   resolveRealmBorderColor,
   selectMajorRiverLabels,
   drawRiverLabels,
+  normalizeContourAngleRad,
+  computeFarmlandCellFurrows,
+  collectFarmlandFurrows,
+  selectContourElevationLabels,
   getSettlementRadius,
   drawFeatureSymbols,
   drawSettlementIcon,
@@ -86,6 +90,9 @@ export {
   type DrawFeatureSymbolsOptions,
   type RiverLabelPlacement,
   type DrawRiverLabelsOptions,
+  type FarmlandFurrowSet,
+  type PlacedContourLabel,
+  type SelectContourLabelsOptions,
 } from './drawSymbols';
 
 export {
@@ -94,6 +101,7 @@ export {
   isDrawableImageSource,
   hasRenderableBackdrop,
   selectVisibleBackdropTiles,
+  computeDevicePixelTileRect,
   drawBackdropToContext,
   type CanvasBackdropSource,
   type VisibleBackdropTile,
@@ -142,8 +150,13 @@ export {
   extractContourSegments,
   resolveCellBathymetryZone,
   getBathymetryZonePalette,
+  resolveHypsometricBandIndex,
+  getHypsometricLandPalette,
+  resolveHypsometricLandColor,
   resolveOnionSkinStreetLayout,
   renderGeographyBaseToContext,
+  renderHypsometricBackdropOverlayToContext,
+  renderElevationAndBathymetryContoursToContext,
   renderRealmsToContext,
   renderProvincesToContext,
   renderWaterAndCoastlinesToContext,
@@ -154,6 +167,7 @@ export {
   type CanvasSafeInsets,
   type CanvasOnionSkinOptions,
   type CanvasRenderOptions,
+  type DrawContoursOptions,
   type MapCanvasRendererStats,
 } from './canvasRenderer';
 

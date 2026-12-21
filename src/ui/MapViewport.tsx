@@ -27,6 +27,7 @@ import {
   Loader2,
   Maximize2,
   Minus,
+  Mountain,
   Plus,
   RotateCcw,
   Ruler,
@@ -39,6 +40,7 @@ import {
 import {
   computeScaleFromTwoPoints,
   hitTest,
+  sampleTerrainAtPoint,
   subtractRealmOverlap,
 } from '../engine';
 import {
@@ -58,7 +60,13 @@ import {
   type OverlayRouteHandle,
   type OverlaySettlementNode,
 } from '../renderer';
-import type { BBox, MapScaleUnit, Vec2, ViewportTransform } from '../schema';
+import type {
+  BBox,
+  MapScaleUnit,
+  TerrainPointSample,
+  Vec2,
+  ViewportTransform,
+} from '../schema';
 import type { BathymetryHoverInfo, UseMapStudioReturn } from '../state';
 import {
   BATHYMETRY_ZONE_LABELS,
@@ -569,6 +577,9 @@ export function MapViewport({ studio }: MapViewportProps) {
     polygonDraft,
     appendPolygonDraftPoint,
     commitPolygonDraft,
+    geoDraft,
+    appendGeoDraftPoint,
+    commitGeoDraft,
     runMagicWandAtPoint,
     aiExtractOpen,
     openAiExtract,
@@ -591,6 +602,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     backdropLiveImage,
     backdropVersion,
     resolveBackdropTileImage,
+    peekBackdropTileImage,
+    pinVisibleBackdropTiles,
     importBackdropImage,
     zLayers,
     activeZLayerId,
@@ -635,6 +648,7 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [dragSettlement, setDragSettlement] = useState<DragSettlementState | null>(null);
   const [dragRouteVertex, setDragRouteVertex] = useState<DragRouteVertexState | null>(null);
   const [bathymetryHover, setBathymetryHover] = useState<BathymetryHoverInfo | null>(null);
+  const [terrainHover, setTerrainHover] = useState<TerrainPointSample | null>(null);
   const [aiCropDraft, setAiCropDraft] = useState<BBox | null>(null);
   const [canvasImageDragOver, setCanvasImageDragOver] = useState<boolean>(false);
   const [calibDistDraft, setCalibDistDraft] = useState<string>('500');
@@ -645,6 +659,17 @@ export function MapViewport({ studio }: MapViewportProps) {
   const streetBackdropInputRef = useRef<HTMLInputElement | null>(null);
   const calibInputRef = useRef<HTMLInputElement | null>(null);
   const provinceBrushAutoIdRef = useRef<string | null>(null);
+  const lastTerrainHoverTimeRef = useRef<number>(0);
+
+  const shouldShowTerrainHover =
+    !isEmbed &&
+    !panelsHidden &&
+    activeZLayerId === 'surface' &&
+    !scene.streetLayout &&
+    (doc.view.layerVisibility.contours === true ||
+      doc.view.layerVisibility.hypsometric === true ||
+      Boolean(scene.hasSculptedTerrain) ||
+      !activeBackdrop);
 
   // Sync sensible default distance when user finishes picking pointA and pointB
   useEffect(() => {
@@ -680,6 +705,12 @@ export function MapViewport({ studio }: MapViewportProps) {
       setBathymetryHover(null);
     }
   }, [activeZLayer.kind]);
+
+  useEffect(() => {
+    if (!shouldShowTerrainHover) {
+      setTerrainHover(null);
+    }
+  }, [shouldShowTerrainHover]);
 
   useEffect(() => {
     if (!aiCropMode) {
@@ -863,8 +894,17 @@ export function MapViewport({ studio }: MapViewportProps) {
       liveSourceWidth: activeBackdrop.width,
       liveSourceHeight: activeBackdrop.height,
       resolveTileImage: resolveBackdropTileImage,
+      peekTileImage: peekBackdropTileImage,
+      onVisibleTileHashes: pinVisibleBackdropTiles,
     };
-  }, [activeBackdrop, backdropLiveImage, backdropOverviewImage, resolveBackdropTileImage]);
+  }, [
+    activeBackdrop,
+    backdropLiveImage,
+    backdropOverviewImage,
+    peekBackdropTileImage,
+    pinVisibleBackdropTiles,
+    resolveBackdropTileImage,
+  ]);
 
   const onionSkinOption = useMemo(() => {
     if (!onionSkin.enabled) return null;
@@ -1045,6 +1085,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const jagged = toolSettings.terrainBrushJagged
           ? toolSettings.terrainBrushJaggedStrength
           : 0;
+        const seaLevel = doc.generator.params.seaLevel ?? 0.45;
         if (toolSettings.terrainBrushMode === 'set_biome') {
           applyBrushStep(
             {
@@ -1059,19 +1100,50 @@ export function MapViewport({ studio }: MapViewportProps) {
             },
             '绘制生物群系',
           );
-        } else {
+        } else if (toolSettings.terrainBrushMode === 'hill') {
+          applyBrushStep(
+            {
+              type: 'terrain:modify',
+              mode: 'set_elevation',
+              center: worldPt,
+              radius,
+              elevation: Math.min(0.84, seaLevel + 0.24),
+              falloff: 'smooth',
+              jagged,
+              skipHydrology: true,
+            },
+            '笔刷雕刻丘陵',
+          );
+        } else if (toolSettings.terrainBrushMode === 'plain') {
+          applyBrushStep(
+            {
+              type: 'terrain:modify',
+              mode: 'set_elevation',
+              center: worldPt,
+              radius,
+              elevation: Math.min(0.68, seaLevel + 0.09),
+              falloff: 'smooth',
+              jagged,
+              skipHydrology: true,
+            },
+            '笔刷铺展平原陆地',
+          );
+        } else if (
+          toolSettings.terrainBrushMode === 'raise' ||
+          toolSettings.terrainBrushMode === 'lower'
+        ) {
           applyBrushStep(
             {
               type: 'terrain:modify',
               mode: toolSettings.terrainBrushMode,
               center: worldPt,
               radius,
-              delta: 0.14,
+              delta: 0.16,
               falloff: 'smooth',
               jagged,
               skipHydrology: true,
             },
-            toolSettings.terrainBrushMode === 'raise' ? '笔刷抬升地形' : '笔刷沉降地形',
+            toolSettings.terrainBrushMode === 'raise' ? '笔刷抬高山脉' : '笔刷挖为海洋',
           );
         }
       } else if (activeTool === 'realm') {
@@ -1168,6 +1240,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       activeTool,
       applyBrushStep,
       createNewProvince,
+      doc.generator.params.seaLevel,
       doc.layers.provinces,
       doc.layers.realms,
       toolSettings,
@@ -1409,6 +1482,39 @@ export function MapViewport({ studio }: MapViewportProps) {
         return;
       }
 
+      if (
+        activeTool === 'terrain' &&
+        (toolSettings.terrainBrushMode === 'river' ||
+          toolSettings.terrainBrushMode === 'lake')
+      ) {
+        const geoPoint: Vec2 = [
+          Math.round(clamp(worldPt[0], 0, scene.width) * 10) / 10,
+          Math.round(clamp(worldPt[1], 0, scene.height) * 10) / 10,
+        ];
+        if (toolSettings.terrainBrushMode === 'lake' && geoDraft.length >= 3) {
+          const firstScreen = worldToScreen(geoDraft[0], viewportRef.current);
+          if (
+            Math.hypot(screenPt[0] - firstScreen[0], screenPt[1] - firstScreen[1]) <= 14
+          ) {
+            commitGeoDraft();
+            return;
+          }
+        }
+        if (geoDraft.length > 0) {
+          const lastScreen = worldToScreen(
+            geoDraft[geoDraft.length - 1],
+            viewportRef.current,
+          );
+          if (
+            Math.hypot(screenPt[0] - lastScreen[0], screenPt[1] - lastScreen[1]) < 4
+          ) {
+            return;
+          }
+        }
+        appendGeoDraftPoint(geoPoint);
+        return;
+      }
+
       if (activeTool === 'realm') {
         if (toolSettings.realmToolMode === 'polygon') {
           const polyPoint: Vec2 = [
@@ -1451,12 +1557,15 @@ export function MapViewport({ studio }: MapViewportProps) {
       activeZLayer,
       activeZLayerId,
       allOverlays,
+      appendGeoDraftPoint,
       appendPolygonDraftPoint,
+      commitGeoDraft,
       commitPolygonDraft,
       doc.layers.routes.length,
       doc.layers.settlements,
       doc.view.layerVisibility,
       findHitZLayerSettlement,
+      geoDraft,
       mode,
       notifyMapClick,
       polygonDraft,
@@ -1597,12 +1706,16 @@ export function MapViewport({ studio }: MapViewportProps) {
         }
       }
 
+      const isTerrainDragBrush =
+        activeTool === 'terrain' &&
+        toolSettings.terrainBrushMode !== 'river' &&
+        toolSettings.terrainBrushMode !== 'lake';
       const isRealmDragBrush =
         activeTool === 'realm' &&
         (toolSettings.realmToolMode === 'brush' ||
           toolSettings.realmToolMode === 'eraser');
       const isBrushTool =
-        mode === 'editor' && (activeTool === 'terrain' || isRealmDragBrush);
+        mode === 'editor' && (isTerrainDragBrush || isRealmDragBrush);
       const canBrushWithPointer =
         isBrushTool &&
         !isForcePan &&
@@ -1709,6 +1822,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       showToast,
       spacePressed,
       toolSettings.realmToolMode,
+      toolSettings.terrainBrushMode,
       toolSettings.touchDrawLocked,
       twoPointCalibration.active,
       twoPointCalibration.pointB,
@@ -1848,6 +1962,10 @@ export function MapViewport({ studio }: MapViewportProps) {
           screenPt[0] - pan.startScreen[0],
           screenPt[1] - pan.startScreen[1],
         );
+        const isTerrainDragBrush =
+          activeTool === 'terrain' &&
+          toolSettings.terrainBrushMode !== 'river' &&
+          toolSettings.terrainBrushMode !== 'lake';
         const isRealmDragBrush =
           activeTool === 'realm' &&
           (toolSettings.realmToolMode === 'brush' ||
@@ -1857,7 +1975,7 @@ export function MapViewport({ studio }: MapViewportProps) {
           spacePressed ||
           mode !== 'editor' ||
           activeTool === 'select' ||
-          ((activeTool === 'terrain' || isRealmDragBrush) &&
+          ((isTerrainDragBrush || isRealmDragBrush) &&
             e.pointerType === 'touch' &&
             !toolSettings.touchDrawLocked);
 
@@ -1926,6 +2044,19 @@ export function MapViewport({ studio }: MapViewportProps) {
             setBathymetryHover(null);
           }
         }
+
+        if (shouldShowTerrainHover) {
+          const nowHover = performance.now();
+          if (nowHover - lastTerrainHoverTimeRef.current >= 45) {
+            lastTerrainHoverTimeRef.current = nowHover;
+            const sample = sampleTerrainAtPoint(scene, worldPt[0], worldPt[1]);
+            setTerrainHover((prev) => {
+              if (!sample) return prev ? null : prev;
+              if (prev && prev.summaryZh === sample.summaryZh) return prev;
+              return sample;
+            });
+          }
+        }
       }
     },
     [
@@ -1944,8 +2075,10 @@ export function MapViewport({ studio }: MapViewportProps) {
       scene,
       setHoveredEntityId,
       setViewportDirect,
+      shouldShowTerrainHover,
       spacePressed,
       toolSettings.realmToolMode,
+      toolSettings.terrainBrushMode,
       toolSettings.touchDrawLocked,
     ],
   );
@@ -2183,7 +2316,9 @@ export function MapViewport({ studio }: MapViewportProps) {
   const showBrushPreview =
     !aiCropMode &&
     mode === 'editor' &&
-    (activeTool === 'terrain' ||
+    ((activeTool === 'terrain' &&
+      toolSettings.terrainBrushMode !== 'river' &&
+      toolSettings.terrainBrushMode !== 'lake') ||
       (activeTool === 'realm' &&
         (toolSettings.realmToolMode === 'brush' ||
           toolSettings.realmToolMode === 'eraser'))) &&
@@ -2247,6 +2382,29 @@ export function MapViewport({ studio }: MapViewportProps) {
     Math.hypot(
       pointerScreen[0] - polygonDraftScreenPoints[0][0],
       pointerScreen[1] - polygonDraftScreenPoints[0][1],
+    ) <= 14;
+
+  const isGeoDrawMode =
+    mode === 'editor' &&
+    activeTool === 'terrain' &&
+    (toolSettings.terrainBrushMode === 'river' ||
+      toolSettings.terrainBrushMode === 'lake');
+
+  const geoDraftScreenPoints = useMemo<Vec2[]>(
+    () =>
+      isGeoDrawMode && geoDraft.length > 0
+        ? geoDraft.map((pt) => worldToScreen(pt, viewport))
+        : [],
+    [geoDraft, isGeoDrawMode, viewport],
+  );
+
+  const hoveringGeoCloseAnchor =
+    toolSettings.terrainBrushMode === 'lake' &&
+    geoDraftScreenPoints.length >= 3 &&
+    pointerScreen !== null &&
+    Math.hypot(
+      pointerScreen[0] - geoDraftScreenPoints[0][0],
+      pointerScreen[1] - geoDraftScreenPoints[0][1],
     ) <= 14;
 
   const aiCropScreenRect = useMemo(() => {
@@ -2587,6 +2745,18 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (aiCropMode) return;
       if (
         mode === 'editor' &&
+        activeTool === 'terrain' &&
+        (toolSettings.terrainBrushMode === 'river' ||
+          toolSettings.terrainBrushMode === 'lake')
+      ) {
+        const minPts = toolSettings.terrainBrushMode === 'river' ? 2 : 3;
+        if (geoDraft.length >= minPts) {
+          commitGeoDraft();
+        }
+        return;
+      }
+      if (
+        mode === 'editor' &&
         activeTool === 'realm' &&
         toolSettings.realmToolMode === 'polygon'
       ) {
@@ -2660,18 +2830,21 @@ export function MapViewport({ studio }: MapViewportProps) {
       activeZLayer.kind,
       activeZLayerId,
       aiCropMode,
+      commitGeoDraft,
       commitPolygonDraft,
       createAndEnterChildNode,
       doc.layers.settlements,
       doc.view.layerVisibility,
       enterChildNode,
       findHitZLayerSettlement,
+      geoDraft.length,
       getChildNodeForEntity,
       getLocalScreenPoint,
       mode,
       polygonDraft.length,
       scene,
       toolSettings.realmToolMode,
+      toolSettings.terrainBrushMode,
     ],
   );
 
@@ -2692,6 +2865,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         setPointerScreen(null);
         setHoveredEntityId(null);
         setBathymetryHover(null);
+        setTerrainHover(null);
       }}
       onContextMenu={handleContextMenu}
     >
@@ -2938,6 +3112,106 @@ export function MapViewport({ studio }: MapViewportProps) {
                     r={isStart ? 5 : 3.8}
                     fill={isStart ? polygonDraftColor : '#ffffff'}
                     stroke={isStart ? '#ffffff' : polygonDraftColor}
+                    strokeWidth={2}
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {/* 2.6b2 Hand-Drawn River / Lake Live Preview */}
+        {geoDraftScreenPoints.length > 0 && (
+          <g id="wms-ov-geo-draft">
+            {toolSettings.terrainBrushMode === 'lake' &&
+              ((geoDraftScreenPoints.length >= 2 && pointerScreen) ||
+                geoDraftScreenPoints.length >= 3) && (
+                <polygon
+                  points={pointsToSvgAttr(
+                    pointerScreen && !hoveringGeoCloseAnchor
+                      ? [...geoDraftScreenPoints, pointerScreen]
+                      : geoDraftScreenPoints,
+                  )}
+                  fill="#0284c7"
+                  fillOpacity={0.22}
+                  stroke="none"
+                />
+              )}
+            {geoDraftScreenPoints.length >= 2 && (
+              <polyline
+                points={pointsToSvgAttr(geoDraftScreenPoints)}
+                fill="none"
+                stroke="#0284c7"
+                strokeWidth={
+                  toolSettings.terrainBrushMode === 'river'
+                    ? Math.max(2.2, toolSettings.riverBrushWidth * Math.min(2, viewport.scale))
+                    : 2.2
+                }
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+            {pointerScreen && (
+              <>
+                <line
+                  x1={geoDraftScreenPoints[geoDraftScreenPoints.length - 1][0]}
+                  y1={geoDraftScreenPoints[geoDraftScreenPoints.length - 1][1]}
+                  x2={
+                    hoveringGeoCloseAnchor
+                      ? geoDraftScreenPoints[0][0]
+                      : pointerScreen[0]
+                  }
+                  y2={
+                    hoveringGeoCloseAnchor
+                      ? geoDraftScreenPoints[0][1]
+                      : pointerScreen[1]
+                  }
+                  stroke="#0284c7"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                />
+                {toolSettings.terrainBrushMode === 'lake' &&
+                  geoDraftScreenPoints.length >= 2 &&
+                  !hoveringGeoCloseAnchor && (
+                    <line
+                      x1={pointerScreen[0]}
+                      y1={pointerScreen[1]}
+                      x2={geoDraftScreenPoints[0][0]}
+                      y2={geoDraftScreenPoints[0][1]}
+                      stroke="#0284c7"
+                      strokeWidth={1.4}
+                      strokeOpacity={0.55}
+                      strokeDasharray="4 4"
+                    />
+                  )}
+              </>
+            )}
+            {geoDraftScreenPoints.map((pt, idx) => {
+              const isStart = idx === 0;
+              const showCloseRing =
+                toolSettings.terrainBrushMode === 'lake' &&
+                isStart &&
+                geoDraftScreenPoints.length >= 3;
+              return (
+                <g key={`geo_${idx}`}>
+                  {showCloseRing && (
+                    <circle
+                      cx={pt[0]}
+                      cy={pt[1]}
+                      r={hoveringGeoCloseAnchor ? 12 : 9.5}
+                      fill="#0284c7"
+                      fillOpacity={hoveringGeoCloseAnchor ? 0.28 : 0.14}
+                      stroke="#0284c7"
+                      strokeWidth={hoveringGeoCloseAnchor ? 2.4 : 1.6}
+                    />
+                  )}
+                  <circle
+                    cx={pt[0]}
+                    cy={pt[1]}
+                    r={isStart ? 5 : 3.6}
+                    fill={isStart ? '#0284c7' : '#ffffff'}
+                    stroke={isStart ? '#ffffff' : '#0284c7'}
                     strokeWidth={2}
                   />
                 </g>
@@ -3537,6 +3811,34 @@ export function MapViewport({ studio }: MapViewportProps) {
             <X className="h-3.5 w-3.5" />
             取消 (Esc)
           </button>
+        </div>
+      )}
+
+      {/* Live Surface Elevation / Biome Hover Readout Pill directly above Scale Bar (zero layout shift) */}
+      {shouldShowTerrainHover && terrainHover && !isPanning && !dragSettlement?.active && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            left: `${
+              doc.view.layerVisibility.decorations
+                ? scaleBarTriggerRect.left
+                : canvasSafeInsets.left + 16
+            }px`,
+            bottom: `${
+              doc.view.layerVisibility.decorations
+                ? scaleBarTriggerRect.bottom + 44
+                : canvasSafeInsets.bottom + 14
+            }px`,
+          }}
+          className="wms-glass pointer-events-none absolute z-20 hidden max-w-[260px] items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] shadow-xs sm:inline-flex"
+        >
+          {terrainHover.isLand && !terrainHover.isLake ? (
+            <Mountain className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+          ) : (
+            <Waves className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+          )}
+          <span className="truncate font-mono">{terrainHover.summaryZh}</span>
         </div>
       )}
 

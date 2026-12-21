@@ -44,6 +44,7 @@ export const DARK_TACTICAL_THEME: ThemeTokens = {
     tropical_forest: '#26473d',
     wetland: '#2a424a',
     mountain: '#475468',
+    farmland: '#42503a',
   },
   water: {
     riverStroke: '#56ccf2',

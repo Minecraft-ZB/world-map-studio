@@ -68,7 +68,17 @@ export const ALL_LAYER_IDS = [
 ] as const;
 export type LayerId = (typeof ALL_LAYER_IDS)[number];
 
-export type LayerVisibility = Record<LayerId, boolean>;
+export const ALL_OPTIONAL_LAYER_IDS = [
+  'contours',
+  'hypsometric',
+  'vegetation',
+  'farmland',
+] as const;
+export type OptionalLayerId = (typeof ALL_OPTIONAL_LAYER_IDS)[number];
+export type LayerToggleId = LayerId | OptionalLayerId;
+
+export type LayerVisibility = Record<LayerId, boolean> &
+  Partial<Record<OptionalLayerId, boolean>>;
 
 export const ALL_BIOME_IDS = [
   'ocean',
@@ -84,6 +94,7 @@ export const ALL_BIOME_IDS = [
   'tropical_forest',
   'wetland',
   'mountain',
+  'farmland',
 ] as const;
 export type BiomeId = (typeof ALL_BIOME_IDS)[number];
 
@@ -399,6 +410,29 @@ export interface AssetRecord {
   dataUrl?: string;
 }
 
+export const CUSTOM_GEOGRAPHY_EXTENSION_KEY = 'wms.geography' as const;
+
+export interface CustomRiverEntity {
+  id: string;
+  name?: string;
+  points: Vec2[];
+  width?: number;
+  source?: EntitySource;
+}
+
+export interface CustomLakeEntity {
+  id: string;
+  name?: string;
+  polygon: Vec2[];
+  source?: EntitySource;
+}
+
+export interface CustomGeographyExtension {
+  rivers?: CustomRiverEntity[];
+  lakes?: CustomLakeEntity[];
+  hasSculptedTerrain?: boolean;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Living World: Unified WorldMutation Protocol                               */
 /* -------------------------------------------------------------------------- */
@@ -661,6 +695,22 @@ export interface MetaUpdateMutation {
   patch: Partial<Pick<MapMeta, 'title' | 'description' | 'author' | 'tags' | 'license'>>;
 }
 
+export interface GeographyAddRiverMutation {
+  type: 'geography:add_river';
+  river: Omit<CustomRiverEntity, 'id'> & { id?: string };
+}
+
+export interface GeographyAddLakeMutation {
+  type: 'geography:add_lake';
+  lake: Omit<CustomLakeEntity, 'id'> & { id?: string };
+}
+
+export interface GeographyRemoveMutation {
+  type: 'geography:remove';
+  kind: 'river' | 'lake';
+  id: string;
+}
+
 export type SingleWorldMutation =
   | TerrainModifyMutation
   | SettlementCreateMutation
@@ -686,7 +736,10 @@ export type SingleWorldMutation =
   | AnnotationUpsertMutation
   | AnnotationRemoveMutation
   | ScaleUpdateMutation
-  | MetaUpdateMutation;
+  | MetaUpdateMutation
+  | GeographyAddRiverMutation
+  | GeographyAddLakeMutation
+  | GeographyRemoveMutation;
 
 export interface WorldBatchMutation {
   type: 'world:batch';

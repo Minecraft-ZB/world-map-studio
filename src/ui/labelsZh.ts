@@ -11,6 +11,7 @@ import type {
   LayerId,
   MapScaleKind,
   MapScaleUnit,
+  OptionalLayerId,
   OverlayPinKind,
   RealmType,
   RegionKind,
@@ -45,6 +46,24 @@ export const LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
   { id: 'annotations', label: '自定义标注' },
   { id: 'grid', label: '经纬网格' },
   { id: 'decorations', label: '罗盘与比例尺' },
+];
+
+export const OPTIONAL_GEO_LAYER_DEFAULTS: Record<OptionalLayerId, boolean> = {
+  contours: false,
+  hypsometric: false,
+  vegetation: true,
+  farmland: true,
+};
+
+export const OPTIONAL_GEO_LAYER_LABELS: Array<{
+  id: OptionalLayerId;
+  label: string;
+  defaultEnabled: boolean;
+}> = [
+  { id: 'contours', label: '等高线与海拔', defaultEnabled: false },
+  { id: 'hypsometric', label: '分层设色地形', defaultEnabled: false },
+  { id: 'vegetation', label: '山川林木符号', defaultEnabled: true },
+  { id: 'farmland', label: '农田耕作带', defaultEnabled: true },
 ];
 
 export const SCALE_UNIT_LABELS: Record<MapScaleUnit, string> = {
@@ -153,6 +172,7 @@ export const OVERLAY_PIN_KIND_LABELS: Record<OverlayPinKind, string> = {
 
 export const PAINTABLE_BIOMES: Array<{ id: BiomeId; label: string }> = [
   { id: 'grassland', label: '温带草原' },
+  { id: 'farmland', label: '农田耕作' },
   { id: 'temperate_forest', label: '温带森林' },
   { id: 'tropical_forest', label: '热带雨林' },
   { id: 'taiga', label: '北方针叶林' },
@@ -182,6 +202,28 @@ export const ERA_PRESET_LABELS: Record<EraPresetId, { name: string; desc: string
   steam: { name: '蒸汽工业', desc: '铁道干线、海港、要塞与工业城镇' },
   modern: { name: '现代近未来', desc: '都市、机场、公路、铁路与高空航线' },
   mixed: { name: '自由混搭', desc: '开放全部时代地点与路网要素' },
+};
+
+export const ERA_RURAL_ACTION_LABELS: Record<
+  EraPresetId,
+  { badge: string; desc: string }
+> = {
+  fantasy: {
+    badge: '奇幻村落关隘',
+    desc: '按地形河谷与山口自动补全村庄、边关要塞与荒野遗迹（单步 Ctrl+Z 可撤销）',
+  },
+  steam: {
+    badge: '蒸汽矿镇铁路',
+    desc: '按山麓与海岸地形补全工矿城镇、海港与干线铁路（单步 Ctrl+Z 可撤销）',
+  },
+  modern: {
+    badge: '现代卫星镇机场',
+    desc: '按核心都市周边地形补全卫星镇、枢纽机场与高空航线（单步 Ctrl+Z 可撤销）',
+  },
+  mixed: {
+    badge: '多时代村镇设施',
+    desc: '按地形自动补全村落、要塞、工矿镇与干线设施（单步 Ctrl+Z 可撤销）',
+  },
 };
 
 export const MAP_SCALE_LABELS: Record<MapScaleKind, string> = {

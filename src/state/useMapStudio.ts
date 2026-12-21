@@ -17,15 +17,19 @@ import {
   LocalFileStorageAdapter,
   StorageAdapterError,
   WORLDMAP_FILE_EXTENSION,
+  buildGeographySculptPlanFromWorldbook,
   createLightweightSyncBundle,
   createTileImageCache,
   downloadTextFile,
   estimateExportSizes,
   exportWorldMapZip,
   extractMagicWandPolygonFromImage,
+  formatWorldbookContextForAiGeography,
   importWorldMapFile,
+  indexWorldbookText,
   ingestBackdropImage,
   planAiExtractMergeMutations,
+  runAutoAiGeographyExtraction,
   runAutoAiMapExtraction,
   sanitizeDownloadFilename,
   triggerWorldMapFileOpen,
@@ -38,6 +42,7 @@ import {
   type RunAutoAiMapExtractionSummary,
   type TileImageCache,
   type WorldMapImportResult,
+  type WorldbookGeoIndex,
 } from '../adapters';
 import {
   baseMapToMapDocument,
@@ -74,8 +79,11 @@ import {
   materializeChildNode,
   normalizeCityBlueprintSpec,
   planSmartRoadNetwork,
+  populateEraRuralSettlements,
+  sculptGeographyFromFeatures,
   switchSnapshot,
   updateSnapshot,
+  type PreferredRoadPair,
   type UndoRedoManager,
 } from '../engine';
 import {
@@ -100,6 +108,7 @@ import {
 import {
   ATLAS_MANIFEST_FORMAT,
   CURRENT_SCHEMA_VERSION,
+  CUSTOM_GEOGRAPHY_EXTENSION_KEY,
   WMS_PROTOCOL_VERSION,
   createDefaultBuildingZLayers,
   createDefaultWorldZLayers,
@@ -120,6 +129,7 @@ import {
   type CityStackMode,
   type CityTierSpec,
   type CreateSnapshotInput,
+  type CustomGeographyExtension,
   type EraPresetId,
   type ExportGeoJsonOptions,
   type ExportPngOptions,
@@ -128,6 +138,7 @@ import {
   type HitTestResult,
   type ImageTilePyramidMeta,
   type LayerId,
+  type LayerToggleId,
   type LayerVisibility,
   type MapDocumentV1,
   type MapNodeParentAnchorRef,
@@ -137,6 +148,7 @@ import {
   type MapSummary,
   type MutationResult,
   type OnionSkinConfig,
+  type OptionalLayerId,
   type ProvinceEntity,
   type RenderScene,
   type RenderedCityLandmark,
@@ -162,6 +174,7 @@ import { DEFAULT_THEME_ID, getThemeTokens } from '../themes';
 import type {
   AiAutoChunkLogEntry,
   AiAutoExtractionState,
+  AiGeographyExtractionState,
   BackdropImportMode,
   BackdropImportState,
   CityBlueprintModalMode,
@@ -259,6 +272,17 @@ export function hasDocumentManualEdits(doc: MapDocumentV1): boolean {
   if (doc.layers.routes.some((r) => r.source !== 'generated')) return true;
   if (doc.layers.realms.some((r) => r.source !== 'generated')) return true;
   if ((doc.layers.provinces ?? []).some((p) => p.source !== 'generated')) return true;
+  const geoExt = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+    | CustomGeographyExtension
+    | undefined;
+  if (
+    geoExt &&
+    (geoExt.hasSculptedTerrain ||
+      (geoExt.rivers && geoExt.rivers.length > 0) ||
+      (geoExt.lakes && geoExt.lakes.length > 0))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -693,6 +717,20 @@ const ROAD_DENSITY_TOAST_LABELS: Record<RoadDensityTier, string> = {
   dense: '繁华密网',
 };
 
+const OPTIONAL_LAYER_DEFAULTS: Record<OptionalLayerId, boolean> = {
+  contours: false,
+  hypsometric: false,
+  vegetation: true,
+  farmland: true,
+};
+
+const ERA_TOAST_LABELS: Record<EraPresetId, string> = {
+  fantasy: '奇幻古典',
+  steam: '蒸汽工业',
+  modern: '现代近未来',
+  mixed: '自由混搭',
+};
+
 function createInitialStudioBundle(): {
   config: StudioRuntimeConfig;
   document: MapDocumentV1;
@@ -796,10 +834,14 @@ export interface UseMapStudioReturn {
     options?: { underground?: boolean },
   ) => string | null;
 
-  // Smart Road Completion & Scale Calibration / Two-Point Calibration
+  // Smart Road Completion, Era Settlements & Scale Calibration / Two-Point Calibration
   smartCompleteRoadNetwork: (options?: {
     density?: RoadDensityTier;
   }) => { created: number; skipped: number };
+  rebuildRoadNetworkFromTerrain: (options?: {
+    density?: RoadDensityTier;
+  }) => { removed: number; created: number };
+  populateEraSettlements: () => { settlementsAdded: number; routesAdded: number };
   scalePopoverOpen: boolean;
   openScalePopover: () => void;
   closeScalePopover: () => void;
@@ -830,6 +872,8 @@ export interface UseMapStudioReturn {
   backdropLiveImage: CanvasImageSource | null;
   backdropVersion: number;
   resolveBackdropTileImage: (hash: string) => CanvasImageSource | null;
+  peekBackdropTileImage: (hash: string) => CanvasImageSource | null;
+  pinVisibleBackdropTiles: (hashes: ReadonlySet<string>) => void;
   loadBackdropHighResImage: () => Promise<{
     source: CanvasImageSource;
     width: number;
@@ -852,13 +896,32 @@ export interface UseMapStudioReturn {
   removeBackdropImage: () => void;
   switchToTracingOverlay: () => void;
 
-  // Realm Polygon & Magic Wand Drawing
+  // Realm Polygon, Hand-Drawn Geography & Magic Wand Drawing
   polygonDraft: Vec2[];
   appendPolygonDraftPoint: (point: Vec2) => void;
   popPolygonDraftPoint: () => void;
   clearPolygonDraft: () => void;
   commitPolygonDraft: () => boolean;
+  geoDraft: Vec2[];
+  appendGeoDraftPoint: (point: Vec2) => void;
+  popGeoDraftPoint: () => void;
+  clearGeoDraft: () => void;
+  commitGeoDraft: () => boolean;
   runMagicWandAtPoint: (worldPoint: Vec2) => Promise<boolean>;
+
+  // Session-Wide Mounted Worldbook & 0-Cost Geography Empower
+  mountedWorldbook: WorldbookGeoIndex | null;
+  mountWorldbookFile: (file: File) => Promise<WorldbookGeoIndex | null>;
+  mountWorldbookText: (raw: string, name?: string) => WorldbookGeoIndex | null;
+  clearMountedWorldbook: () => void;
+  applyMountedWorldbookToWorld: () => {
+    modifiedCells: number;
+    settlementsAdded: number;
+    realmsAdded: number;
+    riversAdded: number;
+    lakesAdded: number;
+    routesAdded: number;
+  } | null;
 
   // AI Visual Map Extraction Modal & 1:1 Drag-Crop
   aiExtractOpen: boolean;
@@ -887,6 +950,10 @@ export interface UseMapStudioReturn {
   setAiAutoMode: (mode: AiAutoExtractionMode) => void;
   setAiAutoKnownPlaces: (places: string[], worldbookName: string | null) => void;
   clearAiAutoSummary: () => void;
+  aiGeoState: AiGeographyExtractionState;
+  startAutoAiGeographyExtraction: (config: AiVisionProviderConfig) => Promise<boolean>;
+  stopAutoAiGeographyExtraction: () => void;
+  clearAiGeoStatus: () => void;
   backdropAiHintDismissed: boolean;
   dismissBackdropAiHint: () => void;
 
@@ -1017,7 +1084,7 @@ export interface UseMapStudioReturn {
   undo: () => void;
   redo: () => void;
   setTheme: (themeId: ThemeId) => void;
-  toggleLayerVisibility: (layerId: LayerId, value?: boolean) => void;
+  toggleLayerVisibility: (layerId: LayerToggleId, value?: boolean) => void;
   hasUnsavedSnapshotChanges: boolean;
   timelinePlaying: boolean;
   setTimelinePlaying: (playing: boolean) => void;
@@ -1099,8 +1166,16 @@ export function useMapStudio(): UseMapStudioReturn {
     useState<CanvasImageSource | null>(null);
   const [backdropVersion, setBackdropVersion] = useState<number>(0);
 
-  // Realm/Province polygon draft, scale calibration & AI extraction modal / 1:1 crop / full-auto state
+  // Realm/Province polygon draft, hand-drawn river/lake draft, mounted worldbook, scale calibration & AI state
   const [polygonDraft, setPolygonDraft] = useState<Vec2[]>([]);
+  const [geoDraft, setGeoDraft] = useState<Vec2[]>([]);
+  const [mountedWorldbook, setMountedWorldbook] = useState<WorldbookGeoIndex | null>(null);
+  const [aiGeoState, setAiGeoState] = useState<AiGeographyExtractionState>({
+    running: false,
+    statusMessage: null,
+    lastResult: null,
+    lastError: null,
+  });
   const [scalePopoverOpen, setScalePopoverOpen] = useState<boolean>(false);
   const [twoPointCalibration, setTwoPointCalibration] = useState<TwoPointCalibrationState>({
     active: false,
@@ -1172,6 +1247,7 @@ export function useMapStudio(): UseMapStudioReturn {
     terrainBrushRadius: 56,
     terrainBrushJagged: true,
     terrainBrushJaggedStrength: 0.65,
+    riverBrushWidth: 2.4,
     realmBrushTargetId: initialBundle.document.layers.realms[0]?.id ?? null,
     realmBrushRadius: 56,
     realmToolMode: 'brush',
@@ -1235,18 +1311,25 @@ export function useMapStudio(): UseMapStudioReturn {
   const liveBackdropHashRef = useRef<string | null>(null);
   const liveBackdropSeqRef = useRef<number>(0);
   const backdropHydrateSeqRef = useRef<number>(0);
-  const tileCacheRef = useRef<TileImageCache>(createTileImageCache(96));
+  const tileCacheRef = useRef<TileImageCache>(createTileImageCache(384));
   const pendingTileHashesRef = useRef<Set<string>>(new Set());
   const backdropRepaintRafRef = useRef<number | null>(null);
   const toolSettingsRef = useRef<ToolSettings>(toolSettings);
   toolSettingsRef.current = toolSettings;
   const polygonDraftRef = useRef<Vec2[]>(polygonDraft);
   polygonDraftRef.current = polygonDraft;
+  const geoDraftRef = useRef<Vec2[]>(geoDraft);
+  geoDraftRef.current = geoDraft;
+  const mountedWorldbookRef = useRef<WorldbookGeoIndex | null>(mountedWorldbook);
+  mountedWorldbookRef.current = mountedWorldbook;
   const aiAutoStateRef = useRef<AiAutoExtractionState>(aiAutoState);
   aiAutoStateRef.current = aiAutoState;
   const aiAutoAbortRef = useRef<AbortController | null>(null);
   const aiAutoRunIdRef = useRef<number>(0);
   const aiAutoRunningRef = useRef<boolean>(false);
+  const aiGeoAbortRef = useRef<AbortController | null>(null);
+  const aiGeoRunIdRef = useRef<number>(0);
+  const aiGeoRunningRef = useRef<boolean>(false);
 
   const idbRef = useRef<IndexedDbStorageAdapter | null>(null);
   const localFileRef = useRef<LocalFileStorageAdapter | null>(null);
@@ -1542,6 +1625,19 @@ export function useMapStudio(): UseMapStudioReturn {
     },
     [getIdbAdapter, scheduleBackdropRepaint],
   );
+
+  const peekBackdropTileImage = useCallback(
+    (hash: string): CanvasImageSource | null => {
+      if (!hash) return null;
+      const cached = tileCacheRef.current.peek(hash);
+      return cached ? (cached as CanvasImageSource) : null;
+    },
+    [],
+  );
+
+  const pinVisibleBackdropTiles = useCallback((hashes: ReadonlySet<string>) => {
+    tileCacheRef.current.pinKeys(hashes);
+  }, []);
 
   const cancelViewportAnimation = useCallback(() => {
     if (animRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -2462,6 +2558,7 @@ export function useMapStudio(): UseMapStudioReturn {
             setSelection(null);
             setRouteDraft(null);
             setPolygonDraft([]);
+            setGeoDraft([]);
             setAiCropRect(null);
             highlightsRef.current = new Set();
             highlightColorsRef.current = new Map();
@@ -2900,6 +2997,78 @@ export function useMapStudio(): UseMapStudioReturn {
     return false;
   }, [commitRingToActiveTerritory, showToast]);
 
+  const appendGeoDraftPoint = useCallback((point: Vec2) => {
+    setGeoDraft((prev) => [
+      ...prev,
+      [Math.round(point[0] * 10) / 10, Math.round(point[1] * 10) / 10],
+    ]);
+  }, []);
+
+  const popGeoDraftPoint = useCallback(() => {
+    setGeoDraft((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
+  }, []);
+
+  const clearGeoDraft = useCallback(() => {
+    setGeoDraft([]);
+  }, []);
+
+  const commitGeoDraft = useCallback((): boolean => {
+    const pts = geoDraftRef.current;
+    const brushMode = toolSettingsRef.current.terrainBrushMode;
+    const geoExt = docRef.current.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+      | CustomGeographyExtension
+      | undefined;
+
+    if (brushMode === 'river') {
+      if (pts.length < 2) {
+        showToast('手绘河道至少需要 2 个点', 'warning');
+        return false;
+      }
+      const nextNum = (geoExt?.rivers?.length ?? 0) + 1;
+      const width = toolSettingsRef.current.riverBrushWidth;
+      runMutation(
+        {
+          type: 'geography:add_river',
+          river: {
+            name: `手绘河道 ${nextNum}`,
+            points: pts,
+            width,
+            source: 'manual',
+          },
+        },
+        { actor: 'user', summary: `手绘河道 ${nextNum}（${pts.length} 点）` },
+      );
+      setGeoDraft([]);
+      showToast(`已绘制河道（${pts.length} 个拐点，可 Ctrl+Z 撤销）`, 'success');
+      return true;
+    }
+
+    if (brushMode === 'lake') {
+      if (pts.length < 3) {
+        showToast('手绘湖泊至少需要 3 个顶点才能闭合', 'warning');
+        return false;
+      }
+      const nextNum = (geoExt?.lakes?.length ?? 0) + 1;
+      runMutation(
+        {
+          type: 'geography:add_lake',
+          lake: {
+            name: `手绘湖泊 ${nextNum}`,
+            polygon: pts,
+            source: 'manual',
+          },
+        },
+        { actor: 'user', summary: `手绘湖泊 ${nextNum}（${pts.length} 顶点）` },
+      );
+      setGeoDraft([]);
+      showToast(`已绘制湖泊（${pts.length} 个顶点，可 Ctrl+Z 撤销）`, 'success');
+      return true;
+    }
+
+    setGeoDraft([]);
+    return false;
+  }, [runMutation, showToast]);
+
   const runMagicWandAtPoint = useCallback(
     async (worldPoint: Vec2): Promise<boolean> => {
       const curDoc = docRef.current;
@@ -2985,7 +3154,26 @@ export function useMapStudio(): UseMapStudioReturn {
     [commitRingToActiveTerritory, getIdbAdapter, showToast],
   );
 
-  /* ---- Smart Road Completion & Scale Calibration ---- */
+  /* ---- Smart Road Completion, Era Rural Settlements & Scale Calibration ---- */
+
+  const resolvePreferredPairsFromWorldbook = useCallback(
+    (docForBounds: MapDocumentV1, sceneForBounds: RenderScene): PreferredRoadPair[] => {
+      const wb = mountedWorldbookRef.current;
+      if (!wb || wb.routes.length === 0) return [];
+      const curLayer = resolveActiveZLayer(docForBounds);
+      const curBd = resolveActiveBackdrop(docForBounds, curLayer);
+      const backdropBounds = curBd
+        ? resolveBackdropBounds(curBd, sceneForBounds.width, sceneForBounds.height)
+        : undefined;
+      return buildGeographySculptPlanFromWorldbook(
+        wb,
+        sceneForBounds.width,
+        sceneForBounds.height,
+        backdropBounds,
+      ).preferredRoutePairs;
+    },
+    [],
+  );
 
   const smartCompleteRoadNetwork = useCallback(
     (options?: {
@@ -3004,8 +3192,14 @@ export function useMapStudio(): UseMapStudioReturn {
       const density: RoadDensityTier =
         options?.density ?? toolSettingsRef.current.roadDensity ?? 'standard';
       const densityLabel = ROAD_DENSITY_TOAST_LABELS[density] ?? '标准路网';
+      const preferredPairs = resolvePreferredPairsFromWorldbook(curDoc, curScene);
+      const curEra: EraPresetId = curDoc.view.eraPreset ?? 'fantasy';
 
-      const plan = planSmartRoadNetwork(curDoc, curScene, { density });
+      const plan = planSmartRoadNetwork(curDoc, curScene, {
+        density,
+        preferredPairs: preferredPairs.length > 0 ? preferredPairs : undefined,
+        eraPreset: curEra,
+      });
       if (plan.routesToCreate.length === 0) {
         showToast(
           plan.skippedExistingPairs > 0
@@ -3038,8 +3232,391 @@ export function useMapStudio(): UseMapStudioReturn {
         skipped: plan.skippedExistingPairs,
       };
     },
-    [runMutation, showToast],
+    [resolvePreferredPairsFromWorldbook, runMutation, showToast],
   );
+
+  const rebuildRoadNetworkFromTerrain = useCallback(
+    (options?: {
+      density?: RoadDensityTier;
+    }): { removed: number; created: number } => {
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+      if (curDoc.layers.settlements.length < 2) {
+        showToast('地图上至少需要 2 座城镇才能按地形重铺路网', 'warning');
+        return { removed: 0, created: 0 };
+      }
+
+      const density: RoadDensityTier =
+        options?.density ?? toolSettingsRef.current.roadDensity ?? 'standard';
+      const densityLabel = ROAD_DENSITY_TOAST_LABELS[density] ?? '标准路网';
+      const preferredPairs = resolvePreferredPairsFromWorldbook(curDoc, curScene);
+      const curEra: EraPresetId = curDoc.view.eraPreset ?? 'fantasy';
+
+      const plan = planSmartRoadNetwork(curDoc, curScene, {
+        density,
+        ignoreExistingRoutes: true,
+        preferredPairs: preferredPairs.length > 0 ? preferredPairs : undefined,
+        eraPreset: curEra,
+      });
+
+      const removableRoutes = curDoc.layers.routes.filter((r) => !r.locked);
+      const mutations: SingleWorldMutation[] = [
+        ...removableRoutes.map((r): SingleWorldMutation => ({
+          type: 'route:remove',
+          id: r.id,
+        })),
+        ...plan.routesToCreate.map((route): SingleWorldMutation => ({
+          type: 'route:create',
+          route,
+        })),
+      ];
+
+      if (mutations.length === 0) {
+        showToast('当前暂无可重铺的城镇路网', 'info');
+        return { removed: 0, created: 0 };
+      }
+
+      const summary = `清空 ${removableRoutes.length} 条旧路并按「${densityLabel}」重铺 ${plan.routesToCreate.length} 条地形路网`;
+      runMutation(
+        {
+          type: 'world:batch',
+          mutations,
+          summary,
+        },
+        { actor: 'user', summary },
+      );
+      showToast(
+        `已清空 ${removableRoutes.length} 条旧路并按地形重铺 ${plan.routesToCreate.length} 条零交叉路线（可 Ctrl+Z 一键还原）`,
+        'success',
+      );
+      return {
+        removed: removableRoutes.length,
+        created: plan.routesToCreate.length,
+      };
+    },
+    [resolvePreferredPairsFromWorldbook, runMutation, showToast],
+  );
+
+  const populateEraSettlements = useCallback((): {
+    settlementsAdded: number;
+    routesAdded: number;
+  } => {
+    const curDoc = docRef.current;
+    const curScene = sceneRef.current;
+    const curEra: EraPresetId = curDoc.view.eraPreset ?? 'fantasy';
+    const wb = mountedWorldbookRef.current;
+
+    const result = populateEraRuralSettlements(curDoc, curScene, {
+      eraPreset: curEra,
+      preferredNames:
+        wb && wb.minorSettlementNames.length > 0 ? wb.minorSettlementNames : undefined,
+    });
+
+    const mutations: SingleWorldMutation[] = [
+      ...result.settlementsToCreate.map((settlement): SingleWorldMutation => ({
+        type: 'settlement:create',
+        settlement,
+      })),
+      ...result.routesToCreate.map((route): SingleWorldMutation => ({
+        type: 'route:create',
+        route,
+      })),
+    ];
+
+    if (mutations.length === 0) {
+      showToast('当前地形与聚落分布已较完善，暂无适合新增的村落或设施点位', 'info');
+      return { settlementsAdded: 0, routesAdded: 0 };
+    }
+
+    const eraName = ERA_TOAST_LABELS[curEra] ?? '当前时代';
+    const summary = `按「${eraName}」地形补全 ${result.settlementsToCreate.length} 处村落/设施${
+      result.routesToCreate.length > 0 ? `与 ${result.routesToCreate.length} 条干线` : ''
+    }`;
+
+    runMutation(
+      {
+        type: 'world:batch',
+        mutations,
+        summary,
+      },
+      { actor: 'user', summary },
+    );
+
+    showToast(
+      `已按「${eraName}」地形补全 ${result.settlementsToCreate.length} 处村落/设施${
+        result.routesToCreate.length > 0 ? `、${result.routesToCreate.length} 条时代干线` : ''
+      }（可 Ctrl+Z 撤销）`,
+      'success',
+    );
+    return {
+      settlementsAdded: result.settlementsToCreate.length,
+      routesAdded: result.routesToCreate.length,
+    };
+  }, [runMutation, showToast]);
+
+  /* ---- Session-Wide Mounted Worldbook & 0-Cost World Empower ---- */
+
+  const mountWorldbookText = useCallback(
+    (raw: string, name?: string): WorldbookGeoIndex | null => {
+      const sourceName = name?.trim() || 'worldbook.txt';
+      const indexed = indexWorldbookText(raw, sourceName);
+      if (indexed.entryCount === 0 && indexed.knownPlaces.length === 0) {
+        showToast(
+          `未能在「${sourceName}」中解析出有效世界书条目，请确认文件为 .json 或 .txt 文本`,
+          'warning',
+        );
+        return null;
+      }
+      mountedWorldbookRef.current = indexed;
+      setMountedWorldbook(indexed);
+      if (indexed.knownPlaces.length > 0) {
+        setAiAutoState((prev) => ({
+          ...prev,
+          knownPlaces: indexed.knownPlaces,
+          worldbookName: indexed.sourceName,
+        }));
+      }
+      return indexed;
+    },
+    [showToast],
+  );
+
+  const mountWorldbookFile = useCallback(
+    async (file: File): Promise<WorldbookGeoIndex | null> => {
+      try {
+        const rawText = await file.text();
+        const indexed = mountWorldbookText(rawText, file.name);
+        if (indexed) {
+          showToast(
+            `已挂载世界书「${indexed.sourceName}」（${indexed.entryCount} 条有效设定 · ${indexed.anchors.length} 处坐标锚点 · ${indexed.routes.length} 条交通线）`,
+            'success',
+          );
+        }
+        return indexed;
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : '读取世界书文件失败',
+          'error',
+        );
+        return null;
+      }
+    },
+    [mountWorldbookText, showToast],
+  );
+
+  const clearMountedWorldbook = useCallback(() => {
+    mountedWorldbookRef.current = null;
+    setMountedWorldbook(null);
+    showToast('已卸载当前会话世界书', 'info');
+  }, [showToast]);
+
+  const applyMountedWorldbookToWorld = useCallback((): {
+    modifiedCells: number;
+    settlementsAdded: number;
+    realmsAdded: number;
+    riversAdded: number;
+    lakesAdded: number;
+    routesAdded: number;
+  } | null => {
+    const wb = mountedWorldbookRef.current;
+    if (!wb) {
+      showToast('请先导入并挂载世界书文件（.json / .txt）', 'warning');
+      return null;
+    }
+
+    hasUserActedRef.current = true;
+    setTimelinePlaying(false);
+
+    const curDoc = docRef.current;
+    const curScene = sceneRef.current;
+    const curLayer = resolveActiveZLayer(curDoc);
+    const curBackdrop = resolveActiveBackdrop(curDoc, curLayer);
+    const backdropBounds = curBackdrop
+      ? resolveBackdropBounds(curBackdrop, curScene.width, curScene.height)
+      : undefined;
+
+    const plan = buildGeographySculptPlanFromWorldbook(
+      wb,
+      curScene.width,
+      curScene.height,
+      backdropBounds,
+    );
+
+    const sculptInputWithScale = {
+      ...plan.sculptInput,
+      ...(plan.scaleConfig
+        ? {
+            scaleOverride: {
+              units: plan.scaleConfig.units,
+              unitsPerLogicalUnit: plan.scaleConfig.unitsPerLogicalUnit,
+            },
+          }
+        : {}),
+    };
+
+    const sculpted = sculptGeographyFromFeatures(
+      curDoc,
+      curScene,
+      sculptInputWithScale,
+    );
+
+    let workingDoc = sculpted.document;
+    let workingScene = sculpted.scene;
+
+    // Non-destructively merge new realms & settlements from worldbook (preserve all existing!)
+    const existingRealmNames = new Set(
+      workingDoc.layers.realms.map((r) => r.name.trim().toLowerCase()),
+    );
+    const existingSettlementNames = new Set(
+      workingDoc.layers.settlements.map((s) => s.name.trim().toLowerCase()),
+    );
+    const entityMutations: SingleWorldMutation[] = [];
+    let realmsAdded = 0;
+    let settlementsAdded = 0;
+    let realmColorIdx = workingDoc.layers.realms.length;
+
+    for (const r of plan.realmsToCreate) {
+      const key = r.name.trim().toLowerCase();
+      if (!key || existingRealmNames.has(key)) continue;
+      existingRealmNames.add(key);
+      entityMutations.push({
+        type: 'realm:create',
+        realm: {
+          name: r.name.trim(),
+          type: 'kingdom',
+          color: REALM_COLOR_PALETTE[realmColorIdx % REALM_COLOR_PALETTE.length],
+          labelAnchor: r.position,
+          summary: r.summary,
+          source: 'manual',
+          allowAnyCanvas: true,
+        },
+      });
+      realmColorIdx += 1;
+      realmsAdded += 1;
+    }
+
+    for (const s of plan.settlementsToCreate) {
+      const key = s.name.trim().toLowerCase();
+      if (!key || existingSettlementNames.has(key)) continue;
+      const tooCloseSame = workingDoc.layers.settlements.some(
+        (ex) =>
+          Math.hypot(ex.position[0] - s.position[0], ex.position[1] - s.position[1]) <= 14 &&
+          (ex.name.trim().toLowerCase().includes(key) ||
+            key.includes(ex.name.trim().toLowerCase())),
+      );
+      if (tooCloseSame) continue;
+      existingSettlementNames.add(key);
+      entityMutations.push({
+        type: 'settlement:create',
+        settlement: s,
+      });
+      settlementsAdded += 1;
+    }
+
+    if (entityMutations.length > 0) {
+      const merged = applyMutation(
+        workingDoc,
+        {
+          type: 'world:batch',
+          mutations: entityMutations,
+          summary: '世界书实体坐标合并',
+        },
+        { actor: 'user', recordLog: false },
+      );
+      workingDoc = merged.document;
+      workingScene = merged.scene;
+    }
+
+    let routesAdded = 0;
+    if (
+      workingDoc.layers.settlements.length >= 2 &&
+      plan.preferredRoutePairs.length > 0
+    ) {
+      const routePlan = planSmartRoadNetwork(workingDoc, workingScene, {
+        density: toolSettingsRef.current.roadDensity ?? 'standard',
+        preferredPairs: plan.preferredRoutePairs,
+        eraPreset: workingDoc.view.eraPreset ?? 'fantasy',
+      });
+      if (routePlan.routesToCreate.length > 0) {
+        const routeMerged = applyMutation(
+          workingDoc,
+          {
+            type: 'world:batch',
+            mutations: routePlan.routesToCreate.map((route): SingleWorldMutation => ({
+              type: 'route:create',
+              route,
+            })),
+            summary: '世界书地形交通网补全',
+          },
+          { actor: 'user', recordLog: false },
+        );
+        workingDoc = routeMerged.document;
+        workingScene = routeMerged.scene;
+        routesAdded = routePlan.routesToCreate.length;
+      }
+    }
+
+    // Automatically turn ON contours so the user immediately sees sculpted topography
+    const finalDoc = deepClone(workingDoc);
+    finalDoc.view = {
+      ...finalDoc.view,
+      layerVisibility: {
+        ...finalDoc.view.layerVisibility,
+        contours: true,
+      },
+    };
+    const waterFeaturesAdded = sculpted.riversAdded + sculpted.lakesAdded;
+    const summaryText = `从世界书「${wb.sourceName}」0费用赋能地形（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}）`;
+    finalDoc.timeline.eventLog.push({
+      id: `evt_wb_empower_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      snapshotId: finalDoc.timeline.activeSnapshotId,
+      actor: 'user',
+      summary: summaryText,
+      mutation: {
+        type: 'world:batch',
+        mutations: entityMutations.slice(0, 120),
+        summary: summaryText,
+      },
+    });
+    finalDoc.meta.updatedAt = new Date().toISOString();
+
+    const finalScene = buildRenderScene(finalDoc);
+    docRef.current = finalDoc;
+    sceneRef.current = finalScene;
+    revisionRef.current += 1;
+    const nextRev = revisionRef.current;
+
+    undoManagerRef.current.push(finalDoc);
+    syncUndoFlags();
+    setDocument(finalDoc);
+    setScene(finalScene);
+    setRevision(nextRev);
+    syncRealmBrushDefault(finalDoc);
+    scheduleAutoSave(finalDoc);
+
+    bridgeRef.current?.emit('document:change', {
+      mapId: finalDoc.meta.id,
+      revision: nextRev,
+      reason: 'edit',
+      dirty: true,
+      changedLayers: ['terrain', 'biomes', 'water', 'realms', 'settlements', 'routes', 'labels'],
+    });
+
+    showToast(
+      `已从世界书赋能地形与等高线（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}，可 Ctrl+Z 撤销）`,
+      'success',
+    );
+
+    return {
+      modifiedCells: sculpted.modifiedCells,
+      settlementsAdded,
+      realmsAdded,
+      riversAdded: sculpted.riversAdded,
+      lakesAdded: sculpted.lakesAdded,
+      routesAdded,
+    };
+  }, [scheduleAutoSave, showToast, syncRealmBrushDefault, syncUndoFlags]);
 
   const openScalePopover = useCallback(() => {
     setTwoPointCalibration({ active: false, pointA: null, pointB: null });
@@ -3060,6 +3637,7 @@ export function useMapStudio(): UseMapStudioReturn {
     setAiCropMode(false);
     setRouteDraft(null);
     setPolygonDraft([]);
+    setGeoDraft([]);
     setTwoPointCalibration({ active: true, pointA: null, pointB: null });
     showToast('已进入图上两点定尺：请先点击第 1 个参考点（按 Esc 取消）', 'info');
   }, [showToast]);
@@ -3174,6 +3752,7 @@ export function useMapStudio(): UseMapStudioReturn {
     setAiExtractOpen(false);
     setAiCropMode(true);
     setPolygonDraft([]);
+    setGeoDraft([]);
     setRouteDraft(null);
     showToast('请在画布上按住左键拖框选择要 1:1 裁切的局部区域（按 Esc 取消）', 'info');
   }, [showToast]);
@@ -3631,6 +4210,232 @@ export function useMapStudio(): UseMapStudioReturn {
       syncRealmBrushDefault,
       syncUndoFlags,
     ],
+  );
+
+  const clearAiGeoStatus = useCallback(() => {
+    setAiGeoState((prev) => ({
+      ...prev,
+      lastResult: null,
+      lastError: null,
+      statusMessage: prev.running ? prev.statusMessage : null,
+    }));
+  }, []);
+
+  const stopAutoAiGeographyExtraction = useCallback(() => {
+    if (aiGeoAbortRef.current && !aiGeoAbortRef.current.signal.aborted) {
+      aiGeoAbortRef.current.abort();
+      setAiGeoState((prev) =>
+        prev.running
+          ? { ...prev, statusMessage: '正在取消 AI 自然地理提取...' }
+          : prev,
+      );
+    }
+  }, []);
+
+  const startAutoAiGeographyExtraction = useCallback(
+    async (config: AiVisionProviderConfig): Promise<boolean> => {
+      if (aiGeoRunningRef.current || aiAutoRunningRef.current) {
+        showToast('AI 识图或地理提取正在运行中，请稍候或先点击停止', 'info');
+        return false;
+      }
+
+      const curDoc = docRef.current;
+      const curLayer = resolveActiveZLayer(curDoc);
+      const curBackdrop = resolveActiveBackdrop(curDoc, curLayer);
+      if (!curBackdrop) {
+        showToast('请先导入高清地图底图后再提取自然地理地形', 'warning');
+        return false;
+      }
+
+      const controller = new AbortController();
+      const runId = ++aiGeoRunIdRef.current;
+      aiGeoAbortRef.current = controller;
+      aiGeoRunningRef.current = true;
+      const targetNodeId = activeNodeIdRef.current;
+      const targetDocId = curDoc.meta.id;
+
+      setAiGeoState({
+        running: true,
+        statusMessage: '正在准备底图并请求 AI 分析山海地形、河湖与植被...',
+        lastResult: null,
+        lastError: null,
+      });
+
+      const handle = await loadBackdropHighResImage();
+      if (!handle || controller.signal.aborted || runId !== aiGeoRunIdRef.current) {
+        handle?.release();
+        if (runId === aiGeoRunIdRef.current) {
+          aiGeoRunningRef.current = false;
+          aiGeoAbortRef.current = null;
+          const msg = controller.signal.aborted
+            ? '已取消 AI 自然地理提取'
+            : '无法读取当前底图高清原图，请重新导入底图后再试';
+          setAiGeoState({
+            running: false,
+            statusMessage: null,
+            lastResult: null,
+            lastError: controller.signal.aborted ? null : msg,
+          });
+          showToast(msg, controller.signal.aborted ? 'info' : 'error');
+        }
+        return false;
+      }
+
+      try {
+        const worldBounds = resolveBackdropBounds(
+          curBackdrop,
+          sceneRef.current.width,
+          sceneRef.current.height,
+        );
+        const wb = mountedWorldbookRef.current;
+        const worldbookContext = wb
+          ? formatWorldbookContextForAiGeography(wb, 4000)
+          : undefined;
+
+        const res = await runAutoAiGeographyExtraction(config, {
+          sourceImage: handle.source,
+          sourceWidth: curBackdrop.width,
+          sourceHeight: curBackdrop.height,
+          worldBounds,
+          worldbookContext,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (runId !== aiGeoRunIdRef.current) return;
+            setAiGeoState((prev) => ({ ...prev, statusMessage: progress.message }));
+          },
+        });
+
+        if (runId !== aiGeoRunIdRef.current) {
+          return false;
+        }
+
+        if (res.aborted || controller.signal.aborted) {
+          setAiGeoState({
+            running: false,
+            statusMessage: null,
+            lastResult: null,
+            lastError: null,
+          });
+          showToast('已取消 AI 自然地理提取', 'info');
+          return false;
+        }
+
+        if (!res.ok || !res.sculptInput) {
+          const errMsg = res.message || 'AI 自然地理提取未能返回有效地形数据';
+          setAiGeoState({
+            running: false,
+            statusMessage: null,
+            lastResult: null,
+            lastError: errMsg,
+          });
+          showToast(`AI 自然地理提取失败：${errMsg}`, 'error');
+          return false;
+        }
+
+        if (
+          activeNodeIdRef.current !== targetNodeId ||
+          docRef.current.meta.id !== targetDocId
+        ) {
+          setAiGeoState({
+            running: false,
+            statusMessage: null,
+            lastResult: null,
+            lastError: '当前已切换地图，未覆盖新画布',
+          });
+          return false;
+        }
+
+        // Strictly non-destructive to existing realms, provinces, settlements, routes & annotations!
+        hasUserActedRef.current = true;
+        setTimelinePlaying(false);
+        const sculpted = sculptGeographyFromFeatures(
+          docRef.current,
+          sceneRef.current,
+          res.sculptInput,
+        );
+
+        const finalDoc = deepClone(sculpted.document);
+        finalDoc.view = {
+          ...finalDoc.view,
+          layerVisibility: {
+            ...finalDoc.view.layerVisibility,
+            contours: true,
+          },
+        };
+        const summaryText = `AI 自然地理提取：雕刻 ${sculpted.modifiedCells} 格地形、新增 ${sculpted.riversAdded} 河道 / ${sculpted.lakesAdded} 湖泊`;
+        finalDoc.timeline.eventLog.push({
+          id: `evt_ai_geo_${Date.now().toString(36)}`,
+          timestamp: new Date().toISOString(),
+          snapshotId: finalDoc.timeline.activeSnapshotId,
+          actor: 'user',
+          summary: summaryText,
+          mutation: {
+            type: 'world:batch',
+            mutations: [],
+            summary: summaryText,
+          },
+        });
+        finalDoc.meta.updatedAt = new Date().toISOString();
+
+        const finalScene = buildRenderScene(finalDoc);
+        docRef.current = finalDoc;
+        sceneRef.current = finalScene;
+        revisionRef.current += 1;
+        const nextRev = revisionRef.current;
+
+        undoManagerRef.current.push(finalDoc);
+        syncUndoFlags();
+        setDocument(finalDoc);
+        setScene(finalScene);
+        setRevision(nextRev);
+        scheduleAutoSave(finalDoc);
+
+        bridgeRef.current?.emit('document:change', {
+          mapId: finalDoc.meta.id,
+          revision: nextRev,
+          reason: 'edit',
+          dirty: true,
+          changedLayers: ['terrain', 'biomes', 'water'],
+        });
+
+        setAiGeoState({
+          running: false,
+          statusMessage: null,
+          lastResult: {
+            modifiedCells: sculpted.modifiedCells,
+            riversAdded: sculpted.riversAdded,
+            lakesAdded: sculpted.lakesAdded,
+            warnings: res.warnings,
+          },
+          lastError: null,
+        });
+
+        showToast(
+          `AI 自然地理提取完成（雕刻 ${sculpted.modifiedCells} 格、新增 ${sculpted.riversAdded} 河道 / ${sculpted.lakesAdded} 湖泊，已自动开启等高线，可 Ctrl+Z 撤销）`,
+          'success',
+        );
+        return true;
+      } catch (err) {
+        if (runId === aiGeoRunIdRef.current) {
+          const msg = err instanceof Error ? err.message : 'AI 自然地理提取出现意外错误';
+          setAiGeoState({
+            running: false,
+            statusMessage: null,
+            lastResult: null,
+            lastError: msg,
+          });
+          showToast(`AI 自然地理提取失败：${msg}`, 'error');
+        }
+        return false;
+      } finally {
+        handle.release();
+        if (runId === aiGeoRunIdRef.current) {
+          aiGeoRunningRef.current = false;
+          aiGeoAbortRef.current = null;
+        }
+      }
+    },
+    [loadBackdropHighResImage, scheduleAutoSave, showToast, syncUndoFlags],
   );
 
   /* ---- Vertical Z-Layers & Onion Skin ---- */
@@ -4243,6 +5048,7 @@ export function useMapStudio(): UseMapStudioReturn {
       clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
       setPolygonDraft([]);
+      setGeoDraft([]);
       setAiCropRect(null);
       hydrateBackdropForDoc(nextDoc);
     },
@@ -4285,6 +5091,7 @@ export function useMapStudio(): UseMapStudioReturn {
       clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
       setPolygonDraft([]);
+      setGeoDraft([]);
       setAiCropRect(null);
 
       const nextScene = buildRenderScene(activeDoc);
@@ -4381,6 +5188,7 @@ export function useMapStudio(): UseMapStudioReturn {
       setSelection(null);
       setRouteDraft(null);
       setPolygonDraft([]);
+      setGeoDraft([]);
       setAiCropRect(null);
       setScalePopoverOpen(false);
       setTwoPointCalibration({ active: false, pointA: null, pointB: null });
@@ -4390,6 +5198,13 @@ export function useMapStudio(): UseMapStudioReturn {
         aiAutoAbortRef.current = null;
         aiAutoRunningRef.current = false;
         setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
+      }
+      if (aiGeoAbortRef.current) {
+        aiGeoRunIdRef.current += 1;
+        aiGeoAbortRef.current.abort();
+        aiGeoAbortRef.current = null;
+        aiGeoRunningRef.current = false;
+        setAiGeoState((prev) => ({ ...prev, running: false, statusMessage: null }));
       }
       clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
@@ -4944,6 +5759,7 @@ export function useMapStudio(): UseMapStudioReturn {
       setSelection(null);
       setRouteDraft(null);
       setPolygonDraft([]);
+      setGeoDraft([]);
       setAiCropRect(null);
       setScalePopoverOpen(false);
       setTwoPointCalibration({ active: false, pointA: null, pointB: null });
@@ -5110,10 +5926,15 @@ export function useMapStudio(): UseMapStudioReturn {
   );
 
   const toggleLayerVisibility = useCallback(
-    (layerId: LayerId, value?: boolean) => {
+    (layerId: LayerToggleId, value?: boolean) => {
       hasUserActedRef.current = true;
       const cur = docRef.current.view.layerVisibility;
-      const nextVal = value !== undefined ? value : !cur[layerId];
+      const currentVal =
+        layerId in OPTIONAL_LAYER_DEFAULTS
+          ? (cur[layerId as OptionalLayerId] ??
+              OPTIONAL_LAYER_DEFAULTS[layerId as OptionalLayerId])
+          : cur[layerId as LayerId] !== false;
+      const nextVal = value !== undefined ? value : !currentVal;
       const nextVis: LayerVisibility = { ...cur, [layerId]: nextVal };
       const nextDoc: MapDocumentV1 = {
         ...docRef.current,
@@ -5573,15 +6394,25 @@ export function useMapStudio(): UseMapStudioReturn {
     if (tool !== 'realm') {
       setPolygonDraft([]);
     }
+    if (tool !== 'terrain') {
+      setGeoDraft([]);
+    }
   }, []);
 
   const updateToolSettings = useCallback((patch: Partial<ToolSettings>) => {
+    const prevTerrainMode = toolSettingsRef.current.terrainBrushMode;
     setToolSettings((prev) => ({ ...prev, ...patch }));
     if (
       (patch.realmToolMode && patch.realmToolMode !== 'polygon') ||
       patch.territoryEditTarget !== undefined
     ) {
       setPolygonDraft([]);
+    }
+    if (
+      patch.terrainBrushMode !== undefined &&
+      patch.terrainBrushMode !== prevTerrainMode
+    ) {
+      setGeoDraft([]);
     }
   }, []);
 
@@ -5593,6 +6424,7 @@ export function useMapStudio(): UseMapStudioReturn {
       setActiveToolState('select');
       setRouteDraft(null);
       setPolygonDraft([]);
+      setGeoDraft([]);
       setAiCropMode(false);
       setScalePopoverOpen(false);
       setTwoPointCalibration({ active: false, pointA: null, pointB: null });
@@ -6786,6 +7618,10 @@ export function useMapStudio(): UseMapStudioReturn {
           setPolygonDraft([]);
           return;
         }
+        if (geoDraftRef.current.length > 0) {
+          setGeoDraft([]);
+          return;
+        }
         if (routeDraft) {
           setRouteDraft(null);
           return;
@@ -6816,6 +7652,24 @@ export function useMapStudio(): UseMapStudioReturn {
       ) {
         e.preventDefault();
         commitPolygonDraft();
+        return;
+      }
+
+      // Enter in terrain river/lake draw mode commits draft river/lake
+      if (
+        e.key === 'Enter' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        modeRef.current === 'editor' &&
+        activeTool === 'terrain' &&
+        ((toolSettingsRef.current.terrainBrushMode === 'river' &&
+          geoDraftRef.current.length >= 2) ||
+          (toolSettingsRef.current.terrainBrushMode === 'lake' &&
+            geoDraftRef.current.length >= 3))
+      ) {
+        e.preventDefault();
+        commitGeoDraft();
         return;
       }
 
@@ -6857,6 +7711,23 @@ export function useMapStudio(): UseMapStudioReturn {
       ) {
         e.preventDefault();
         popPolygonDraftPoint();
+        return;
+      }
+
+      // Backspace in terrain river/lake mode pops the last drawn point
+      if (
+        e.key === 'Backspace' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        modeRef.current === 'editor' &&
+        activeTool === 'terrain' &&
+        (toolSettingsRef.current.terrainBrushMode === 'river' ||
+          toolSettingsRef.current.terrainBrushMode === 'lake') &&
+        geoDraftRef.current.length > 0
+      ) {
+        e.preventDefault();
+        popGeoDraftPoint();
         return;
       }
 
@@ -6921,6 +7792,7 @@ export function useMapStudio(): UseMapStudioReturn {
     cancelAiCropSelection,
     cancelTwoPointCalibration,
     cityBlueprintModalState.open,
+    commitGeoDraft,
     commitPolygonDraft,
     fitToScreen,
     generateDrawerOpen,
@@ -6930,6 +7802,7 @@ export function useMapStudio(): UseMapStudioReturn {
     openLayersSearch,
     pendingRegenerate,
     pendingSnapshotSwitch,
+    popGeoDraftPoint,
     popPolygonDraftPoint,
     redo,
     requestMobileSheetTab,
@@ -6950,6 +7823,12 @@ export function useMapStudio(): UseMapStudioReturn {
         aiAutoAbortRef.current.abort();
         aiAutoAbortRef.current = null;
         aiAutoRunningRef.current = false;
+      }
+      if (aiGeoAbortRef.current) {
+        aiGeoRunIdRef.current += 1;
+        aiGeoAbortRef.current.abort();
+        aiGeoAbortRef.current = null;
+        aiGeoRunningRef.current = false;
       }
       cancelViewportAnimation();
       if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
@@ -7004,6 +7883,8 @@ export function useMapStudio(): UseMapStudioReturn {
     generateCityFromBlueprint,
     addCustomCityFloor,
     smartCompleteRoadNetwork,
+    rebuildRoadNetworkFromTerrain,
+    populateEraSettlements,
     scalePopoverOpen,
     openScalePopover,
     closeScalePopover,
@@ -7023,6 +7904,8 @@ export function useMapStudio(): UseMapStudioReturn {
     backdropLiveImage,
     backdropVersion,
     resolveBackdropTileImage,
+    peekBackdropTileImage,
+    pinVisibleBackdropTiles,
     loadBackdropHighResImage,
     importBackdropImage,
     updateBackdropConfig,
@@ -7033,7 +7916,17 @@ export function useMapStudio(): UseMapStudioReturn {
     popPolygonDraftPoint,
     clearPolygonDraft,
     commitPolygonDraft,
+    geoDraft,
+    appendGeoDraftPoint,
+    popGeoDraftPoint,
+    clearGeoDraft,
+    commitGeoDraft,
     runMagicWandAtPoint,
+    mountedWorldbook,
+    mountWorldbookFile,
+    mountWorldbookText,
+    clearMountedWorldbook,
+    applyMountedWorldbookToWorld,
     aiExtractOpen,
     openAiExtract,
     closeAiExtract,
@@ -7051,6 +7944,10 @@ export function useMapStudio(): UseMapStudioReturn {
     setAiAutoMode,
     setAiAutoKnownPlaces,
     clearAiAutoSummary,
+    aiGeoState,
+    startAutoAiGeographyExtraction,
+    stopAutoAiGeographyExtraction,
+    clearAiGeoStatus,
     backdropAiHintDismissed,
     dismissBackdropAiHint,
     zLayers,

@@ -31,7 +31,9 @@ import { getThemeTokens } from '../themes';
 import {
   extractContourSegments,
   getBathymetryZonePalette,
+  getHypsometricLandPalette,
   resolveCellBathymetryZone,
+  resolveHypsometricBandIndex,
   resolveLabelColor,
   resolveLabelFontFamily,
 } from './canvasRenderer';
@@ -47,12 +49,14 @@ import {
 } from './drawStreetLayout';
 import {
   buildStarPolygon,
+  collectFarmlandFurrows,
   formatBoundaryAnchorText,
   getSettlementRadius,
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
   resolveRealmBorderColor,
   resolveRealmPaletteColor,
+  selectContourElevationLabels,
   selectMajorRiverLabels,
 } from './drawSymbols';
 import {
@@ -244,35 +248,51 @@ function buildFeatureSymbolSvg(
   }
 
   if (sym.kind === 'pine_tree') {
-    const th = baseSize * 0.85;
+    const th = baseSize * 0.88;
     const tw = baseSize * 0.38;
-    const d = `M${fmt(x)},${fmt(y - th)}L${fmt(x - tw)},${fmt(y - th * 0.15)}L${fmt(x - tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x - tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw)},${fmt(y - th * 0.15)}Z`;
-    return `<path d="${d}" fill="${trFill}" fill-opacity="0.76" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}" stroke-linejoin="round"/>`;
+    const sw = fmt(Math.max(0.7, baseSize * 0.07));
+    const dMain = `M${fmt(x)},${fmt(y - th)}L${fmt(x - tw)},${fmt(y - th * 0.15)}L${fmt(x - tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x - tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw)},${fmt(y - th * 0.15)}Z`;
+    const dShade = `M${fmt(x)},${fmt(y - th)}L${fmt(x + tw)},${fmt(y - th * 0.15)}L${fmt(x + tw * 0.52)},${fmt(y - th * 0.15)}L${fmt(x + tw * 1.05)},${fmt(y + th * 0.24)}L${fmt(x)},${fmt(y + th * 0.24)}Z`;
+    const sx2 = x - baseSize * 0.34;
+    const sy2 = y + baseSize * 0.08;
+    const th2 = th * 0.74;
+    const tw2 = tw * 0.74;
+    const dSide = `M${fmt(sx2)},${fmt(sy2 - th2)}L${fmt(sx2 - tw2)},${fmt(sy2 - th2 * 0.15)}L${fmt(sx2 - tw2 * 1.04)},${fmt(sy2 + th2 * 0.24)}L${fmt(sx2 + tw2 * 1.04)},${fmt(sy2 + th2 * 0.24)}L${fmt(sx2 + tw2)},${fmt(sy2 - th2 * 0.15)}Z`;
+    return `<g><path d="${dSide}" fill="${trFill}" fill-opacity="0.72" stroke="${trStroke}" stroke-width="${sw}" stroke-linejoin="round"/><path d="${dMain}" fill="${trFill}" fill-opacity="0.78" stroke="${trStroke}" stroke-width="${sw}" stroke-linejoin="round"/><path d="${dShade}" fill="${trStroke}" fill-opacity="0.18"/></g>`;
   }
 
   if (sym.kind === 'deciduous_tree') {
-    const r = baseSize * 0.34;
-    return `<g><line x1="${fmt(x)}" y1="${fmt(y)}" x2="${fmt(x)}" y2="${fmt(y + r * 1.1)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><circle cx="${fmt(x - r * 0.48)}" cy="${fmt(y - r * 0.12)}" r="${fmt(r * 0.68)}" fill="${trFill}" fill-opacity="0.76"/><circle cx="${fmt(x + r * 0.48)}" cy="${fmt(y - r * 0.06)}" r="${fmt(r * 0.64)}" fill="${trFill}" fill-opacity="0.76"/><circle cx="${fmt(x)}" cy="${fmt(y - r * 0.48)}" r="${fmt(r * 0.78)}" fill="${trFill}" fill-opacity="0.82" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}"/></g>`;
+    const r = baseSize * 0.32;
+    const sw = fmt(Math.max(0.7, baseSize * 0.07));
+    const sx2 = x + baseSize * 0.32;
+    const sy2 = y + baseSize * 0.08;
+    const r2 = r * 0.76;
+    return `<g><line x1="${fmt(sx2)}" y1="${fmt(sy2)}" x2="${fmt(sx2)}" y2="${fmt(sy2 + r2 * 1.05)}" stroke="${trStroke}" stroke-width="${sw}" stroke-linecap="round"/><circle cx="${fmt(sx2)}" cy="${fmt(sy2 - r2 * 0.35)}" r="${fmt(r2 * 0.8)}" fill="${trFill}" fill-opacity="0.74" stroke="${trStroke}" stroke-width="${sw}"/><line x1="${fmt(x)}" y1="${fmt(y)}" x2="${fmt(x)}" y2="${fmt(y + r * 1.12)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><circle cx="${fmt(x - r * 0.5)}" cy="${fmt(y - r * 0.1)}" r="${fmt(r * 0.68)}" fill="${trFill}" fill-opacity="0.78"/><circle cx="${fmt(x + r * 0.48)}" cy="${fmt(y - r * 0.05)}" r="${fmt(r * 0.64)}" fill="${trFill}" fill-opacity="0.78"/><circle cx="${fmt(x)}" cy="${fmt(y - r * 0.48)}" r="${fmt(r * 0.8)}" fill="${trFill}" fill-opacity="0.84" stroke="${trStroke}" stroke-width="${sw}"/></g>`;
   }
 
   if (sym.kind === 'palm_tree') {
-    const tx = x + baseSize * 0.18;
-    const ty = y - baseSize * 0.55;
-    const r = baseSize * 0.42;
-    return `<path d="M${fmt(x)},${fmt(y + baseSize * 0.22)}Q${fmt(x + baseSize * 0.04)},${fmt(y - baseSize * 0.2)} ${fmt(tx)},${fmt(ty)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r)},${fmt(ty - r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r)},${fmt(ty - r * 0.25)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r * 0.6)},${fmt(ty + r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r * 0.7)},${fmt(ty + r * 0.4)}" fill="none" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.85, baseSize * 0.08))}" stroke-linecap="round"/>`;
+    const tx = x + baseSize * 0.2;
+    const ty = y - baseSize * 0.58;
+    const r = baseSize * 0.44;
+    const px2 = x - baseSize * 0.3;
+    const py2 = y + baseSize * 0.1;
+    const tx2 = px2 - baseSize * 0.14;
+    const ty2 = py2 - baseSize * 0.42;
+    const r2 = r * 0.72;
+    return `<g><path d="M${fmt(px2)},${fmt(py2 + baseSize * 0.16)}Q${fmt(px2 - baseSize * 0.04)},${fmt(py2 - baseSize * 0.14)} ${fmt(tx2)},${fmt(ty2)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 - r2)},${fmt(ty2 - r2 * 0.28)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 + r2)},${fmt(ty2 - r2 * 0.2)}M${fmt(tx2)},${fmt(ty2)}L${fmt(tx2 - r2 * 0.55)},${fmt(ty2 + r2 * 0.34)}" fill="none" stroke="${trStroke}" stroke-opacity="0.82" stroke-width="${fmt(Math.max(0.75, baseSize * 0.07))}" stroke-linecap="round"/><path d="M${fmt(x)},${fmt(y + baseSize * 0.22)}Q${fmt(x + baseSize * 0.05)},${fmt(y - baseSize * 0.2)} ${fmt(tx)},${fmt(ty)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r)},${fmt(ty - r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r)},${fmt(ty - r * 0.25)}M${fmt(tx)},${fmt(ty)}L${fmt(tx - r * 0.6)},${fmt(ty + r * 0.35)}M${fmt(tx)},${fmt(ty)}L${fmt(tx + r * 0.7)},${fmt(ty + r * 0.4)}" fill="none" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.85, baseSize * 0.08))}" stroke-linecap="round"/></g>`;
   }
 
   if (sym.kind === 'dune') {
-    const w = baseSize * 0.95;
-    const h = baseSize * 0.32;
+    const w = baseSize * 1.02;
+    const h = baseSize * 0.34;
     const duneColor = sanitizeColor(theme.features.duneStroke, '#9c7d4e');
-    return `<path d="M${fmt(x - w * 0.58)},${fmt(y + h * 0.3)}Q${fmt(x - w * 0.06)},${fmt(y - h * 0.85)} ${fmt(x + w * 0.54)},${fmt(y + h * 0.18)}" fill="none" stroke="${duneColor}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/>`;
+    return `<g><path d="M${fmt(x - w * 0.6)},${fmt(y + h * 0.32)}Q${fmt(x - w * 0.06)},${fmt(y - h * 0.88)} ${fmt(x + w * 0.55)},${fmt(y + h * 0.18)}" fill="none" stroke="${duneColor}" stroke-opacity="0.78" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.26)},${fmt(y + h * 0.7)}Q${fmt(x + w * 0.18)},${fmt(y + h * 0.08)} ${fmt(x + w * 0.64)},${fmt(y + h * 0.6)}" fill="none" stroke="${duneColor}" stroke-opacity="0.48" stroke-width="${fmt(Math.max(0.7, baseSize * 0.07))}" stroke-linecap="round"/></g>`;
   }
 
   // marsh
-  const w = baseSize * 0.8;
+  const w = baseSize * 0.84;
   const riverColor = sanitizeColor(theme.water.riverStroke, '#598291');
-  return `<g><path d="M${fmt(x - w * 0.5)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.5)},${fmt(y + baseSize * 0.12)}" stroke="${riverColor}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.16)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.24)},${fmt(y - baseSize * 0.25)}M${fmt(x)},${fmt(y + baseSize * 0.12)}L${fmt(x)},${fmt(y - baseSize * 0.32)}M${fmt(x + w * 0.16)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.24)},${fmt(y - baseSize * 0.24)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.75, baseSize * 0.075))}" stroke-linecap="round"/></g>`;
+  return `<g><path d="M${fmt(x - w * 0.54)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.54)},${fmt(y + baseSize * 0.12)}M${fmt(x - w * 0.32)},${fmt(y + baseSize * 0.32)}L${fmt(x + w * 0.38)},${fmt(y + baseSize * 0.32)}" stroke="${riverColor}" stroke-width="${fmt(Math.max(0.8, baseSize * 0.08))}" stroke-linecap="round"/><path d="M${fmt(x - w * 0.2)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.28)},${fmt(y - baseSize * 0.26)}M${fmt(x - w * 0.02)},${fmt(y + baseSize * 0.12)}L${fmt(x - w * 0.04)},${fmt(y - baseSize * 0.36)}M${fmt(x + w * 0.14)},${fmt(y + baseSize * 0.12)}L${fmt(x + w * 0.2)},${fmt(y - baseSize * 0.28)}" stroke="${trStroke}" stroke-width="${fmt(Math.max(0.75, baseSize * 0.075))}" stroke-linecap="round"/></g>`;
 }
 
 function buildRiverSvg(
@@ -940,9 +960,13 @@ export function exportToSvg(
       );
     }
 
-    // Subtle 5-tier ocean bathymetry bands + delicate isobath contour paths
-    if (background !== 'transparent' && (visibility.water || visibility.terrain)) {
-      const bathyPalette = getBathymetryZonePalette(activeTheme, 'surface');
+    // 5-tier ocean bathymetry bands (rich deep-to-shallow marine blues in hypsometric mode)
+    const hypsometricOn = visibility.hypsometric === true;
+    if (background !== 'transparent' && (visibility.water || visibility.terrain || hypsometricOn)) {
+      const bathyPalette = getBathymetryZonePalette(
+        activeTheme,
+        hypsometricOn ? 'hypsometric' : 'surface',
+      );
       const byZone = new Map<string, string[]>();
       for (const cell of scene.cells) {
         if (cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
@@ -954,7 +978,13 @@ export function exportToSvg(
         else byZone.set(zone, [d]);
       }
       if (byZone.size > 0) {
-        const bathyOpacity = activeTheme.id === 'tracing-overlay' ? '0.55' : '0.74';
+        const bathyOpacity = hypsometricOn
+          ? activeTheme.isDark
+            ? '0.88'
+            : '0.9'
+          : activeTheme.id === 'tracing-overlay'
+            ? '0.55'
+            : '0.74';
         const zoneOrder = ['trench', 'basin', 'slope', 'shelf', 'shoal'] as const;
         for (const z of zoneOrder) {
           const paths = byZone.get(z);
@@ -966,7 +996,11 @@ export function exportToSvg(
         }
       }
 
-      if (scene.bathymetry?.contourSegments && scene.bathymetry.contourSegments.length > 0) {
+      if (
+        visibility.contours !== true &&
+        scene.bathymetry?.contourSegments &&
+        scene.bathymetry.contourSegments.length > 0
+      ) {
         let isoD = '';
         for (const level of scene.bathymetry.contourSegments) {
           for (const [a, b] of level.segments) {
@@ -1049,63 +1083,237 @@ export function exportToSvg(
     }
   }
 
-  // Landmass base silhouette (visible when terrain or biomes are enabled and not backdrop-tracing or street-layout)
-  if (!isBackdropTracingSvg && !hasStreetLayout && (visibility.terrain || visibility.biomes) && landmassCombinedD) {
+  // Landmass base silhouette (visible when terrain, biomes, or hypsometric relief are enabled)
+  const hypsometricActive = visibility.hypsometric === true;
+  if (
+    !isBackdropTracingSvg &&
+    !hasStreetLayout &&
+    (visibility.terrain || visibility.biomes || hypsometricActive) &&
+    landmassCombinedD
+  ) {
     bgParts.push(
       `<path d="${landmassCombinedD}" fill="${sanitizeColor(activeTheme.land.base, '#efe3c8')}"/>`,
     );
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 2. layer-biomes (clipped cleanly to landmasses)                        */
+  /* 2. layer-biomes (biomes OR hypsometric relief + farmland furrows)      */
   /* ---------------------------------------------------------------------- */
   const biomeParts: string[] = [];
-  if (!isBackdropTracingSvg && !hasStreetLayout && visibility.biomes && scene.cells.length > 0) {
-    // Group cells by biome color to keep SVG clean, compact, and editor-friendly
-    const byBiome = new Map<string, string[]>();
-    for (const cell of scene.cells) {
-      if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
-      const d = polygonRingToPath(cell.polygon, fmt);
-      if (!d) continue;
-      const list = byBiome.get(cell.biome);
-      if (list) list.push(d);
-      else byBiome.set(cell.biome, [d]);
+  const showFarmland = visibility.farmland !== false;
+  if (
+    !hasStreetLayout &&
+    scene.cells.length > 0 &&
+    (hypsometricActive || (!isBackdropTracingSvg && visibility.biomes))
+  ) {
+    if (hypsometricActive) {
+      const hypsoPalette = getHypsometricLandPalette(activeTheme);
+      const hypsoOpacity = isBackdropTracingSvg ? '0.44' : '1';
+      const byBand = new Map<number, string[]>();
+      for (const cell of scene.cells) {
+        if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+        const d = polygonRingToPath(cell.polygon, fmt);
+        if (!d) continue;
+        const band = resolveHypsometricBandIndex(cell.elevation, scene.seaLevel);
+        const list = byBand.get(band);
+        if (list) list.push(d);
+        else byBand.set(band, [d]);
+      }
+      const bandKeys = Array.from(byBand.keys()).sort((a, b) => a - b);
+      for (const band of bandKeys) {
+        const paths = byBand.get(band);
+        if (!paths || paths.length === 0) continue;
+        const fill = sanitizeColor(hypsoPalette[band], activeTheme.land.base);
+        biomeParts.push(
+          `<path data-hypsometric-band="${band}" d="${paths.join('')}" fill="${fill}" fill-opacity="${hypsoOpacity}" stroke="${fill}" stroke-opacity="${hypsoOpacity}" stroke-width="0.65"/>`,
+        );
+      }
+    } else if (!isBackdropTracingSvg && visibility.biomes) {
+      // Group cells by biome color to keep SVG clean, compact, and editor-friendly
+      const byBiome = new Map<string, string[]>();
+      for (const cell of scene.cells) {
+        if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+        const d = polygonRingToPath(cell.polygon, fmt);
+        if (!d) continue;
+        const effectiveBiome =
+          cell.biome === 'farmland' && !showFarmland ? 'grassland' : cell.biome;
+        const list = byBiome.get(effectiveBiome);
+        if (list) list.push(d);
+        else byBiome.set(effectiveBiome, [d]);
+      }
+      for (const [biomeId, paths] of byBiome.entries()) {
+        const fill = sanitizeColor(
+          activeTheme.biomes[biomeId as keyof typeof activeTheme.biomes],
+          activeTheme.land.base,
+        );
+        biomeParts.push(
+          `<path data-biome="${escapeXml(biomeId)}" d="${paths.join('')}" fill="${fill}" stroke="${fill}" stroke-width="0.65"/>`,
+        );
+      }
     }
-    for (const [biomeId, paths] of byBiome.entries()) {
-      const fill = sanitizeColor(
-        activeTheme.biomes[biomeId as keyof typeof activeTheme.biomes],
-        activeTheme.land.base,
-      );
-      biomeParts.push(
-        `<path data-biome="${escapeXml(biomeId)}" d="${paths.join('')}" fill="${fill}" stroke="${fill}" stroke-width="0.65"/>`,
-      );
+
+    // Plowed-field furrow stripe textures for `'farmland'` biome cells
+    if (showFarmland) {
+      const furrows = collectFarmlandFurrows(scene.cells);
+      const furrowOpacity = hypsometricActive ? '0.55' : '0.92';
+      if (furrows.wheatLines.length > 0) {
+        let wheatD = '';
+        for (let i = 0; i < furrows.wheatLines.length; i += 1) {
+          const [a, b] = furrows.wheatLines[i];
+          wheatD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+        }
+        const wheatStroke = activeTheme.isDark
+          ? 'rgba(202, 186, 108, 0.36)'
+          : activeTheme.id === 'modern-atlas'
+            ? 'rgba(154, 130, 52, 0.44)'
+            : 'rgba(156, 118, 52, 0.44)';
+        biomeParts.push(
+          `<path id="biomes-farmland-wheat" data-farmland-furrows="wheat" d="${wheatD}" fill="none" stroke="${wheatStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.9" stroke-linecap="round"/>`,
+        );
+      }
+      if (furrows.cropLines.length > 0) {
+        let cropD = '';
+        for (let i = 0; i < furrows.cropLines.length; i += 1) {
+          const [a, b] = furrows.cropLines[i];
+          cropD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+        }
+        const cropStroke = activeTheme.isDark
+          ? 'rgba(116, 168, 106, 0.34)'
+          : activeTheme.id === 'modern-atlas'
+            ? 'rgba(94, 138, 68, 0.4)'
+            : 'rgba(116, 138, 76, 0.4)';
+        biomeParts.push(
+          `<path id="biomes-farmland-crop" data-farmland-furrows="crop" d="${cropD}" fill="none" stroke="${cropStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.9" stroke-linecap="round"/>`,
+        );
+      }
     }
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 3. layer-terrain (elevation contours + hand-drawn terrain symbols)     */
+  /* 3. layer-terrain (multi-level contours + hand-drawn vegetation symbols)*/
   /* ---------------------------------------------------------------------- */
   const terrainParts: string[] = [];
-  if (!isBackdropTracingSvg && !hasStreetLayout && visibility.terrain) {
-    const contourSegs = extractContourSegments(scene);
-    if (contourSegs.length > 0 && activeTheme.land.contourLine) {
-      let contourD = '';
-      for (let i = 0; i < contourSegs.length; i += 1) {
-        const [a, b] = contourSegs[i];
-        contourD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+  const contoursActive = visibility.contours === true;
+  if (!hasStreetLayout) {
+    if (contoursActive) {
+      // 5-tier Ocean Bathymetry contours alongside land elevation contours (works over backdrop too)
+      if (scene.bathymetry?.contourSegments && scene.bathymetry.contourSegments.length > 0) {
+        let minorIsoD = '';
+        let majorIsoD = '';
+        for (let c = 0; c < scene.bathymetry.contourSegments.length; c += 1) {
+          const lvl = scene.bathymetry.contourSegments[c];
+          const isMajor = c % 2 === 0 || lvl.depthMeters >= 2000;
+          for (const [a, b] of lvl.segments) {
+            const segD = `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+            if (isMajor) majorIsoD += segD;
+            else minorIsoD += segD;
+          }
+        }
+        const bathyParts: string[] = [];
+        if (minorIsoD) {
+          const s = activeTheme.isDark
+            ? 'rgba(56, 189, 248, 0.32)'
+            : 'rgba(42, 102, 144, 0.34)';
+          bathyParts.push(
+            `<path data-contour-tier="bathymetry-minor" d="${minorIsoD}" fill="none" stroke="${s}" stroke-width="0.72" stroke-linecap="round"/>`,
+          );
+        }
+        if (majorIsoD) {
+          const s = activeTheme.isDark
+            ? 'rgba(125, 211, 252, 0.56)'
+            : 'rgba(20, 74, 116, 0.56)';
+          bathyParts.push(
+            `<path data-contour-tier="bathymetry-major" d="${majorIsoD}" fill="none" stroke="${s}" stroke-width="1.2" stroke-linecap="round"/>`,
+          );
+        }
+        if (bathyParts.length > 0) {
+          terrainParts.push(
+            `<g id="terrain-bathymetry-contours">${bathyParts.join('')}</g>`,
+          );
+        }
       }
-      if (contourD) {
-        const contourStroke = sanitizeColor(
-          activeTheme.land.contourLine,
-          'rgba(116,86,54,0.24)',
-        );
-        terrainParts.push(
-          `<path id="terrain-contours" d="${contourD}" fill="none" stroke="${contourStroke}" stroke-width="${activeTheme.id === 'modern-atlas' ? '1' : '0.85'}" stroke-linecap="round"${landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
-        );
+
+      // Smoothed multi-level land elevation contours (minor thin + bold index lines)
+      const landContours = scene.elevationContours;
+      const minorStroke = activeTheme.isDark
+        ? 'rgba(154, 208, 248, 0.34)'
+        : activeTheme.id === 'tracing-overlay'
+          ? 'rgba(71, 85, 105, 0.46)'
+          : 'rgba(104, 68, 36, 0.44)';
+      const majorStroke = activeTheme.isDark
+        ? 'rgba(204, 234, 255, 0.72)'
+        : activeTheme.id === 'tracing-overlay'
+          ? 'rgba(30, 41, 59, 0.78)'
+          : 'rgba(76, 46, 20, 0.78)';
+
+      if (landContours && landContours.length > 0) {
+        let minorD = '';
+        let majorD = '';
+        for (const lvl of landContours) {
+          for (const poly of lvl.polylines) {
+            const pD = polylineToPath(poly, fmt);
+            if (!pD) continue;
+            if (lvl.isIndex) majorD += pD;
+            else minorD += pD;
+          }
+        }
+        const elevParts: string[] = [];
+        if (minorD) {
+          elevParts.push(
+            `<path data-contour-tier="minor" d="${minorD}" fill="none" stroke="${minorStroke}" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
+        if (majorD) {
+          elevParts.push(
+            `<path data-contour-tier="index" d="${majorD}" fill="none" stroke="${majorStroke}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
+        if (elevParts.length > 0) {
+          terrainParts.push(
+            `<g id="terrain-elevation-contours">${elevParts.join('')}</g>`,
+          );
+        }
+      } else {
+        const fallbackSegs = extractContourSegments(scene);
+        if (fallbackSegs.length > 0) {
+          let fallbackD = '';
+          for (let i = 0; i < fallbackSegs.length; i += 1) {
+            const [a, b] = fallbackSegs[i];
+            fallbackD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+          }
+          if (fallbackD) {
+            terrainParts.push(
+              `<g id="terrain-elevation-contours"><path data-contour-tier="index" d="${fallbackD}" fill="none" stroke="${majorStroke}" stroke-width="1" stroke-linecap="round"/></g>`,
+            );
+          }
+        }
+      }
+    } else if (!isBackdropTracingSvg && visibility.terrain) {
+      const contourSegs = extractContourSegments(scene);
+      if (contourSegs.length > 0 && activeTheme.land.contourLine) {
+        let contourD = '';
+        for (let i = 0; i < contourSegs.length; i += 1) {
+          const [a, b] = contourSegs[i];
+          contourD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+        }
+        if (contourD) {
+          const contourStroke = sanitizeColor(
+            activeTheme.land.contourLine,
+            'rgba(116,86,54,0.24)',
+          );
+          terrainParts.push(
+            `<path id="terrain-contours" d="${contourD}" fill="none" stroke="${contourStroke}" stroke-width="${activeTheme.id === 'modern-atlas' ? '1' : '0.85'}" stroke-linecap="round"${landmassCombinedD ? ' clip-path="url(#wms-landmass-clip)"' : ''}/>`,
+          );
+        }
       }
     }
 
-    if (scene.featureSymbols.length > 0) {
+    if (
+      !isBackdropTracingSvg &&
+      visibility.terrain &&
+      visibility.vegetation !== false &&
+      scene.featureSymbols.length > 0
+    ) {
       const sortedSymbols = [...scene.featureSymbols].sort(
         (a, b) => a.position[1] - b.position[1],
       );
@@ -1620,6 +1828,32 @@ export function exportToSvg(
     }
   }
 
+  // Inline upright collision-avoided elevation & bathymetry contour labels (consolidated in layer-labels!)
+  if (contoursActive && visibility.labels && !hasStreetLayout) {
+    const contourLabels = selectContourElevationLabels(
+      scene.elevationContours,
+      scene.bathymetry?.contourSegments,
+      { viewportScale: 1, maxLabels: 44 },
+    );
+    const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
+    const landContourTextFill = sanitizeColor(
+      activeTheme.isDark
+        ? '#dbeafe'
+        : activeTheme.id === 'tracing-overlay'
+          ? '#1e293b'
+          : '#4a2e16',
+      '#4a2e16',
+    );
+    const bathyContourTextFill = sanitizeColor(activeTheme.typography.waterColor, '#3b6070');
+    for (let i = 0; i < contourLabels.length; i += 1) {
+      const cl = contourLabels[i];
+      const fill = cl.isBathymetry ? bathyContourTextFill : landContourTextFill;
+      labelParts.push(
+        `<text id="label-contour-${i}" data-label-style="contour" data-elevation-meters="${Math.round(cl.elevationMeters)}" transform="translate(${fmt(cl.position[0])},${fmt(cl.position[1])}) rotate(${fmt(cl.angleDeg)})" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.monoFamily)}" font-size="9.5" font-weight="600" fill="${fill}" fill-opacity="0.92" stroke="${halo}" stroke-width="${fmt(activeTheme.typography.haloWidth * 0.88)}" stroke-linejoin="round" paint-order="stroke">${escapeXml(cl.text)}</text>`,
+      );
+    }
+  }
+
   // Italic along-river waterway labels (placed cleanly inside layer-labels!)
   if (visibility.water && visibility.labels && scene.rivers.length > 0) {
     const riverLabels = selectMajorRiverLabels(scene.rivers, 6);
@@ -1651,9 +1885,11 @@ export function exportToSvg(
   // Place decoration text cleanly inside layer-labels so 100% of <text> nodes sit in layer-labels
   labelParts.push(...decorationTextParts);
 
-  const biomeGroupOpen = landmassCombinedD
-    ? `<g id="layer-biomes"${visibility.biomes ? '' : ' display="none"'} clip-path="url(#wms-landmass-clip)">`
-    : `<g id="layer-biomes"${visibility.biomes ? '' : ' display="none"'}>`;
+  const biomesVisible = visibility.biomes || hypsometricActive;
+  const biomeGroupOpen =
+    landmassCombinedD && !isBackdropTracingSvg
+      ? `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'} clip-path="url(#wms-landmass-clip)">`
+      : `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'}>`;
 
   const titleText = escapeXml(doc.meta.title || 'World Map Studio');
   const backdropAttrs = doc.view.backdrop
@@ -1667,7 +1903,7 @@ export function exportToSvg(
     `  <defs>${defsParts.join('')}</defs>`,
     `  <g id="layer-background">${bgParts.join('')}</g>`,
     `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
-    `  <g id="layer-terrain"${visibility.terrain ? '' : ' display="none"'}>${terrainParts.join('')}</g>`,
+    `  <g id="layer-terrain"${visibility.terrain || contoursActive ? '' : ' display="none"'}>${terrainParts.join('')}</g>`,
     ...(hasStreetLayout
       ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(scene.streetLayout!.style)}">${streetLayoutSvg}</g>`]
       : []),

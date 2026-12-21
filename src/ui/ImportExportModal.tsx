@@ -72,6 +72,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     backdropOverviewImage,
     backdropLiveImage,
     resolveBackdropTileImage,
+    peekBackdropTileImage,
     zLayers,
     activeZLayer,
     onionSkin,
@@ -248,6 +249,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
             liveSourceWidth: activeBackdrop.width,
             liveSourceHeight: activeBackdrop.height,
             resolveTileImage: resolveBackdropTileImage,
+            peekTileImage: peekBackdropTileImage,
           }
         : null;
       const pngOnionSkin = onionSkin.enabled

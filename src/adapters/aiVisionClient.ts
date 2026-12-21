@@ -16,7 +16,7 @@
  *        immediate per-chunk streaming callbacks, partial-error resilience, and clean AbortSignal cancellation.
  */
 
-import { normalizeCityBlueprintSpec } from '../engine';
+import { normalizeCityBlueprintSpec, type GeographySculptInput } from '../engine';
 import {
   ALL_CITY_LANDMARK_CATEGORIES,
   ALL_CITY_LANDMARK_RING_HINTS,
@@ -42,11 +42,15 @@ import {
   DEFAULT_AI_MAX_IMAGE_BYTES,
   blobToBase64DataUrl,
   buildAiExtractionPrompt,
+  buildAiGeographyExtractionPrompt,
   buildAiRoadCompletionPrompt,
+  parseAiGeographyExtractResponse,
   parseAiMapExtractResponse,
+  planAiGeographySculptInput,
   planAiLosslessGridChunks,
   renderRuledReferenceImage,
   splitCropRectInto2x2SubChunks,
+  type AiGeographyExtractPayload,
   type AiMapExtractPayload,
   type AiReferenceImageMimeType,
   type AiRoadPassSettlementSummary,
@@ -67,6 +71,7 @@ export const AI_VISION_MAX_IMAGE_BYTES = DEFAULT_AI_MAX_IMAGE_BYTES;
 export const AI_VISION_LARGE_UPLOAD_WARN_BYTES = 5 * 1024 * 1024;
 export const AI_VISION_MAX_SUBCHUNK_SPLIT_DEPTH = 1;
 export const MAX_WORLDBOOK_PLACES = 120;
+export const MAX_CITY_PLANNER_WORLDBOOK_CHARS = 12_000;
 
 export type AiVisionProviderKind = 'openai-compatible' | 'gemini';
 export type AiAutoExtractionMode = 'macro' | 'hd-chunks';
@@ -3161,7 +3166,7 @@ function buildCityBlueprintPlannerPrompts(
     userLines.push(`【承接的外部父图路口】${ctx.existingAnchorsSummary.join('、')}`);
   }
   if (ctx?.worldbookExcerpt?.trim()) {
-    const excerpt = ctx.worldbookExcerpt.trim().slice(0, 3200);
+    const excerpt = ctx.worldbookExcerpt.trim().slice(0, MAX_CITY_PLANNER_WORLDBOOK_CHARS);
     userLines.push(`【世界书设定参考片段】\n${excerpt}`);
   }
   if (options.promptText.trim()) {
@@ -3345,5 +3350,380 @@ export async function planCityBlueprintWithAi(
     };
   } finally {
     linked.cleanup();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Auto AI Natural Geography Extraction (`runAutoAiGeographyExtraction`)   */
+/* -------------------------------------------------------------------------- */
+
+export interface AiGeographyExtractionProgress {
+  phase: 'preparing' | 'requesting' | 'parsing' | 'completed' | 'aborted' | 'error';
+  message: string;
+}
+
+export interface RunAutoAiGeographyExtractionOptions {
+  sourceImage: CanvasImageSource;
+  sourceWidth: number;
+  sourceHeight: number;
+  worldBounds: BBox;
+  worldbookContext?: string;
+  extraInstructions?: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  /** Optional offline/test hook bypassing browser Canvas rendering. */
+  imageRenderer?: AiStepImageRenderer;
+  onProgress?: (progress: AiGeographyExtractionProgress) => void;
+  requestTimeoutMs?: number;
+  maxImageBytes?: number;
+  retryDelaysMs?: readonly number[];
+}
+
+export interface RunAutoAiGeographyExtractionResult {
+  ok: boolean;
+  aborted?: boolean;
+  payload?: AiGeographyExtractPayload;
+  sculptInput?: GeographySculptInput;
+  rawText?: string;
+  warnings: string[];
+  latencyMs: number;
+  message: string;
+  errorKind?: AiVisionErrorKind;
+}
+
+/**
+ * Runs a single anti-413 JPEG (`<= 4.5 MiB`) BYOK Vision AI request to extract natural
+ * geography (macro slope, elevation anchors, biome zones, rivers, lakes) from the active
+ * backdrop image. Strictly non-destructive: NEVER modifies realms, provinces, or settlements.
+ */
+export async function runAutoAiGeographyExtraction(
+  config: AiVisionProviderConfig,
+  options: RunAutoAiGeographyExtractionOptions,
+): Promise<RunAutoAiGeographyExtractionResult> {
+  const sanitized = sanitizeConfigObject(config);
+  const signal = options.signal;
+  const startedAt = nowMs();
+
+  if (signal?.aborted) {
+    options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+    return {
+      ok: false,
+      aborted: true,
+      warnings: [],
+      latencyMs: 0,
+      message: '已取消 AI 自然地理提取。',
+    };
+  }
+
+  const validationError = validateAiVisionConfig(sanitized);
+  if (validationError) {
+    options.onProgress?.({ phase: 'error', message: validationError });
+    return {
+      ok: false,
+      warnings: [],
+      latencyMs: 0,
+      message: validationError,
+      errorKind: 'invalid_config',
+    };
+  }
+
+  const fetchFn =
+    options.fetchImpl ??
+    (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    const noFetchMsg = '当前运行环境不支持 fetch 网络请求，无法执行 AI 自然地理提取。';
+    options.onProgress?.({ phase: 'error', message: noFetchMsg });
+    return {
+      ok: false,
+      warnings: [],
+      latencyMs: 0,
+      message: noFetchMsg,
+      errorKind: 'network',
+    };
+  }
+
+  const safeW = Math.max(1, Math.round(Number.isFinite(options.sourceWidth) ? options.sourceWidth : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(options.sourceHeight) ? options.sourceHeight : 1));
+  const maxImageBytes =
+    typeof options.maxImageBytes === 'number' &&
+    Number.isFinite(options.maxImageBytes) &&
+    options.maxImageBytes > 0
+      ? options.maxImageBytes
+      : AI_VISION_MAX_IMAGE_BYTES;
+  const retryDelays =
+    options.retryDelaysMs && options.retryDelaysMs.length > 0
+      ? options.retryDelaysMs
+      : DEFAULT_RETRY_DELAYS_MS;
+  const timeoutMs = options.requestTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+
+  try {
+    options.onProgress?.({
+      phase: 'preparing',
+      message: '正在生成带全局坐标尺的 JPEG 地形参考图（<= 4.5 MiB）...',
+    });
+
+    let imagePayload: AiStepImagePayload & { byteLength: number };
+    if (options.imageRenderer) {
+      const rendered = await options.imageRenderer({
+        stepIndex: 0,
+        totalSteps: 1,
+        chunkLabel: '自然地理提取',
+        isMacro: true,
+        cropPixelRect: [0, 0, safeW, safeH],
+        worldBounds: options.worldBounds,
+        maxOutputEdge: AI_MACRO_MAX_OUTPUT_EDGE,
+        mimeType: DEFAULT_AI_DIRECT_MIME_TYPE,
+        quality: DEFAULT_AI_DIRECT_QUALITY,
+        maxBytes: maxImageBytes,
+        splitDepth: 0,
+      });
+      imagePayload = await normalizeStepImage(rendered);
+    } else {
+      const blob = await renderRuledReferenceImage(
+        options.sourceImage,
+        safeW,
+        safeH,
+        [0, 0, safeW, safeH],
+        options.worldBounds,
+        {
+          title: '自然地理与等高线提取',
+          maxOutputEdge: AI_MACRO_MAX_OUTPUT_EDGE,
+          mimeType: DEFAULT_AI_DIRECT_MIME_TYPE,
+          quality: DEFAULT_AI_DIRECT_QUALITY,
+          maxBytes: maxImageBytes,
+        },
+      );
+      const encoded = await blobToBase64DataUrl(blob);
+      imagePayload = {
+        ...encoded,
+        byteLength: blob.size,
+      };
+    }
+
+    if (signal?.aborted) {
+      options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+      return {
+        ok: false,
+        aborted: true,
+        warnings: [],
+        latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+        message: '已取消 AI 自然地理提取。',
+      };
+    }
+
+    const prompt = buildAiGeographyExtractionPrompt({
+      worldBounds: options.worldBounds,
+      worldbookContext: options.worldbookContext,
+      extraInstructions: options.extraInstructions,
+    });
+
+    const req =
+      sanitized.provider === 'gemini'
+        ? buildGeminiVisionRequest(
+            sanitized,
+            imagePayload.base64,
+            imagePayload.mimeType,
+            prompt,
+          )
+        : buildOpenAiVisionRequest(sanitized, imagePayload.dataUrl, prompt);
+
+    const serializedBody = JSON.stringify(req.body);
+    const uploadPayloadBytes = Math.max(imagePayload.byteLength, serializedBody.length);
+
+    options.onProgress?.({
+      phase: 'requesting',
+      message: '正在请求视觉 AI 识别山脉、高原、海域、植被与河湖走向...',
+    });
+
+    let rawText = '';
+    const maxRetries = retryDelays.length;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (signal?.aborted) {
+        options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+        return {
+          ok: false,
+          aborted: true,
+          warnings: [],
+          latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+          message: '已取消 AI 自然地理提取。',
+        };
+      }
+
+      const linked = createLinkedTimeoutSignal(signal, timeoutMs);
+      let response: Response;
+      try {
+        response = await fetchFn(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: serializedBody,
+          signal: linked.signal,
+        });
+      } catch (fetchErr) {
+        const timedOut = linked.didTimeout();
+        linked.cleanup();
+        if (signal?.aborted) {
+          options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+          return {
+            ok: false,
+            aborted: true,
+            warnings: [],
+            latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+            message: '已取消 AI 自然地理提取。',
+          };
+        }
+        const translated = timedOut
+          ? {
+              errorKind: 'network' as const,
+              message: 'AI 自然地理提取请求超时，请检查网络或代理设置后重试。',
+              retryable: true,
+            }
+          : translateAiVisionError(fetchErr, undefined, undefined, {
+              payloadBytes: uploadPayloadBytes,
+            });
+        if (translated.retryable && attempt < maxRetries) {
+          options.onProgress?.({
+            phase: 'requesting',
+            message: `网络波动，正在进行第 ${attempt + 1} 次自动重试...`,
+          });
+          await sleepWithAbort(retryDelays[attempt], signal);
+          continue;
+        }
+        const safeMsg = redactSecrets(translated.message, sanitized.apiKey);
+        options.onProgress?.({ phase: 'error', message: safeMsg });
+        return {
+          ok: false,
+          warnings: [],
+          latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+          message: safeMsg,
+          errorKind: translated.errorKind,
+        };
+      }
+
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => '');
+        linked.cleanup();
+        const translated = translateAiVisionError(null, response.status, bodyText, {
+          payloadBytes: uploadPayloadBytes,
+        });
+        const isRetryableHttp =
+          response.status === 429 || (response.status >= 500 && response.status < 600);
+        if (isRetryableHttp && attempt < maxRetries) {
+          options.onProgress?.({
+            phase: 'requesting',
+            message: `接口繁忙（HTTP ${response.status}），正在进行第 ${attempt + 1} 次自动重试...`,
+          });
+          await sleepWithAbort(retryDelays[attempt], signal);
+          continue;
+        }
+        const safeMsg = redactSecrets(translated.message, sanitized.apiKey);
+        options.onProgress?.({ phase: 'error', message: safeMsg });
+        return {
+          ok: false,
+          warnings: [],
+          latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+          message: safeMsg,
+          errorKind: translated.errorKind,
+        };
+      }
+
+      let responseJson: unknown;
+      try {
+        responseJson = await response.json();
+      } catch {
+        linked.cleanup();
+        const msg = '视觉接口返回了无法解析的非 JSON 响应。';
+        options.onProgress?.({ phase: 'error', message: msg });
+        return {
+          ok: false,
+          warnings: [],
+          latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+          message: msg,
+          errorKind: 'unknown',
+        };
+      }
+      linked.cleanup();
+
+      rawText = extractAiVisionResponseText(sanitized.provider, responseJson);
+      if (!rawText.trim()) {
+        const blockReason = detectGeminiBlockReason(responseJson);
+        const msg = blockReason
+          ? `模型因安全策略拦截了本次自然地理输出（${blockReason}）。`
+          : '视觉 AI 返回了空白结果，未能提取出自然地理 JSON。';
+        options.onProgress?.({ phase: 'error', message: msg });
+        return {
+          ok: false,
+          warnings: [],
+          latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+          message: msg,
+          errorKind: 'unknown',
+        };
+      }
+      break;
+    }
+
+    if (signal?.aborted) {
+      options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+      return {
+        ok: false,
+        aborted: true,
+        warnings: [],
+        latencyMs: Math.max(0, Math.round(nowMs() - startedAt)),
+        message: '已取消 AI 自然地理提取。',
+      };
+    }
+
+    options.onProgress?.({ phase: 'parsing', message: '正在解析自然地理特征与雕刻方案...' });
+    const parsed = parseAiGeographyExtractResponse(rawText, options.worldBounds);
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+
+    if (!parsed.ok) {
+      options.onProgress?.({ phase: 'error', message: parsed.error });
+      return {
+        ok: false,
+        rawText,
+        warnings: parsed.warnings,
+        latencyMs,
+        message: parsed.error,
+        errorKind: 'unknown',
+      };
+    }
+
+    const sculptInput = planAiGeographySculptInput(parsed.payload, options.worldBounds);
+    const { elevationAnchorCount, biomeZoneCount, riverCount, lakeCount } = parsed.stats;
+    const summaryMsg = `AI 已提取 ${elevationAnchorCount} 处高程地貌、${biomeZoneCount} 个植被生态区、${riverCount} 条河流、${lakeCount} 处湖泊（耗时 ${latencyMs} ms）。`;
+    options.onProgress?.({ phase: 'completed', message: summaryMsg });
+
+    return {
+      ok: true,
+      payload: parsed.payload,
+      sculptInput,
+      rawText,
+      warnings: parsed.warnings,
+      latencyMs,
+      message: summaryMsg,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(0, Math.round(nowMs() - startedAt));
+    if (signal?.aborted || isAbortLikeError(err)) {
+      options.onProgress?.({ phase: 'aborted', message: '已取消 AI 自然地理提取。' });
+      return {
+        ok: false,
+        aborted: true,
+        warnings: [],
+        latencyMs,
+        message: '已取消 AI 自然地理提取。',
+      };
+    }
+    const rawMsg = err instanceof Error ? err.message : translateAiVisionError(err).message;
+    const safeMsg = redactSecrets(rawMsg, sanitized.apiKey);
+    options.onProgress?.({ phase: 'error', message: safeMsg });
+    return {
+      ok: false,
+      warnings: [],
+      latencyMs,
+      message: safeMsg,
+      errorKind: 'unknown',
+    };
   }
 }

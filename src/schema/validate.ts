@@ -22,6 +22,7 @@ import {
   ALL_CONTINENT_TEMPLATES,
   ALL_LAYER_IDS,
   ALL_MAP_SCALE_UNITS,
+  ALL_OPTIONAL_LAYER_IDS,
   ALL_OVERLAY_PIN_KINDS,
   ALL_REALM_TYPES,
   ALL_REGION_KINDS,
@@ -472,6 +473,10 @@ const layerVisibilitySchema = z
     annotations: z.boolean().default(true),
     grid: z.boolean().default(false),
     decorations: z.boolean().default(true),
+    contours: z.boolean().optional(),
+    hypsometric: z.boolean().optional(),
+    vegetation: z.boolean().optional(),
+    farmland: z.boolean().optional(),
   })
   .passthrough();
 
@@ -851,6 +856,30 @@ const singleWorldMutationSchema = z.discriminatedUnion('type', [
       .pick({ title: true, description: true, author: true, tags: true, license: true })
       .partial(),
   }),
+  z.object({
+    type: z.literal('geography:add_river'),
+    river: z.object({
+      id: z.string().min(1).optional(),
+      name: z.string().max(200).optional(),
+      points: z.array(vec2Schema).min(2),
+      width: finiteNumber.positive().optional(),
+      source: entitySourceSchema.optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('geography:add_lake'),
+    lake: z.object({
+      id: z.string().min(1).optional(),
+      name: z.string().max(200).optional(),
+      polygon: z.array(vec2Schema).min(3),
+      source: entitySourceSchema.optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('geography:remove'),
+    kind: z.enum(['river', 'lake']),
+    id: z.string().min(1),
+  }),
 ]);
 
 export const worldMutationSchema = z.union([
@@ -1030,6 +1059,7 @@ export function migrateDocument(raw: unknown): {
   }
 
   // Ensure layerVisibility fills any newly added LayerId defaults gracefully
+  // while preserving optional natural-geography toggles when explicitly set
   if (isPlainRecord(copy.view) && isPlainRecord(copy.view.layerVisibility)) {
     const defaults = createDefaultLayerVisibility();
     const merged: LayerVisibility = { ...defaults };
@@ -1037,6 +1067,12 @@ export function migrateDocument(raw: unknown): {
       const candidate = copy.view.layerVisibility[layerId];
       if (typeof candidate === 'boolean') {
         merged[layerId] = candidate;
+      }
+    }
+    for (const optLayerId of ALL_OPTIONAL_LAYER_IDS) {
+      const candidate = copy.view.layerVisibility[optLayerId];
+      if (typeof candidate === 'boolean') {
+        merged[optLayerId] = candidate;
       }
     }
     copy.view.layerVisibility = merged;

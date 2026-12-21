@@ -11,6 +11,7 @@
 
 import { useEffect, useState } from 'react';
 import {
+  Building2,
   Check,
   ChevronDown,
   Eraser,
@@ -22,11 +23,13 @@ import {
   Pentagon,
   Plus,
   Redo2,
+  RotateCcw,
   Route,
   Sparkles,
   StickyNote,
   Undo2,
   Wand2,
+  Waves,
   Wrench,
   X,
   Zap,
@@ -49,6 +52,7 @@ import {
 } from '../state';
 import {
   ERA_PRESET_LABELS,
+  ERA_RURAL_ACTION_LABELS,
   PAINTABLE_BIOMES,
   REALM_TOOL_MODE_LABELS,
   ROAD_DENSITY_LABELS,
@@ -102,6 +106,10 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     popPolygonDraftPoint,
     clearPolygonDraft,
     commitPolygonDraft,
+    geoDraft,
+    popGeoDraftPoint,
+    clearGeoDraft,
+    commitGeoDraft,
     canUndo,
     canRedo,
     undo,
@@ -109,6 +117,8 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     runMutation,
     createNewProvince,
     smartCompleteRoadNetwork,
+    rebuildRoadNetworkFromTerrain,
+    populateEraSettlements,
     showToast,
   } = studio;
 
@@ -130,7 +140,9 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     CORE_TOOLS.find((t) => t.id === activeTool) ?? CORE_TOOLS[0];
   const ActiveToolIcon = activeToolMeta.icon;
   const isBrushTool =
-    activeTool === 'terrain' ||
+    (activeTool === 'terrain' &&
+      toolSettings.terrainBrushMode !== 'river' &&
+      toolSettings.terrainBrushMode !== 'lake') ||
     (activeTool === 'realm' &&
       (toolSettings.realmToolMode === 'brush' ||
         toolSettings.realmToolMode === 'eraser'));
@@ -273,6 +285,22 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </div>
           )}
 
+          <button
+            type="button"
+            onClick={() => populateEraSettlements()}
+            aria-label="按地形与时代补全村落与设施"
+            title={ERA_RURAL_ACTION_LABELS[eraPreset].desc}
+            className="flex min-h-[34px] w-full flex-col items-center justify-center gap-0.5 rounded-xl border border-[var(--wms-accent)]/55 bg-[var(--wms-accent-soft)] px-2 py-1.5 text-center transition-opacity hover:opacity-90"
+          >
+            <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[var(--wms-accent)]">
+              <Building2 className="h-3.5 w-3.5 shrink-0" />
+              <span>按地形与时代补全村落 / 设施</span>
+            </span>
+            <span className="rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--wms-text-muted)]">
+              {ERA_RURAL_ACTION_LABELS[eraPreset].badge}
+            </span>
+          </button>
+
           <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
             点击地图空白处即可放置聚落
           </p>
@@ -406,6 +434,20 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             <span>智能补全邻城路网</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() =>
+              rebuildRoadNetworkFromTerrain({ density: toolSettings.roadDensity })
+            }
+            disabled={doc.layers.settlements.length < 2}
+            aria-label="清空旧路并按地形重铺"
+            title="清空现有道路并基于地形高程、世界书主干与聚落重新铺设零重复零交叉路网（单步 Ctrl+Z 可还原旧路）"
+            className="inline-flex min-h-[32px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-45"
+          >
+            <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+            <span>清空旧路并按地形重铺</span>
+          </button>
+
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--wms-text-muted)]">
             <span className="leading-snug">
               {routeDraft
@@ -455,108 +497,271 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
     }
 
     if (activeTool === 'terrain') {
+      const isWaterDrawMode =
+        toolSettings.terrainBrushMode === 'river' ||
+        toolSettings.terrainBrushMode === 'lake';
+      const minGeoPoints = toolSettings.terrainBrushMode === 'river' ? 2 : 3;
+
+      const quickBiomes: ReadonlyArray<{ id: BiomeId; label: string }> = [
+        { id: 'temperate_forest', label: '刷森林' },
+        { id: 'farmland', label: '刷农田' },
+        { id: 'desert', label: '刷沙漠' },
+        { id: 'wetland', label: '刷湿地' },
+      ];
+
       return (
         <div className="flex flex-col gap-2">
-          <div className="grid grid-cols-3 gap-1">
-            {(
-              [
-                { id: 'raise', label: '抬升陆地' },
-                { id: 'lower', label: '下沉成海' },
-                { id: 'set_biome', label: '地貌生态' },
-              ] as const
-            ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => updateToolSettings({ terrainBrushMode: m.id })}
-                className={`whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[12px] transition-colors ${
-                  toolSettings.terrainBrushMode === m.id
-                    ? 'bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
-                    : 'hover:bg-[var(--wms-surface-hover)]'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          {toolSettings.terrainBrushMode === 'set_biome' && (
-            <select
-              aria-label="选择绘制生态地貌"
-              value={toolSettings.terrainBrushBiome}
-              onChange={(e) =>
-                updateToolSettings({ terrainBrushBiome: e.target.value as BiomeId })
-              }
-              className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[12px] text-[var(--wms-text)] outline-none"
-            >
-              {PAINTABLE_BIOMES.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.label}
-                </option>
+          {/* 1. Elevation / Relief Sculpt Brushes */}
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+              海拔地势雕刻
+            </span>
+            <div className="grid grid-cols-2 gap-1">
+              {(
+                [
+                  { id: 'raise', label: '抬高山脉' },
+                  { id: 'hill', label: '丘陵' },
+                  { id: 'plain', label: '平原陆地' },
+                  { id: 'lower', label: '挖为海洋' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={toolSettings.terrainBrushMode === m.id}
+                  onClick={() => updateToolSettings({ terrainBrushMode: m.id })}
+                  className={`whitespace-nowrap rounded-lg border px-1.5 py-1 text-[11.5px] transition-colors ${
+                    toolSettings.terrainBrushMode === m.id
+                      ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                      : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+                  }`}
+                >
+                  {m.label}
+                </button>
               ))}
-            </select>
-          )}
-
-          <div className="flex items-center gap-2">
-            <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">笔刷</span>
-            <input
-              type="range"
-              aria-label="地形画笔半径"
-              min={22}
-              max={130}
-              step={4}
-              value={toolSettings.terrainBrushRadius}
-              onChange={(e) =>
-                updateToolSettings({ terrainBrushRadius: Number(e.target.value) })
-              }
-              className="wms-range flex-1"
-            />
-            <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
-              {toolSettings.terrainBrushRadius}
-            </span>
+            </div>
           </div>
 
-          <button
-            type="button"
-            aria-label="开关自然海岸锯齿笔刷"
-            aria-pressed={toolSettings.terrainBrushJagged}
-            onClick={() =>
-              updateToolSettings({
-                terrainBrushJagged: !toolSettings.terrainBrushJagged,
-              })
-            }
-            className={`flex min-h-[32px] w-full items-center justify-between rounded-lg border px-2 py-1 text-[12px] transition-colors ${
-              toolSettings.terrainBrushJagged
-                ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
-                : 'border-[var(--wms-border)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 shrink-0" />
-              自然海岸锯齿
+          {/* 2. Quick Ecology & Biome Brushes */}
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+              植被与生态刷
             </span>
-            <span className="font-mono text-[11px]">
-              {toolSettings.terrainBrushJagged ? '开' : '关'}
-            </span>
-          </button>
+            <div className="grid grid-cols-2 gap-1">
+              {quickBiomes.map((qb) => {
+                const active =
+                  toolSettings.terrainBrushMode === 'set_biome' &&
+                  toolSettings.terrainBrushBiome === qb.id;
+                return (
+                  <button
+                    key={qb.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      updateToolSettings({
+                        terrainBrushMode: 'set_biome',
+                        terrainBrushBiome: qb.id,
+                      })
+                    }
+                    className={`whitespace-nowrap rounded-lg border px-1.5 py-1 text-[11.5px] transition-colors ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] font-medium text-[var(--wms-accent-text)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    {qb.label}
+                  </button>
+                );
+              })}
+            </div>
+            {toolSettings.terrainBrushMode === 'set_biome' && (
+              <select
+                aria-label="选择绘制生态地貌"
+                value={toolSettings.terrainBrushBiome}
+                onChange={(e) =>
+                  updateToolSettings({ terrainBrushBiome: e.target.value as BiomeId })
+                }
+                className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
+              >
+                {PAINTABLE_BIOMES.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
 
-          {!isDesktop && (
-            <div className="flex items-center justify-between gap-2 pt-0.5">
+          {/* 3. Hand-Drawn River & Lake Modes */}
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+              手绘水系（逐点勾勒）
+            </span>
+            <div className="grid grid-cols-2 gap-1">
+              {(
+                [
+                  { id: 'river', label: '画河道' },
+                  { id: 'lake', label: '画湖泊' },
+                ] as const
+              ).map((wm) => {
+                const active = toolSettings.terrainBrushMode === wm.id;
+                return (
+                  <button
+                    key={wm.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => updateToolSettings({ terrainBrushMode: wm.id })}
+                    className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      active
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
+                        : 'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:bg-[var(--wms-surface-hover)]'
+                    }`}
+                  >
+                    <Waves className="h-3 w-3 shrink-0" />
+                    <span>{wm.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {isWaterDrawMode ? (
+            <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-2">
+              <div className="flex items-center justify-between text-[11px] text-[var(--wms-text-muted)]">
+                <span>
+                  {toolSettings.terrainBrushMode === 'river' ? '手绘河道' : '手绘湖泊'}
+                </span>
+                <span className="font-mono font-medium text-[var(--wms-accent)]">
+                  已点 {geoDraft.length} 点
+                </span>
+              </div>
+              {toolSettings.terrainBrushMode === 'river' && (
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-[11px] text-[var(--wms-text-muted)]">
+                    河宽
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="手绘河道宽度"
+                    min={1.2}
+                    max={5}
+                    step={0.2}
+                    value={toolSettings.riverBrushWidth}
+                    onChange={(e) =>
+                      updateToolSettings({ riverBrushWidth: Number(e.target.value) })
+                    }
+                    className="wms-range flex-1"
+                  />
+                  <span className="min-w-[26px] shrink-0 text-right font-mono text-[11px] text-[var(--wms-text-muted)]">
+                    {toolSettings.riverBrushWidth.toFixed(1)}
+                  </span>
+                </div>
+              )}
+              <p className="m-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
+                逐点点击勾勒 · Backspace 撤点 · 双击 / Enter 完成 · Esc 取消
+              </p>
+              <div className="grid grid-cols-2 gap-1 pt-0.5">
+                <button
+                  type="button"
+                  disabled={geoDraft.length === 0}
+                  onClick={popGeoDraftPoint}
+                  aria-label="撤销上一个水系顶点"
+                  className="inline-flex min-h-[28px] items-center justify-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] hover:bg-[var(--wms-surface-hover)] disabled:opacity-40"
+                >
+                  <Undo2 className="h-3 w-3" />
+                  撤一点
+                </button>
+                <button
+                  type="button"
+                  disabled={geoDraft.length < minGeoPoints}
+                  onClick={() => {
+                    commitGeoDraft();
+                  }}
+                  aria-label={
+                    toolSettings.terrainBrushMode === 'river'
+                      ? '完成绘制河道'
+                      : '完成绘制湖泊'
+                  }
+                  className="inline-flex min-h-[28px] items-center justify-center gap-1 rounded-lg bg-[var(--wms-accent)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-accent-text)] hover:opacity-90 disabled:opacity-40"
+                >
+                  <Check className="h-3 w-3" />
+                  完成绘制
+                </button>
+              </div>
+              {geoDraft.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearGeoDraft}
+                  className="w-full rounded-lg py-0.5 text-center text-[11px] text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
+                >
+                  取消绘制 (Esc)
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[12px] text-[var(--wms-text-muted)]">笔刷</span>
+                <input
+                  type="range"
+                  aria-label="地形画笔半径"
+                  min={22}
+                  max={130}
+                  step={4}
+                  value={toolSettings.terrainBrushRadius}
+                  onChange={(e) =>
+                    updateToolSettings({ terrainBrushRadius: Number(e.target.value) })
+                  }
+                  className="wms-range flex-1"
+                />
+                <span className="min-w-[26px] shrink-0 text-right font-mono text-[12px] text-[var(--wms-text-muted)]">
+                  {toolSettings.terrainBrushRadius}
+                </span>
+              </div>
+
               <button
                 type="button"
+                aria-label="开关自然海岸锯齿笔刷"
+                aria-pressed={toolSettings.terrainBrushJagged}
                 onClick={() =>
-                  updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
+                  updateToolSettings({
+                    terrainBrushJagged: !toolSettings.terrainBrushJagged,
+                  })
                 }
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
-                  toolSettings.touchDrawLocked
+                className={`flex min-h-[32px] w-full items-center justify-between rounded-lg border px-2 py-1 text-[12px] transition-colors ${
+                  toolSettings.terrainBrushJagged
                     ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
-                    : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
+                    : 'border-[var(--wms-border)] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
                 }`}
               >
-                <Hand className="h-3.5 w-3.5" />
-                {toolSettings.touchDrawLocked ? '单指绘制（双指缩放）' : '单指平移模式'}
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  自然海岸锯齿
+                </span>
+                <span className="font-mono text-[11px]">
+                  {toolSettings.terrainBrushJagged ? '开' : '关'}
+                </span>
               </button>
-            </div>
+
+              {!isDesktop && (
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateToolSettings({ touchDrawLocked: !toolSettings.touchDrawLocked })
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
+                      toolSettings.touchDrawLocked
+                        ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-medium text-[var(--wms-accent)]'
+                        : 'border-[var(--wms-border)] text-[var(--wms-text-muted)]'
+                    }`}
+                  >
+                    <Hand className="h-3.5 w-3.5" />
+                    {toolSettings.touchDrawLocked ? '单指绘制（双指缩放）' : '单指平移模式'}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       );

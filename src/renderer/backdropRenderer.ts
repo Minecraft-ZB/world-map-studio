@@ -25,6 +25,10 @@ export interface CanvasBackdropSource {
   liveSourceWidth?: number;
   liveSourceHeight?: number;
   resolveTileImage?: (hash: string) => CanvasImageSource | null;
+  /** Read-only synchronous cache lookup strictly for lower-level fallback tiles (never triggers async loads/evictions). */
+  peekTileImage?: (hash: string) => CanvasImageSource | null;
+  /** Reports all active visible tile hashes (target + drawn lower-level fallbacks) each frame so LRU cache pins them. */
+  onVisibleTileHashes?: (hashes: ReadonlySet<string>) => void;
 }
 
 export interface VisibleBackdropTile {
@@ -427,9 +431,117 @@ function resolveLiveSourceDimensions(
 }
 
 /**
+ * Computes exact shared-edge integer device-pixel rectangle `[dx0, dy0, dw, dh]`
+ * for a world-space tile bounds `[wx0, wy0, wx1, wy1]`.
+ * Adjacent tiles share bit-identical world edge coordinates, so rounding each edge
+ * independently yields identical integer pixel seams: mathematically zero gaps and
+ * zero double-alpha overlap at any zoom, pan, or opacity.
+ */
+export function computeDevicePixelTileRect(
+  worldBounds: BBox,
+  viewport: ViewportTransform,
+  devicePixelRatio = 1,
+): [number, number, number, number] {
+  const safeScale =
+    Number.isFinite(viewport.scale) && viewport.scale > 0 ? viewport.scale : 1;
+  const safeDpr =
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const dx0 = Math.round((worldBounds[0] * safeScale + viewport.tx) * safeDpr);
+  const dy0 = Math.round((worldBounds[1] * safeScale + viewport.ty) * safeDpr);
+  const dx1 = Math.round((worldBounds[2] * safeScale + viewport.tx) * safeDpr);
+  const dy1 = Math.round((worldBounds[3] * safeScale + viewport.ty) * safeDpr);
+  return [dx0, dy0, Math.max(0, dx1 - dx0), Math.max(0, dy1 - dy0)];
+}
+
+interface DevicePixelMapper {
+  mapX: (wx: number) => number;
+  mapY: (wy: number) => number;
+  canResetTransform: boolean;
+}
+
+function resolveDevicePixelMapper(
+  ctx: CanvasRenderingContext2D,
+  viewport: ViewportTransform,
+  devicePixelRatio: number,
+): DevicePixelMapper {
+  const safeScale =
+    Number.isFinite(viewport.scale) && viewport.scale > 0 ? viewport.scale : 1;
+  const safeDpr =
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+
+  const maybeGetTransform = (
+    ctx as unknown as {
+      getTransform?: () => {
+        a: number;
+        b: number;
+        c: number;
+        d: number;
+        e: number;
+        f: number;
+      };
+    }
+  ).getTransform;
+
+  if (typeof maybeGetTransform === 'function') {
+    try {
+      const m = maybeGetTransform.call(ctx);
+      if (
+        m &&
+        Number.isFinite(m.a) &&
+        Number.isFinite(m.d) &&
+        Number.isFinite(m.e) &&
+        Number.isFinite(m.f) &&
+        Math.abs(m.b) < 1e-6 &&
+        Math.abs(m.c) < 1e-6 &&
+        Math.abs(m.a) > 1e-6 &&
+        Math.abs(m.d) > 1e-6
+      ) {
+        return {
+          mapX: (wx: number) => Math.round(wx * m.a + m.e),
+          mapY: (wy: number) => Math.round(wy * m.d + m.f),
+          canResetTransform: typeof ctx.setTransform === 'function',
+        };
+      }
+    } catch {
+      // Fall through to viewport + dpr math if mock context throws
+    }
+  }
+
+  return {
+    mapX: (wx: number) => Math.round((wx * safeScale + viewport.tx) * safeDpr),
+    mapY: (wy: number) => Math.round((wy * safeScale + viewport.ty) * safeDpr),
+    canResetTransform: typeof ctx.setTransform === 'function',
+  };
+}
+
+function drawAlignedImage(
+  ctx: CanvasRenderingContext2D,
+  img: CanvasImageSource,
+  worldBounds: BBox,
+  mapper: DevicePixelMapper,
+): boolean {
+  if (mapper.canResetTransform) {
+    const dx0 = mapper.mapX(worldBounds[0]);
+    const dy0 = mapper.mapY(worldBounds[1]);
+    const dx1 = mapper.mapX(worldBounds[2]);
+    const dy1 = mapper.mapY(worldBounds[3]);
+    const dw = dx1 - dx0;
+    const dh = dy1 - dy0;
+    if (dw <= 0 || dh <= 0) return false;
+    ctx.drawImage(img, dx0, dy0, dw, dh);
+    return true;
+  }
+  const dw = worldBounds[2] - worldBounds[0];
+  const dh = worldBounds[3] - worldBounds[1];
+  if (dw <= 0 || dh <= 0) return false;
+  ctx.drawImage(img, worldBounds[0], worldBounds[1], dw, dh);
+  return true;
+}
+
+/**
  * Renders the backdrop image (instant 1:1 live source while slicing, fast overview fallback,
- * and viewport-culled 512px HD tiles) directly in world space with configured `opacity`
- * and `brightness` modulation.
+ * and viewport-culled 512px HD tiles) with exact device-pixel shared-edge alignment
+ * (zero hairline gaps, zero double-alpha seam overlaps) and visible-tile LRU pinning.
  */
 export function drawBackdropToContext(
   ctx: CanvasRenderingContext2D,
@@ -464,8 +576,10 @@ export function drawBackdropToContext(
   let tilesDrawn = 0;
   let tilesVisible = 0;
 
+  const mapper = resolveDevicePixelMapper(ctx, viewport, devicePixelRatio);
+
   ctx.save();
-  // Clip strictly to backdrop world bounds so tile seam overlaps never bleed outside
+  // Clip strictly to backdrop world bounds (retained in device pixels after setTransform(1,0,0,1,0,0))
   ctx.beginPath();
   ctx.rect(bx, by, bw, bh);
   ctx.clip();
@@ -490,12 +604,16 @@ export function drawBackdropToContext(
 
   const pyramid = source.config.tilePyramid;
   const resolveTileImage = source.resolveTileImage;
+  const peekTileImage = source.peekTileImage;
+  const onVisibleTileHashes = source.onVisibleTileHashes;
   const hasPyramidResolver = Boolean(pyramid && typeof resolveTileImage === 'function');
 
   let tiles: VisibleBackdropTile[] = [];
   const resolvedTarget: Array<{ tile: VisibleBackdropTile; img: CanvasImageSource | null }> = [];
+  const visibleHashSet = new Set<string>();
+  let readyCount = 0;
   let missingCount = 0;
-  let idealTilesComplete = false;
+  let idealLevelPopulated = false;
 
   if (hasPyramidResolver && pyramid && resolveTileImage) {
     tiles = selectVisibleBackdropTiles(
@@ -508,11 +626,23 @@ export function drawBackdropToContext(
     );
     tilesVisible = tiles.length;
 
+    // Pin all visible target tile hashes BEFORE resolving so LRU never self-evicts active viewport tiles
+    if (pyramid.overviewHash) {
+      visibleHashSet.add(pyramid.overviewHash);
+    }
+    for (let i = 0; i < tiles.length; i += 1) {
+      visibleHashSet.add(tiles[i].hash);
+    }
+    if (typeof onVisibleTileHashes === 'function') {
+      onVisibleTileHashes(visibleHashSet);
+    }
+
     for (let i = 0; i < tiles.length; i += 1) {
       const tile = tiles[i];
       const img = resolveTileImage(tile.hash);
       if (isDrawableImageSource(img)) {
         resolvedTarget.push({ tile, img });
+        readyCount += 1;
       } else {
         resolvedTarget.push({ tile, img: null });
         missingCount += 1;
@@ -527,124 +657,214 @@ export function drawBackdropToContext(
         viewport.scale,
         devicePixelRatio,
       );
-      idealTilesComplete =
+      idealLevelPopulated =
         idealCoverage !== null &&
         idealCoverage.expectedTileCount > 0 &&
         tiles.length >= idealCoverage.expectedTileCount &&
-        tiles[0].level === idealCoverage.idealLevel.level &&
-        missingCount === 0;
+        tiles[0].level === idealCoverage.idealLevel.level;
     }
   }
 
-  // 1. Zero-wait 1:1 original source direct draw: whenever ideal-level tiles are not yet
-  //    all sliced/decoded and the in-memory `liveSourceImage` is still alive, crop the exact
-  //    source pixel rect matching the visible world intersection for razor-sharp 1:1 pixels
-  //    at 800%-1400% zoom from second 1 (without double-alpha compositing over overview).
+  const hasLiveSource =
+    hasVisibleIntersection && isDrawableImageSource(source.liveSourceImage);
+  const liveDims = hasLiveSource ? resolveLiveSourceDimensions(source) : null;
+
+  // 1. Stabilized full-viewport 1:1 live source path:
+  //    Only take the full-screen live-source shortcut while the ideal pyramid level is not yet sliced
+  //    or zero target tiles are ready. Once ideal tiles are ready, keep drawn tiles stable during pan
+  //    (never flip-flopping the whole viewport back to liveSourceImage when 1 edge tile enters).
+  let drewFullLiveSource = false;
   if (
-    !idealTilesComplete &&
-    hasVisibleIntersection &&
-    isDrawableImageSource(source.liveSourceImage)
+    hasLiveSource &&
+    liveDims &&
+    bw > 0 &&
+    bh > 0 &&
+    (!idealLevelPopulated || readyCount === 0)
   ) {
-    const liveDims = resolveLiveSourceDimensions(source);
-    if (liveDims && bw > 0 && bh > 0) {
-      const u0 = clamp((ix0 - bx) / bw, 0, 1);
-      const v0 = clamp((iy0 - by) / bh, 0, 1);
-      const u1 = clamp((ix1 - bx) / bw, 0, 1);
-      const v1 = clamp((iy1 - by) / bh, 0, 1);
+    const u0 = clamp((ix0 - bx) / bw, 0, 1);
+    const v0 = clamp((iy0 - by) / bh, 0, 1);
+    const u1 = clamp((ix1 - bx) / bw, 0, 1);
+    const v1 = clamp((iy1 - by) / bh, 0, 1);
 
-      const sx = u0 * liveDims.width;
-      const sy = v0 * liveDims.height;
-      const sw = Math.min(liveDims.width - sx, (u1 - u0) * liveDims.width);
-      const sh = Math.min(liveDims.height - sy, (v1 - v0) * liveDims.height);
+    const sx = u0 * liveDims.width;
+    const sy = v0 * liveDims.height;
+    const sw = Math.min(liveDims.width - sx, (u1 - u0) * liveDims.width);
+    const sh = Math.min(liveDims.height - sy, (v1 - v0) * liveDims.height);
 
-      if (sw > 0 && sh > 0) {
-        try {
-          ctx.drawImage(
-            source.liveSourceImage,
-            sx,
-            sy,
-            sw,
-            sh,
-            ix0,
-            iy0,
-            ix1 - ix0,
-            iy1 - iy0,
-          );
-          drewLiveSource = true;
-        } catch {
-          // Guard against an externally closed/detached ImageBitmap; fall back to overview + tiles
-          drewLiveSource = false;
-        }
+    if (sw > 0 && sh > 0) {
+      try {
+        ctx.drawImage(
+          source.liveSourceImage!,
+          sx,
+          sy,
+          sw,
+          sh,
+          ix0,
+          iy0,
+          ix1 - ix0,
+          iy1 - iy0,
+        );
+        drewFullLiveSource = true;
+        drewLiveSource = true;
+      } catch {
+        // Guard against an externally closed/detached ImageBitmap; fall back to overview + tiles
+        drewFullLiveSource = false;
       }
     }
   }
 
-  if (!drewLiveSource) {
-    // 2. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode)
-    if (isDrawableImageSource(source.overviewImage)) {
-      ctx.drawImage(source.overviewImage, bx, by, bw, bh);
-      drewOverview = true;
+  if (!drewFullLiveSource) {
+    // Draw overview & 512px tiles in exact integer device-pixel coordinates so adjacent tiles
+    // share identical integer boundaries: zero hairline gaps & zero double-alpha seam overlap.
+    ctx.save();
+    if (mapper.canResetTransform) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
 
-    // 3. Overlay viewport-visible 512×512 HD tiles matching current zoom * dpr,
-    //    with graceful next-lower-level fallback so zooming stays crisp while top-tier tiles stream in
+    // 2. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode)
+    if (isDrawableImageSource(source.overviewImage)) {
+      if (drawAlignedImage(ctx, source.overviewImage, bounds, mapper)) {
+        drewOverview = true;
+      }
+    }
+
+    // 3. Composite viewport-visible 512×512 HD tiles with read-only fallback for missing slots
     if (hasPyramidResolver && pyramid && resolveTileImage) {
-      // Tiny sub-screen-pixel pad prevents hairline gaps between adjacent tiles at fractional zoom
-      const seamPad = 0.4 / Math.max(0.25, viewport.scale);
-
-      // If some target tiles aren't decoded yet (or level is partially sliced), paint ready lower-level tiles first
       const targetLevelNum = tiles.length > 0 ? tiles[0].level : -1;
-      if (
-        (missingCount > 0 || tiles.length === 0) &&
-        hasVisibleIntersection &&
-        pyramid.levels.length > 1
-      ) {
-        const intersection: BBox = [ix0, iy0, ix1, iy1];
-        const tileSize = Math.max(1, pyramid.tileSize || 512);
-        const lowerLevels = [...pyramid.levels]
-          .filter((lvl) => (targetLevelNum < 0 || lvl.level < targetLevelNum) && hasAnyTiles(lvl))
-          .sort((a, b) => a.level - b.level);
 
-        for (let li = 0; li < lowerLevels.length; li += 1) {
-          const fallbackTiles = collectVisibleTilesForLevel(
-            lowerLevels[li],
-            tileSize,
-            bounds,
-            intersection,
-            0,
-          );
-          for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
-            const ft = fallbackTiles[fi];
-            const fImg = resolveTileImage(ft.hash);
-            if (!isDrawableImageSource(fImg)) continue;
-            const [fx0, fy0, fx1, fy1] = ft.worldBounds;
-            ctx.drawImage(
-              fImg,
-              fx0,
-              fy0,
-              fx1 - fx0 + seamPad,
-              fy1 - fy0 + seamPad,
-            );
-            tilesDrawn += 1;
+      if ((missingCount > 0 || tiles.length === 0) && hasVisibleIntersection) {
+        let filledMissingWithLiveSource = false;
+
+        // If liveSourceImage is still alive and only some edge tiles are decoding, patch ONLY
+        // the missing tile slots with cropped 1:1 pixels so already-ready tiles never flicker.
+        if (
+          missingCount > 0 &&
+          tiles.length > 0 &&
+          hasLiveSource &&
+          liveDims &&
+          bw > 0 &&
+          bh > 0
+        ) {
+          let patchedCount = 0;
+          for (let i = 0; i < resolvedTarget.length; i += 1) {
+            const { tile, img } = resolvedTarget[i];
+            if (img) continue;
+            const [tx0, ty0, tx1, ty1] = tile.worldBounds;
+            const u0 = clamp((tx0 - bx) / bw, 0, 1);
+            const v0 = clamp((ty0 - by) / bh, 0, 1);
+            const u1 = clamp((tx1 - bx) / bw, 0, 1);
+            const v1 = clamp((ty1 - by) / bh, 0, 1);
+            const sx = u0 * liveDims.width;
+            const sy = v0 * liveDims.height;
+            const sw = Math.min(liveDims.width - sx, (u1 - u0) * liveDims.width);
+            const sh = Math.min(liveDims.height - sy, (v1 - v0) * liveDims.height);
+            if (sw <= 0 || sh <= 0) continue;
+
+            try {
+              if (mapper.canResetTransform) {
+                const dx0 = mapper.mapX(tx0);
+                const dy0 = mapper.mapY(ty0);
+                const dw = mapper.mapX(tx1) - dx0;
+                const dh = mapper.mapY(ty1) - dy0;
+                if (dw > 0 && dh > 0) {
+                  ctx.drawImage(source.liveSourceImage!, sx, sy, sw, sh, dx0, dy0, dw, dh);
+                  patchedCount += 1;
+                }
+              } else {
+                ctx.drawImage(source.liveSourceImage!, sx, sy, sw, sh, tx0, ty0, tx1 - tx0, ty1 - ty0);
+                patchedCount += 1;
+              }
+            } catch {
+              patchedCount = 0;
+              break;
+            }
+          }
+          if (patchedCount > 0) {
+            drewLiveSource = true;
+            filledMissingWithLiveSource = patchedCount >= missingCount;
+          }
+        }
+
+        // Lower-level fallback tiles: use read-only `peekTileImage` whenever provided (zero async
+        // IDB triggers or cache thrashing in studio), falling back to `resolveTileImage` ONLY when
+        // legacy callers omit `peekTileImage` for 100% backward compatibility.
+        const fallbackResolver =
+          typeof peekTileImage === 'function' ? peekTileImage : resolveTileImage;
+        if (
+          !filledMissingWithLiveSource &&
+          pyramid.levels.length > 1 &&
+          typeof fallbackResolver === 'function'
+        ) {
+          const intersection: BBox = [ix0, iy0, ix1, iy1];
+          const tileSize = Math.max(1, pyramid.tileSize || 512);
+          const lowerLevels = [...pyramid.levels]
+            .filter((lvl) => (targetLevelNum < 0 || lvl.level < targetLevelNum) && hasAnyTiles(lvl))
+            .sort((a, b) => a.level - b.level);
+
+          if (lowerLevels.length > 0) {
+            const clipMissingOnly = tiles.length > 0 && missingCount > 0;
+            ctx.save();
+            if (clipMissingOnly) {
+              ctx.beginPath();
+              for (let i = 0; i < resolvedTarget.length; i += 1) {
+                const { tile, img } = resolvedTarget[i];
+                if (img) continue;
+                const [tx0, ty0, tx1, ty1] = tile.worldBounds;
+                if (mapper.canResetTransform) {
+                  const dx0 = mapper.mapX(tx0);
+                  const dy0 = mapper.mapY(ty0);
+                  const dw = mapper.mapX(tx1) - dx0;
+                  const dh = mapper.mapY(ty1) - dy0;
+                  if (dw > 0 && dh > 0) ctx.rect(dx0, dy0, dw, dh);
+                } else {
+                  ctx.rect(tx0, ty0, tx1 - tx0, ty1 - ty0);
+                }
+              }
+              ctx.clip();
+            }
+
+            let addedFallbackPin = false;
+            for (let li = 0; li < lowerLevels.length; li += 1) {
+              const fallbackTiles = collectVisibleTilesForLevel(
+                lowerLevels[li],
+                tileSize,
+                bounds,
+                intersection,
+                0,
+              );
+              for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
+                const ft = fallbackTiles[fi];
+                const fImg = fallbackResolver(ft.hash);
+                if (!isDrawableImageSource(fImg)) continue;
+                if (drawAlignedImage(ctx, fImg, ft.worldBounds, mapper)) {
+                  tilesDrawn += 1;
+                  if (!visibleHashSet.has(ft.hash)) {
+                    visibleHashSet.add(ft.hash);
+                    addedFallbackPin = true;
+                  }
+                }
+              }
+            }
+            ctx.restore();
+
+            if (addedFallbackPin && typeof onVisibleTileHashes === 'function') {
+              onVisibleTileHashes(visibleHashSet);
+            }
           }
         }
       }
 
-      // Finally draw crisp target-level tiles on top
+      // Draw crisp target-level tiles in exact shared-edge integer device pixels
       for (let i = 0; i < resolvedTarget.length; i += 1) {
         const { tile, img } = resolvedTarget[i];
         if (!img) continue;
-        const [tx0, ty0, tx1, ty1] = tile.worldBounds;
-        ctx.drawImage(
-          img,
-          tx0,
-          ty0,
-          tx1 - tx0 + seamPad,
-          ty1 - ty0 + seamPad,
-        );
-        tilesDrawn += 1;
+        if (drawAlignedImage(ctx, img, tile.worldBounds, mapper)) {
+          tilesDrawn += 1;
+        }
       }
     }
+
+    ctx.restore();
   }
 
   // Fallback brightness modulation if CanvasRenderingContext2D.filter is unavailable

@@ -31,6 +31,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   Loader2,
+  Mountain,
   PlugZap,
   RefreshCw,
   Save,
@@ -155,6 +156,13 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     setAiAutoMode,
     setAiAutoKnownPlaces,
     clearAiAutoSummary,
+    aiGeoState,
+    startAutoAiGeographyExtraction,
+    stopAutoAiGeographyExtraction,
+    clearAiGeoStatus,
+    mountedWorldbook,
+    mountWorldbookText,
+    applyMountedWorldbookToWorld,
     showToast,
   } = studio;
 
@@ -582,20 +590,30 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     if (!file) return;
     try {
       const rawText = await file.text();
-      const result = extractKnownPlacesFromWorldbookText(rawText, file.name);
-      if (result.places.length === 0) {
+      // Mount session-wide so LeftPanel, Roads, and every CityBlueprintModal can reuse this worldbook
+      const mounted = mountWorldbookText(rawText, file.name);
+      const places =
+        mounted && mounted.knownPlaces.length > 0
+          ? mounted.knownPlaces
+          : extractKnownPlacesFromWorldbookText(rawText, file.name).places;
+
+      if (places.length === 0 && !mounted) {
         showToast(
-          `未从「${file.name}」提取到地名关键词，可直接在下方文本框手动补充`,
+          `未从「${file.name}」提取到有效设定或地名关键词，可直接在下方文本框手动补充`,
           'warning',
         );
         return;
       }
-      const joined = result.places.join('、');
-      setKnownPlacesDraft(joined);
-      setWorldbookHints(joined);
-      setAiAutoKnownPlaces(result.places, file.name);
+      if (places.length > 0) {
+        const joined = places.join('、');
+        setKnownPlacesDraft(joined);
+        setWorldbookHints(joined);
+        setAiAutoKnownPlaces(places, file.name);
+      }
       showToast(
-        `已从世界书「${file.name}」提取 ${result.places.length} 个地名关键词`,
+        mounted
+          ? `已全局挂载世界书「${file.name}」（${mounted.entryCount} 条设定 · ${places.length} 个地名，全站与城池蓝图可直接复用）`
+          : `已从世界书「${file.name}」提取 ${places.length} 个地名关键词`,
         'success',
       );
     } catch (err) {
@@ -629,6 +647,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   const canStartAuto =
     Boolean(activeBackdrop) &&
     !aiAutoState.running &&
+    !aiGeoState.running &&
     config.apiKey.trim().length > 0 &&
     config.model.trim().length > 0 &&
     (config.provider === 'gemini' || config.baseUrl.trim().length > 0);
@@ -651,6 +670,12 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     // Automatically switch to live-watching canvas mode (collapse modal + show top floating progress bar)
     closeAiExtract();
     void startAutoAiExtraction(config, aiAutoState.mode, finalPlaces);
+  };
+
+  const handleStartAiGeography = () => {
+    if (!canStartAuto) return;
+    saveAiVisionConfig(config);
+    void startAutoAiGeographyExtraction(config);
   };
 
   // --- Key-Free Manual Fallback Handlers (100% preserved) ---
@@ -1807,7 +1832,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
               >
                 <span className="text-[12px] text-[var(--wms-text-muted)]">
                   直接拖入 SillyTavern 世界书 <code className="font-mono">.json</code> 或地名{' '}
-                  <code className="font-mono">.txt</code>，帮 AI 精准认出艺术字和生僻地名
+                  <code className="font-mono">.txt</code>，导入后自动全站挂载，支持 0 费用地形赋能与各城池蓝图复用
                 </span>
                 <button
                   type="button"
@@ -1818,6 +1843,26 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                   选择世界书文件
                 </button>
               </div>
+
+              {mountedWorldbook && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--wms-accent)]/40 bg-[var(--wms-accent-soft)]/50 px-3 py-2 text-[12px]">
+                  <span className="min-w-0 truncate text-[var(--wms-text)]">
+                    <strong className="text-[var(--wms-accent)]">已全站挂载</strong>「
+                    {mountedWorldbook.sourceName}」· {mountedWorldbook.entryCount} 条设定
+                    {mountedWorldbook.anchors.length > 0
+                      ? ` · ${mountedWorldbook.anchors.length} 处坐标`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => applyMountedWorldbookToWorld()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--wms-accent)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--wms-accent-text)] transition-opacity hover:opacity-90"
+                  >
+                    <Zap className="h-3 w-3" />
+                    0 费用一键赋能地形
+                  </button>
+                </div>
+              )}
 
               <textarea
                 id="wms-ai-auto-known-places"
@@ -1830,8 +1875,8 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
               />
             </section>
 
-            {/* ==================== ④ PRIMARY ONE-CLICK CTA ==================== */}
-            <div className="flex flex-col gap-2">
+            {/* ==================== ④ PRIMARY ONE-CLICK CTAs (POLITICAL + NATURAL GEOGRAPHY) ==================== */}
+            <div className="flex flex-col gap-2.5">
               {aiAutoState.running ? (
                 <div className="grid gap-2 sm:grid-cols-2">
                   <button
@@ -1862,6 +1907,87 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                     <Sparkles className="h-4 w-4 shrink-0" />
                     开始全自动识图
                   </button>
+
+                  {/* Independent Natural Geography Extraction CTA (non-destructive to realms & settlements) */}
+                  {aiGeoState.running ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--wms-accent)]/60 bg-[var(--wms-accent-soft)]/55 px-3.5 py-2.5 text-[12.5px]">
+                      <span className="inline-flex min-w-0 flex-1 items-center gap-2 font-medium text-[var(--wms-text)]">
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--wms-accent)]" />
+                        <span className="truncate">
+                          {aiGeoState.statusMessage ||
+                            '正在通过 AI 提取山海高程、等高线、河湖与生态植被...'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={stopAutoAiGeographyExtraction}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--wms-danger)]/50 bg-[var(--wms-danger-soft)] px-3 py-1 text-[12px] font-medium text-[var(--wms-danger)]"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        取消提取
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!canStartAuto}
+                      onClick={handleStartAiGeography}
+                      aria-label="AI 自然地理提取（等高线、山海、河湖、植被）"
+                      title="仅雕刻自然地形、等高线、河湖与植被，绝不改动已有国家与城镇，自动开启等高线且单步 Ctrl+Z 可撤销"
+                      className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-2xl border border-[var(--wms-accent)]/65 bg-[var(--wms-accent-soft)]/70 px-4 py-2 text-[13.5px] font-semibold text-[var(--wms-accent)] transition-opacity hover:opacity-90 disabled:opacity-45"
+                    >
+                      <Mountain className="h-4 w-4 shrink-0" />
+                      <span>🏔️ AI 自然地理提取（等高线/山海/河湖/植被）</span>
+                    </button>
+                  )}
+
+                  {aiGeoState.lastResult && !aiGeoState.running && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[12px] text-[var(--wms-text)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                        已雕刻 {aiGeoState.lastResult.modifiedCells} 格地形、新增{' '}
+                        {aiGeoState.lastResult.riversAdded} 条河道 /{' '}
+                        {aiGeoState.lastResult.lakesAdded} 处湖泊（已开启等高线，现有国家与城镇完好保留）
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={clearAiGeoStatus}
+                          className="rounded-lg px-2 py-0.5 text-[11px] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]"
+                        >
+                          隐藏
+                        </button>
+                        <button
+                          type="button"
+                          onClick={closeAiExtract}
+                          className="rounded-lg bg-[var(--wms-accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-accent-text)]"
+                        >
+                          查看地形图
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {aiGeoState.lastError && !aiGeoState.running && (
+                    <div
+                      role="alert"
+                      className="flex items-start justify-between gap-2 rounded-xl border border-[var(--wms-danger)]/40 bg-[var(--wms-danger-soft)] px-3 py-2 text-[12px] text-[var(--wms-danger)]"
+                    >
+                      <span className="inline-flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>自然地理提取失败：{aiGeoState.lastError}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={clearAiGeoStatus}
+                        aria-label="关闭自然地理错误提示"
+                        className="shrink-0 hover:opacity-75"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   {startDisabledReason && (
                     <p className="m-0 text-center text-[11.5px] text-[var(--wms-text-muted)]">
                       {startDisabledReason}

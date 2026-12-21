@@ -22,9 +22,13 @@ import type {
   RenderScene,
 } from '../schema/engine-contract';
 import {
+  CUSTOM_GEOGRAPHY_EXTENSION_KEY,
   EXTENSION_NAMESPACE_REGEX,
   type AnnotationEntity,
   type CellOverride,
+  type CustomGeographyExtension,
+  type CustomLakeEntity,
+  type CustomRiverEntity,
   type ExtensionMap,
   type LayerId,
   type MapDocumentV1,
@@ -323,6 +327,14 @@ function summarizeMutation(mutation: WorldMutation): string {
     }
     case 'meta:update':
       return '更新地图元信息';
+    case 'geography:add_river':
+      return mutation.river.name ? `绘制河道「${mutation.river.name}」` : '绘制自定义河道';
+    case 'geography:add_lake':
+      return mutation.lake.name ? `绘制湖泊「${mutation.lake.name}」` : '绘制自定义湖泊';
+    case 'geography:remove':
+      return mutation.kind === 'river'
+        ? `移除河道 ${mutation.id}`
+        : `移除湖泊 ${mutation.id}`;
     case 'world:batch':
       return mutation.summary ?? `批量执行 ${mutation.mutations.length} 项世界演进`;
   }
@@ -2099,6 +2111,192 @@ function executeSingleMutation(
       if (p.tags !== undefined) doc.meta.tags = [...p.tags];
       if (p.license !== undefined) doc.meta.license = p.license;
       changedLayers.add('decorations');
+      return;
+    }
+
+    case 'geography:add_river': {
+      const rawPts = mutation.river.points;
+      if (!Array.isArray(rawPts) || rawPts.length < 2) return;
+      const points: Vec2[] = [];
+      for (let i = 0; i < rawPts.length; i += 1) {
+        const pt = rawPts[i];
+        if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+        const prev = points[points.length - 1];
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-4) {
+          points.push([pt[0], pt[1]]);
+        }
+      }
+      if (points.length < 2) return;
+
+      const rawGeo = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+        | CustomGeographyExtension
+        | undefined;
+      const rivers: CustomRiverEntity[] = Array.isArray(rawGeo?.rivers)
+        ? deepClone(rawGeo.rivers)
+        : [];
+      const lakes: CustomLakeEntity[] = Array.isArray(rawGeo?.lakes)
+        ? deepClone(rawGeo.lakes)
+        : [];
+      const id =
+        mutation.river.id && mutation.river.id.trim().length > 0
+          ? mutation.river.id.trim()
+          : nextUniqueId(
+              'custom_river',
+              rivers.map((r) => r.id),
+            );
+
+      const entity: CustomRiverEntity = {
+        id,
+        points,
+        source: mutation.river.source ?? 'manual',
+      };
+      if (mutation.river.name !== undefined && mutation.river.name.trim().length > 0) {
+        entity.name = mutation.river.name.trim();
+      }
+      if (
+        mutation.river.width !== undefined &&
+        Number.isFinite(mutation.river.width) &&
+        mutation.river.width > 0
+      ) {
+        entity.width = mutation.river.width;
+      }
+
+      const existingIdx = rivers.findIndex((r) => r.id === id);
+      if (existingIdx >= 0) {
+        rivers[existingIdx] = entity;
+      } else {
+        rivers.push(entity);
+      }
+
+      const nextGeo: CustomGeographyExtension = {
+        ...(rawGeo?.hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
+        rivers,
+        ...(lakes.length > 0 ? { lakes } : {}),
+      };
+      doc.extensions = {
+        ...doc.extensions,
+        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+      };
+      registerExtensionsUsed(doc, {
+        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+      });
+
+      affectedEntityIds.add(id);
+      changedLayers.add('water');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'geography:add_lake': {
+      const rawPoly = mutation.lake.polygon;
+      if (!Array.isArray(rawPoly) || rawPoly.length < 3) return;
+      const pts: Vec2[] = [];
+      for (let i = 0; i < rawPoly.length; i += 1) {
+        const pt = rawPoly[i];
+        if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+        const prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-4) {
+          pts.push([pt[0], pt[1]]);
+        }
+      }
+      const closed = closeRing(pts);
+      if (closed.length < 4 || polygonArea(closed) <= 1e-3) return;
+
+      const rawGeo = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+        | CustomGeographyExtension
+        | undefined;
+      const rivers: CustomRiverEntity[] = Array.isArray(rawGeo?.rivers)
+        ? deepClone(rawGeo.rivers)
+        : [];
+      const lakes: CustomLakeEntity[] = Array.isArray(rawGeo?.lakes)
+        ? deepClone(rawGeo.lakes)
+        : [];
+      const id =
+        mutation.lake.id && mutation.lake.id.trim().length > 0
+          ? mutation.lake.id.trim()
+          : nextUniqueId(
+              'custom_lake',
+              lakes.map((l) => l.id),
+            );
+
+      const entity: CustomLakeEntity = {
+        id,
+        polygon: closed,
+        source: mutation.lake.source ?? 'manual',
+      };
+      if (mutation.lake.name !== undefined && mutation.lake.name.trim().length > 0) {
+        entity.name = mutation.lake.name.trim();
+      }
+
+      const existingIdx = lakes.findIndex((l) => l.id === id);
+      if (existingIdx >= 0) {
+        lakes[existingIdx] = entity;
+      } else {
+        lakes.push(entity);
+      }
+
+      const nextGeo: CustomGeographyExtension = {
+        ...(rawGeo?.hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
+        ...(rivers.length > 0 ? { rivers } : {}),
+        lakes,
+      };
+      doc.extensions = {
+        ...doc.extensions,
+        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+      };
+      registerExtensionsUsed(doc, {
+        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+      });
+
+      affectedEntityIds.add(id);
+      changedLayers.add('water');
+      invalidateScene(ctx);
+      return;
+    }
+
+    case 'geography:remove': {
+      const rawGeo = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+        | CustomGeographyExtension
+        | undefined;
+      if (!rawGeo || typeof rawGeo !== 'object') return;
+
+      const rivers: CustomRiverEntity[] = Array.isArray(rawGeo.rivers)
+        ? deepClone(rawGeo.rivers)
+        : [];
+      const lakes: CustomLakeEntity[] = Array.isArray(rawGeo.lakes)
+        ? deepClone(rawGeo.lakes)
+        : [];
+
+      let removed = false;
+      if (mutation.kind === 'river') {
+        const idx = rivers.findIndex((r) => r.id === mutation.id);
+        if (idx >= 0) {
+          rivers.splice(idx, 1);
+          removed = true;
+        }
+      } else if (mutation.kind === 'lake') {
+        const idx = lakes.findIndex((l) => l.id === mutation.id);
+        if (idx >= 0) {
+          lakes.splice(idx, 1);
+          removed = true;
+        }
+      }
+
+      if (!removed) return;
+
+      const nextGeo: CustomGeographyExtension = {
+        ...(rawGeo.hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
+        ...(rivers.length > 0 ? { rivers } : {}),
+        ...(lakes.length > 0 ? { lakes } : {}),
+      };
+      doc.extensions = {
+        ...doc.extensions,
+        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+      };
+
+      affectedEntityIds.add(mutation.id);
+      changedLayers.add('water');
+      invalidateScene(ctx);
       return;
     }
   }

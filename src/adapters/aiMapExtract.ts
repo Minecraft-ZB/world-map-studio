@@ -14,11 +14,20 @@
  *  - `planAiExtractMergeMutations`    : Builds a single atomic `world:batch` mutation with name/proximity deduplication & `locked` preservation
  */
 
+import type {
+  GeographySculptInput,
+  GeographySculptMacroSlope,
+  SculptBiomeZone,
+  SculptElevationAnchor,
+  SculptElevationAnchorKind,
+} from '../engine';
 import {
+  ALL_BIOME_IDS,
   ALL_REALM_TYPES,
   ALL_ROUTE_KINDS,
   ALL_SETTLEMENT_KINDS,
   type BBox,
+  type BiomeId,
   type MapDocumentV1,
   type RealmType,
   type RenderScene,
@@ -2757,5 +2766,694 @@ export function planAiExtractMergeMutations(
     stats,
     warnings,
     summary,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 8. AI Natural Geography Extraction (Topography, Biomes, Rivers & Lakes)    */
+/* -------------------------------------------------------------------------- */
+
+export interface AiGeographyExtractPayload {
+  macroSlope?: GeographySculptMacroSlope;
+  elevationAnchors: SculptElevationAnchor[];
+  biomeZones: SculptBiomeZone[];
+  rivers: Array<{ name?: string; points: Vec2[]; width?: number }>;
+  lakes: Array<{ name?: string; polygon: Vec2[] }>;
+}
+
+export interface BuildAiGeographyExtractionPromptOptions {
+  worldBounds: BBox;
+  worldbookContext?: string;
+  extraInstructions?: string;
+}
+
+export interface AiGeographyExtractParseStats {
+  elevationAnchorCount: number;
+  biomeZoneCount: number;
+  riverCount: number;
+  lakeCount: number;
+  droppedCount: number;
+}
+
+export type AiGeographyExtractParseResult =
+  | {
+      ok: true;
+      payload: AiGeographyExtractPayload;
+      warnings: string[];
+      stats: AiGeographyExtractParseStats;
+    }
+  | {
+      ok: false;
+      error: string;
+      warnings: string[];
+    };
+
+const VALID_ELEVATION_ANCHOR_KINDS = new Set<string>([
+  'mountain',
+  'peak',
+  'plateau',
+  'hill',
+  'basin',
+  'valley',
+  'sea',
+  'continent',
+]);
+
+const ELEVATION_ANCHOR_KIND_ALIASES: Record<string, SculptElevationAnchorKind> = {
+  山脉: 'mountain',
+  山岭: 'mountain',
+  雪山: 'mountain',
+  山系: 'mountain',
+  mountain_range: 'mountain',
+  range: 'mountain',
+  高峰: 'peak',
+  主峰: 'peak',
+  雪峰: 'peak',
+  火山: 'peak',
+  volcano: 'peak',
+  summit: 'peak',
+  高原: 'plateau',
+  高地: 'plateau',
+  台地: 'plateau',
+  highland: 'plateau',
+  mesa: 'plateau',
+  丘陵: 'hill',
+  岗地: 'hill',
+  山丘: 'hill',
+  hills: 'hill',
+  盆地: 'basin',
+  洼地: 'basin',
+  depression: 'basin',
+  峡谷: 'valley',
+  河谷: 'valley',
+  裂谷: 'valley',
+  谷地: 'valley',
+  canyon: 'valley',
+  rift: 'valley',
+  海洋: 'sea',
+  海域: 'sea',
+  大洋: 'sea',
+  海湾: 'sea',
+  海峡: 'sea',
+  内海: 'sea',
+  ocean: 'sea',
+  bay: 'sea',
+  gulf: 'sea',
+  strait: 'sea',
+  大陆: 'continent',
+  主大陆: 'continent',
+  岛屿: 'continent',
+  群岛: 'continent',
+  半岛: 'continent',
+  陆地: 'continent',
+  land: 'continent',
+  mainland: 'continent',
+  island: 'continent',
+};
+
+const VALID_BIOME_IDS = new Set<string>(ALL_BIOME_IDS);
+
+const BIOME_ALIASES: Record<string, BiomeId> = {
+  森林: 'temperate_forest',
+  温带森林: 'temperate_forest',
+  林海: 'temperate_forest',
+  树海: 'temperate_forest',
+  forest: 'temperate_forest',
+  woods: 'temperate_forest',
+  woodland: 'temperate_forest',
+  针叶林: 'taiga',
+  泰加林: 'taiga',
+  寒林: 'taiga',
+  松林: 'taiga',
+  boreal: 'taiga',
+  雨林: 'tropical_forest',
+  热带雨林: 'tropical_forest',
+  丛林: 'tropical_forest',
+  密林: 'tropical_forest',
+  rainforest: 'tropical_forest',
+  jungle: 'tropical_forest',
+  沙漠: 'desert',
+  大漠: 'desert',
+  戈壁: 'desert',
+  荒漠: 'desert',
+  沙海: 'desert',
+  dunes: 'desert',
+  wasteland: 'desert',
+  沼泽: 'wetland',
+  湿地: 'wetland',
+  泥潭: 'wetland',
+  水泽: 'wetland',
+  swamp: 'wetland',
+  marsh: 'wetland',
+  bog: 'wetland',
+  冻土: 'tundra',
+  苔原: 'tundra',
+  寒原: 'tundra',
+  permafrost: 'tundra',
+  雪原: 'snow',
+  冰原: 'snow',
+  冰川: 'snow',
+  极地: 'snow',
+  glacier: 'snow',
+  ice: 'snow',
+  农田: 'farmland',
+  耕地: 'farmland',
+  粮仓: 'farmland',
+  沃野: 'farmland',
+  田园: 'farmland',
+  农场: 'farmland',
+  cropland: 'farmland',
+  agriculture: 'farmland',
+  草原: 'grassland',
+  平原: 'grassland',
+  草场: 'grassland',
+  plains: 'grassland',
+  steppe: 'grassland',
+  prairie: 'grassland',
+  稀树草原: 'savanna',
+  热带草原: 'savanna',
+  山地: 'mountain',
+  高山: 'mountain',
+  山脉: 'mountain',
+  海洋: 'ocean',
+  浅海: 'shallow_sea',
+  湖泊: 'lake',
+};
+
+function normalizeElevationAnchorKind(raw: unknown): SculptElevationAnchorKind {
+  if (typeof raw !== 'string') return 'mountain';
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (VALID_ELEVATION_ANCHOR_KINDS.has(lower)) {
+    return lower as SculptElevationAnchorKind;
+  }
+  return ELEVATION_ANCHOR_KIND_ALIASES[trimmed] ?? ELEVATION_ANCHOR_KIND_ALIASES[lower] ?? 'mountain';
+}
+
+function normalizeBiomeId(raw: unknown): BiomeId | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+  if (VALID_BIOME_IDS.has(lower)) {
+    return lower as BiomeId;
+  }
+  return BIOME_ALIASES[trimmed] ?? BIOME_ALIASES[lower] ?? null;
+}
+
+function sanitizeGeoPoint(
+  pt: Vec2,
+  bounds?: BBox,
+): { point: Vec2; clamped: boolean; wildOutOfBounds: boolean } {
+  if (bounds) {
+    return validateAndClampPoint(pt, bounds);
+  }
+  if (Math.abs(pt[0]) > 100_000 || Math.abs(pt[1]) > 100_000) {
+    return { point: pt, clamped: false, wildOutOfBounds: true };
+  }
+  return { point: [round2(pt[0]), round2(pt[1])], clamped: false, wildOutOfBounds: false };
+}
+
+function parseGeoPointList(
+  rawList: unknown,
+  bounds?: BBox,
+  minLength = 2,
+): { points: Vec2[] | null; clampedAny: boolean; wildAny: boolean } {
+  if (!Array.isArray(rawList)) {
+    return { points: null, clampedAny: false, wildAny: false };
+  }
+  const points: Vec2[] = [];
+  let clampedAny = false;
+  let wildAny = false;
+
+  for (const item of rawList) {
+    const pt = parseRawVec2(item);
+    if (!pt) continue;
+    const checked = sanitizeGeoPoint(pt, bounds);
+    if (checked.wildOutOfBounds) {
+      wildAny = true;
+      continue;
+    }
+    if (checked.clamped) clampedAny = true;
+    const prev = points[points.length - 1];
+    if (!prev || Math.hypot(checked.point[0] - prev[0], checked.point[1] - prev[1]) > 0.5) {
+      points.push(checked.point);
+    }
+  }
+
+  if (points.length < minLength) {
+    return { points: null, clampedAny, wildAny };
+  }
+  return { points, clampedAny, wildAny };
+}
+
+/**
+ * Builds a structured Chinese Vision-AI prompt strictly focused on NATURAL GEOGRAPHY
+ * extraction (macro slope, mountain/plateau/basin/sea elevation anchors, vegetation & farmland
+ * biome zones, curved rivers, and lakes) without touching realms, provinces, or settlements.
+ */
+export function buildAiGeographyExtractionPrompt(
+  options: BuildAiGeographyExtractionPromptOptions,
+): string {
+  const [gx0, gy0, gx1, gy1] = normalizeBBox(options.worldBounds);
+  const worldbookContext = options.worldbookContext?.trim().slice(0, 6000);
+  const extraInstructions = options.extraInstructions?.trim();
+
+  const lines: string[] = [
+    '你是一位精通自然地理、地貌学与地形制图的专家。请仔细观察我发送的带坐标尺地图参考图，**仅提取自然地理要素**（宏观地势趋势、山脉/高峰/高原/丘陵/盆地/海洋与大陆起伏锚点、植被与农田生态区、弯曲大河与内陆湖泊），绝对不要输出国家、城市或道路。',
+    '',
+    '【坐标系与读数要求】',
+    `- 整张地图全局逻辑坐标范围：X 为 [${Math.round(gx0)}, ${Math.round(gx1)}]（自西向东递增），Y 为 [${Math.round(gy0)}, ${Math.round(gy1)}]（自北向南递增，左上角为原点）。`,
+    '- 请直接读取图片四条外框印刷的【全局坐标刻度数字】与辅助网格线定位，所有坐标与 radius（逻辑单位半径）均须严格匹配上述全局坐标系！',
+    '',
+    '【严格输出格式（仅输出一个 ```json 代码块，禁止注释和尾逗号）】',
+    '```json',
+    '{',
+    '  "macroSlope": {',
+    '    "westToEast": 0.2,',
+    '    "northToSouth": 0.05,',
+    '    "centerUplift": 0.1,',
+    '    "coastalRing": true',
+    '  },',
+    '  "elevationAnchors": [',
+    '    {',
+    '      "name": "主山脉名称（可选）",',
+    '      "kind": "mountain | peak | plateau | hill | basin | valley | sea | continent",',
+    '      "position": [420, 310],',
+    '      "radius": 110,',
+    '      "intensity": 0.85',
+    '    }',
+    '  ],',
+    '  "biomeZones": [',
+    '    {',
+    '      "name": "森林/沙漠/农田区域名（可选）",',
+    '      "biome": "temperate_forest | taiga | tropical_forest | desert | wetland | tundra | snow | farmland | grassland | savanna | mountain",',
+    '      "position": [760, 480],',
+    '      "radius": 120',
+    '    }',
+    '  ],',
+    '  "rivers": [',
+    '    {',
+    '      "name": "大河名称（可选）",',
+    '      "width": 2.4,',
+    '      "points": [[420, 310], [520, 360], [640, 430], [780, 510], [920, 580]]',
+    '    }',
+    '  ],',
+    '  "lakes": [',
+    '    {',
+    '      "name": "湖泊名称（可选）",',
+    '      "polygon": [[610, 410], [645, 405], [660, 430], [640, 455], [605, 445]]',
+    '    }',
+    '  ]',
+    '}',
+    '```',
+    '',
+    '【自然地理提取规范】',
+    '1. `macroSlope` 符号约定：`westToEast` 范围 -1..1（正数=西高东低，负数=东高西低）；`northToSouth` 范围 -1..1（正数=北高南低，负数=南高北低）；`centerUplift` 范围 -1..1（正数=中央隆起高原，负数=中央盆地/内海）；`coastalRing`（四周环海/海岛为 true）。',
+    '2. `elevationAnchors`：请充分标出所有可见的山脉脊线（长山脉可沿走向放置 2~4 个相连锚点）、高原、丘陵、盆地/裂谷，以及显著的海湾/内海/大洋海域（`kind: "sea"`）与主要大陆/大岛核心（`kind: "continent"`），让引擎能够雕刻出自然逼真的多级等高线与海底地形！',
+    '3. `biomeZones`：识别图中的大片森林、针叶林、雨林、沙漠、沼泽湿地、冻土/冰原以及河谷平原农田耕作区（`farmland`），可使用 `position`+`radius` 或直接提供 `polygon` 多边形轮廓。',
+    '4. `rivers`：沿真实河道从上游山区流向下游入海口/湖泊采样 **4 ~ 12 个平滑弯曲点**，严禁只给两点直线！',
+    '5. `lakes`：沿明显内陆湖岸线采样 5 ~ 16 个顶点形成闭合多边形；若图中无明显湖泊可留空 `[]`。',
+  ];
+
+  if (worldbookContext) {
+    lines.push(
+      '',
+      '【参考世界书自然地理线索（遇到模糊地貌或需要补充海拔/水系/生态区时优先对照参考）】',
+      worldbookContext,
+    );
+  }
+
+  if (extraInstructions) {
+    lines.push('', '【补充说明】', extraInstructions);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Fault-tolerant, prototype-safe parser for AI Natural Geography extraction responses.
+ * Strips `<think>...</think>` blocks and Markdown fences, normalizes Chinese/English
+ * elevation anchor & biome aliases, and validates coordinates against `worldBounds` (when supplied).
+ */
+export function parseAiGeographyExtractResponse(
+  rawText: string,
+  worldBounds?: BBox,
+): AiGeographyExtractParseResult {
+  const warnings: string[] = [];
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'AI 未返回自然地理提取结果文本。',
+      warnings,
+    };
+  }
+
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const bounds = worldBounds ? normalizeBBox(worldBounds) : undefined;
+  const candidates = extractJsonCandidates(withoutThink);
+
+  // Prioritize fenced blocks containing natural-geography keys
+  candidates.sort((a, b) => {
+    const score = (s: string) =>
+      (s.includes('"elevationAnchors"') ? 3 : 0) +
+      (s.includes('"biomeZones"') ? 2 : 0) +
+      (s.includes('"macroSlope"') ? 2 : 0) +
+      (s.includes('"rivers"') ? 1 : 0) +
+      (s.includes('"lakes"') ? 1 : 0);
+    return score(b) - score(a);
+  });
+
+  let parsedRaw: unknown = null;
+  for (const cand of candidates) {
+    const parsed = tryJsonParseTolerant(cand);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      parsedRaw = parsed;
+      break;
+    }
+  }
+
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    return {
+      ok: false,
+      error:
+        '未能从 AI 回复中解析出合法的自然地理 JSON 对象（需要包含 elevationAnchors / biomeZones / rivers / lakes 等字段）。',
+      warnings,
+    };
+  }
+
+  const safeObj = sanitizeJsonValue(parsedRaw) as Record<string, unknown>;
+  let droppedCount = 0;
+  let clampedPointsCount = 0;
+  let wildCoordCount = 0;
+
+  // 1. Parse optional macroSlope
+  let macroSlope: GeographySculptMacroSlope | undefined;
+  if (safeObj.macroSlope && typeof safeObj.macroSlope === 'object' && !Array.isArray(safeObj.macroSlope)) {
+    const ms = safeObj.macroSlope as Record<string, unknown>;
+    const slope: GeographySculptMacroSlope = {};
+    let hasAny = false;
+    if (typeof ms.westToEast === 'number' && Number.isFinite(ms.westToEast)) {
+      slope.westToEast = round2(clamp(ms.westToEast, -1, 1));
+      hasAny = true;
+    }
+    if (typeof ms.northToSouth === 'number' && Number.isFinite(ms.northToSouth)) {
+      slope.northToSouth = round2(clamp(ms.northToSouth, -1, 1));
+      hasAny = true;
+    }
+    if (typeof ms.centerUplift === 'number' && Number.isFinite(ms.centerUplift)) {
+      slope.centerUplift = round2(clamp(ms.centerUplift, -1, 1));
+      hasAny = true;
+    }
+    if (typeof ms.coastalRing === 'boolean') {
+      slope.coastalRing = ms.coastalRing;
+      hasAny = true;
+    }
+    if (hasAny) {
+      macroSlope = slope;
+    }
+  }
+
+  // 2. Parse elevationAnchors
+  const elevationAnchors: SculptElevationAnchor[] = [];
+  const rawAnchors = Array.isArray(safeObj.elevationAnchors)
+    ? safeObj.elevationAnchors
+    : Array.isArray(safeObj.elevation_anchors)
+      ? safeObj.elevation_anchors
+      : [];
+
+  for (const item of rawAnchors) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const rawPos =
+      parseRawVec2(rec.position) ?? parseRawVec2(rec.pos) ?? parseRawVec2(rec.center) ?? parseRawVec2(rec);
+    if (!rawPos) {
+      droppedCount += 1;
+      continue;
+    }
+    const checked = sanitizeGeoPoint(rawPos, bounds);
+    if (checked.wildOutOfBounds) {
+      droppedCount += 1;
+      wildCoordCount += 1;
+      continue;
+    }
+    if (checked.clamped) clampedPointsCount += 1;
+
+    const rawRadius = typeof rec.radius === 'number' ? rec.radius : Number(rec.radius);
+    const radius = Number.isFinite(rawRadius) && rawRadius > 0 ? round2(clamp(rawRadius, 12, 800)) : 90;
+    const rawIntensity = typeof rec.intensity === 'number' ? rec.intensity : Number(rec.intensity);
+    const intensity =
+      Number.isFinite(rawIntensity) && rawIntensity > 0
+        ? round2(clamp(rawIntensity, 0.05, 1))
+        : 0.72;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : undefined;
+
+    elevationAnchors.push({
+      ...(name ? { name } : {}),
+      position: checked.point,
+      radius,
+      kind: normalizeElevationAnchorKind(rec.kind ?? rec.type),
+      intensity,
+    });
+  }
+
+  // 3. Parse biomeZones
+  const biomeZones: SculptBiomeZone[] = [];
+  const rawZones = Array.isArray(safeObj.biomeZones)
+    ? safeObj.biomeZones
+    : Array.isArray(safeObj.biome_zones)
+      ? safeObj.biome_zones
+      : [];
+
+  for (const item of rawZones) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const biome = normalizeBiomeId(rec.biome ?? rec.kind ?? rec.type);
+    if (!biome) {
+      droppedCount += 1;
+      continue;
+    }
+
+    let polygon: Vec2[] | undefined;
+    if (Array.isArray(rec.polygon)) {
+      const parsedPoly = parseGeoPointList(rec.polygon, bounds, 3);
+      if (parsedPoly.clampedAny) clampedPointsCount += 1;
+      if (parsedPoly.wildAny) wildCoordCount += 1;
+      if (parsedPoly.points && parsedPoly.points.length >= 3) {
+        polygon = parsedPoly.points;
+      }
+    }
+
+    const rawPos =
+      parseRawVec2(rec.position) ?? parseRawVec2(rec.pos) ?? parseRawVec2(rec.center);
+    let position: Vec2 | null = null;
+    if (rawPos) {
+      const checked = sanitizeGeoPoint(rawPos, bounds);
+      if (checked.wildOutOfBounds) {
+        wildCoordCount += 1;
+      } else {
+        if (checked.clamped) clampedPointsCount += 1;
+        position = checked.point;
+      }
+    }
+    if (!position && polygon) {
+      position = computeRingCentroid(polygon, polygon[0]);
+    }
+    if (!position) {
+      droppedCount += 1;
+      continue;
+    }
+
+    let radius = 100;
+    const rawRadius = typeof rec.radius === 'number' ? rec.radius : Number(rec.radius);
+    if (Number.isFinite(rawRadius) && rawRadius > 0) {
+      radius = round2(clamp(rawRadius, 14, 800));
+    } else if (polygon) {
+      let maxD = 24;
+      for (const p of polygon) {
+        maxD = Math.max(maxD, Math.hypot(p[0] - position[0], p[1] - position[1]));
+      }
+      radius = round2(clamp(maxD, 14, 800));
+    }
+
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : undefined;
+    biomeZones.push({
+      ...(name ? { name } : {}),
+      position,
+      radius,
+      biome,
+      ...(polygon ? { polygon } : {}),
+    });
+  }
+
+  // 4. Parse rivers
+  const rivers: Array<{ name?: string; points: Vec2[]; width?: number }> = [];
+  const rawRivers = Array.isArray(safeObj.rivers) ? safeObj.rivers : [];
+  for (const item of rawRivers) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const parsedPts = parseGeoPointList(rec.points ?? rec.waypoints, bounds, 2);
+    if (parsedPts.clampedAny) clampedPointsCount += 1;
+    if (parsedPts.wildAny) wildCoordCount += 1;
+    if (!parsedPts.points || parsedPts.points.length < 2) {
+      droppedCount += 1;
+      continue;
+    }
+    const rawWidth = typeof rec.width === 'number' ? rec.width : Number(rec.width);
+    const width =
+      Number.isFinite(rawWidth) && rawWidth > 0 ? round2(clamp(rawWidth, 0.6, 10)) : undefined;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : undefined;
+    rivers.push({
+      ...(name ? { name } : {}),
+      points: parsedPts.points,
+      ...(width !== undefined ? { width } : {}),
+    });
+  }
+
+  // 5. Parse lakes
+  const lakes: Array<{ name?: string; polygon: Vec2[] }> = [];
+  const rawLakes = Array.isArray(safeObj.lakes) ? safeObj.lakes : [];
+  for (const item of rawLakes) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const parsedPoly = parseGeoPointList(rec.polygon ?? rec.ring ?? rec.points, bounds, 3);
+    if (parsedPoly.clampedAny) clampedPointsCount += 1;
+    if (parsedPoly.wildAny) wildCoordCount += 1;
+    if (!parsedPoly.points || parsedPoly.points.length < 3) {
+      droppedCount += 1;
+      continue;
+    }
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : undefined;
+    lakes.push({
+      ...(name ? { name } : {}),
+      polygon: parsedPoly.points,
+    });
+  }
+
+  if (wildCoordCount > 0) {
+    warnings.unshift(
+      `检测到 ${wildCoordCount} 处自然地理坐标严重超出地图范围，已自动忽略。`,
+    );
+  }
+  if (clampedPointsCount > 0) {
+    warnings.push(`有 ${clampedPointsCount} 处边缘自然地理坐标略微超出边界，已自动微调贴边。`);
+  }
+
+  if (
+    !macroSlope &&
+    elevationAnchors.length === 0 &&
+    biomeZones.length === 0 &&
+    rivers.length === 0 &&
+    lakes.length === 0
+  ) {
+    return {
+      ok: false,
+      error:
+        'JSON 结构可解析，但未提取到任何有效的地形锚点、生态区、河流或湖泊。请检查返回字段与坐标范围。',
+      warnings,
+    };
+  }
+
+  return {
+    ok: true,
+    payload: {
+      ...(macroSlope ? { macroSlope } : {}),
+      elevationAnchors,
+      biomeZones,
+      rivers,
+      lakes,
+    },
+    warnings,
+    stats: {
+      elevationAnchorCount: elevationAnchors.length,
+      biomeZoneCount: biomeZones.length,
+      riverCount: rivers.length,
+      lakeCount: lakes.length,
+      droppedCount,
+    },
+  };
+}
+
+/**
+ * Converts a parsed `AiGeographyExtractPayload` into a clean, bounds-clamped
+ * `GeographySculptInput` ready for `sculptGeographyFromFeatures` (never touches realms or settlements).
+ */
+export function planAiGeographySculptInput(
+  payload: AiGeographyExtractPayload,
+  bounds?: BBox,
+  options?: { baseLandFill?: boolean },
+): GeographySculptInput {
+  const safeBounds = bounds ? normalizeBBox(bounds) : undefined;
+  const diag = safeBounds
+    ? Math.hypot(safeBounds[2] - safeBounds[0], safeBounds[3] - safeBounds[1])
+    : 1887;
+  const maxRadius = round2(clamp(diag * 0.42, 120, 900));
+
+  const clampPt = (pt: Vec2): Vec2 =>
+    safeBounds
+      ? [
+          round2(clamp(pt[0], safeBounds[0], safeBounds[2])),
+          round2(clamp(pt[1], safeBounds[1], safeBounds[3])),
+        ]
+      : [round2(pt[0]), round2(pt[1])];
+
+  const elevationAnchors: SculptElevationAnchor[] = (payload.elevationAnchors ?? []).map((a) => ({
+    ...(a.name ? { name: a.name } : {}),
+    position: clampPt(a.position),
+    radius: round2(clamp(a.radius, 12, maxRadius)),
+    kind: a.kind,
+    intensity: a.intensity !== undefined ? round2(clamp(a.intensity, 0.05, 1)) : 0.72,
+  }));
+
+  const biomeZones: SculptBiomeZone[] = (payload.biomeZones ?? []).map((z) => ({
+    ...(z.name ? { name: z.name } : {}),
+    position: clampPt(z.position),
+    radius: round2(clamp(z.radius, 14, maxRadius)),
+    biome: z.biome,
+    ...(z.polygon && z.polygon.length >= 3
+      ? { polygon: z.polygon.map((pt: Vec2) => clampPt(pt)) }
+      : {}),
+  }));
+
+  const rivers = (payload.rivers ?? [])
+    .filter((r) => Array.isArray(r.points) && r.points.length >= 2)
+    .map((r) => ({
+      ...(r.name ? { name: r.name } : {}),
+      points: r.points.map((pt) => clampPt(pt)),
+      ...(r.width !== undefined ? { width: round2(clamp(r.width, 0.6, 10)) } : {}),
+    }));
+
+  const lakes = (payload.lakes ?? [])
+    .filter((l) => Array.isArray(l.polygon) && l.polygon.length >= 3)
+    .map((l) => ({
+      ...(l.name ? { name: l.name } : {}),
+      polygon: l.polygon.map((pt) => clampPt(pt)),
+    }));
+
+  const hasLandCue =
+    elevationAnchors.some((a) => a.kind !== 'sea') ||
+    biomeZones.length > 0 ||
+    rivers.length > 0 ||
+    lakes.length > 0 ||
+    payload.macroSlope !== undefined;
+
+  return {
+    baseLandFill: options?.baseLandFill ?? hasLandCue,
+    ...(payload.macroSlope ? { macroSlope: { ...payload.macroSlope } } : {}),
+    ...(elevationAnchors.length > 0 ? { elevationAnchors } : {}),
+    ...(biomeZones.length > 0 ? { biomeZones } : {}),
+    ...(rivers.length > 0 ? { rivers } : {}),
+    ...(lakes.length > 0 ? { lakes } : {}),
   };
 }
