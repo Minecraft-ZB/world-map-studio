@@ -51,6 +51,11 @@ import {
   getStreetLayoutBackdropColor,
 } from './drawStreetLayout';
 import {
+  filterStreetLayoutBoundaryAnchors,
+  filterStreetLayoutRoutes,
+} from './overlayModel';
+import { CLASSICAL_SERIF_FONT } from './streetLayoutGeometry';
+import {
   buildStarPolygon,
   collectFarmlandFurrows,
   formatBoundaryAnchorText,
@@ -1598,10 +1603,11 @@ export function exportToSvg(
   /* 6. layer-routes (railways, roads, sea lanes + status indicators)       */
   /* ---------------------------------------------------------------------- */
   const routeParts: string[] = [];
-  if (visibility.routes && effectiveRoutes.length > 0) {
+  const filteredSvgRoutes = filterStreetLayoutRoutes(effectiveRoutes, hasStreetLayout);
+  if (visibility.routes && filteredSvgRoutes.length > 0) {
     const orderWeight = (k: RouteEntity['kind']): number =>
       k === 'sea_lane' ? 0 : k === 'road' ? 1 : k === 'railway' ? 2 : 3;
-    const sortedRoutes = [...effectiveRoutes].sort(
+    const sortedRoutes = [...filteredSvgRoutes].sort(
       (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
     );
     for (const route of sortedRoutes) {
@@ -1614,9 +1620,8 @@ export function exportToSvg(
   /* 7. layer-settlements (vector icons + Living World status badges)       */
   /* ---------------------------------------------------------------------- */
   const settlementParts: string[] = [];
-  if (visibility.settlements && effectiveSettlements.length > 0) {
+  if (visibility.settlements && !hasStreetLayout && effectiveSettlements.length > 0) {
     for (const s of effectiveSettlements) {
-      if (streetLandmarkEntityIds.has(s.id)) continue;
       settlementParts.push(buildSettlementSvg(s, activeTheme, fmt));
     }
   }
@@ -1800,11 +1805,17 @@ export function exportToSvg(
   }
 
   // Child map four-edge external junction anchor signposts (shapes in decorations, text in layer-labels)
-  if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
-    const pillBg = activeTheme.isDark ? '#0d1522' : '#fdf9f0';
-    const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#0f172a');
+  const filteredAnchors = filterStreetLayoutBoundaryAnchors(
+    scene.boundaryAnchors,
+    scene.streetLayout,
+    width,
+    height,
+  );
+  if (filteredAnchors.length > 0) {
+    const pillBg = activeTheme.isDark ? '#0d1522' : '#f4ead2';
+    const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#29180b');
     const anchorShapes: string[] = [];
-    for (const anchor of scene.boundaryAnchors) {
+    for (const anchor of filteredAnchors) {
       const label = formatBoundaryAnchorText(anchor);
       const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
       const pillH = 22;
@@ -1849,9 +1860,9 @@ export function exportToSvg(
         stubEndY = cy;
       }
 
-      const stroke = sanitizeColor(
+      const anchorStroke = sanitizeColor(
         anchor.kind === 'air_lane'
-          ? '#0284c7'
+          ? '#4d6f80'
           : anchor.kind === 'sea_lane'
             ? activeTheme.routes.seaLaneColor
             : anchor.kind === 'railway'
@@ -1859,14 +1870,17 @@ export function exportToSvg(
               : anchor.kind === 'river'
                 ? activeTheme.water.riverStroke
                 : activeTheme.routes.roadColor,
-        '#475569',
+        '#4b3420',
       );
+      const anchorFont = hasStreetLayout && activeTheme.id !== 'modern-atlas'
+        ? CLASSICAL_SERIF_FONT
+        : activeTheme.typography.sansFamily;
       anchorShapes.push(
-        `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${stroke}" stroke-opacity="0.62" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round"/>`,
-        `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.25"/>`,
+        `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${anchorStroke}" stroke-opacity="0.58" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>`,
+        `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.92" stroke="${anchorStroke}" stroke-width="1.2"/>`,
       );
       decorationTextParts.push(
-        `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
+        `<text id="label-anchor-${sanitizeId(anchor.id)}" x="${fmt(cx)}" y="${fmt(cy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(anchorFont)}" font-size="11" font-weight="600" fill="${textFill}">${escapeXml(label)}</text>`,
       );
     }
     if (anchorShapes.length > 0) {
@@ -1918,7 +1932,7 @@ export function exportToSvg(
         if (lbl.layer === 'provinces' && visibility.provinces === false) return false;
         if (lbl.layer === 'settlements') {
           if (!visibility.settlements) return false;
-          if (streetLandmarkEntityIds.has(lbl.entityId)) return false;
+          if (hasStreetLayout) return false;
         }
         if (lbl.layer === 'annotations' && !visibility.annotations) return false;
         return true;

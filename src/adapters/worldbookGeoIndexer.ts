@@ -474,8 +474,11 @@ const GLUED_CITY_PREFIX_RE =
 const GLUED_DISTRICT_PREFIX_RE =
   /^(?:外城|内城|中城|宫城|外郭|内郭|外环|中环|内环|东城区|西城区|南城区|北城区|中城区|老城区|新城区|商业区|贵族区|平民区|港口区|学院区|圣殿区|工坊区|[\u4e00-\u9fff]{1,3}城区|[\u4e00-\u9fff]{1,2}环区?)/;
 
+const SECTION_OVERVIEW_HEADING_RE =
+  /(?:地理分化|城市地理|特色建筑|地理概览|建筑概览|建筑总览|风貌概览|城市风貌|空间结构|分区概览|城市分区|城市结构|区域划分|建筑列表|地标列表|设定汇总|设定总览|总览|概览|导览|目录|汇总)$/;
+
 const NON_PHYSICAL_FEATURE_NAME_RE =
-  /(?:历史|沿革|政治|政体|制度|体制|法律|律法|治安制度|军制|兵制|城防体系|城防部署|城防概况|经济|税收|赋税|财政|物价|房价|房产|租金|货币|气候|天气|季节|人口|阶层|种族|民族|文化|风俗|民俗|习俗|节庆|节日|饮食|服饰|语言|文字|宗教信仰|信仰|派系|势力|外交|关系|人物|角色|名人|交通概况|交通网络|交通体系|路线|航线|商路|里程|建筑风格|建筑特色|建筑特点|建筑形制|城市规划|城市格局|格局|布局|结构|全貌|概况|总览|概览|概要|简介|介绍|设定|背景|说明|对比|对照|汇总|汇编|统计|年表|目录|索引|规则|指南|攻略|参考)/i;
+  /(?:历史|沿革|政治|政体|制度|体制|法律|律法|治安制度|军制|兵制|城防体系|城防部署|城防概况|经济|税收|赋税|财政|物价|房价|房产|租金|货币|气候|天气|季节|人口|阶层|种族|民族|文化|风俗|民俗|习俗|节庆|节日|饮食|服饰|语言|文字|宗教信仰|信仰|派系|势力|外交|关系|人物|角色|名人|交通概况|交通网络|交通体系|路线|航线|商路|里程|建筑风格|建筑特色|建筑特点|建筑形制|城市规划|城市格局|地理分化|城市地理|特色建筑|地理概览|建筑概览|建筑总览|风貌概览|城市风貌|空间结构|分区概览|城市分区|城市结构|区域划分|建筑列表|地标列表|设定汇总|设定总览|格局|布局|结构|全貌|概况|总览|概览|导览|概要|简介|介绍|设定|背景|说明|对比|对照|汇总|汇编|统计|年表|目录|索引|规则|指南|攻略|参考)/i;
 
 /* -------------------------------------------------------------------------- */
 /* 3. Small Pure Utilities                                                    */
@@ -2766,6 +2769,7 @@ export function queryWorldbookForCity(
       clean.length < 2 ||
       clean.length > 14 ||
       isCityNoiseTitle(clean) ||
+      SECTION_OVERVIEW_HEADING_RE.test(clean) ||
       NON_PHYSICAL_FEATURE_NAME_RE.test(clean) ||
       GENERIC_NON_PLACE_WORDS.has(clean) ||
       TRAILING_META_SEGMENT_RE.test(clean)
@@ -2887,6 +2891,7 @@ export function queryWorldbookForCity(
       cleanedName.length < 2 ||
       cleanedName.length > 14 ||
       isCityNoiseTitle(cleanedName) ||
+      SECTION_OVERVIEW_HEADING_RE.test(cleanedName) ||
       (!hasPhysicalBuildingSuffix && NON_PHYSICAL_FEATURE_NAME_RE.test(cleanedName)) ||
       GENERIC_NON_PLACE_WORDS.has(cleanedName) ||
       TRAILING_META_SEGMENT_RE.test(cleanedName)
@@ -3078,6 +3083,7 @@ export function queryWorldbookForCity(
       cleanName.length > 14 ||
       NON_DISTRICT_SECTION_TITLE_RE.test(cleanName) ||
       isCityNoiseTitle(cleanName) ||
+      SECTION_OVERVIEW_HEADING_RE.test(cleanName) ||
       NON_PHYSICAL_FEATURE_NAME_RE.test(cleanName)
     ) {
       return null;

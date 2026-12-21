@@ -49,6 +49,7 @@ import {
 } from './backdropRenderer';
 import { computeRouteScaleComp, drawRoutes } from './drawRoutes';
 import {
+  drawStreetLayoutBoundaryAnchors,
   getStreetLayoutBackdropColor,
   isUnderworldStreetLayout,
   renderStreetLayoutOnionSkinToContext,
@@ -75,6 +76,10 @@ import {
   layoutVisibleLabels,
   type PositionedLabel,
 } from './labels';
+import {
+  filterStreetLayoutBoundaryAnchors,
+  filterStreetLayoutRoutes,
+} from './overlayModel';
 import {
   computeScaleBarMetrics,
   getVisibleWorldBounds,
@@ -688,46 +693,143 @@ export function extractContourSegments(scene: RenderScene): readonly [Vec2, Vec2
 
 function createProceduralPaperCanvas(theme: ThemeTokens): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  const size = 96;
+  const size = 256;
   const tile = document.createElement('canvas');
   tile.width = size;
   tile.height = size;
   const tctx = tile.getContext('2d');
   if (!tctx) return null;
 
-  // Deterministic LCG grain so parchment paper feels tactile without external textures
-  let state = theme.isDark ? 987654321 : 123456789;
+  // Deterministic LCG PRNG so tileable paper fiber & foxing patina renders identically every run (cached once = 60fps!)
+  let state = theme.isDark ? 0x3b2a9d17 : 0x19a76e5b;
   const nextRand = (): number => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 4294967296;
   };
 
-  for (let y = 0; y < size; y += 2) {
-    for (let x = 0; x < size; x += 2) {
-      const r = nextRand();
-      if (r > 0.62) {
-        tctx.fillStyle = theme.isDark
-          ? 'rgba(255,255,255,0.06)'
-          : 'rgba(110, 82, 48, 0.08)';
-        tctx.fillRect(x, y, 2, 2);
-      } else if (r < 0.22) {
-        tctx.fillStyle = theme.isDark
-          ? 'rgba(0,0,0,0.09)'
-          : 'rgba(255, 250, 238, 0.1)';
-        tctx.fillRect(x, y, 2, 2);
+  if (theme.id === 'parchment-fantasy') {
+    // 1. Soft watercolor rag-paper mottling blobs (seamless wrap across edges!)
+    for (let i = 0; i < 42; i += 1) {
+      const cx = nextRand() * size;
+      const cy = nextRand() * size;
+      const r = 18 + nextRand() * 38;
+      const warm = nextRand() > 0.45;
+      tctx.fillStyle = warm
+        ? `rgba(146, 108, 62, ${(0.018 + nextRand() * 0.025).toFixed(4)})`
+        : `rgba(255, 249, 232, ${(0.022 + nextRand() * 0.028).toFixed(4)})`;
+      for (const ox of [-size, 0, size]) {
+        for (const oy of [-size, 0, size]) {
+          if (cx + ox + r < 0 || cx + ox - r > size || cy + oy + r < 0 || cy + oy - r > size) continue;
+          tctx.beginPath();
+          tctx.arc(cx + ox, cy + oy, r, 0, Math.PI * 2);
+          tctx.fill();
+        }
       }
     }
-  }
 
-  // Subtle horizontal laid-paper fibers for parchment theme
-  if (theme.id === 'parchment-fantasy') {
-    tctx.strokeStyle = 'rgba(128, 96, 58, 0.055)';
+    // 2. Subtle fine tactile grain speckles
+    for (let y = 0; y < size; y += 2) {
+      for (let x = 0; x < size; x += 2) {
+        const r = nextRand();
+        if (r > 0.72) {
+          tctx.fillStyle = 'rgba(104, 74, 40, 0.065)';
+          tctx.fillRect(x, y, 2, 2);
+        } else if (r < 0.2) {
+          tctx.fillStyle = 'rgba(255, 248, 230, 0.075)';
+          tctx.fillRect(x, y, 2, 2);
+        }
+      }
+    }
+
+    // 3. Organic curved cotton/linen paper fibers
+    tctx.lineCap = 'round';
+    for (let i = 0; i < 160; i += 1) {
+      const x0 = nextRand() * size;
+      const y0 = nextRand() * size;
+      const ang = nextRand() * Math.PI * 2;
+      const len = 6 + nextRand() * 14;
+      const bend = (nextRand() - 0.5) * 4;
+      const x1 = x0 + Math.cos(ang) * len;
+      const y1 = y0 + Math.sin(ang) * len;
+      const mx = (x0 + x1) * 0.5 - Math.sin(ang) * bend;
+      const my = (y0 + y1) * 0.5 + Math.cos(ang) * bend;
+      tctx.strokeStyle =
+        nextRand() > 0.35 ? 'rgba(116, 82, 46, 0.055)' : 'rgba(255, 248, 228, 0.08)';
+      tctx.lineWidth = 0.65 + nextRand() * 0.45;
+      tctx.beginPath();
+      tctx.moveTo(x0, y0);
+      tctx.quadraticCurveTo(mx, my, x1, y1);
+      tctx.stroke();
+    }
+
+    // 4. Subtle laid-paper horizontal wires & faint vertical chain lines
+    tctx.strokeStyle = 'rgba(118, 86, 48, 0.042)';
     tctx.lineWidth = 1;
-    for (let y = 4; y < size; y += 8) {
+    for (let y = 4; y < size; y += 6) {
       tctx.beginPath();
       tctx.moveTo(0, y + 0.5);
       tctx.lineTo(size, y + 0.5);
       tctx.stroke();
+    }
+    tctx.strokeStyle = 'rgba(108, 76, 42, 0.048)';
+    for (let x = 32; x < size; x += 64) {
+      tctx.beginPath();
+      tctx.moveTo(x + 0.5, 0);
+      tctx.lineTo(x + 0.5, size);
+      tctx.stroke();
+    }
+
+    // 5. Delicate vintage foxing specks
+    for (let i = 0; i < 28; i += 1) {
+      const fx = nextRand() * size;
+      const fy = nextRand() * size;
+      const fr = 0.7 + nextRand() * 1.6;
+      tctx.fillStyle = `rgba(118, 74, 38, ${(0.05 + nextRand() * 0.07).toFixed(4)})`;
+      tctx.beginPath();
+      tctx.arc(fx, fy, fr, 0, Math.PI * 2);
+      tctx.fill();
+    }
+  } else if (theme.id === 'dark-tactical') {
+    // Subtle dark copperplate etching grain & diagonal burin micro-scratches
+    for (let y = 0; y < size; y += 2) {
+      for (let x = 0; x < size; x += 2) {
+        const r = nextRand();
+        if (r > 0.74) {
+          tctx.fillStyle = 'rgba(204, 174, 118, 0.038)';
+          tctx.fillRect(x, y, 2, 2);
+        } else if (r < 0.24) {
+          tctx.fillStyle = 'rgba(0, 0, 0, 0.075)';
+          tctx.fillRect(x, y, 2, 2);
+        }
+      }
+    }
+    tctx.strokeStyle = 'rgba(204, 174, 118, 0.035)';
+    tctx.lineWidth = 0.75;
+    for (let i = 0; i < 90; i += 1) {
+      const x0 = nextRand() * size;
+      const y0 = nextRand() * size;
+      const len = 10 + nextRand() * 20;
+      tctx.beginPath();
+      tctx.moveTo(x0, y0);
+      tctx.lineTo(x0 + len * 0.7, y0 + len * 0.7);
+      tctx.stroke();
+    }
+  } else {
+    for (let y = 0; y < size; y += 2) {
+      for (let x = 0; x < size; x += 2) {
+        const r = nextRand();
+        if (r > 0.7) {
+          tctx.fillStyle = theme.isDark
+            ? 'rgba(255,255,255,0.045)'
+            : 'rgba(110, 82, 48, 0.04)';
+          tctx.fillRect(x, y, 2, 2);
+        } else if (r < 0.2) {
+          tctx.fillStyle = theme.isDark
+            ? 'rgba(0,0,0,0.07)'
+            : 'rgba(255, 250, 238, 0.05)';
+          tctx.fillRect(x, y, 2, 2);
+        }
+      }
     }
   }
 
@@ -3744,7 +3846,10 @@ export class MapCanvasRenderer {
         );
       }
 
-      const layerRoutes = options.activeZLayer?.routes ?? [];
+      const layerRoutes = filterStreetLayoutRoutes(
+        options.activeZLayer?.routes ?? [],
+        Boolean(scene.streetLayout),
+      );
       if (visibility.routes && layerRoutes.length > 0) {
         drawRoutes(ctx, layerRoutes, theme, {
           selectedEntityId: options.selectedEntityId,
@@ -3775,12 +3880,8 @@ export class MapCanvasRenderer {
       if (options.renderInteractiveOnCanvas) {
         const layerSettlements = options.activeZLayer?.settlements ?? [];
         const layerAnnotations = options.activeZLayer?.annotations ?? [];
-        const streetLandmarkIds = new Set<string>(
-          (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
-        );
-        if (visibility.settlements) {
+        if (visibility.settlements && !scene.streetLayout) {
           for (const s of layerSettlements) {
-            if (streetLandmarkIds.has(s.id)) continue;
             drawSettlementIcon(ctx, s, theme, vectorScaleComp);
           }
         }
@@ -3791,16 +3892,34 @@ export class MapCanvasRenderer {
         }
       }
 
-      if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
-        drawBoundaryAnchors(
-          ctx,
-          scene.boundaryAnchors,
-          scene.width,
-          scene.height,
-          theme,
-          options.viewport.scale,
-          { northSafeTopWorld, southSafeBottomWorld },
-        );
+      const floorAnchors = filterStreetLayoutBoundaryAnchors(
+        scene.boundaryAnchors,
+        scene.streetLayout,
+        scene.width,
+        scene.height,
+      );
+      if (floorAnchors.length > 0) {
+        if (scene.streetLayout) {
+          drawStreetLayoutBoundaryAnchors(
+            ctx,
+            floorAnchors,
+            scene.streetLayout,
+            scene.width,
+            scene.height,
+            theme,
+            options.viewport.scale,
+          );
+        } else {
+          drawBoundaryAnchors(
+            ctx,
+            floorAnchors,
+            scene.width,
+            scene.height,
+            theme,
+            options.viewport.scale,
+            { northSafeTopWorld, southSafeBottomWorld },
+          );
+        }
       }
     } else if (activeZKind === 'bathymetry') {
       // Dedicated bathymetry / seabed focus mode: vivid 5-tier ocean depth + seamless abyssal outer fade + retreated land silhouettes
@@ -3929,10 +4048,16 @@ export class MapCanvasRenderer {
         }
       }
 
-      if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
+      const tracingAnchors = filterStreetLayoutBoundaryAnchors(
+        scene.boundaryAnchors,
+        scene.streetLayout,
+        scene.width,
+        scene.height,
+      );
+      if (tracingAnchors.length > 0) {
         drawBoundaryAnchors(
           ctx,
-          scene.boundaryAnchors,
+          tracingAnchors,
           scene.width,
           scene.height,
           theme,
@@ -4059,8 +4184,12 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      if (visibility.routes && scene.routes.length > 0) {
-        drawRoutes(ctx, scene.routes, theme, {
+      const tracingRoutes = filterStreetLayoutRoutes(
+        scene.routes,
+        Boolean(scene.streetLayout),
+      );
+      if (visibility.routes && tracingRoutes.length > 0) {
+        drawRoutes(ctx, tracingRoutes, theme, {
           selectedEntityId: options.selectedEntityId,
           highlightedEntityIds: options.highlightedEntityIds,
           highlightColors: options.highlightColors,
@@ -4081,10 +4210,16 @@ export class MapCanvasRenderer {
         );
       }
 
-      if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
+      const tracingAnchors = filterStreetLayoutBoundaryAnchors(
+        scene.boundaryAnchors,
+        scene.streetLayout,
+        scene.width,
+        scene.height,
+      );
+      if (tracingAnchors.length > 0) {
         drawBoundaryAnchors(
           ctx,
-          scene.boundaryAnchors,
+          tracingAnchors,
           scene.width,
           scene.height,
           theme,
@@ -4405,9 +4540,13 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // Crisp live vector routes (railways, roads, sea lanes, air lanes, construction/disrupted states)
-      if (visibility.routes && scene.routes.length > 0) {
-        drawRoutes(ctx, scene.routes, theme, {
+      // Crisp live vector routes (on street-layout cities, suppress inherited dashed overworld routes!)
+      const surfaceRoutes = filterStreetLayoutRoutes(
+        scene.routes,
+        Boolean(scene.streetLayout),
+      );
+      if (visibility.routes && surfaceRoutes.length > 0) {
+        drawRoutes(ctx, surfaceRoutes, theme, {
           selectedEntityId: options.selectedEntityId,
           highlightedEntityIds: options.highlightedEntityIds,
           highlightColors: options.highlightColors,
@@ -4445,29 +4584,43 @@ export class MapCanvasRenderer {
         }
       }
 
-      if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
-        drawBoundaryAnchors(
-          ctx,
-          scene.boundaryAnchors,
-          scene.width,
-          scene.height,
-          theme,
-          options.viewport.scale,
-          { northSafeTopWorld, southSafeBottomWorld },
-        );
+      const surfaceAnchors = filterStreetLayoutBoundaryAnchors(
+        scene.boundaryAnchors,
+        scene.streetLayout,
+        scene.width,
+        scene.height,
+      );
+      if (surfaceAnchors.length > 0) {
+        if (scene.streetLayout) {
+          drawStreetLayoutBoundaryAnchors(
+            ctx,
+            surfaceAnchors,
+            scene.streetLayout,
+            scene.width,
+            scene.height,
+            theme,
+            options.viewport.scale,
+          );
+        } else {
+          drawBoundaryAnchors(
+            ctx,
+            surfaceAnchors,
+            scene.width,
+            scene.height,
+            theme,
+            options.viewport.scale,
+            { northSafeTopWorld, southSafeBottomWorld },
+          );
+        }
       }
 
       // Optional canvas-side rendering of interactive layers (used for PNG export / pure canvas mode)
       if (options.renderInteractiveOnCanvas) {
         const boostedSet = new Set<string>(options.highlightedEntityIds ?? []);
         if (options.selectedEntityId) boostedSet.add(options.selectedEntityId);
-        const streetLandmarkIds = new Set<string>(
-          (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
-        );
 
-        if (visibility.settlements) {
+        if (visibility.settlements && !scene.streetLayout) {
           for (const s of scene.settlements) {
-            if (streetLandmarkIds.has(s.id)) continue;
             if (
               !options.disableLodFiltering &&
               !isSettlementVisibleAtLod(s, lodTier, boostedSet.has(s.id))
@@ -4502,7 +4655,7 @@ export class MapCanvasRenderer {
 
         if (visibility.labels && scene.labels.length > 0) {
           const baseLabels = filterLabelsByVisibility(scene.labels, visibility).filter(
-            (lbl) => !(lbl.layer === 'settlements' && streetLandmarkIds.has(lbl.entityId)),
+            (lbl) => !(scene.streetLayout && lbl.layer === 'settlements'),
           );
           const positioned = layoutVisibleLabels(
             baseLabels,
@@ -4663,7 +4816,10 @@ export function renderSceneToContext(
         activeLayerId,
       );
     }
-    const layerRoutes = options.activeZLayer?.routes ?? [];
+    const layerRoutes = filterStreetLayoutRoutes(
+      options.activeZLayer?.routes ?? [],
+      Boolean(scene.streetLayout),
+    );
     if (visibility.routes && layerRoutes.length > 0) {
       drawRoutes(ctx, layerRoutes, theme, {
         viewportScale: options.viewport.scale,
@@ -4671,26 +4827,42 @@ export function renderSceneToContext(
       });
     }
     if (options.renderInteractiveOnCanvas) {
-      const streetLandmarkIds = new Set<string>(
-        (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
-      );
-      for (const s of options.activeZLayer?.settlements ?? []) {
-        if (streetLandmarkIds.has(s.id)) continue;
-        if (visibility.settlements) drawSettlementIcon(ctx, s, theme, scaleComp);
+      if (visibility.settlements && !scene.streetLayout) {
+        for (const s of options.activeZLayer?.settlements ?? []) {
+          drawSettlementIcon(ctx, s, theme, scaleComp);
+        }
       }
       for (const ann of options.activeZLayer?.annotations ?? []) {
         if (visibility.annotations) drawAnnotationMarker(ctx, ann, theme, scaleComp);
       }
     }
-    if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
-      drawBoundaryAnchors(
-        ctx,
-        scene.boundaryAnchors,
-        scene.width,
-        scene.height,
-        theme,
-        options.viewport.scale,
-      );
+    const floorAnchorsCtx = filterStreetLayoutBoundaryAnchors(
+      scene.boundaryAnchors,
+      scene.streetLayout,
+      scene.width,
+      scene.height,
+    );
+    if (floorAnchorsCtx.length > 0) {
+      if (scene.streetLayout) {
+        drawStreetLayoutBoundaryAnchors(
+          ctx,
+          floorAnchorsCtx,
+          scene.streetLayout,
+          scene.width,
+          scene.height,
+          theme,
+          options.viewport.scale,
+        );
+      } else {
+        drawBoundaryAnchors(
+          ctx,
+          floorAnchorsCtx,
+          scene.width,
+          scene.height,
+          theme,
+          options.viewport.scale,
+        );
+      }
     }
     ctx.restore();
     return;
@@ -4946,8 +5118,12 @@ export function renderSceneToContext(
     }
   }
 
-  if (visibility.routes && scene.routes.length > 0) {
-    drawRoutes(ctx, scene.routes, theme, {
+  const ctxSurfaceRoutes = filterStreetLayoutRoutes(
+    scene.routes,
+    Boolean(scene.streetLayout),
+  );
+  if (visibility.routes && ctxSurfaceRoutes.length > 0) {
+    drawRoutes(ctx, ctxSurfaceRoutes, theme, {
       selectedEntityId: options.selectedEntityId,
       highlightedEntityIds: options.highlightedEntityIds,
       highlightColors: options.highlightColors,
@@ -4957,24 +5133,38 @@ export function renderSceneToContext(
     });
   }
 
-  if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
-    drawBoundaryAnchors(
-      ctx,
-      scene.boundaryAnchors,
-      scene.width,
-      scene.height,
-      theme,
-      options.viewport.scale,
-    );
+  const ctxSurfaceAnchors = filterStreetLayoutBoundaryAnchors(
+    scene.boundaryAnchors,
+    scene.streetLayout,
+    scene.width,
+    scene.height,
+  );
+  if (ctxSurfaceAnchors.length > 0) {
+    if (scene.streetLayout) {
+      drawStreetLayoutBoundaryAnchors(
+        ctx,
+        ctxSurfaceAnchors,
+        scene.streetLayout,
+        scene.width,
+        scene.height,
+        theme,
+        options.viewport.scale,
+      );
+    } else {
+      drawBoundaryAnchors(
+        ctx,
+        ctxSurfaceAnchors,
+        scene.width,
+        scene.height,
+        theme,
+        options.viewport.scale,
+      );
+    }
   }
 
   if (options.renderInteractiveOnCanvas) {
-    const streetLandmarkIds = new Set<string>(
-      (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
-    );
-    if (visibility.settlements) {
+    if (visibility.settlements && !scene.streetLayout) {
       for (const s of scene.settlements) {
-        if (streetLandmarkIds.has(s.id)) continue;
         drawSettlementIcon(ctx, s, theme, scaleComp);
       }
     }
@@ -4994,7 +5184,7 @@ export function renderSceneToContext(
     if (visibility.labels && scene.labels.length > 0) {
       const visibleBounds = getVisibleWorldBounds(options.viewport);
       const baseLabels = filterLabelsByVisibility(scene.labels, visibility).filter(
-        (lbl) => !(lbl.layer === 'settlements' && streetLandmarkIds.has(lbl.entityId)),
+        (lbl) => !(scene.streetLayout && lbl.layer === 'settlements'),
       );
       const positioned = layoutVisibleLabels(
         baseLabels,

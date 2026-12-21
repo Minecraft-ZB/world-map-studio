@@ -23,6 +23,10 @@ import type {
 } from '../schema';
 import { estimateTextWidth } from './labels';
 
+/** Local classical serif font stack (zero external CDN requests). */
+export const CLASSICAL_SERIF_FONT =
+  '"Noto Serif SC", "Songti SC", "STSong", "Georgia", "Palatino", serif';
+
 /* -------------------------------------------------------------------------- */
 /* Color Manipulation & Cached 2.5D Pitched Roof Slope Derivation             */
 /* -------------------------------------------------------------------------- */
@@ -132,16 +136,16 @@ export function derivePitchedRoofColors(
     shaded = rgbToHex(rgb.r * 0.9, rgb.g * 0.9, rgb.b * 0.92);
     crest = 'rgba(255, 255, 255, 0.72)';
   } else if (isDark) {
-    // Tactical / subterranean lighting: crisp cool-lit NW facet + deep nocturnal SE facet
+    // Dark slate-indigo & antique gold copperplate engraving: crisp lit NW slope + deep nocturnal SE slope
     lit = rgbToHex(
-      rgb.r + (255 - rgb.r) * 0.16,
-      rgb.g + (255 - rgb.g) * 0.17,
-      rgb.b + (255 - rgb.b) * 0.18,
+      rgb.r + (235 - rgb.r) * 0.17,
+      rgb.g + (222 - rgb.g) * 0.14,
+      rgb.b + (195 - rgb.b) * 0.08,
     );
-    shaded = rgbToHex(rgb.r * 0.72, rgb.g * 0.73, rgb.b * 0.77);
+    shaded = rgbToHex(rgb.r * 0.66, rgb.g * 0.68, rgb.b * 0.74);
     crest = isUnderworld
-      ? 'rgba(253, 224, 171, 0.42)'
-      : 'rgba(203, 213, 225, 0.44)';
+      ? 'rgba(235, 198, 132, 0.42)'
+      : 'rgba(214, 180, 114, 0.44)';
   } else if (themeId === 'modern-atlas') {
     // Modern aerial atlas: crisp sunlit NW slope + cool slate-shaded SE slope
     lit = rgbToHex(
@@ -152,14 +156,15 @@ export function derivePitchedRoofColors(
     shaded = rgbToHex(rgb.r * 0.81, rgb.g * 0.8, rgb.b * 0.83);
     crest = 'rgba(255, 255, 255, 0.56)';
   } else {
-    // Parchment-fantasy: warm sunlit terracotta/slate NW face + rich umber-shaded SE face
+    // Parchment-fantasy copperplate watercolor (Braun & Hogenberg 1572):
+    // Warm sunlit NW facet + deeper sepia-umber shaded SE facet
     lit = rgbToHex(
-      rgb.r + (255 - rgb.r) * 0.19,
-      rgb.g + (255 - rgb.g) * 0.16,
-      rgb.b + (255 - rgb.b) * 0.09,
+      rgb.r + (246 - rgb.r) * 0.2,
+      rgb.g + (234 - rgb.g) * 0.15,
+      rgb.b + (208 - rgb.b) * 0.08,
     );
-    shaded = rgbToHex(rgb.r * 0.79, rgb.g * 0.77, rgb.b * 0.75);
-    crest = 'rgba(255, 248, 232, 0.54)';
+    shaded = rgbToHex(rgb.r * 0.71, rgb.g * 0.67, rgb.b * 0.64);
+    crest = 'rgba(248, 236, 206, 0.52)';
   }
 
   const res: PitchedRoofShadingColors = { base: baseHex, lit, shaded, crest };
@@ -1372,13 +1377,15 @@ export function resolveDistrictLabelTracking(name: string, scaleComp: number): n
 /* Warm Varied Atlas Roof Palette Modulation                                  */
 /* -------------------------------------------------------------------------- */
 
+// Aged low-saturation Braun & Hogenberg 1572 copperplate watercolor roof palette:
+// oxblood, warm umber, muted terracotta, dusty ochre, slate-taupe
 const PARCHMENT_ROOF_SWATCHES = {
-  palace: ['#a86248', '#b06d50', '#9f5944', '#b87654'] as const,
-  inner: ['#8f6a56', '#7b7c82', '#9c6e54', '#867568', '#a37252'] as const,
-  middle: ['#b8734d', '#c28358', '#aa6b48', '#bc8b5e', '#c67d52', '#9e7558'] as const,
-  outer: ['#c88f64', '#be7d54', '#cf9c6f', '#b58460', '#c97e56', '#a88766'] as const,
-  workshop: ['#8e7663', '#80756e', '#9a7e68', '#787878'] as const,
-  dock: ['#8f7760', '#7e7d78', '#a08162', '#877668'] as const,
+  palace: ['#8f483b', '#9b5542', '#7f4036', '#a05e46'] as const,
+  inner: ['#7e5b49', '#6e6a65', '#8a5d47', '#78665a', '#916248', '#745e53'] as const,
+  middle: ['#a16044', '#ab6e4c', '#92563e', '#a77854', '#ad6746', '#866450'] as const,
+  outer: ['#b27d58', '#a36a48', '#ba8b61', '#9a7153', '#ad6b49', '#90765c'] as const,
+  workshop: ['#7b6858', '#6d655f', '#866f5b', '#696560'] as const,
+  dock: ['#7b6754', '#6c6963', '#897057', '#73665b'] as const,
 } as const;
 
 const MODERN_ROOF_SWATCHES = {
@@ -1685,4 +1692,297 @@ export function hitTestMonumentalStreet(
   }
 
   return bestSeg;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 12 Copperplate Hand-Drawn Ink Jitter, Water Ripples & Orchards       */
+/* -------------------------------------------------------------------------- */
+
+function hashIntMix(a: number, b: number, c: number): number {
+  let h = (a ^ Math.imul(b + 0x9e3779b9, 0x85ebca6b) ^ Math.imul(c + 0x27d4eb2d, 0xc2b2ae35)) >>> 0;
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x2c1b3c6d) >>> 0;
+  h ^= h >>> 12;
+  h = Math.imul(h, 0x297a2d39) >>> 0;
+  h ^= h >>> 15;
+  return h >>> 0;
+}
+
+function seedToInt(seed: number | string): number {
+  if (typeof seed === 'number' && Number.isFinite(seed)) {
+    return (Math.floor(seed) ^ 0x5bd1e995) >>> 0;
+  }
+  return hashText(String(seed));
+}
+
+/**
+ * Fast, deterministic pure-TS hand-drawn ink wobble helper shared 1:1 between
+ * Canvas 2D and SVG export. Subdivides spans longer than `maxStep` and applies
+ * subtle perpendicular displacement scaled by `amp`, pinning exact endpoints for
+ * open polylines so street/wall junctions remain watertight.
+ */
+export function jitterPolyline(
+  points: readonly Vec2[],
+  seed: number | string,
+  amp = 0.65,
+  maxStep = 14,
+  closed = false,
+): Vec2[] {
+  const n = points.length;
+  if (n < 2 || amp <= 0.01) {
+    return points.map((p) => [p[0], p[1]]);
+  }
+  const s = seedToInt(seed);
+  const safeMaxStep = Math.max(2.5, maxStep);
+  const out: Vec2[] = [];
+  const segCount = closed ? n : n - 1;
+
+  for (let i = 0; i < segCount; i += 1) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) continue;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const steps = Math.max(1, Math.min(20, Math.ceil(len / safeMaxStep)));
+
+    for (let k = 0; k < steps; k += 1) {
+      const t = k / steps;
+      let px = a[0] + dx * t;
+      let py = a[1] + dy * t;
+      // Pin exact endpoints for open polylines so road/wall joints never tear open
+      const isPinned = !closed && i === 0 && k === 0;
+      if (!isPinned) {
+        const h1 = hashIntMix(s, i, k * 2 + 1) / 4294967295;
+        const h2 = hashIntMix(s, i, k * 2 + 2) / 4294967295;
+        const env = closed ? 1 : Math.sin(Math.PI * Math.min(1, Math.max(0.08, (i + t) / segCount)));
+        const nDisp = (h1 * 2 - 1) * amp * (0.45 + 0.55 * env);
+        const tDisp = (h2 * 2 - 1) * amp * 0.16;
+        px += nx * nDisp + (dx / len) * tDisp;
+        py += ny * nDisp + (dy / len) * tDisp;
+      }
+      out.push([px, py]);
+    }
+  }
+
+  if (!closed) {
+    const last = points[n - 1];
+    out.push([last[0], last[1]]);
+  }
+  return out;
+}
+
+/**
+ * Convenience wrapper returning a deterministically hand-jittered closed polygon ring.
+ */
+export function jitterClosedRing(
+  ring: readonly Vec2[],
+  seed: number | string,
+  amp = 0.6,
+  maxStep = 16,
+): Vec2[] {
+  const clean = cleanOpenRing(ring);
+  if (clean.length < 3 || amp <= 0.01) return clean;
+  return jitterPolyline(clean, seed, amp, maxStep, true);
+}
+
+/**
+ * Generates deterministic copperplate curved ripple wavelets running inside rivers,
+ * canals, harbors, and bays (pure TS, strictly inside `wf.polygon`, nonzero winding only).
+ * Shared 1:1 between Canvas 2D and True-Vector SVG export.
+ */
+export function computeWaterRippleSegments(
+  wf: StreetWaterFeature,
+  unitScale = 1,
+): Vec2[][] {
+  if (wf.polygon.length < 3) return [];
+  const safeScale = Math.max(0.34, Math.min(1.35, unitScale));
+  const ring = cleanOpenRing(wf.polygon);
+  if (ring.length < 3) return [];
+  const [minX, minY, maxX, maxY] = computeRingBBox(ring);
+  const w = maxX - minX;
+  const h = maxY - minY;
+  if (w < 6 || h < 6) return [];
+
+  const waves: Vec2[][] = [];
+  const s = seedToInt(wf.id);
+
+  // Determine dominant flow angle from centerline when available; bays/harbors use gentle horizontal etchings
+  let flowAngle = 0;
+  if ((wf.kind === 'river' || wf.kind === 'canal') && wf.centerline && wf.centerline.length >= 2) {
+    const p0 = wf.centerline[0];
+    const p1 = wf.centerline[wf.centerline.length - 1];
+    if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 10) {
+      flowAngle = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
+    }
+  } else if (wf.kind === 'harbor') {
+    flowAngle = 0.04;
+  }
+
+  const [cx, cy] = computeAreaCentroid(ring);
+  const cosA = Math.cos(flowAngle);
+  const sinA = Math.sin(flowAngle);
+
+  // Transform ring bounding box into flow-aligned frame
+  let lMinX = Infinity;
+  let lMaxX = -Infinity;
+  let lMinY = Infinity;
+  let lMaxY = -Infinity;
+  for (let i = 0; i < ring.length; i += 1) {
+    const dx = ring[i][0] - cx;
+    const dy = ring[i][1] - cy;
+    const lx = dx * cosA + dy * sinA;
+    const ly = -dx * sinA + dy * cosA;
+    if (lx < lMinX) lMinX = lx;
+    if (lx > lMaxX) lMaxX = lx;
+    if (ly < lMinY) lMinY = ly;
+    if (ly > lMaxY) lMaxY = ly;
+  }
+
+  const isBay = wf.kind === 'harbor' || wf.kind === 'pond';
+  const rowStep = Math.max(4.5, (isBay ? 13.5 : 8.2) * Math.max(0.68, safeScale));
+  const waveBaseLen = Math.max(12, (isBay ? 34 : 26) * Math.max(0.7, safeScale));
+  const waveAmp = Math.max(0.55, 1.35 * Math.max(0.65, safeScale));
+  const maxWaves = isBay ? 150 : 180;
+  const effRowStep = Math.max(rowStep, (lMaxY - lMinY) / (isBay ? 28 : 22));
+
+  let rowIdx = 0;
+  for (let ly = lMinY + effRowStep * 0.6; ly < lMaxY - effRowStep * 0.4; ly += effRowStep) {
+    rowIdx += 1;
+    const rowShift = ((hashIntMix(s, rowIdx, 7) % 100) / 100) * waveBaseLen;
+    let lx = lMinX + rowShift * 0.55;
+    let colIdx = 0;
+    while (lx < lMaxX - waveBaseLen * 0.35 && waves.length < maxWaves) {
+      colIdx += 1;
+      const rHash = hashIntMix(s, rowIdx, colIdx);
+      const skip = (rHash % 5) === 0;
+      const segLen = waveBaseLen * (0.65 + ((rHash >> 4) & 7) * 0.11);
+      if (!skip) {
+        const samples = 5;
+        const pts: Vec2[] = [];
+        let allInside = true;
+        const phase = ((rHash >> 8) & 15) * 0.42;
+        for (let k = 0; k < samples; k += 1) {
+          const t = k / (samples - 1);
+          const u = lx + segLen * t;
+          const v = ly + Math.sin(t * Math.PI * 2 + phase) * waveAmp;
+          const wx = cx + u * cosA - v * sinA;
+          const wy = cy + u * sinA + v * cosA;
+          if (!pointInRing([wx, wy], ring)) {
+            allInside = false;
+            break;
+          }
+          pts.push([wx, wy]);
+        }
+        if (allInside && pts.length >= 3) {
+          waves.push(pts);
+        }
+      }
+      lx += segLen + waveBaseLen * (0.38 + ((rHash >> 12) & 7) * 0.12);
+    }
+    if (waves.length >= maxWaves) break;
+  }
+
+  return waves;
+}
+
+export interface OrchardTreeDot {
+  pos: Vec2;
+  r: number;
+}
+
+/**
+ * Deterministically selects orchard tree positions inside roughly 1/3 of outer
+ * farm parcels so agricultural transition rings match Braun & Hogenberg's 1572 Paris.
+ */
+export function computeFarmOrchardTrees(
+  polygon: readonly Vec2[],
+  blockId: string,
+  unitScale = 1,
+): OrchardTreeDot[] {
+  const ring = cleanOpenRing(polygon);
+  if (ring.length < 3) return [];
+  const h = hashText(blockId);
+  if ((h % 3) !== 0) return [];
+
+  const [cx, cy] = computeAreaCentroid(ring);
+  const angle = longestEdgeAngle(ring);
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (let i = 0; i < ring.length; i += 1) {
+    const dx = ring[i][0] - cx;
+    const dy = ring[i][1] - cy;
+    const u = dx * cosA + dy * sinA;
+    const v = -dx * sinA + dy * cosA;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+
+  const safeScale = Math.max(0.45, Math.min(1.2, unitScale));
+  const stepU = Math.max(10, 18 * safeScale);
+  const stepV = Math.max(10, 16 * safeScale);
+  if (maxU - minU < stepU * 1.4 || maxV - minV < stepV * 1.4) return [];
+
+  const out: OrchardTreeDot[] = [];
+  const inset = Math.max(5, 7 * safeScale);
+  let ri = 0;
+  for (let v = minV + inset; v <= maxV - inset && out.length < 18; v += stepV) {
+    ri += 1;
+    let ci = 0;
+    for (let u = minU + inset; u <= maxU - inset && out.length < 18; u += stepU) {
+      ci += 1;
+      const th = hashIntMix(h, ri, ci);
+      if ((th % 5) === 0) continue;
+      const ju = (((th >> 4) & 7) / 7 - 0.5) * stepU * 0.24;
+      const jv = (((th >> 8) & 7) / 7 - 0.5) * stepV * 0.24;
+      const wx = cx + (u + ju) * cosA - (v + jv) * sinA;
+      const wy = cy + (u + ju) * sinA + (v + jv) * cosA;
+      if (!pointInRing([wx, wy], ring)) continue;
+      const r = Math.max(1.9, (2.7 + ((th >> 12) & 3) * 0.45) * safeScale);
+      out.push({ pos: [wx, wy], r });
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes delicate muted hedgerow bush dots hugging farm parcel boundaries.
+ */
+export function computeFarmHedgerowDots(
+  polygon: readonly Vec2[],
+  blockId: string,
+  unitScale = 1,
+): OrchardTreeDot[] {
+  const ring = cleanOpenRing(polygon);
+  if (ring.length < 3) return [];
+  const h = hashText(blockId);
+  const safeScale = Math.max(0.45, Math.min(1.2, unitScale));
+  const spacing = Math.max(9, 15 * safeScale);
+  const out: OrchardTreeDot[] = [];
+
+  for (let i = 0; i < ring.length && out.length < 28; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < spacing * 1.1) continue;
+    const steps = Math.max(1, Math.min(7, Math.floor(len / spacing)));
+    for (let k = 0; k < steps && out.length < 28; k += 1) {
+      const th = hashIntMix(h, i, k + 11);
+      if ((th % 4) === 0) continue;
+      const t = (k + 0.35 + ((th & 7) / 7) * 0.3) / steps;
+      const r = Math.max(1.1, (1.45 + ((th >> 5) & 3) * 0.32) * safeScale);
+      out.push({ pos: [a[0] + dx * t, a[1] + dy * t], r });
+    }
+  }
+  return out;
 }

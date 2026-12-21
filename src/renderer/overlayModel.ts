@@ -12,6 +12,7 @@ import {
   createDefaultLayerVisibility,
   type AnnotationEntity,
   type BBox,
+  type BoundaryAnchor,
   type LayerVisibility,
   type MapScaleConfig,
   type RenderScene,
@@ -19,6 +20,7 @@ import {
   type SettlementEntity,
   type SettlementKind,
   type SettlementStatus,
+  type StreetLayoutScene,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
@@ -33,6 +35,7 @@ import {
   resolveOverlayPinColor,
 } from './drawSymbols';
 import { getLabelLetterSpacing, layoutVisibleLabels } from './labels';
+import { CLASSICAL_SERIF_FONT, pointInRing } from './streetLayoutGeometry';
 import {
   computeScaleBarMetrics,
   getVisibleWorldBounds,
@@ -43,6 +46,76 @@ import {
 } from './viewport';
 
 export const MAX_INTERACTIVE_OVERLAY_NODES = 280;
+
+/**
+ * On street-layout city maps, hides inherited/generated overworld dashed routes
+ * (`source !== 'manual'` or `kind === 'air_lane'`) so they never slash across the
+ * city interior, palace courtyard, or open sea. Real streets, rails, bridges, and
+ * sea lanes are rendered natively inside `drawStreetLayout`.
+ */
+export function filterStreetLayoutRoutes(
+  routes: readonly RouteEntity[],
+  hasStreetLayout: boolean,
+): readonly RouteEntity[] {
+  if (!hasStreetLayout || routes.length === 0) return routes;
+  return routes.filter((r) => r.source === 'manual' && r.kind !== 'air_lane');
+}
+
+/**
+ * Filters external edge signpost anchors (`boundaryAnchors`) on street-layout cities:
+ *   - Drops `air_lane` airplane pills over historic copperplate cities
+ *   - Drops land `road` / `railway` anchors whose edge point falls inside open harbor/sea water
+ *     (preventing road pills like "南门大道" from floating in open ocean!)
+ */
+export function filterStreetLayoutBoundaryAnchors(
+  anchors: readonly BoundaryAnchor[] | undefined,
+  layout: StreetLayoutScene | undefined,
+  sceneWidth: number,
+  sceneHeight: number,
+): readonly BoundaryAnchor[] {
+  if (!anchors || anchors.length === 0) return [];
+  if (!layout) return anchors;
+
+  const harborPolys = (layout.waterFeatures ?? [])
+    .filter((wf) => wf.kind === 'harbor' && wf.polygon.length >= 3)
+    .map((wf) => wf.polygon);
+
+  const isInsideOpenSea = (pt: Vec2): boolean => {
+    for (let i = 0; i < harborPolys.length; i += 1) {
+      if (pointInRing(pt, harborPolys[i])) return true;
+    }
+    return false;
+  };
+
+  return anchors.filter((anchor) => {
+    if (anchor.kind === 'air_lane') return false;
+    if (anchor.kind === 'road' || anchor.kind === 'railway') {
+      const x = Number.isFinite(anchor.position[0])
+        ? anchor.position[0]
+        : anchor.edge === 'west'
+          ? 0
+          : anchor.edge === 'east'
+            ? sceneWidth
+            : anchor.edgeOffset * sceneWidth;
+      const y = Number.isFinite(anchor.position[1])
+        ? anchor.position[1]
+        : anchor.edge === 'north'
+          ? 0
+          : anchor.edge === 'south'
+            ? sceneHeight
+            : anchor.edgeOffset * sceneHeight;
+      // Probe slightly inward from the canvas edge to catch harbors touching the shoreline
+      const probeX =
+        anchor.edge === 'west' ? x + 28 : anchor.edge === 'east' ? x - 28 : x;
+      const probeY =
+        anchor.edge === 'north' ? y + 28 : anchor.edge === 'south' ? y - 28 : y;
+      if (isInsideOpenSea([x, y]) || isInsideOpenSea([probeX, probeY])) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
 
 export interface OverlayInteractionState {
   selectedEntityId?: string | null;
@@ -509,12 +582,16 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 2. Settlements (3-tier LOD filtered on world maps; all floor/street landmarks projected cleanly)
+  // 2. Settlements (on street-layout cities, suppress redundant parent `center-settlement` star badge
+  //    and any stray neighbor overworld settlements so only interactive city landmarks project!)
   const projectedSettlementIds = new Set<string>();
   if (visibility.settlements && effectiveSettlements.length > 0 && remainingBudget > 0) {
     const settlementCap = Math.min(remainingBudget, Math.max(40, Math.floor(budgetCap * 0.42)));
     const visibleSettlements = effectiveSettlements
       .filter((s) => {
+        if (hasStreetLayout) {
+          return streetLandmarkEntityIds.has(s.id);
+        }
         if (isStreetOrFloor || boostedIds.has(s.id) || lodTier === 'detail') return true;
         if (lodTier === 'region') {
           return s.kind !== 'village' && s.kind !== 'ruin';
@@ -595,7 +672,9 @@ export function buildInteractiveOverlayModel(
       projectedSettlementIds.add(s.id);
       remainingBudget -= 1;
 
-      if ((selected || hovered || highlighted) && remainingBudget > 0) {
+      // Suppress plastic circular highlight rings over copperplate street-layout landmarks
+      // (MapViewport renders a subtle warm-gold engraved polygon outline glow instead!)
+      if (!isStreetLandmark && (selected || hovered || highlighted) && remainingBudget > 0) {
         highlights.push({
           id: `hl_stl_${s.id}`,
           entityId: s.id,
@@ -801,8 +880,9 @@ export function buildInteractiveOverlayModel(
       }
       if (lbl.layer === 'settlements') {
         if (!visibility.settlements) return false;
-        // Avoid double-layered overlapping text when `drawStreetLayout` already renders the landmark title
-        if (streetLandmarkEntityIds.has(lbl.entityId)) return false;
+        // On street-layout cities, ALL landmark titles are drawn directly in classical serif
+        // by `drawStreetLayout`; suppress redundant parent/neighbor settlement labels entirely!
+        if (hasStreetLayout) return false;
         if (effectiveSettlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
           return false;
         }
@@ -845,7 +925,10 @@ export function buildInteractiveOverlayModel(
         worldPosition: lbl.anchorPosition,
         screenPosition,
         fontSize: lbl.computedFontSize,
-        fontFamily: resolveLabelFontFamily(lbl, theme),
+        fontFamily:
+          hasStreetLayout && theme.id !== 'modern-atlas'
+            ? CLASSICAL_SERIF_FONT
+            : resolveLabelFontFamily(lbl, theme),
         fontWeight:
           lbl.style === 'realm' || lbl.style === 'capital'
             ? 700

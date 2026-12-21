@@ -121,6 +121,7 @@ export {
   splitWallRingByGates,
   normalizeUprightAngleRad,
   computeStreetLabelPlacements,
+  drawStreetLayoutBoundaryAnchors,
   renderStreetLayoutToContext,
   renderStreetLayoutOnionSkinToContext,
   buildStreetLayoutSvg,
@@ -132,7 +133,11 @@ export {
 } from './drawStreetLayout';
 
 export {
+  CLASSICAL_SERIF_FONT,
   MONUMENTAL_STREET_SELECTION_PREFIX,
+  computeFarmHedgerowDots,
+  computeFarmOrchardTrees,
+  computeWaterRippleSegments,
   derivePitchedRoofColors,
   computePitchedRoofFacets,
   computeBridgeDimensions,
@@ -141,6 +146,8 @@ export {
   hitTestMonumentalStreet,
   isElevatedMonumentalStreet,
   isMonumentalStreet,
+  jitterClosedRing,
+  jitterPolyline,
   resolveDistrictLabelTracking,
   orientRingForNonZero,
   resolveStreetWallRings,
@@ -150,6 +157,7 @@ export {
   type BridgeDrawDimensions,
   type MonumentalPierStation,
   type MonumentalBridgeGeometry,
+  type OrchardTreeDot,
   type TreeCanopyLobe,
   type PitchedRoofShadingColors,
   type PitchedRoofFacetGeometry,
@@ -192,6 +200,8 @@ export {
 export {
   MAX_INTERACTIVE_OVERLAY_NODES,
   buildInteractiveOverlayModel,
+  filterStreetLayoutBoundaryAnchors,
+  filterStreetLayoutRoutes,
   type OverlayInteractionState,
   type OverlaySettlementNode,
   type OverlayLabelNode,

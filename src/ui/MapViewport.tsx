@@ -176,8 +176,8 @@ function renderSettlementGlyph(
   const r = node.radius;
   const isRuined = node.status === 'ruined';
 
-  // Composite RPG landmarks are drawn with full architectural footprints & titles on Canvas 2D;
-  // render a transparent interactive hotspot here to avoid double icons/overlapping text.
+  // Hand-drawn copperplate landmarks are rendered directly in the Canvas 2D base without app stickers;
+  // render a completely transparent interactive hit target (subtle warm-gold polygon outline glow is drawn separately in SVG!).
   if (node.isStreetLandmark) {
     const hitR = Math.max(15, r + 6);
     return (
@@ -191,25 +191,19 @@ function renderSettlementGlyph(
           cx={x}
           cy={y}
           r={hitR}
-          fill={isDragging ? accentColor : 'transparent'}
-          fillOpacity={isDragging ? 0.16 : 0}
-          stroke={isDragging || node.selected ? accentColor : node.hovered ? accentColor : 'none'}
-          strokeWidth={isDragging || node.selected ? 2 : 1.5}
-          strokeDasharray={node.hovered && !node.selected && !isDragging ? '4 3' : undefined}
+          fill={isDragging ? '#c99a3f' : 'transparent'}
+          fillOpacity={isDragging ? 0.14 : 0}
+          stroke="none"
         />
         {hasChildMap && (
           <g aria-hidden="true">
             <circle
               cx={x + hitR * 0.72}
               cy={y - hitR * 0.72}
-              r={4.6}
-              fill={accentColor}
-              stroke={node.haloColor}
-              strokeWidth={1.4}
-            />
-            <polygon
-              points={`${x + hitR * 0.72},${y - hitR * 0.72 - 2.2} ${x + hitR * 0.72 + 2.2},${y - hitR * 0.72} ${x + hitR * 0.72},${y - hitR * 0.72 + 2.2} ${x + hitR * 0.72 - 2.2},${y - hitR * 0.72}`}
-              fill="#ffffff"
+              r={3.8}
+              fill="#b0843c"
+              stroke="#f2e6cb"
+              strokeWidth={1.1}
             />
           </g>
         )}
@@ -2049,7 +2043,12 @@ export function MapViewport({ studio }: MapViewportProps) {
             const zAnn = (activeZLayer.annotations ?? []).find(
               (a) => Math.hypot(a.position[0] - worldPt[0], a.position[1] - worldPt[1]) <= tol * 1.25,
             );
-            nextHover = zAnn?.id ?? null;
+            if (zAnn) {
+              nextHover = zAnn.id;
+            } else {
+              const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, tol);
+              nextHover = hitStreet ? `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}` : null;
+            }
           }
         }
         const hit =
@@ -2069,6 +2068,12 @@ export function MapViewport({ studio }: MapViewportProps) {
             hit.kind === 'region'
               ? (hit.entityId ?? null)
               : null;
+        }
+        if (nextHover === null && scene.streetLayout) {
+          const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, tol);
+          if (hitStreet) {
+            nextHover = `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}`;
+          }
         }
         if (nextHover !== hoveredEntityId) {
           setHoveredEntityId(nextHover);
@@ -3087,6 +3092,72 @@ export function MapViewport({ studio }: MapViewportProps) {
             </g>
           ))}
         </g>
+
+        {/* 2.1b Warm-Gold Engraved Copperplate Outline Glow for Hovered/Selected Landmarks & Monumental Bridges */}
+        {scene.streetLayout && (hoveredEntityId || selection?.entityId) && (
+          <g id="wms-ov-street-hover-glow">
+            {(scene.streetLayout.landmarks ?? []).map((lm) => {
+              const isSelected = selection?.entityId === lm.entityId;
+              const isHovered = hoveredEntityId === lm.entityId;
+              if (!isSelected && !isHovered) return null;
+              const poly = lm.courtyard && lm.courtyard.length >= 3 ? lm.courtyard : lm.footprint;
+              if (!poly || poly.length < 3) return null;
+              const screenPts = pointsToSvgAttr(poly.map((p) => worldToScreen(p, viewport)));
+              return (
+                <g key={`glow_lm_${lm.id}`} aria-hidden="true">
+                  <polygon
+                    points={screenPts}
+                    fill="#c89a3f"
+                    fillOpacity={isSelected ? 0.14 : 0.08}
+                    stroke="#edd082"
+                    strokeOpacity={isSelected ? 0.65 : 0.45}
+                    strokeWidth={isSelected ? 5.5 : 4.2}
+                    strokeLinejoin="round"
+                  />
+                  <polygon
+                    points={screenPts}
+                    fill="none"
+                    stroke="#b8862b"
+                    strokeOpacity={isSelected ? 0.92 : 0.78}
+                    strokeWidth={isSelected ? 2 : 1.5}
+                    strokeLinejoin="round"
+                  />
+                </g>
+              );
+            })}
+            {(scene.streetLayout.streets ?? []).map((st) => {
+              const keyId = `${MONUMENTAL_STREET_SELECTION_PREFIX}${st.id}`;
+              const isSelected = selection?.entityId === keyId;
+              const isHovered = hoveredEntityId === keyId;
+              if (!isSelected && !isHovered) return null;
+              if (!st.points || st.points.length < 2) return null;
+              const screenPts = pointsToSvgAttr(st.points.map((p) => worldToScreen(p, viewport)));
+              const baseW = Math.max(8, st.width * viewport.scale);
+              return (
+                <g key={`glow_st_${st.id}`} aria-hidden="true">
+                  <polyline
+                    points={screenPts}
+                    fill="none"
+                    stroke="#edd082"
+                    strokeOpacity={isSelected ? 0.55 : 0.38}
+                    strokeWidth={baseW + 6}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <polyline
+                    points={screenPts}
+                    fill="none"
+                    stroke="#b8862b"
+                    strokeOpacity={isSelected ? 0.9 : 0.75}
+                    strokeWidth={isSelected ? 2.4 : 1.8}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
 
         {/* 2.2 Dynamic Overlay Trajectories (rendered beneath pins & settlements) */}
         <g id="wms-ov-paths">

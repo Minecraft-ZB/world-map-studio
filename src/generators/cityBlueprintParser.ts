@@ -330,6 +330,8 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           name: '帝国凯旋大道',
           tierId: 'floor-1f',
           kind: 'arterial',
+          style: 'grand_avenue',
+          widthMeters: 22,
           summary: '贯穿外郭、内城直抵紫曜帝宫正门的宏伟石砌礼仪主道。',
         },
         {
@@ -756,6 +758,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'waterfront',
+          ringHint: 'outer',
           summary: '可停泊远洋巨舰的深水栈桥泊位与关税货栈，商船与快艇终日川流不息。',
         },
         {
@@ -765,6 +768,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '紧邻海港广场的宏伟拱廊商馆，香料、丝绸、海图与冒险补给琳琅满目。',
         },
         {
@@ -774,6 +778,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '面向港湾的木石双层大厅，常发布远海探险、岛屿护航与海怪清剿委托。',
         },
         {
@@ -783,6 +788,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'core',
+          ringHint: 'outer',
           summary: '扼守内陆高地的白石议政堡垒，俯瞰整座弯月海湾与入港航道。',
         },
         {
@@ -792,6 +798,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'waterfront',
+          ringHint: 'outer',
           summary: '推窗即见白帆桅杆的临岸旅店，船长与异乡旅商最钟爱的落脚处。',
         },
         {
@@ -801,6 +808,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '朗姆酒与海盐气息交织的传奇老酒馆，总能打听到沉船宝藏与海盗航线。',
         },
         {
@@ -810,6 +818,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'workshop',
+          ringHint: 'outer',
           summary: '专精锚链锻造、防锈弯刀与舰炮修补的临港工坊。',
         },
         {
@@ -819,6 +828,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'small',
           districtHint: 'underworld',
+          ringHint: 'outer',
           summary: '藏于旧货栈暗巷深处的秘密交易窝点，流通违禁古物与走私海图。',
         },
       ],

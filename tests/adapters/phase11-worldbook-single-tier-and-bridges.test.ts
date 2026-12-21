@@ -265,16 +265,16 @@ describe('Phase 11 ③: External Overworld Settlement Exclusion Firewall (Defect
         key: ['银澜王都'],
         keysecondary: [],
         content: [
-          '银澜王都为内陆都城，商路通往红叶镇、白鸥港。',
-          '核心地标: 银澜议政厅、红叶酒馆、红叶镇、白鸥城、铁山堡',
+          '银澜王都为内陆都城，商路通往枫溪镇、白鸥港。',
+          '核心地标: 银澜议政厅、枫溪酒馆、枫溪镇、白鸥城、铁山堡',
         ].join('\n'),
       },
       {
         uid: 11,
-        comment: '[城镇] 红叶镇',
-        key: ['红叶镇', '银澜王都'],
+        comment: '[城镇] 枫溪镇',
+        key: ['枫溪镇', '银澜王都'],
         keysecondary: [],
-        content: '位于银澜王都以北两百公里的山谷小镇，以红枫闻名。',
+        content: '位于银澜王都以北两百公里的山谷小镇，以枫林溪流闻名。',
       },
       {
         uid: 12,
@@ -294,24 +294,24 @@ describe('Phase 11 ③: External Overworld Settlement Exclusion Firewall (Defect
 
     const index = indexWorldbookText(wbJson, 'generic-exclusion.json');
     const q = queryWorldbookForCity(index, '银澜王都', {
-      excludeSettlementNames: ['银澜王都', '红叶镇', '白鸥港', '铁山堡'],
+      excludeSettlementNames: ['银澜王都', '枫溪镇', '白鸥港', '铁山堡'],
     });
 
     const lmNames = q.landmarks.map((l) => l.name);
     // Excluded sibling settlements (and suffix-swapped 白鸥城) MUST NOT appear
-    expect(lmNames).not.toContain('红叶镇');
+    expect(lmNames).not.toContain('枫溪镇');
     expect(lmNames).not.toContain('白鸥港');
     expect(lmNames).not.toContain('白鸥城');
     expect(lmNames).not.toContain('铁山堡');
-    expect(q.matchedEntries.map((e) => e.cleanTitle)).not.toContain('红叶镇');
+    expect(q.matchedEntries.map((e) => e.cleanTitle)).not.toContain('枫溪镇');
     expect(q.matchedEntries.map((e) => e.cleanTitle)).not.toContain('白鸥港（东海）');
 
-    // Active city itself and unrelated in-city landmark sharing stem (红叶酒馆) MUST stay!
+    // Active city itself and unrelated in-city landmark sharing stem (枫溪酒馆) MUST stay!
     // Note: cleanCityFeatureName strips the redundant city stem prefix ("银澜") from "银澜议政厅" -> "议政厅".
     expect(q.totalMatchedCount).toBeGreaterThanOrEqual(2);
     expect(lmNames).toContain('议政厅');
     expect(lmNames).toContain('翠岚书院');
-    expect(lmNames).toContain('红叶酒馆');
+    expect(lmNames).toContain('枫溪酒馆');
   });
 
   it('collectOtherOverworldSettlementNames excludes active settlement id and title cleanly', () => {
@@ -328,7 +328,7 @@ describe('Phase 11 ③: External Overworld Settlement Exclusion Firewall (Defect
       },
       {
         id: 'stl_town',
-        name: '红叶镇',
+        name: '枫溪镇',
         kind: 'town',
         status: 'thriving',
         position: [600, 300],
@@ -347,7 +347,7 @@ describe('Phase 11 ③: External Overworld Settlement Exclusion Firewall (Defect
     ];
     const excl = collectOtherOverworldSettlementNames(doc, 'stl_cap', '银澜王都内部详图');
     expect(excl).not.toContain('银澜王都');
-    expect(excl).toContain('红叶镇');
+    expect(excl).toContain('枫溪镇');
     expect(excl).toContain('白鸥港');
   });
 });

@@ -36,11 +36,8 @@ export function ToastBanner({
     <div
       role="status"
       aria-live="polite"
-      className={`pointer-events-none fixed inset-x-0 z-40 flex justify-center px-2 sm:px-4 ${
-        offsetForBreadcrumb
-          ? 'top-[98px] sm:top-[104px] md:top-[108px]'
-          : 'top-[98px] sm:top-[104px] md:top-[66px]'
-      }`}
+      data-offset-breadcrumb={offsetForBreadcrumb ? 'true' : 'false'}
+      className="pointer-events-none fixed bottom-20 left-4 z-40 flex max-w-[calc(100vw-2rem)] justify-start sm:bottom-24 sm:left-5 sm:max-w-md"
     >
       <div className="wms-glass-elevated pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:max-w-md sm:rounded-full sm:pl-3.5">
         <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />
