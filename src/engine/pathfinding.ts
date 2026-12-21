@@ -8,6 +8,7 @@ import type { MeshData, RenderScene } from '../schema/engine-contract';
 import type {
   BiomeId,
   MapDocumentV1,
+  RoadDensityTier,
   RouteCreateInput,
   RouteKind,
   SettlementEntity,
@@ -322,11 +323,118 @@ export function findTerrainPath(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Planar Crossing Guard & Road Density Helpers                               */
+/* -------------------------------------------------------------------------- */
+
+function pointsNearlyEqual(p: Vec2, q: Vec2, eps: number): boolean {
+  return Math.abs(p[0] - q[0]) <= eps && Math.abs(p[1] - q[1]) <= eps;
+}
+
+function orient2D(a: Vec2, b: Vec2, c: Vec2): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+/**
+ * Deterministic planar crossing guard: returns `true` iff line segments `a1-a2` and `b1-b2`
+ * strictly intersect in their interiors. Shared endpoints (within `eps`) and collinear/touching
+ * cases return `false`.
+ */
+export function segmentsStrictlyIntersect(
+  a1: Vec2,
+  a2: Vec2,
+  b1: Vec2,
+  b2: Vec2,
+  eps = 1e-6,
+): boolean {
+  if (
+    pointsNearlyEqual(a1, b1, eps) ||
+    pointsNearlyEqual(a1, b2, eps) ||
+    pointsNearlyEqual(a2, b1, eps) ||
+    pointsNearlyEqual(a2, b2, eps)
+  ) {
+    return false;
+  }
+
+  const minAx = a1[0] < a2[0] ? a1[0] : a2[0];
+  const maxAx = a1[0] > a2[0] ? a1[0] : a2[0];
+  const minBx = b1[0] < b2[0] ? b1[0] : b2[0];
+  const maxBx = b1[0] > b2[0] ? b1[0] : b2[0];
+  if (maxAx < minBx - eps || maxBx < minAx - eps) return false;
+
+  const minAy = a1[1] < a2[1] ? a1[1] : a2[1];
+  const maxAy = a1[1] > a2[1] ? a1[1] : a2[1];
+  const minBy = b1[1] < b2[1] ? b1[1] : b2[1];
+  const maxBy = b1[1] > b2[1] ? b1[1] : b2[1];
+  if (maxAy < minBy - eps || maxBy < minAy - eps) return false;
+
+  const d1 = orient2D(a1, a2, b1);
+  const d2 = orient2D(a1, a2, b2);
+  const d3 = orient2D(b1, b2, a1);
+  const d4 = orient2D(b1, b2, a2);
+
+  return (
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+    ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+  );
+}
+
+/**
+ * Computes the dynamic non-MST regional loop quota scaled by settlement count `N` and `density`.
+ */
+export function computeRoadLoopQuota(
+  settlementCount: number,
+  density: RoadDensityTier = 'standard',
+): number {
+  const n = Math.max(0, Math.round(settlementCount));
+  if (n < 3) return 0;
+  switch (density) {
+    case 'sparse':
+      return Math.max(4, Math.round(n * 0.15));
+    case 'dense':
+      return Math.max(16, Math.round(n * 1.15));
+    case 'standard':
+    default:
+      return Math.max(10, Math.round(n * 0.55));
+  }
+}
+
+/**
+ * Computes scaled coastal port sea-lane quota and per-port degree cap.
+ */
+export function computePortSeaLanePlan(
+  portCount: number,
+  density: RoadDensityTier = 'standard',
+): { quota: number; maxDegree: number } {
+  const count = Math.max(0, Math.round(portCount));
+  if (count < 2) return { quota: 0, maxDegree: 2 };
+  switch (density) {
+    case 'sparse':
+      return {
+        quota: Math.max(2, Math.round(count * 0.75)),
+        maxDegree: 2,
+      };
+    case 'dense':
+      return {
+        quota: Math.max(4, Math.round(count * 1.25)),
+        maxDegree: 3,
+      };
+    case 'standard':
+    default:
+      return {
+        quota: Math.max(3, count),
+        maxDegree: 2,
+      };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Smart Neighboring-Settlement Road Network Completion                       */
 /* -------------------------------------------------------------------------- */
 
 export interface SmartRoadCompletionOptions {
-  /** Maximum additional non-MST Gabriel-graph loop roads to create (default 6). */
+  /** Road network density tier ('sparse' | 'standard' | 'dense', default 'standard'). */
+  density?: RoadDensityTier;
+  /** Explicit override for additional non-MST loop roads (honored verbatim when provided). */
   maxExtraLoops?: number;
   /** Whether to connect coastal ports and separated islands via sea lanes (default true). */
   includeSeaLanes?: boolean;
@@ -508,11 +616,12 @@ class DisjointSet {
 }
 
 /**
- * Pure planner that computes a natural, non-spaghetti neighboring road & sea-lane network
+ * Pure planner that computes a natural, planar-clean neighboring road & sea-lane network
  * across existing settlements using:
  * 1. Realm/province-aware weighted Minimum Spanning Tree (Kruskal MST);
- * 2. Planar Gabriel-graph moderate regional loops (bounded by `maxExtraLoops`, default 6);
- * 3. Cross-sea shipping lanes between coastal ports (`includeSeaLanes !== false`).
+ * 2. Planar-clean Gabriel-graph regional loops (+ relaxed trade/cross-border links in `'dense'`),
+ *    strictly guarded against X-crossings via `segmentsStrictlyIntersect`;
+ * 3. Density-scaled cross-sea shipping lanes between coastal ports (`includeSeaLanes !== false`).
  *
  * Automatically skips settlement pairs already directly linked by any existing route,
  * and uses terrain-weighted A* when land topography is available or 3–5 gentle curved
@@ -523,7 +632,7 @@ export function planSmartRoadNetwork(
   scene: RenderScene,
   options?: SmartRoadCompletionOptions,
 ): SmartRoadCompletionResult {
-  const maxExtraLoops = Math.max(0, Math.round(options?.maxExtraLoops ?? 6));
+  const density: RoadDensityTier = options?.density ?? 'standard';
   const includeSeaLanes = options?.includeSeaLanes !== false;
 
   const allSettlements = doc.layers.settlements;
@@ -535,12 +644,22 @@ export function planSmartRoadNetwork(
     return { routesToCreate: [], skippedExistingPairs: 0 };
   }
 
+  const maxExtraLoops =
+    options?.maxExtraLoops !== undefined
+      ? Math.max(0, Math.round(options.maxExtraLoops))
+      : computeRoadLoopQuota(nodes.length, density);
+
   const width = doc.coordinateSystem.width;
   const height = doc.coordinateSystem.height;
   const maxSpan = Math.max(width, height);
 
-  // 1. Collect all existing directly-connected settlement pairs (explicit IDs + endpoint proximity)
+  // 1. Collect all existing directly-connected settlement pairs AND existing land-route segments
   const existingPairs = new Set<string>();
+  const selectedLandSegments: Array<[Vec2, Vec2]> = [];
+  const nodeById = new Map<string, SettlementEntity>();
+  for (let i = 0; i < nodes.length; i += 1) {
+    nodeById.set(nodes[i].id, nodes[i]);
+  }
   const endpointSnapTolSq = 28 * 28;
   const findNearestNodeId = (pt: Vec2): string | null => {
     let bestId: string | null = null;
@@ -556,19 +675,46 @@ export function planSmartRoadNetwork(
   };
 
   for (const route of doc.layers.routes) {
+    let aId: string | null = null;
+    let bId: string | null = null;
     if (route.fromId && route.toId && route.fromId !== route.toId) {
-      existingPairs.add(makeSettlementPairKey(route.fromId, route.toId));
-      continue;
-    }
-    if (route.waypoints.length >= 2) {
-      const aId = route.fromId ?? findNearestNodeId(route.waypoints[0]);
-      const bId =
-        route.toId ?? findNearestNodeId(route.waypoints[route.waypoints.length - 1]);
+      aId = route.fromId;
+      bId = route.toId;
+      existingPairs.add(makeSettlementPairKey(aId, bId));
+    } else if (route.waypoints.length >= 2) {
+      aId = route.fromId ?? findNearestNodeId(route.waypoints[0]);
+      bId = route.toId ?? findNearestNodeId(route.waypoints[route.waypoints.length - 1]);
       if (aId && bId && aId !== bId) {
         existingPairs.add(makeSettlementPairKey(aId, bId));
       }
     }
+
+    if (route.kind === 'road' || route.kind === 'railway') {
+      const pA =
+        (aId ? nodeById.get(aId)?.position : undefined) ??
+        (route.waypoints.length >= 2 ? route.waypoints[0] : undefined);
+      const pB =
+        (bId ? nodeById.get(bId)?.position : undefined) ??
+        (route.waypoints.length >= 2
+          ? route.waypoints[route.waypoints.length - 1]
+          : undefined);
+      if (pA && pB && !pointsNearlyEqual(pA, pB, 1e-6)) {
+        selectedLandSegments.push([pA, pB]);
+      }
+    }
   }
+
+  const crossesAnyLandSegment = (u: number, v: number): boolean => {
+    const pu = nodes[u].position;
+    const pv = nodes[v].position;
+    for (let s = 0; s < selectedLandSegments.length; s += 1) {
+      const [sa, sb] = selectedLandSegments[s];
+      if (segmentsStrictlyIntersect(pu, pv, sa, sb)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   // 2. Inspect terrain availability and per-node province + landmass membership
   const { terrain, landCellCount, landComponentByCell } =
@@ -638,63 +784,122 @@ export function planSmartRoadNetwork(
 
   // 3. Kruskal's Minimum Spanning Tree across all settlements
   const dsu = new DisjointSet(nodes.length);
-  const mstPairKeys = new Set<string>();
+  const selectedPairKeys = new Set<string>();
   const selectedEdges: Array<{ u: number; v: number; forceSea: boolean }> = [];
 
   for (let i = 0; i < allPairs.length; i += 1) {
     const edge = allPairs[i];
     if (dsu.union(edge.u, edge.v)) {
       const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
-      mstPairKeys.add(pk);
+      selectedPairKeys.add(pk);
+      const forceSea = hasUsableLandTerrain && !edge.sameLandmass;
       selectedEdges.push({
         u: edge.u,
         v: edge.v,
-        forceSea: hasUsableLandTerrain && !edge.sameLandmass,
+        forceSea,
       });
+      if (!forceSea) {
+        selectedLandSegments.push([nodes[edge.u].position, nodes[edge.v].position]);
+      }
     }
   }
 
-  // 4. Planar Gabriel-graph moderate extra loops (bounded by maxExtraLoops, deterministic & idempotent)
+  // 4. Planar-clean Gabriel-graph regional loops + dense secondary nearby trade/cross-border links
   if (maxExtraLoops > 0 && nodes.length >= 3) {
-    const maxLoopDist = Math.min(width, height) * 0.52;
-    const gabrielCandidates: CandidateEdge[] = [];
+    const maxLoopDist =
+      Math.min(width, height) *
+      (density === 'dense' ? 0.6 : density === 'standard' ? 0.54 : 0.46);
+    let addedLoops = 0;
 
-    for (let i = 0; i < allPairs.length; i += 1) {
-      const edge = allPairs[i];
-      if (!edge.sameLandmass || edge.rawDist > maxLoopDist) continue;
-      const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
-      if (mstPairKeys.has(pk)) continue;
-
+    const passesEmptyCircle = (edge: CandidateEdge, radiusSqFactor: number): boolean => {
       const pu = nodes[edge.u].position;
       const pv = nodes[edge.v].position;
       const mx = (pu[0] + pv[0]) * 0.5;
       const my = (pu[1] + pv[1]) * 0.5;
-      const rSq = (edge.rawDist * 0.5) * (edge.rawDist * 0.5) * 0.999;
-
-      let isGabriel = true;
+      const rSq = edge.rawDist * 0.5 * (edge.rawDist * 0.5) * radiusSqFactor;
       for (let k = 0; k < nodes.length; k += 1) {
         if (k === edge.u || k === edge.v) continue;
         const pw = nodes[k].position;
         const dx = pw[0] - mx;
         const dy = pw[1] - my;
         if (dx * dx + dy * dy < rSq) {
-          isGabriel = false;
-          break;
+          return false;
         }
       }
-      if (isGabriel) {
-        gabrielCandidates.push(edge);
-      }
+      return true;
+    };
+
+    const isBackdropPortPairReservedForSea = (u: number, v: number): boolean =>
+      !hasUsableLandTerrain &&
+      includeSeaLanes &&
+      nodes[u].kind === 'port' &&
+      nodes[v].kind === 'port';
+
+    // Pass 4A: Strict Gabriel-graph loops with Planar Crossing Guard
+    for (let i = 0; i < allPairs.length && addedLoops < maxExtraLoops; i += 1) {
+      const edge = allPairs[i];
+      if (!edge.sameLandmass || edge.rawDist > maxLoopDist) continue;
+      if (isBackdropPortPairReservedForSea(edge.u, edge.v)) continue;
+      const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
+      if (selectedPairKeys.has(pk)) continue;
+      if (!passesEmptyCircle(edge, 0.999)) continue;
+      if (crossesAnyLandSegment(edge.u, edge.v)) continue;
+
+      selectedPairKeys.add(pk);
+      selectedEdges.push({ u: edge.u, v: edge.v, forceSea: false });
+      selectedLandSegments.push([nodes[edge.u].position, nodes[edge.v].position]);
+      addedLoops += 1;
     }
 
-    const loopLimit = Math.min(maxExtraLoops, gabrielCandidates.length);
-    for (let i = 0; i < loopLimit; i += 1) {
-      const edge = gabrielCandidates[i];
-      selectedEdges.push({ u: edge.u, v: edge.v, forceSea: false });
+    // Pass 4B: In `'dense'` tier, fill remaining loop quota with relaxed nearby trade/cross-border links
+    if (
+      density === 'dense' &&
+      options?.maxExtraLoops === undefined &&
+      addedLoops < maxExtraLoops
+    ) {
+      const secondaryMaxDist = Math.min(width, height) * 0.52;
+      const secondaryCandidates: Array<{ edge: CandidateEdge; score: number }> = [];
+
+      for (let i = 0; i < allPairs.length; i += 1) {
+        const edge = allPairs[i];
+        if (!edge.sameLandmass || edge.rawDist > secondaryMaxDist) continue;
+        if (isBackdropPortPairReservedForSea(edge.u, edge.v)) continue;
+        const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
+        if (selectedPairKeys.has(pk)) continue;
+        if (!passesEmptyCircle(edge, 0.52)) continue;
+
+        const isCrossBorder =
+          nodes[edge.u].realmId !== nodes[edge.v].realmId ||
+          nodeProvinceIds[edge.u] !== nodeProvinceIds[edge.v];
+        secondaryCandidates.push({
+          edge,
+          score: edge.rawDist * (isCrossBorder ? 0.88 : 1.0),
+        });
+      }
+
+      secondaryCandidates.sort(
+        (a, b) =>
+          a.score - b.score ||
+          a.edge.rawDist - b.edge.rawDist ||
+          a.edge.u - b.edge.u ||
+          a.edge.v - b.edge.v,
+      );
+
+      for (let i = 0; i < secondaryCandidates.length && addedLoops < maxExtraLoops; i += 1) {
+        const { edge } = secondaryCandidates[i];
+        const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
+        if (selectedPairKeys.has(pk)) continue;
+        if (crossesAnyLandSegment(edge.u, edge.v)) continue;
+
+        selectedPairKeys.add(pk);
+        selectedEdges.push({ u: edge.u, v: edge.v, forceSea: false });
+        selectedLandSegments.push([nodes[edge.u].position, nodes[edge.v].position]);
+        addedLoops += 1;
+      }
     }
   }
 
-  // 5. Maritime shipping lanes between coastal ports
+  // 5. Maritime shipping lanes between coastal ports (scaled by density)
   if (includeSeaLanes) {
     const portIndices: number[] = [];
     for (let i = 0; i < nodes.length; i += 1) {
@@ -704,7 +909,8 @@ export function planSmartRoadNetwork(
     }
     if (portIndices.length >= 2) {
       const portEdges: Array<{ u: number; v: number; d: number; crossSea: boolean }> = [];
-      const maxSeaDist = maxSpan * 0.65;
+      const maxSeaDist =
+        maxSpan * (density === 'dense' ? 0.78 : density === 'standard' ? 0.68 : 0.58);
       for (let a = 0; a < portIndices.length; a += 1) {
         for (let b = a + 1; b < portIndices.length; b += 1) {
           const u = portIndices[a];
@@ -725,14 +931,23 @@ export function planSmartRoadNetwork(
           a.u - b.u ||
           a.v - b.v,
       );
-      const seaQuota = Math.min(6, Math.max(2, portIndices.length));
+      const { quota: seaQuota, maxDegree: maxPortDegree } = computePortSeaLanePlan(
+        portIndices.length,
+        density,
+      );
       const portDegree = new Map<number, number>();
       let addedSea = 0;
       for (let i = 0; i < portEdges.length && addedSea < seaQuota; i += 1) {
         const pe = portEdges[i];
-        if ((portDegree.get(pe.u) ?? 0) >= 2 || (portDegree.get(pe.v) ?? 0) >= 2) {
+        const pk = makeSettlementPairKey(nodes[pe.u].id, nodes[pe.v].id);
+        if (selectedPairKeys.has(pk)) continue;
+        if (
+          (portDegree.get(pe.u) ?? 0) >= maxPortDegree ||
+          (portDegree.get(pe.v) ?? 0) >= maxPortDegree
+        ) {
           continue;
         }
+        selectedPairKeys.add(pk);
         selectedEdges.push({ u: pe.u, v: pe.v, forceSea: true });
         portDegree.set(pe.u, (portDegree.get(pe.u) ?? 0) + 1);
         portDegree.set(pe.v, (portDegree.get(pe.v) ?? 0) + 1);

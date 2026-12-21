@@ -51,14 +51,26 @@ import {
 } from '../engine';
 import {
   ALL_CITY_LANDMARK_CATEGORIES,
+  ALL_CITY_MORPHOLOGIES,
+  ALL_CITY_PROSPERITY_TIERS,
+  ALL_CITY_SCALE_TIERS,
+  ALL_CITY_WALL_RING_COUNTS,
+  ALL_CITY_WATER_FEATURE_MODES,
   type CityBlueprintPreset,
   type CityBlueprintSpec,
   type CityLandmarkCategory,
+  type CityLandmarkRingHint,
   type CityLandmarkSize,
   type CityLandmarkSpec,
+  type CityMorphology,
   type CityNamedStreetSpec,
+  type CityProsperityTier,
+  type CityScaleTier,
   type CityStackMode,
   type CityTierSpec,
+  type CityWallRingCount,
+  type CityWaterFeatureMode,
+  type MapDocumentV1,
   type SettlementKind,
   type StreetLayoutScene,
 } from '../schema';
@@ -99,6 +111,50 @@ const LANDMARK_SIZE_LABELS: Record<CityLandmarkSize, string> = {
   large: '大型',
   medium: '中型',
   small: '小型',
+};
+
+const CITY_MORPHOLOGY_OPTIONS: Record<CityMorphology, { label: string; desc: string }> = {
+  organic_medieval: { label: '中世纪有机古城', desc: '自然放射干道与不规则历史街区' },
+  imperial_grid: { label: '东方/罗马棋盘帝都', desc: '中轴对称坊市棋盘与规整宫城' },
+  river_metropolis: { label: '穿城大河都城', desc: '大河蜿蜒穿城，石桥连通两岸繁华区' },
+  crescent_harbor: { label: '弯月海湾港都', desc: '环抱海湾的阶梯港口与远洋栈桥' },
+  canal_venice: { label: '纵横运河水城', desc: '河心岛与交错运河网构成的水上商都' },
+};
+
+const CITY_WALL_RING_OPTIONS: Record<CityWallRingCount, { label: string; desc: string }> = {
+  0: { label: '无城墙开放', desc: '无围墙，自由向外延展街区与郊野' },
+  1: { label: '单城墙', desc: '经典外城防御石墙与城门瓮城' },
+  2: { label: '外城+内城', desc: '双重同心城墙划分外郭与核心城区' },
+  3: { label: '外郭+内城+宫城', desc: '三重宏伟同心城墙与核心皇宫禁苑' },
+};
+
+const CITY_WATER_MODE_OPTIONS: Record<CityWaterFeatureMode, { label: string }> = {
+  auto: { label: '自动' },
+  none: { label: '无水' },
+  through_river: { label: '穿城大河' },
+  river_island: { label: '河心岛' },
+  canal_network: { label: '纵横运河' },
+  coastal_harbor: { label: '弯月海湾' },
+  moat_ring: { label: '环形护城河' },
+};
+
+const CITY_SCALE_OPTIONS: Record<CityScaleTier, { label: string }> = {
+  town: { label: '小镇' },
+  grand_city: { label: '大城' },
+  megacity: { label: '巨都' },
+};
+
+const CITY_PROSPERITY_OPTIONS: Record<CityProsperityTier, { label: string }> = {
+  quiet: { label: '清幽' },
+  bustling: { label: '繁华' },
+  metropolis: { label: '寸土寸金' },
+};
+
+const LANDMARK_RING_HINT_LABELS: Record<CityLandmarkRingHint, string> = {
+  outer: '外城',
+  middle: '中城',
+  inner: '内城',
+  palace: '宫城',
 };
 
 const NAMED_STREET_KIND_LABELS: Record<NonNullable<CityNamedStreetSpec['kind']>, string> = {
@@ -165,13 +221,13 @@ function getPreferredTierIdForCategory(
   return ground.id;
 }
 
-function buildInitialBlueprintFromCurrentDoc(
-  studio: UseMapStudioReturn,
+function buildInitialBlueprintFromDoc(
+  targetDoc: MapDocumentV1,
+  fallbackStreetLayout: StreetLayoutScene | undefined,
   fallbackTitle: string,
   fallbackKind: SettlementKind,
 ): CityBlueprintSpec {
-  const { document: doc, scene, zLayers } = studio;
-  const savedBp = doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+  const savedBp = targetDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
     | unknown
     | undefined as CityBlueprintSpec | undefined;
   if (savedBp && typeof savedBp === 'object') {
@@ -181,10 +237,10 @@ function buildInitialBlueprintFromCurrentDoc(
     });
   }
 
-  const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
+  const byLayer = targetDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
     | Record<string, StreetLayoutScene>
     | undefined;
-  const floorLayers = zLayers.filter((l) => l.kind === 'floor');
+  const floorLayers = (targetDoc.zLayers ?? []).filter((l) => l.kind === 'floor');
 
   if (byLayer && floorLayers.length > 0) {
     const tiers: CityTierSpec[] = [...floorLayers]
@@ -237,13 +293,21 @@ function buildInitialBlueprintFromCurrentDoc(
       }
     }
 
-    const firstMeta = byLayer[tiers[0]?.id]?.tierMeta;
+    const firstLayout = byLayer[tiers[0]?.id];
+    const firstMeta = firstLayout?.tierMeta;
+    const inferredWalls = firstLayout?.walls
+      ? (Math.min(3, Math.max(0, firstLayout.walls.length)) as CityWallRingCount)
+      : firstLayout?.wall
+        ? 1
+        : undefined;
     return normalizeCityBlueprintSpec(
       {
         title: fallbackTitle,
         settlementKind: fallbackKind,
         stackMode:
           firstMeta?.stackMode ?? (tiers.length > 1 ? 'tiered_citadel' : 'single'),
+        ...(firstLayout?.morphology ? { morphology: firstLayout.morphology } : {}),
+        ...(inferredWalls !== undefined ? { wallRings: inferredWalls } : {}),
         tiers,
         landmarks,
         namedStreets,
@@ -253,17 +317,20 @@ function buildInitialBlueprintFromCurrentDoc(
   }
 
   // Fallback for existing single-layer street map without a saved blueprint
-  const singleLandmarks: CityLandmarkSpec[] = (scene.streetLayout?.landmarks ?? []).map(
-    (lm) => ({
-      id: lm.id,
-      name: lm.name,
-      category: lm.category,
-      tierId: 'floor-1f',
-      size: lm.size,
-      summary: lm.summary,
-    }),
-  );
-  const singleStreets: CityNamedStreetSpec[] = (scene.streetLayout?.streets ?? [])
+  const layout =
+    fallbackStreetLayout ??
+    (targetDoc.extensions['wms.streetLayout'] as unknown as
+      | StreetLayoutScene
+      | undefined);
+  const singleLandmarks: CityLandmarkSpec[] = (layout?.landmarks ?? []).map((lm) => ({
+    id: lm.id,
+    name: lm.name,
+    category: lm.category,
+    tierId: 'floor-1f',
+    size: lm.size,
+    summary: lm.summary,
+  }));
+  const singleStreets: CityNamedStreetSpec[] = (layout?.streets ?? [])
     .filter((st) => Boolean(st.name?.trim()))
     .map((st) => ({
       id: st.id,
@@ -272,12 +339,19 @@ function buildInitialBlueprintFromCurrentDoc(
       kind: st.kind,
       summary: st.summary,
     }));
+  const inferredWalls = layout?.walls
+    ? (Math.min(3, Math.max(0, layout.walls.length)) as CityWallRingCount)
+    : layout?.wall
+      ? 1
+      : undefined;
 
   return normalizeCityBlueprintSpec(
     {
       title: fallbackTitle,
       settlementKind: fallbackKind,
       stackMode: 'single',
+      ...(layout?.morphology ? { morphology: layout.morphology } : {}),
+      ...(inferredWalls !== undefined ? { wallRings: inferredWalls } : {}),
       tiers: [
         {
           id: 'floor-1f',
@@ -411,6 +485,8 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     document: doc,
     scene,
     activeZLayer,
+    nodesById,
+    getNodeDocument,
     cityBlueprintModalState,
     closeCityBlueprintModal,
     generateCityFromBlueprint,
@@ -420,11 +496,19 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
   } = studio;
 
   const isOpen = cityBlueprintModalState.open;
-  const isReshape = cityBlueprintModalState.mode === 'reshape-current';
+  const isReshapeCurrent = cityBlueprintModalState.mode === 'reshape-current';
+  const isReshapeChild = cityBlueprintModalState.mode === 'reshape-child';
+  const isReshape = isReshapeCurrent || isReshapeChild;
+  const targetChildNodeId = cityBlueprintModalState.targetChildNodeId ?? null;
+
+  const targetChildDoc = useMemo(() => {
+    if (!isReshapeChild || !targetChildNodeId) return null;
+    return getNodeDocument(targetChildNodeId) ?? nodesById[targetChildNodeId] ?? null;
+  }, [getNodeDocument, isReshapeChild, nodesById, targetChildNodeId]);
 
   // Resolve target settlement context
   const targetSettlement = useMemo(() => {
-    if (isReshape) return null;
+    if (isReshapeCurrent) return null;
     const targetId = cityBlueprintModalState.targetSettlementId;
     if (!targetId) return null;
     return (
@@ -436,15 +520,23 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     activeZLayer.settlements,
     cityBlueprintModalState.targetSettlementId,
     doc.layers.settlements,
-    isReshape,
+    isReshapeCurrent,
   ]);
 
-  const initialCityTitle = isReshape
+  const initialCityTitle = isReshapeCurrent
     ? doc.meta.title
-    : targetSettlement?.name ?? doc.meta.title ?? '王都';
-  const initialSettlementKind: SettlementKind = isReshape
+    : isReshapeChild
+      ? targetChildDoc?.meta.title ?? targetSettlement?.name ?? doc.meta.title ?? '王都'
+      : targetSettlement?.name ?? doc.meta.title ?? '王都';
+  const initialSettlementKind: SettlementKind = isReshapeCurrent
     ? scene.streetLayout?.settlementKind ?? 'city'
-    : targetSettlement?.kind ?? 'city';
+    : isReshapeChild
+      ? ((targetChildDoc?.extensions['wms.streetLayout'] as
+          | { settlementKind?: SettlementKind }
+          | undefined)?.settlementKind ??
+        targetSettlement?.kind ??
+        'city')
+      : targetSettlement?.kind ?? 'city';
 
   const [cityTitle, setCityTitle] = useState<string>(initialCityTitle);
   const [promptText, setPromptText] = useState<string>('');
@@ -504,9 +596,19 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     setCustomSeed('');
     setCityTitle(initialCityTitle);
 
-    if (isReshape) {
-      const initialBp = buildInitialBlueprintFromCurrentDoc(
-        studio,
+    if (isReshapeCurrent) {
+      const initialBp = buildInitialBlueprintFromDoc(
+        doc,
+        scene.streetLayout,
+        initialCityTitle,
+        initialSettlementKind,
+      );
+      setBlueprint(initialBp);
+      setPromptText(initialBp.rawPrompt ?? '');
+    } else if (isReshapeChild && targetChildDoc) {
+      const initialBp = buildInitialBlueprintFromDoc(
+        targetChildDoc,
+        undefined,
         initialCityTitle,
         initialSettlementKind,
       );
@@ -515,9 +617,14 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     } else {
       // Pick a fitting default preset based on settlement kind
       const defaultPreset =
-        initialSettlementKind === 'port'
-          ? CITY_BLUEPRINT_PRESETS[1]
-          : CITY_BLUEPRINT_PRESETS[0];
+        (initialSettlementKind === 'port'
+          ? CITY_BLUEPRINT_PRESETS.find(
+              (p) =>
+                p.id === 'crescent-harbor-trade-port' ||
+                p.blueprint.morphology === 'crescent_harbor' ||
+                p.blueprint.settlementKind === 'port',
+            )
+          : CITY_BLUEPRINT_PRESETS[0]) ?? CITY_BLUEPRINT_PRESETS[0];
       const nextBp = normalizeCityBlueprintSpec(deepClone(defaultPreset.blueprint), {
         title: initialCityTitle,
         settlementKind: initialSettlementKind,
@@ -525,7 +632,13 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       setBlueprint(nextBp);
       setPromptText(defaultPreset.samplePrompt);
     }
-  }, [isOpen, isReshape, cityBlueprintModalState.targetSettlementId]);
+  }, [
+    isOpen,
+    isReshapeCurrent,
+    isReshapeChild,
+    cityBlueprintModalState.targetSettlementId,
+    targetChildNodeId,
+  ]);
 
   // Refresh BYOK config immediately when user returns from AiExtractModal
   useEffect(() => {
@@ -734,11 +847,18 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       settlementKind: initialSettlementKind,
       preferredStackMode: blueprint.stackMode,
     });
-    setBlueprint(parsed);
+    setBlueprint((prev) => ({
+      ...parsed,
+      morphology: parsed.morphology ?? prev.morphology,
+      wallRings: parsed.wallRings ?? prev.wallRings,
+      waterFeatureMode: parsed.waterFeatureMode ?? prev.waterFeatureMode,
+      cityScale: parsed.cityScale ?? prev.cityScale,
+      prosperity: parsed.prosperity ?? prev.prosperity,
+    }));
     setAiMissingKeyHint(false);
     setPlannerNotice({
       tone: 'success',
-      message: `⚡ 本地秒解析完成（0 费用）：已识别 ${parsed.tiers.length} 层、${parsed.landmarks.length} 处地标与 ${parsed.namedStreets.length} 条地标街道。`,
+      message: `本地秒解析完成（0 费用）：已识别 ${parsed.tiers.length} 层、${parsed.landmarks.length} 处地标与 ${parsed.namedStreets.length} 条地标街道。`,
     });
   };
 
@@ -1051,7 +1171,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
             </div>
             <div className="min-w-0 flex-1">
               <h2 className="m-0 truncate text-[15px] font-semibold sm:text-[16px]">
-                {isReshape ? '🏛️ 定制当前城池的分层与地标' : '✨ 定制多层城池与 RPG 地标'}
+                {isReshapeChild
+                  ? `重新定制「${cityTitle || initialCityTitle}」并进入`
+                  : isReshapeCurrent
+                    ? '重塑当前城池的骨架与地标'
+                    : '定制城池蓝图与 RPG 地标'}
               </h2>
               <p className="m-0 truncate text-[11.5px] text-[var(--wms-text-muted)]">
                 用大白话写下楼层、公会、酒馆和地标街，支持 0 费用本地秒解析或 AI 深度扩写
@@ -1157,12 +1281,190 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               })}
             </div>
 
-            {/* 3 One-Click RPG Preset Buttons */}
+            {/* Phase 7 Quick Cartographic Architecture Pills (Morphology / Wall Rings / Water / Scale & Prosperity) */}
+            <div className="grid grid-cols-1 gap-2.5 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3 md:grid-cols-2">
+              {/* 1. City Morphology */}
+              <div className="flex flex-col gap-1.5 md:col-span-2">
+                <span className="text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
+                  城市骨架
+                </span>
+                <div
+                  role="group"
+                  aria-label="选择城市骨架形态"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {ALL_CITY_MORPHOLOGIES.map((morph) => {
+                    const info = CITY_MORPHOLOGY_OPTIONS[morph];
+                    const active = (blueprint.morphology ?? 'organic_medieval') === morph;
+                    return (
+                      <button
+                        key={morph}
+                        type="button"
+                        aria-pressed={active}
+                        title={info.desc}
+                        onClick={() =>
+                          setBlueprint((prev) => ({ ...prev, morphology: morph }))
+                        }
+                        className={`min-h-[30px] whitespace-nowrap rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                          active
+                            ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                            : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                        }`}
+                      >
+                        {info.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2. Planar Wall Rings */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
+                  平面城墙
+                </span>
+                <div
+                  role="group"
+                  aria-label="选择平面城墙环数"
+                  className="grid grid-cols-2 gap-1 sm:grid-cols-4"
+                >
+                  {ALL_CITY_WALL_RING_COUNTS.map((rings) => {
+                    const info = CITY_WALL_RING_OPTIONS[rings];
+                    const defaultRings: CityWallRingCount =
+                      initialSettlementKind === 'village' ? 0 : 1;
+                    const active = (blueprint.wallRings ?? defaultRings) === rings;
+                    return (
+                      <button
+                        key={rings}
+                        type="button"
+                        aria-pressed={active}
+                        title={info.desc}
+                        onClick={() =>
+                          setBlueprint((prev) => ({ ...prev, wallRings: rings }))
+                        }
+                        className={`min-h-[30px] whitespace-nowrap rounded-lg border px-1.5 py-1 text-center text-[11.5px] font-medium transition-colors ${
+                          active
+                            ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                            : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                        }`}
+                      >
+                        {info.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3. Scale & Prosperity */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
+                  规模与繁荣度
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label="选择城市规模档位"
+                    className="inline-flex flex-1 gap-0.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-0.5"
+                  >
+                    {ALL_CITY_SCALE_TIERS.map((scale) => {
+                      const defaultScale: CityScaleTier =
+                        initialSettlementKind === 'capital'
+                          ? 'megacity'
+                          : initialSettlementKind === 'village' ||
+                              initialSettlementKind === 'town'
+                            ? 'town'
+                            : 'grand_city';
+                      const active = (blueprint.cityScale ?? defaultScale) === scale;
+                      return (
+                        <button
+                          key={scale}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setBlueprint((prev) => ({ ...prev, cityScale: scale }))
+                          }
+                          className={`min-h-[26px] flex-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+                          }`}
+                        >
+                          {CITY_SCALE_OPTIONS[scale].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="选择城市繁荣度"
+                    className="inline-flex flex-1 gap-0.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-0.5"
+                  >
+                    {ALL_CITY_PROSPERITY_TIERS.map((prosp) => {
+                      const defaultProsp: CityProsperityTier =
+                        initialSettlementKind === 'capital' ? 'metropolis' : 'bustling';
+                      const active = (blueprint.prosperity ?? defaultProsp) === prosp;
+                      return (
+                        <button
+                          key={prosp}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setBlueprint((prev) => ({ ...prev, prosperity: prosp }))
+                          }
+                          className={`min-h-[26px] flex-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                              : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+                          }`}
+                        >
+                          {CITY_PROSPERITY_OPTIONS[prosp].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Water Feature Mode */}
+              <div className="flex flex-col gap-1.5 md:col-span-2">
+                <span className="text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
+                  水系格局
+                </span>
+                <div
+                  role="group"
+                  aria-label="选择水系格局"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {ALL_CITY_WATER_FEATURE_MODES.map((wMode) => {
+                    const active = (blueprint.waterFeatureMode ?? 'auto') === wMode;
+                    return (
+                      <button
+                        key={wMode}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          setBlueprint((prev) => ({ ...prev, waterFeatureMode: wMode }))
+                        }
+                        className={`min-h-[28px] whitespace-nowrap rounded-lg border px-2.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                          active
+                            ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                            : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                        }`}
+                      >
+                        {CITY_WATER_MODE_OPTIONS[wMode].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* One-Click RPG Preset Buttons (5 Phase 7 Megacity / Multi-Tier Presets) */}
             <div className="flex flex-col gap-1.5 pt-0.5">
               <span className="text-[11.5px] font-medium text-[var(--wms-text-muted)]">
-                一键开箱 RPG 预设（点击立刻填入示例描述并预览蓝图）：
+                一键开箱 RPG 预设（点击立刻填入示例描述并同步全部骨架与蓝图）：
               </span>
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
                 {CITY_BLUEPRINT_PRESETS.map((preset) => {
                   const isActivePreset = blueprint.presetId === preset.id;
                   return (
@@ -1560,6 +1862,28 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                               </option>
                             ))}
                           </select>
+                          <select
+                            aria-label={`选择「${lm.name}」所在环带`}
+                            title="所在平面城墙环带（选填）"
+                            value={lm.ringHint ?? ''}
+                            onChange={(e) =>
+                              handleUpdateLandmark(lm.id, {
+                                ringHint: (e.target.value || undefined) as
+                                  | CityLandmarkRingHint
+                                  | undefined,
+                              })
+                            }
+                            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-1.5 py-1 text-[11.5px] text-[var(--wms-text)] outline-none"
+                          >
+                            <option value="">环带：自动</option>
+                            {(
+                              ['outer', 'middle', 'inner', 'palace'] as const
+                            ).map((rh) => (
+                              <option key={rh} value={rh}>
+                                {LANDMARK_RING_HINT_LABELS[rh]}
+                              </option>
+                            ))}
+                          </select>
                           <button
                             type="button"
                             onClick={() => handleDeleteLandmark(lm.id)}
@@ -1718,9 +2042,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               )}
               {submitting
                 ? '正在构建城池...'
-                : isReshape
-                  ? '确认重塑当前城池'
-                  : '开始生成多层城池'}
+                : isReshapeChild
+                  ? '确认重塑该城并进入'
+                  : isReshapeCurrent
+                    ? '确认重塑当前城池'
+                    : '开始生成多层城池'}
             </button>
           </div>
         </div>

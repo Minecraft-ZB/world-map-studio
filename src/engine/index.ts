@@ -75,8 +75,11 @@ import {
 } from './noise';
 import {
   buildAirLaneArc,
+  computePortSeaLanePlan,
+  computeRoadLoopQuota,
   findTerrainPath,
   planSmartRoadNetwork,
+  segmentsStrictlyIntersect,
   type PathfindingTerrain,
   type SmartRoadCompletionOptions,
   type SmartRoadCompletionResult,
@@ -194,6 +197,9 @@ export {
   getOrBuildMesh,
   findTerrainPath,
   buildAirLaneArc,
+  segmentsStrictlyIntersect,
+  computeRoadLoopQuota,
+  computePortSeaLanePlan,
   planSmartRoadNetwork,
   // Pure-memory polygon boolean & winding primitives
   signedRingArea,

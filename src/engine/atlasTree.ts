@@ -913,6 +913,17 @@ export function materializeChildNode(
         ? SETTLEMENT_STREET_GENERATOR_ID
         : stub.generatorId || 'child-skeleton');
 
+  // Auto-escape `'tracing-overlay'` when materializing procedural settlement street maps without a backdrop
+  const candidateThemeId = resolvedThemeId ?? parentDoc.view.themeId;
+  const effectiveThemeId: ThemeId | undefined =
+    generatorId === SETTLEMENT_STREET_GENERATOR_ID &&
+    !resolvedBackdrop &&
+    candidateThemeId === 'tracing-overlay'
+      ? parentDoc.view.eraPreset === 'modern'
+        ? 'modern-atlas'
+        : 'parchment-fantasy'
+      : resolvedThemeId;
+
   const explicitMetersPerUnit = options?.metersPerUnit ?? inputMetersPerUnit;
   const metersPerUnit =
     explicitMetersPerUnit ??
@@ -931,7 +942,7 @@ export function materializeChildNode(
   const childDoc = plugin.generate({
     seed: stub.seed,
     title,
-    themeId: resolvedThemeId,
+    themeId: effectiveThemeId,
     scaleKind,
     metersPerUnit,
     params: options?.params,

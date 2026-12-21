@@ -1010,6 +1010,19 @@ function computeNorthSafeTopWorld(
   return clamp(worldNeeded, 84, Math.max(170, sceneHeight * 0.24));
 }
 
+function computeSouthSafeBottomWorld(
+  viewport: ViewportTransform,
+  sceneHeight: number,
+  safeInsets?: CanvasSafeInsets,
+): number {
+  const minScreenBottom = Math.max(88, (safeInsets?.bottom ?? 0) + 74);
+  const safeScale = Math.max(0.25, Number.isFinite(viewport.scale) ? viewport.scale : 1);
+  const maxAllowedScreenY = Math.max(0, viewport.viewportHeight - minScreenBottom);
+  const worldBottomLimit = (maxAllowedScreenY - viewport.ty) / safeScale;
+  const worldNeeded = sceneHeight - worldBottomLimit;
+  return clamp(worldNeeded, 0, Math.max(96, sceneHeight * 0.14));
+}
+
 function buildLandmarkNameOverrideMap(
   settlements?: readonly SettlementEntity[],
 ): Map<string, string> | undefined {
@@ -1033,13 +1046,34 @@ function buildStreetCacheSignature(
   const tm = sl.tierMeta;
   const lmCount = sl.landmarks?.length ?? 0;
   const vlCount = sl.verticalLinks?.length ?? 0;
+  const subCount = sl.suburbZones?.length ?? 0;
+  const stallCount = sl.marketStalls?.length ?? 0;
+  const treeCount = sl.trees?.length ?? 0;
+  const distCount = sl.districtLabels?.length ?? 0;
+  const wfCount = sl.waterFeatures.length;
+  let bldgCount = 0;
+  for (let i = 0; i < sl.blocks.length; i += 1) {
+    bldgCount += sl.blocks[i].buildings.length;
+  }
+  if (sl.suburbZones) {
+    for (let i = 0; i < sl.suburbZones.length; i += 1) {
+      bldgCount += sl.suburbZones[i].buildings.length;
+    }
+  }
+  const activeWalls = Array.isArray(sl.walls) ? sl.walls : sl.wall ? [sl.wall] : [];
+  const wallSig = activeWalls
+    .map(
+      (w) =>
+        `${w.ringRole ?? 'r'}:${w.outerRing.length}:${w.gates.length}:${w.hasMoat ? 1 : 0}:${w.bastions?.length ?? 0}`,
+    )
+    .join(';');
   let nameSig = '';
   if (sl.landmarks && sl.landmarks.length > 0) {
     nameSig = sl.landmarks
       .map((lm) => `${lm.id}:${landmarkNameOverrides?.get(lm.entityId) ?? lm.name}`)
       .join(',');
   }
-  return `${scene.activeZLayerId ?? ''}|${sl.style}|${tm?.layerId ?? ''}|z:${tm?.zIndex ?? 0}|r:${tm?.radiusRatio ?? 1}|${scene.seed}|b:${sl.blocks.length}|s:${sl.streets.length}|lm:${lmCount}|vl:${vlCount}|n:${nameSig}`;
+  return `${scene.activeZLayerId ?? ''}|${sl.style}|m:${sl.morphology ?? ''}|${tm?.layerId ?? ''}|z:${tm?.zIndex ?? 0}|r:${tm?.radiusRatio ?? 1}|${scene.seed}|b:${sl.blocks.length}|bg:${bldgCount}|s:${sl.streets.length}|w:${wfCount}|wl:${wallSig}|sb:${subCount}|ms:${stallCount}|tr:${treeCount}|dl:${distCount}|lm:${lmCount}|vl:${vlCount}|n:${nameSig}`;
 }
 
 function filterUncoveredVerticalPortals(
@@ -2723,6 +2757,11 @@ export class MapCanvasRenderer {
       scene.height,
       options.safeInsets,
     );
+    const southSafeBottomWorld = computeSouthSafeBottomWorld(
+      options.viewport,
+      scene.height,
+      options.safeInsets,
+    );
     const hasBackdrop = hasRenderableBackdrop(options.backdropSource);
     const isBackdropTracing =
       activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
@@ -2914,7 +2953,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
-          { northSafeTopWorld },
+          { northSafeTopWorld, southSafeBottomWorld },
         );
       }
     } else if (activeZKind === 'bathymetry') {
@@ -3044,7 +3083,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
-          { northSafeTopWorld },
+          { northSafeTopWorld, southSafeBottomWorld },
         );
       }
     } else if (isBackdropTracing && options.backdropSource) {
@@ -3158,7 +3197,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
-          { northSafeTopWorld },
+          { northSafeTopWorld, southSafeBottomWorld },
         );
       }
 
@@ -3460,7 +3499,7 @@ export class MapCanvasRenderer {
           scene.height,
           theme,
           options.viewport.scale,
-          { northSafeTopWorld },
+          { northSafeTopWorld, southSafeBottomWorld },
         );
       }
 
@@ -3788,6 +3827,7 @@ export function renderSceneToContext(
       paperTile,
       undefined,
       'surface',
+      landmarkNameOverrides,
     );
     if (hasBackdrop && options.backdropSource) {
       drawBackdropToContext(

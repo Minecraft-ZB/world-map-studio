@@ -42,10 +42,12 @@ import { computeTotalMapMetrics } from '../engine';
 import {
   ALL_CONTINENT_TEMPLATES,
   ALL_ERA_PRESET_IDS,
+  ALL_ROAD_DENSITY_TIERS,
   type ContinentTemplate,
   type EraPresetId,
   type GeneratorParams,
   type MapNodeStub,
+  type RoadDensityTier,
 } from '../schema';
 import {
   generateRandomSeed,
@@ -63,6 +65,7 @@ import {
   MAP_SCALE_LABELS,
   REALM_TYPE_LABELS,
   REGION_KIND_LABELS,
+  ROAD_DENSITY_LABELS,
   ROUTE_KIND_LABELS,
   ROUTE_STATUS_LABELS,
   SETTLEMENT_KIND_LABELS,
@@ -581,7 +584,8 @@ export function GenerateTabContent({
     Math.abs(params.roughness - doc.generator.params.roughness) > 1e-3 ||
     Math.abs(params.moisture - doc.generator.params.moisture) > 1e-3 ||
     params.realmCount !== doc.generator.params.realmCount ||
-    Math.abs(params.settlementDensity - doc.generator.params.settlementDensity) > 1e-3;
+    Math.abs(params.settlementDensity - doc.generator.params.settlementDensity) > 1e-3 ||
+    (params.roadDensity ?? 'standard') !== (doc.generator.params.roadDensity ?? 'standard');
 
   const triggerIfSafeOrDirty = (nextSeed: string, nextParams: GeneratorParams) => {
     if (isReadOnly) return;
@@ -600,6 +604,13 @@ export function GenerateTabContent({
   const handleDensitySelect = (cellCount: number) => {
     if (isReadOnly) return;
     const next = { ...params, cellCount };
+    setParams(next);
+    triggerIfSafeOrDirty(seedInput, next);
+  };
+
+  const handleRoadDensitySelect = (roadDensity: RoadDensityTier) => {
+    if (isReadOnly || isBlankOcean) return;
+    const next: GeneratorParams = { ...params, roadDensity };
     setParams(next);
     triggerIfSafeOrDirty(seedInput, next);
   };
@@ -665,20 +676,20 @@ export function GenerateTabContent({
                 setGenerateDrawerOpen(false);
                 openCityBlueprintModal({ mode: 'reshape-current' });
               }}
-              aria-label="定制分层与地标"
+              aria-label="重塑城池分层与地标"
               className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
             >
               <Landmark className="h-4 w-4 shrink-0" />
-              🏛️ 定制分层与地标
+              重塑城池分层与地标
             </button>
             <button
               type="button"
               onClick={() => rerollStreetLayout()}
-              aria-label="换个种子重摇街区布局"
+              aria-label="换种子重摇街区布局"
               className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
             >
               <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              🎲 换个种子重摇街区布局
+              换种子重摇街区布局
             </button>
             <button
               type="button"
@@ -687,7 +698,7 @@ export function GenerateTabContent({
               className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
             >
               <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              🖼️ 改贴现成城图
+              改贴现成城图
             </button>
           </div>
         </div>
@@ -920,6 +931,39 @@ export function GenerateTabContent({
                 triggerIfSafeOrDirty(seedInput, { ...params, settlementDensity: v })
               }
             />
+
+            {/* Initial Overworld Road Network Density 3-Pill Selector */}
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] text-[var(--wms-text)]">初始路网密度</span>
+              <div
+                role="group"
+                aria-label="选择初始路网密度"
+                className="grid grid-cols-3 gap-1.5"
+              >
+                {ALL_ROAD_DENSITY_TIERS.map((tier: RoadDensityTier) => {
+                  const info = ROAD_DENSITY_LABELS[tier];
+                  const active = (params.roadDensity ?? 'standard') === tier;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      disabled={isReadOnly || isBlankOcean}
+                      aria-label={`选择初始路网密度：${info.label}`}
+                      aria-pressed={active}
+                      onClick={() => handleRoadDensitySelect(tier)}
+                      title={info.desc}
+                      className={`min-h-[36px] whitespace-nowrap rounded-lg border px-1.5 py-1 text-center text-[12px] transition-colors disabled:opacity-50 ${
+                        active
+                          ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] font-semibold text-[var(--wms-accent)]'
+                          : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
+                      }`}
+                    >
+                      {info.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           {/* Grid Density Preset */}

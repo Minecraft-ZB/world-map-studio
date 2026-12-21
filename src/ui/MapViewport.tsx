@@ -3428,34 +3428,34 @@ export function MapViewport({ studio }: MapViewportProps) {
           </div>
         )}
 
-      {/* Street Sub-Map Canvas Quick Entry Pill (Reroll Seed / Replace with Custom City Map / Scale) */}
+      {/* Street Sub-Map Canvas Quick Entry Pill (Reroll Seed / Reshape City / Replace Image / Scale) */}
       {showStreetQuickBar && (
         <div
           role="region"
           aria-label="街道子图快捷操作"
           onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-20 flex max-w-[calc(100vw-20px)] -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--wms-border-strong)] px-2 py-1 text-[12px] text-[var(--wms-text)] shadow-sm ${topBannerOffsetClass}`}
+          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-20 flex max-w-[calc(100vw-20px)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border border-[var(--wms-border-strong)] px-2 py-1 text-[12px] text-[var(--wms-text)] shadow-sm ${topBannerOffsetClass}`}
         >
           <button
             type="button"
             onClick={() => rerollStreetLayout()}
-            aria-label="换个种子重摇街区布局"
-            title="保留相同外部路口与名称，换个新种子重新生成街区布局"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full bg-[var(--wms-accent-soft)] px-2.5 py-0.5 font-medium text-[var(--wms-accent)] transition-opacity hover:opacity-90"
+            aria-label="换种子重摇"
+            title="保留外部路口与城池设定，换新种子重新生成街区布局"
+            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--wms-accent-soft)] px-2.5 py-0.5 font-medium text-[var(--wms-accent)] transition-opacity hover:opacity-90"
           >
             <Dices className="h-3.5 w-3.5 shrink-0" />
-            <span>换个种子重摇街区布局</span>
+            <span>换种子重摇</span>
           </button>
           <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
           <button
             type="button"
             onClick={() => openCityBlueprintModal({ mode: 'reshape-current' })}
-            aria-label="定制分层与地标"
-            title="用自然语言或蓝图清单重新定制当前城池的楼层、RPG 地标与命名街道"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            aria-label="重塑城池"
+            title="调整城市骨架、城墙环数、水系格局、分层与 RPG 地标"
+            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
           >
             <Landmark className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            <span>🏛️ 定制分层与地标</span>
+            <span>重塑城池</span>
           </button>
           <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
           <button
@@ -3463,7 +3463,7 @@ export function MapViewport({ studio }: MapViewportProps) {
             onClick={() => streetBackdropInputRef.current?.click()}
             aria-label="改贴现成城图"
             title="导入本地现成城市/建筑平面图替换当前生成的街道图"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
           >
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
             <span className="hidden sm:inline">改贴现成城图</span>
@@ -3473,9 +3473,9 @@ export function MapViewport({ studio }: MapViewportProps) {
           <button
             type="button"
             onClick={openScalePopover}
-            aria-label="调整当前城图比例尺"
-            title="调整世界大小与比例尺"
-            className="hidden min-h-[28px] shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)] sm:inline-flex"
+            aria-label="比例尺"
+            title="调整当前城图大小与比例尺"
+            className="hidden min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)] sm:inline-flex"
           >
             <Ruler className="h-3.5 w-3.5 shrink-0" />
             <span>比例尺</span>

@@ -39,9 +39,15 @@ import {
 } from '../../src/renderer';
 import {
   ALL_CITY_LANDMARK_CATEGORIES,
+  ALL_CITY_MORPHOLOGIES,
+  ALL_CITY_PROSPERITY_TIERS,
+  ALL_CITY_SCALE_TIERS,
   ALL_CITY_STACK_MODES,
+  ALL_CITY_WALL_RING_COUNTS,
+  ALL_CITY_WATER_FEATURE_MODES,
   validateDocument,
   type BoundaryAnchor,
+  type CityBlueprintSpec,
   type StreetLayoutScene,
   type Vec2,
   type ViewportTransform,
@@ -314,7 +320,7 @@ describe('Phase 6 ①: cityBlueprintParser (zero-cost local parsing, presets & n
     expect(blackMarket!.tierId).toBe(tierB1);
   });
 
-  it('validates all 3 CITY_BLUEPRINT_PRESETS, 16 category metadata entries, and defensive normalizeCityBlueprintSpec sanitization', () => {
+  it('validates all 5 CITY_BLUEPRINT_PRESETS, 16 category metadata entries, and defensive normalizeCityBlueprintSpec sanitization', () => {
     // 16 RPG landmark categories all have complete metadata
     expect(ALL_CITY_LANDMARK_CATEGORIES).toHaveLength(16);
     for (const cat of ALL_CITY_LANDMARK_CATEGORIES) {
@@ -325,20 +331,34 @@ describe('Phase 6 ①: cityBlueprintParser (zero-cost local parsing, presets & n
       expect(meta.defaultSummary.length).toBeGreaterThan(0);
     }
 
-    // All 3 ready-to-play presets are contract-valid
-    expect(CITY_BLUEPRINT_PRESETS).toHaveLength(3);
+    // All 5 ready-to-play Phase 7 presets are contract-valid
+    expect(CITY_BLUEPRINT_PRESETS).toHaveLength(5);
     expect(CITY_BLUEPRINT_PRESETS.map((p) => p.id)).toEqual([
+      'triple-ring-imperial-metropolis',
+      'eastern-imperial-grid-capital',
       'fantasy-three-tier-capital',
-      'frontier-port-adventurer',
-      'dual-deck-steam-city',
+      'crescent-harbor-trade-port',
+      'river-island-canal-venice',
     ]);
 
     const validStackSet = new Set<string>(ALL_CITY_STACK_MODES);
     const validCatSet = new Set<string>(ALL_CITY_LANDMARK_CATEGORIES);
+    const validMorphologySet = new Set<string>(ALL_CITY_MORPHOLOGIES);
+    const validWallRingsSet = new Set<number>(ALL_CITY_WALL_RING_COUNTS);
+    const validWaterModeSet = new Set<string>(ALL_CITY_WATER_FEATURE_MODES);
+    const validScaleSet = new Set<string>(ALL_CITY_SCALE_TIERS);
+    const validProsperitySet = new Set<string>(ALL_CITY_PROSPERITY_TIERS);
 
     for (const preset of CITY_BLUEPRINT_PRESETS) {
       const bp = preset.blueprint;
       expect(validStackSet.has(bp.stackMode)).toBe(true);
+      expect(bp.morphology !== undefined && validMorphologySet.has(bp.morphology)).toBe(true);
+      expect(bp.wallRings !== undefined && validWallRingsSet.has(bp.wallRings)).toBe(true);
+      expect(bp.waterFeatureMode !== undefined && validWaterModeSet.has(bp.waterFeatureMode)).toBe(
+        true,
+      );
+      expect(bp.cityScale !== undefined && validScaleSet.has(bp.cityScale)).toBe(true);
+      expect(bp.prosperity !== undefined && validProsperitySet.has(bp.prosperity)).toBe(true);
       expect(bp.tiers.length).toBeGreaterThanOrEqual(1);
       expect(bp.landmarks.length).toBeGreaterThanOrEqual(4);
       expect(bp.namedStreets.length).toBeGreaterThanOrEqual(2);
@@ -357,9 +377,14 @@ describe('Phase 6 ①: cityBlueprintParser (zero-cost local parsing, presets & n
         expect(st.name.trim().length).toBeGreaterThan(0);
       }
 
-      // Normalizing each preset is lossless in structural counts
+      // Normalizing each preset is lossless in structural counts & Phase 7 metadata
       const roundTripped = normalizeCityBlueprintSpec(bp);
       expect(roundTripped.stackMode).toBe(bp.stackMode);
+      expect(roundTripped.morphology).toBe(bp.morphology);
+      expect(roundTripped.wallRings).toBe(bp.wallRings);
+      expect(roundTripped.waterFeatureMode).toBe(bp.waterFeatureMode);
+      expect(roundTripped.cityScale).toBe(bp.cityScale);
+      expect(roundTripped.prosperity).toBe(bp.prosperity);
       expect(roundTripped.tiers).toHaveLength(bp.tiers.length);
       expect(roundTripped.landmarks).toHaveLength(bp.landmarks.length);
       expect(roundTripped.namedStreets).toHaveLength(bp.namedStreets.length);
@@ -626,17 +651,86 @@ describe('Phase 6 ②: settlementStreetGenerator (3-tier tiered_citadel, stacked
   });
 
   it('generates equal-width stacked_decks city and drills down from a 2F landmark (炼金术师公会) to manor scale with WorldLoom 0 breakage', () => {
-    // Part A: stacked_decks preset (dual-deck-steam-city)
-    const steamPreset = CITY_BLUEPRINT_PRESETS.find((p) => p.id === 'dual-deck-steam-city')!;
-    expect(steamPreset).toBeDefined();
+    // Part A: Inline 2-deck stacked_decks blueprint
+    const steamBlueprint: CityBlueprintSpec = {
+      title: '双穹齿轮城',
+      settlementKind: 'city',
+      stackMode: 'stacked_decks',
+      tiers: [
+        {
+          id: 'floor-1f',
+          zIndex: 0,
+          label: '1F 下城工坊甲板',
+          shortCode: '1F',
+          role: 'deck',
+          radiusRatio: 0.96,
+        },
+        {
+          id: 'floor-2f',
+          zIndex: 1,
+          label: '2F 上城议会甲板',
+          shortCode: '2F',
+          role: 'deck',
+          radiusRatio: 0.96,
+        },
+      ],
+      landmarks: [
+        {
+          id: 'lm_sd_smith',
+          name: '齿轮工坊',
+          category: 'smith',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'workshop',
+        },
+        {
+          id: 'lm_sd_black',
+          name: '暗巷黑市',
+          category: 'black_market',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'underworld',
+        },
+        {
+          id: 'lm_sd_council',
+          name: '大议会厅',
+          category: 'palace',
+          tierId: 'floor-2f',
+          size: 'monumental',
+          districtHint: 'core',
+        },
+        {
+          id: 'lm_sd_station',
+          name: '中央飞艇空港',
+          category: 'station',
+          tierId: 'floor-2f',
+          size: 'large',
+          districtHint: 'gate',
+        },
+      ],
+      namedStreets: [
+        {
+          id: 'nst_sd_1f',
+          name: '蒸汽管道长街',
+          tierId: 'floor-1f',
+          kind: 'arterial',
+        },
+        {
+          id: 'nst_sd_2f',
+          name: '天穹大道',
+          tierId: 'floor-2f',
+          kind: 'arterial',
+        },
+      ],
+    };
 
     const steamDoc = generateSettlementStreetMap({
       seed: 'phase6-steam-decks-seed-01',
-      title: steamPreset.blueprint.title,
+      title: steamBlueprint.title ?? '双穹齿轮城',
       settlementKind: 'city',
       scaleKind: 'settlement',
       boundaryAnchors: makeStandardAnchors(),
-      cityBlueprint: steamPreset.blueprint,
+      cityBlueprint: steamBlueprint,
     });
 
     expect(validateDocument(steamDoc).ok).toBe(true);

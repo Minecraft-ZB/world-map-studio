@@ -25,6 +25,7 @@ import {
   ALL_OVERLAY_PIN_KINDS,
   ALL_REALM_TYPES,
   ALL_REGION_KINDS,
+  ALL_ROAD_DENSITY_TIERS,
   ALL_ROUTE_KINDS,
   ALL_ROUTE_STATUSES,
   ALL_SETTLEMENT_KINDS,
@@ -218,6 +219,7 @@ const entitySourceSchema = z.enum(['generated', 'edited', 'manual']);
 const themeIdSchema = z.enum(ALL_THEME_IDS);
 const mapScaleUnitSchema = z.enum(ALL_MAP_SCALE_UNITS);
 const continentTemplateSchema = z.enum(ALL_CONTINENT_TEMPLATES);
+const roadDensityTierSchema = z.enum(ALL_ROAD_DENSITY_TIERS);
 const biomeIdSchema = z.enum(ALL_BIOME_IDS);
 const settlementKindSchema = z.enum(ALL_SETTLEMENT_KINDS);
 const settlementStatusSchema = z.enum(ALL_SETTLEMENT_STATUSES);
@@ -286,6 +288,7 @@ const generatorParamsSchema = z
     moisture: finiteNumber.min(0).max(1).default(0.55),
     realmCount: z.number().int().min(0).max(32),
     settlementDensity: finiteNumber.min(0).max(1),
+    roadDensity: roadDensityTierSchema.optional(),
   })
   .passthrough();
 

@@ -1235,6 +1235,8 @@ export function exportToSvg(
     hasStreetLayout && scene.streetLayout
       ? buildStreetLayoutSvg(scene.streetLayout, activeTheme, fmt, {
           landmarkNameOverrides,
+          sceneWidth: width,
+          sceneHeight: height,
         })
       : '';
 

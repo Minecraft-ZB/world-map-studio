@@ -10,16 +10,28 @@
 
 import {
   ALL_CITY_LANDMARK_CATEGORIES,
+  ALL_CITY_LANDMARK_RING_HINTS,
+  ALL_CITY_MORPHOLOGIES,
+  ALL_CITY_PROSPERITY_TIERS,
+  ALL_CITY_SCALE_TIERS,
   ALL_CITY_STACK_MODES,
+  ALL_CITY_WALL_RING_COUNTS,
+  ALL_CITY_WATER_FEATURE_MODES,
   type CityBlueprintPreset,
   type CityBlueprintSpec,
   type CityLandmarkCategory,
   type CityLandmarkDistrictHint,
+  type CityLandmarkRingHint,
   type CityLandmarkSize,
   type CityLandmarkSpec,
+  type CityMorphology,
   type CityNamedStreetSpec,
+  type CityProsperityTier,
+  type CityScaleTier,
   type CityStackMode,
   type CityTierSpec,
+  type CityWallRingCount,
+  type CityWaterFeatureMode,
 } from '../schema/engine-contract';
 import { ALL_SETTLEMENT_KINDS, type SettlementKind } from '../schema/types';
 
@@ -154,22 +166,377 @@ export const CITY_LANDMARK_CATEGORY_META: Record<
 };
 
 /* -------------------------------------------------------------------------- */
-/* 2. Three Ready-to-Play RPG City Presets                                    */
+/* 2. Five Ready-to-Play Phase 7 Megacity & RPG Presets                       */
 /* -------------------------------------------------------------------------- */
 
 export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
   {
-    id: 'fantasy-three-tier-capital',
-    name: '经典三层奇幻王都',
-    subtitle: '阶梯三层塔城 · 王宫 / 商业公会 / 外城酒馆',
+    id: 'triple-ring-imperial-metropolis',
+    name: '三重城墙大帝都',
+    subtitle: '外郭 + 内城 + 宫城 · 穿城大河 · 寸土寸金巨都',
     description:
-      '依山拾级而上的三层白石王都：1F 承接外部城门与冒险者公会、酒馆旅店；2F 汇聚白银商业大道与炼金公会；3F 坐落星辉王宫与皇家圣殿。',
+      '横跨穿城大河的三重同心城墙巨型帝都：外郭城墙汇聚商贸集市、冒险者公会、河畔码头与旅店酒馆；内城墙拱卫学院、炼金公会与圣殿；核心宫城墙环绕紫曜帝宫与御苑。',
+    samplePrompt:
+      '一座寸土寸金的三重城墙大帝都，有穿城大河。外城有冒险者公会、东关大集市、铜杯老酒馆、两家旅店、百炼铁匠铺和河畔货栈码头，以及老酒馆街和银币商道；内城有炼金术师公会、皇家奥术学院、星穹大图书馆和晨光大教堂；宫城有紫曜帝宫、御苑星坛和帝国凯旋大道。',
+    blueprint: {
+      title: '紫曜大帝都',
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology: 'organic_medieval',
+      wallRings: 3,
+      waterFeatureMode: 'through_river',
+      cityScale: 'megacity',
+      prosperity: 'metropolis',
+      presetId: 'triple-ring-imperial-metropolis',
+      rawPrompt:
+        '一座寸土寸金的三重城墙大帝都，有穿城大河。外城有冒险者公会、东关大集市、铜杯老酒馆、两家旅店、百炼铁匠铺和河畔货栈码头，以及老酒馆街和银币商道；内城有炼金术师公会、皇家奥术学院、星穹大图书馆和晨光大教堂；宫城有紫曜帝宫、御苑星坛和帝国凯旋大道。',
+      tiers: [
+        {
+          id: 'floor-1f',
+          zIndex: 0,
+          label: '1F 三重帝都全景',
+          shortCode: '1F',
+          role: 'outer',
+          radiusRatio: 1.0,
+          description: '外郭、内城与宫城层层拱卫、穿城大河与千栋檐瓦交错的百万人口大帝都。',
+        },
+      ],
+      landmarks: [
+        {
+          id: 'lm_tri_palace',
+          name: '紫曜帝宫',
+          category: 'palace',
+          tierId: 'floor-1f',
+          size: 'monumental',
+          districtHint: 'core',
+          ringHint: 'palace',
+          summary: '矗立于宫城正中的朱金穹顶帝国皇宫，金瓦重檐俯瞰三环城郭与穿城长河。',
+        },
+        {
+          id: 'lm_tri_garden',
+          name: '御苑星坛',
+          category: 'custom',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'core',
+          ringHint: 'palace',
+          summary: '紧邻帝宫的石泉观星御苑，皇室祭典与重臣密议的清幽圣境。',
+        },
+        {
+          id: 'lm_tri_cathedral',
+          name: '晨光大教堂',
+          category: 'cathedral',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '内城石砌广场上的双尖塔圣殿，彩绘玫瑰窗将晨曦洒满内城青石板路。',
+        },
+        {
+          id: 'lm_tri_academy',
+          name: '皇家奥术学院',
+          category: 'academy',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '内城高塔林立的帝国最高学府，星象浑仪与奥术穹顶日夜流转。',
+        },
+        {
+          id: 'lm_tri_alchemy',
+          name: '炼金术师公会',
+          category: 'alchemy_guild',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'workshop',
+          ringHint: 'inner',
+          summary: '翠绿玻璃穹顶与蒸汽蒸馏塔交织的内城行会，专售高阶魔药与罕见秘材。',
+        },
+        {
+          id: 'lm_tri_library',
+          name: '星穹大图书馆',
+          category: 'library',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '珍藏千年帝国典籍与海陆舆图的内城石阁，深廊藏有禁书密室。',
+        },
+        {
+          id: 'lm_tri_adv',
+          name: '冒险者公会',
+          category: 'adventurer_guild',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '外城最喧腾的帝国总委托大厅，百余支冒险小队在此承接边疆与地下城悬赏。',
+        },
+        {
+          id: 'lm_tri_market',
+          name: '东关大集市',
+          category: 'market',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '帐篷彩棚绵延数街的外城商贸总汇，万国商队车马昼夜不绝。',
+        },
+        {
+          id: 'lm_tri_harbor',
+          name: '河畔货栈码头',
+          category: 'harbor',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'waterfront',
+          ringHint: 'outer',
+          summary: '紧贴穿城大河堤岸的繁忙漕运码头，木栈桥与货船源源不断输运粮帛军械。',
+        },
+        {
+          id: 'lm_tri_tavern',
+          name: '铜杯老酒馆',
+          category: 'tavern',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '外城老酒馆街的招牌酒肆，麦酒香气与四方江湖传闻彻夜回荡。',
+        },
+        {
+          id: 'lm_tri_inn',
+          name: '金穗驿馆',
+          category: 'inn',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'gate',
+          ringHint: 'outer',
+          summary: '临近外郭城门的三层木石大客栈，附设宽敞车马院与热食灶堂。',
+        },
+        {
+          id: 'lm_tri_smith',
+          name: '百炼铁匠坊',
+          category: 'smith',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'workshop',
+          ringHint: 'outer',
+          summary: '炉火彻夜通明的外城匠作区中心，精铸甲胄、弩机与附魔兵刃。',
+        },
+      ],
+      namedStreets: [
+        {
+          id: 'nst_tri_triumph',
+          name: '帝国凯旋大道',
+          tierId: 'floor-1f',
+          kind: 'arterial',
+          summary: '贯穿外郭、内城直抵紫曜帝宫正门的宏伟石砌礼仪主道。',
+        },
+        {
+          id: 'nst_tri_silver',
+          name: '银币商道',
+          tierId: 'floor-1f',
+          kind: 'arterial',
+          summary: '连通东关集市、大河石桥与西郊关厢的繁华横贯商道。',
+        },
+        {
+          id: 'nst_tri_tavern',
+          name: '老酒馆街',
+          tierId: 'floor-1f',
+          kind: 'street',
+          summary: '酒旗林立、石板泛光的外城烟火长街。',
+        },
+        {
+          id: 'nst_tri_alley',
+          name: '暗河小巷',
+          tierId: 'floor-1f',
+          kind: 'alley',
+          summary: '临近河堤货栈背后曲折幽深的秘密捷径。',
+        },
+      ],
+    },
+  },
+  {
+    id: 'eastern-imperial-grid-capital',
+    name: '东方棋盘仪仗皇城',
+    subtitle: '中轴对称坊市 · 双重方城 + 护城河 · 东西二市',
+    description:
+      '仿长安与盛唐坊市规制的棋盘巨都：笔直宽阔的朱雀御街纵贯南北，林荫夹道直抵内城紫宸殿；东西对称坐落繁华的东市与西市，外环护城河与百余座规整里坊。',
+    samplePrompt:
+      '一座棋盘坊市布局的东方仪仗皇城，双重城墙配环形护城河，寸土寸金的大帝都。内城有太极紫宸殿、皇家国子监、天文秘藏阁、镇国大祀殿和太医院署；外城有东市万国商会、西市百工坊、镇远冒险公会、醉仙楼酒肆、迎宾鸿胪驿，以及朱雀御街、东西长安大道和东市绸缎街。',
+    blueprint: {
+      title: '天京皇城',
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology: 'imperial_grid',
+      wallRings: 2,
+      waterFeatureMode: 'moat_ring',
+      cityScale: 'megacity',
+      prosperity: 'metropolis',
+      presetId: 'eastern-imperial-grid-capital',
+      rawPrompt:
+        '一座棋盘坊市布局的东方仪仗皇城，双重城墙配环形护城河，寸土寸金的大帝都。内城有太极紫宸殿、皇家国子监、天文秘藏阁、镇国大祀殿和太医院署；外城有东市万国商会、西市百工坊、镇远冒险公会、醉仙楼酒肆、迎宾鸿胪驿，以及朱雀御街、东西长安大道和东市绸缎街。',
+      tiers: [
+        {
+          id: 'floor-1f',
+          zIndex: 0,
+          label: '1F 皇城坊市全景',
+          shortCode: '1F',
+          role: 'outer',
+          radiusRatio: 1.0,
+          description: '经纬分明、坊市井然的东方大都，护城河环抱方正城垣，御街中轴气势恢宏。',
+        },
+      ],
+      landmarks: [
+        {
+          id: 'lm_imp_palace',
+          name: '太极紫宸殿',
+          category: 'palace',
+          tierId: 'floor-1f',
+          size: 'monumental',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '坐北朝南、朱墙黄瓦的重檐大殿，中轴御道直抵丹墀石阶。',
+        },
+        {
+          id: 'lm_imp_academy',
+          name: '皇家国子监',
+          category: 'academy',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '内城青瓦书声琅琅的最高学宫，举子、术士与谋臣云集讲学。',
+        },
+        {
+          id: 'lm_imp_library',
+          name: '天文秘藏阁',
+          category: 'library',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '收藏历代舆图、星历秘卷与皇家档册的八角重楼。',
+        },
+        {
+          id: 'lm_imp_cathedral',
+          name: '镇国大祀殿',
+          category: 'cathedral',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'core',
+          ringHint: 'inner',
+          summary: '香火鼎盛、钟磬齐鸣的皇家祈福圣坛与社稷大庙。',
+        },
+        {
+          id: 'lm_imp_hosp',
+          name: '太医院署',
+          category: 'hospital',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'residential',
+          ringHint: 'inner',
+          summary: '百草药香弥漫的官办医署，珍藏奇方丹药与疗伤良剂。',
+        },
+        {
+          id: 'lm_imp_east_mkt',
+          name: '东市万国商会',
+          category: 'market',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '面向达官贵胄的东市巨贾总汇，丝绸、玉器、香料与奇珍琳琅满目。',
+        },
+        {
+          id: 'lm_imp_west_smith',
+          name: '西市百工坊',
+          category: 'smith',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'workshop',
+          ringHint: 'outer',
+          summary: '胡商与百工云集的西市匠坊，锻造名刀、机关弩与精巧器物。',
+        },
+        {
+          id: 'lm_imp_adv',
+          name: '镇远冒险公会',
+          category: 'adventurer_guild',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '官民合设的游侠镖局与委托总堂，专发边塞护镖与除妖悬赏。',
+        },
+        {
+          id: 'lm_imp_tavern',
+          name: '醉仙楼酒肆',
+          category: 'tavern',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'commercial',
+          ringHint: 'outer',
+          summary: '朱漆画栋的三层大酒楼，文人侠客推杯换盏、打探朝野风声的必去之处。',
+        },
+        {
+          id: 'lm_imp_inn',
+          name: '迎宾鸿胪驿',
+          category: 'inn',
+          tierId: 'floor-1f',
+          size: 'medium',
+          districtHint: 'gate',
+          ringHint: 'outer',
+          summary: '紧邻南郭正门的四合庭院大客栈，接待四海使节与远行商旅。',
+        },
+      ],
+      namedStreets: [
+        {
+          id: 'nst_imp_axis',
+          name: '朱雀御街',
+          tierId: 'floor-1f',
+          kind: 'arterial',
+          summary: '笔直百步宽、林荫夹道的帝国南北仪仗中轴大道。',
+        },
+        {
+          id: 'nst_imp_ew',
+          name: '东西长安大道',
+          tierId: 'floor-1f',
+          kind: 'arterial',
+          summary: '横贯东市与西市、连通东西两座大城门的宽阔横街。',
+        },
+        {
+          id: 'nst_imp_silk',
+          name: '东市绸缎街',
+          tierId: 'floor-1f',
+          kind: 'street',
+          summary: '绣庄、茶楼与画舫灯笼连绵不绝的坊间繁华商街。',
+        },
+        {
+          id: 'nst_imp_west_alley',
+          name: '西市胡商巷',
+          tierId: 'floor-1f',
+          kind: 'alley',
+          summary: '驼铃与异域香料交织的坊内十字深巷。',
+        },
+      ],
+    },
+  },
+  {
+    id: 'fantasy-three-tier-capital',
+    name: '经典三层立体王都',
+    subtitle: '阶梯三层塔城 · 双重城墙 · 王宫 / 商业公会 / 外城酒馆',
+    description:
+      '依山拾级而上的三层白石奇幻王都：1F 双环外城承接四方城门与冒险者公会、酒馆旅店；2F 汇聚白银商业大道与炼金公会；3F 坐落星辉王宫与皇家圣殿。',
     samplePrompt:
       '一座分三层的阶梯奇幻王都。底层是外城平民层，有冒险者公会、老酒馆街、两家旅店和外城卫戍营；中层是商业与公会层，有白银商业大道、炼金术师公会、黄金商会和铁匠铺；顶层是星辉王宫层，有星辉王宫、皇家圣殿、皇家花园和星穹图书馆。',
     blueprint: {
       title: '星辉王都',
       settlementKind: 'capital',
       stackMode: 'tiered_citadel',
+      morphology: 'organic_medieval',
+      wallRings: 2,
+      waterFeatureMode: 'auto',
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
       presetId: 'fantasy-three-tier-capital',
       rawPrompt:
         '一座分三层的阶梯奇幻王都。底层是外城平民层，有冒险者公会、老酒馆街、两家旅店和外城卫戍营；中层是商业与公会层，有白银商业大道、炼金术师公会、黄金商会和铁匠铺；顶层是星辉王宫层，有星辉王宫、皇家圣殿、皇家花园和星穹图书馆。',
@@ -210,6 +577,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '王都最大的委托大厅，悬赏榜上从清剿史莱姆到讨伐古龙一应俱全。',
         },
         {
@@ -219,6 +587,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '紧邻外城主街的老牌客栈，以烤麦面包与干净温暖的马厩闻名。',
         },
         {
@@ -228,6 +597,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'gate',
+          ringHint: 'outer',
           summary: '靠近城门的平价旅社，常有刚进城的商队护卫在此交换路途情报。',
         },
         {
@@ -237,6 +607,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'commercial',
+          ringHint: 'outer',
           summary: '老酒馆街人气最旺的酒馆，吟游诗人每晚都会唱响王都秘闻。',
         },
         {
@@ -246,6 +617,7 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'gate',
+          ringHint: 'outer',
           summary: '负责城门盘查与外城治安巡逻的守备军驻所。',
         },
         {
@@ -345,278 +717,261 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
     },
   },
   {
-    id: 'frontier-port-adventurer',
-    name: '冒险者边陲港城',
-    subtitle: '单层海港据点 · 码头 / 商会集市 / 冒险者公会',
+    id: 'crescent-harbor-trade-port',
+    name: '弯月海湾贸易港都',
+    subtitle: '弯月港湾 + 栈桥防波堤 · 单环陆防城墙 · 远洋海贸',
     description:
-      '适合作为跑团初始城邦的单层开放港城：海港码头、商会集市、老酒馆街、冒险者公会、两家旅店与暗巷黑市布局分明。',
+      '怀抱弯月形深水海湾的繁华商港大城：半弧形海堤与多座木栈桥伸入碧波，临岸货栈林立，商业街区与民居呈扇形依山向内陆铺展，陆侧筑有坚固城墙拱卫。',
     samplePrompt:
-      '一座单层冒险者边陲港城，有海港码头、商会集市、老酒馆街、冒险者公会、两家旅店、船坞铁匠铺和暗巷黑市。',
+      '一座繁华的弯月海湾贸易港都，带单城墙与防波堤码头。有深水白帆总港、万国海贸交易所、自由风冒险者公会、断锚酒馆、海风驿站、船坞铁匠铺、观海总督府和雾礁黑市，以及白帆海滨大道、老酒馆街和雾灯暗巷。',
     blueprint: {
-      title: '自由风港',
+      title: '自由风港都',
       settlementKind: 'port',
       stackMode: 'single',
-      presetId: 'frontier-port-adventurer',
+      morphology: 'crescent_harbor',
+      wallRings: 1,
+      waterFeatureMode: 'coastal_harbor',
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
+      presetId: 'crescent-harbor-trade-port',
       rawPrompt:
-        '一座单层冒险者边陲港城，有海港码头、商会集市、老酒馆街、冒险者公会、两家旅店、船坞铁匠铺和暗巷黑市。',
+        '一座繁华的弯月海湾贸易港都，带单城墙与防波堤码头。有深水白帆总港、万国海贸交易所、自由风冒险者公会、断锚酒馆、海风驿站、船坞铁匠铺、观海总督府和雾礁黑市，以及白帆海滨大道、老酒馆街和雾灯暗巷。',
       tiers: [
         {
           id: 'floor-1f',
           zIndex: 0,
-          label: '1F 港城主层',
+          label: '1F 弯月港都全景',
           shortCode: '1F',
           role: 'outer',
           radiusRatio: 1.0,
-          description: '面朝碧海栈桥的开放商港，冒险者出海与陆路商队交汇的边陲枢纽。',
+          description: '面朝碧海弯月港湾、栈桥桅杆如林的繁华海贸都城。',
         },
       ],
       landmarks: [
         {
-          id: 'lm_port_harbor',
-          name: '海港码头',
+          id: 'lm_harbor_dock',
+          name: '深水白帆总港',
           category: 'harbor',
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'waterfront',
-          summary: '可停泊远洋帆船的深水栈桥与货栈，水手与走私客昼夜穿梭。',
+          summary: '可停泊远洋巨舰的深水栈桥泊位与关税货栈，商船与快艇终日川流不息。',
         },
         {
-          id: 'lm_port_market',
-          name: '商会集市',
+          id: 'lm_harbor_market',
+          name: '万国海贸交易所',
           category: 'market',
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'commercial',
-          summary: '色彩斑斓的露天贸易广场，香料、海图与冒险补给琳琅满目。',
+          summary: '紧邻海港广场的宏伟拱廊商馆，香料、丝绸、海图与冒险补给琳琅满目。',
         },
         {
-          id: 'lm_port_adv',
-          name: '冒险者公会',
+          id: 'lm_harbor_adv',
+          name: '自由风冒险者公会',
           category: 'adventurer_guild',
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'commercial',
-          summary: '面朝港湾广场的木石双层大厅，常发布海域探索与遗迹护航委托。',
+          summary: '面向港湾的木石双层大厅，常发布远海探险、岛屿护航与海怪清剿委托。',
         },
         {
-          id: 'lm_port_inn_1',
-          name: '金穗旅店',
-          category: 'inn',
+          id: 'lm_harbor_palace',
+          name: '观海总督府',
+          category: 'palace',
           tierId: 'floor-1f',
-          size: 'medium',
-          districtHint: 'commercial',
-          summary: '视野开阔的临街旅店，老板娘手艺极佳且消息灵通。',
+          size: 'large',
+          districtHint: 'core',
+          summary: '扼守内陆高地的白石议政堡垒，俯瞰整座弯月海湾与入港航道。',
         },
         {
-          id: 'lm_port_inn_2',
+          id: 'lm_harbor_inn',
           name: '海风驿站',
           category: 'inn',
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'waterfront',
-          summary: '靠近栈桥的水手客栈，价格实惠，窗外便是桅杆林立的海湾。',
+          summary: '推窗即见白帆桅杆的临岸旅店，船长与异乡旅商最钟爱的落脚处。',
         },
         {
-          id: 'lm_port_tavern',
-          name: '断锚老酒馆',
+          id: 'lm_harbor_tavern',
+          name: '断锚酒馆',
           category: 'tavern',
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'commercial',
-          summary: '弥漫朗姆酒与咸海风味的传奇酒馆，流传着沉船宝藏的真假海图。',
+          summary: '朗姆酒与海盐气息交织的传奇老酒馆，总能打听到沉船宝藏与海盗航线。',
         },
         {
-          id: 'lm_port_smith',
+          id: 'lm_harbor_smith',
           name: '船坞铁匠铺',
           category: 'smith',
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'workshop',
-          summary: '兼营船锚锻造与防锈弯刀打磨的临港工坊。',
+          summary: '专精锚链锻造、防锈弯刀与舰炮修补的临港工坊。',
         },
         {
-          id: 'lm_port_black',
-          name: '礁影黑市',
+          id: 'lm_harbor_black',
+          name: '雾礁黑市',
           category: 'black_market',
           tierId: 'floor-1f',
           size: 'small',
           districtHint: 'underworld',
-          summary: '隐于旧仓库后巷的地下交易点，只有暗号熟客才能敲开铁门。',
+          summary: '藏于旧货栈暗巷深处的秘密交易窝点，流通违禁古物与走私海图。',
         },
       ],
       namedStreets: [
         {
-          id: 'nst_port_tavern',
-          name: '老酒馆街',
-          tierId: 'floor-1f',
-          kind: 'street',
-          summary: '从港务广场一路延伸的石板街，挂满鲸油灯笼与各色店招。',
-        },
-        {
-          id: 'nst_port_quay',
+          id: 'nst_harbor_quay',
           name: '白帆海滨大道',
           tierId: 'floor-1f',
           kind: 'arterial',
-          summary: '贯通全港泊位与货栈的临海主干道。',
+          summary: '沿弯月港湾堤岸蜿蜒展开的宽阔临海主干道。',
         },
         {
-          id: 'nst_port_alley',
+          id: 'nst_harbor_tavern',
+          name: '老酒馆街',
+          tierId: 'floor-1f',
+          kind: 'street',
+          summary: '从港务广场一路向内陆爬升的灯火石板街。',
+        },
+        {
+          id: 'nst_harbor_alley',
           name: '雾灯暗巷',
           tierId: 'floor-1f',
           kind: 'alley',
-          summary: '终年笼罩海雾的狭窄小巷，通往黑市与走私暗渠。',
+          summary: '常年氤氲海雾的货栈后巷，通往走私水道与雾礁黑市。',
         },
       ],
     },
   },
   {
-    id: 'dual-deck-steam-city',
-    name: '上下双层蒸汽都市',
-    subtitle: '同宽叠层巨构 · 上城议会甲板 / 下城工坊黑市',
+    id: 'river-island-canal-venice',
+    name: '河心岛运河水城',
+    subtitle: '河心圣岛 + 纵横支流运河 · 拱桥商街 · 水上威尼斯',
     description:
-      '钢铁巨柱托起的上下双层蒸汽/赛博都市：2F 上城甲板坐落大议会厅、蒸汽学院与中央空港；1F 下城甲板遍布齿轮工坊、地下黑市与暗巷酒馆。',
+      '大河环抱河心圣岛、纵横支流运河将城郭切分为十余座浮岛的水上明珠：数十座石拱桥飞跨碧波，总督宫与圣殿傲立河心岛，沿岸商街与炼金玻璃工坊倒映水影。',
     samplePrompt:
-      '一座上下双层的蒸汽叠层都市。上城议会甲板有大议会厅、蒸汽学院、中央空港和天穹大道；下城工坊黑市有齿轮工坊、地下黑市、暗巷酒馆、两家旅店和蒸汽管道长街。',
+      '一座繁华的河心岛运河水城，大河绕河心岛分流并有纵横运河网与外城墙。有圣岛总督宫、水上圣辉大教堂、贡多拉总码头、玻璃炼金工坊、拱桥大商市、运河冒险者行会、水镜旅店和假面歌剧院，以及黄金大运河岸街、拱桥商街和钟楼水巷。',
     blueprint: {
-      title: '双穹齿轮城',
+      title: '圣水威尼斯城',
       settlementKind: 'city',
-      stackMode: 'stacked_decks',
-      presetId: 'dual-deck-steam-city',
+      stackMode: 'single',
+      morphology: 'canal_venice',
+      wallRings: 1,
+      waterFeatureMode: 'river_island',
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
+      presetId: 'river-island-canal-venice',
       rawPrompt:
-        '一座上下双层的蒸汽叠层都市。上城议会甲板有大议会厅、蒸汽学院、中央空港和天穹大道；下城工坊黑市有齿轮工坊、地下黑市、暗巷酒馆、两家旅店和蒸汽管道长街。',
+        '一座繁华的河心岛运河水城，大河绕河心岛分流并有纵横运河网与外城墙。有圣岛总督宫、水上圣辉大教堂、贡多拉总码头、玻璃炼金工坊、拱桥大商市、运河冒险者行会、水镜旅店和假面歌剧院，以及黄金大运河岸街、拱桥商街和钟楼水巷。',
       tiers: [
         {
           id: 'floor-1f',
           zIndex: 0,
-          label: '1F 下城工坊黑市',
+          label: '1F 运河浮岛全景',
           shortCode: '1F',
-          role: 'deck',
-          radiusRatio: 0.96,
-          description: '蒸汽管道纵横、黄铜灯火迷离的下层巨构甲板，工坊、黑市与底层酒馆交错。',
-        },
-        {
-          id: 'floor-2f',
-          zIndex: 1,
-          label: '2F 上城议会甲板',
-          shortCode: '2F',
-          role: 'deck',
-          radiusRatio: 0.96,
-          description: '沐浴晴空与飞艇航道的上层钢铁甲板，大议会厅、学院与中央空港矗立其上。',
+          role: 'outer',
+          radiusRatio: 1.0,
+          description: '大运河与支流交错、石拱桥星罗棋布的水上商业共和国都城。',
         },
       ],
       landmarks: [
         {
-          id: 'lm_stm_council',
-          name: '大议会厅',
+          id: 'lm_ven_palace',
+          name: '圣岛总督宫',
           category: 'palace',
-          tierId: 'floor-2f',
+          tierId: 'floor-1f',
           size: 'monumental',
           districtHint: 'core',
-          summary: '黄铜穹顶与齿轮钟楼并立的最高权力殿堂，财阀与元老在此博弈。',
+          summary: '傲立河心圣岛的白石拱廊议政宫，水师仪仗船队常泊于宫前石阶。',
         },
         {
-          id: 'lm_stm_academy',
-          name: '蒸汽学院',
-          category: 'academy',
-          tierId: 'floor-2f',
+          id: 'lm_ven_cathedral',
+          name: '水上圣辉大教堂',
+          category: 'cathedral',
+          tierId: 'floor-1f',
           size: 'large',
           districtHint: 'core',
-          summary: '研发以太锅炉、差分机与飞行翼的顶尖学府，实验室终日嗡鸣。',
+          summary: '镶金圆顶倒映大运河波光的宏伟教堂，钟声随水波传遍全城浮岛。',
         },
         {
-          id: 'lm_stm_station',
-          name: '中央空港',
-          category: 'station',
-          tierId: 'floor-2f',
+          id: 'lm_ven_harbor',
+          name: '贡多拉总码头',
+          category: 'harbor',
+          tierId: 'floor-1f',
           size: 'large',
-          districtHint: 'gate',
-          summary: '巨型飞艇系留塔与高架列车站合为一体的立体交通枢纽。',
+          districtHint: 'waterfront',
+          summary: '大运河主干道畔的繁忙渡口与木栈码头，数百艘尖头小舟与货驳在此穿梭。',
         },
         {
-          id: 'lm_stm_market',
-          name: '云端商会',
-          category: 'market',
-          tierId: 'floor-2f',
-          size: 'large',
-          districtHint: 'commercial',
-          summary: '上城精英云集的证券与奢侈品交易大厅。',
-        },
-        {
-          id: 'lm_stm_hosp',
-          name: '白塔医馆',
-          category: 'hospital',
-          tierId: 'floor-2f',
-          size: 'medium',
-          districtHint: 'residential',
-          summary: '配备义体外科与炼金蒸馏室的现代综合诊疗机构。',
-        },
-        {
-          id: 'lm_stm_smith',
-          name: '齿轮工坊',
-          category: 'smith',
+          id: 'lm_ven_alchemy',
+          name: '玻璃炼金工坊',
+          category: 'alchemy_guild',
           tierId: 'floor-1f',
           size: 'large',
           districtHint: 'workshop',
-          summary: '昼夜轰鸣的重型锻造与精密机械工坊，改装武器与义体的首选之地。',
+          summary: '依傍支流运河的吹制水晶与魔药秘坊，以澄澈晶瓶与秘银镀镜闻名诸国。',
         },
         {
-          id: 'lm_stm_black',
-          name: '地下黑市',
-          category: 'black_market',
+          id: 'lm_ven_market',
+          name: '拱桥大商市',
+          category: 'market',
           tierId: 'floor-1f',
           size: 'large',
-          districtHint: 'underworld',
-          summary: '藏于废热锅炉群阴影中的灰色自由港，流通禁制芯片、秘药与黑客情报。',
-        },
-        {
-          id: 'lm_stm_tavern',
-          name: '暗巷酒馆',
-          category: 'tavern',
-          tierId: 'floor-1f',
-          size: 'medium',
           districtHint: 'commercial',
-          summary: '霓虹铜管闪烁的底层酒馆，赏金猎人与情报贩子的秘密接头点。',
+          summary: '紧靠大运河石桥两侧展开的露天彩棚商市，汇集丝绸、面具与水运奇货。',
         },
         {
-          id: 'lm_stm_inn_1',
-          name: '红灯笼旅店',
+          id: 'lm_ven_adv',
+          name: '运河冒险者行会',
+          category: 'adventurer_guild',
+          tierId: 'floor-1f',
+          size: 'large',
+          districtHint: 'commercial',
+          summary: '兼具护航商船与古迹寻宝委托的热闹行会大厅。',
+        },
+        {
+          id: 'lm_ven_inn',
+          name: '水镜旅店',
           category: 'inn',
           tierId: 'floor-1f',
           size: 'medium',
           districtHint: 'commercial',
-          summary: '不问来历、只收现钞的下城暖气旅店，后门直通隐蔽逃生通道。',
+          summary: '自带私家石阶船泊的雅致临水旅店，夜色中灯影摇曳。',
         },
         {
-          id: 'lm_stm_inn_2',
-          name: '齿轮驿站',
-          category: 'inn',
+          id: 'lm_ven_opera',
+          name: '假面歌剧院',
+          category: 'custom',
           tierId: 'floor-1f',
           size: 'medium',
-          districtHint: 'gate',
-          summary: '紧靠重型升降梯井的旅人宿驿，方便往返上下甲板的佣兵落脚。',
+          districtHint: 'commercial',
+          summary: '贵族与密探戴着羽饰面具交锋博弈的华丽水上剧场。',
         },
       ],
       namedStreets: [
         {
-          id: 'nst_stm_2f_sky',
-          name: '天穹大道',
-          tierId: 'floor-2f',
-          kind: 'arterial',
-          summary: '横贯上城甲板的宏伟玻璃穹顶大道，连接议会厅与中央空港。',
-        },
-        {
-          id: 'nst_stm_1f_pipe',
-          name: '蒸汽管道长街',
+          id: 'nst_ven_grand',
+          name: '黄金大运河岸街',
           tierId: 'floor-1f',
           kind: 'arterial',
-          summary: '头顶巨型输汽铜管纵横的下城主干道，常年弥漫温热白雾。',
+          summary: '沿大运河石堤蜿蜒延伸的华美滨水长街。',
         },
         {
-          id: 'nst_stm_1f_alley',
-          name: '黑煤暗巷',
+          id: 'nst_ven_bridge',
+          name: '拱桥商街',
+          tierId: 'floor-1f',
+          kind: 'street',
+          summary: '串联多座石拱桥与河心岛广场的繁华商贸步道。',
+        },
+        {
+          id: 'nst_ven_alley',
+          name: '钟楼水巷',
           tierId: 'floor-1f',
           kind: 'alley',
-          summary: '工坊区背后幽暗曲折的小巷，直通地下黑市入口。',
+          summary: '穿过拱门与细窄支流石桥的静谧水城深巷。',
         },
       ],
     },
@@ -630,6 +985,12 @@ export const CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
 const VALID_STACK_MODE_SET = new Set<string>(ALL_CITY_STACK_MODES);
 const VALID_LANDMARK_CATEGORY_SET = new Set<string>(ALL_CITY_LANDMARK_CATEGORIES);
 const VALID_SETTLEMENT_KIND_SET = new Set<string>(ALL_SETTLEMENT_KINDS);
+const VALID_MORPHOLOGY_SET = new Set<string>(ALL_CITY_MORPHOLOGIES);
+const VALID_WALL_RING_SET = new Set<number>(ALL_CITY_WALL_RING_COUNTS);
+const VALID_WATER_FEATURE_MODE_SET = new Set<string>(ALL_CITY_WATER_FEATURE_MODES);
+const VALID_CITY_SCALE_SET = new Set<string>(ALL_CITY_SCALE_TIERS);
+const VALID_PROSPERITY_SET = new Set<string>(ALL_CITY_PROSPERITY_TIERS);
+const VALID_RING_HINT_SET = new Set<string>(ALL_CITY_LANDMARK_RING_HINTS);
 const VALID_LANDMARK_SIZES = new Set<CityLandmarkSize>([
   'monumental',
   'large',
@@ -838,8 +1199,14 @@ const LANDMARK_KEYWORD_RULES: readonly CategoryKeywordRule[] = [
       '市政大厅',
       '总督府',
       '领主城堡',
+      '紫宸殿',
+      '太极殿',
+      '金銮殿',
+      '大殿',
+      '正殿',
       '王宫',
       '皇宫',
+      '帝宫',
       '宫殿',
       '王堡',
       '内堡',
@@ -1174,6 +1541,12 @@ function detectTierPlan(
   text: string,
   preferredStackMode?: CityStackMode,
 ): DetectedTierPlan {
+  // Guard horizontal ring-wall wording ("两层城墙" / "双层城墙" / "三层城墙" / "同心三重城墙")
+  // so horizontal wall rings never falsely trigger vertical stacked tiers.
+  const textForVertical = text
+    .replace(/(?:双|两|二|三|2|3)\s*层\s*城墙/g, '')
+    .replace(/同心\s*(?:双|两|二|三|2|3)?\s*(?:重|道|环|圈)?\s*城墙/g, '');
+
   // Check explicit layer count phrases
   let surfaceCount = 0;
   const countPatterns: Array<[RegExp, number]> = [
@@ -1185,39 +1558,42 @@ function detectTierPlan(
     [/(?:分|共|有|设|建)?(?:双|两|二|2)\s*(?:层|-?tier)/i, 2],
   ];
   for (const [rx, n] of countPatterns) {
-    if (rx.test(text)) {
+    if (rx.test(textForVertical)) {
       surfaceCount = Math.max(surfaceCount, n);
     }
   }
 
   // Check explicit highest floor mentions (e.g. 4F, 三层, 中层, 顶层, 上城+下城)
-  if (/7F|七楼|第七层|7层/i.test(text)) surfaceCount = Math.max(surfaceCount, 7);
-  else if (/6F|六楼|第六层|6层/i.test(text)) surfaceCount = Math.max(surfaceCount, 6);
-  else if (/5F|五楼|第五层|5层/i.test(text)) surfaceCount = Math.max(surfaceCount, 5);
-  else if (/4F|四楼|第四层|4层/i.test(text)) surfaceCount = Math.max(surfaceCount, 4);
-  else if (/3F|三楼|第三层|3层/i.test(text)) surfaceCount = Math.max(surfaceCount, 3);
-  else if (/中层/.test(text) && /顶层|上层|底层/.test(text)) {
+  if (/7F|七楼|第七层|7层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 7);
+  else if (/6F|六楼|第六层|6层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 6);
+  else if (/5F|五楼|第五层|5层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 5);
+  else if (/4F|四楼|第四层|4层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 4);
+  else if (/3F|三楼|第三层|3层/i.test(textForVertical)) surfaceCount = Math.max(surfaceCount, 3);
+  else if (/中层/.test(textForVertical) && /顶层|上层|底层/.test(textForVertical)) {
     surfaceCount = Math.max(surfaceCount, 3);
-  } else if (/2F|二楼|第二层|2层/i.test(text)) {
+  } else if (/2F|二楼|第二层|2层/i.test(textForVertical)) {
     surfaceCount = Math.max(surfaceCount, 2);
   } else if (
-    (/上城|上层|顶层/.test(text) && /下城|下层|底层/.test(text)) ||
-    /上下城|上下双层|双层甲板/.test(text)
+    (/上城|上层|顶层/.test(textForVertical) && /下城|下层|底层/.test(textForVertical)) ||
+    /上下城|上下双层|双层甲板/.test(textForVertical)
   ) {
     surfaceCount = Math.max(surfaceCount, 2);
   }
 
   // Check explicit underground tier (avoid false positive on standalone "地下黑市" inside 1F/down-deck!)
   const hasUndergroundTier =
-    /\bB1\b/i.test(text) ||
-    /地下层|地底层|地下暗渠|地下城|下水道层|暗渠层|负一层/.test(text) ||
-    /(?:^|[。；;，,\n\s])地下(?:有|设|建|分布|包含|是|区|通道|水道|暗河|迷宫)/.test(text);
+    /\bB1\b/i.test(textForVertical) ||
+    /地下层|地底层|地下暗渠|地下城|下水道层|暗渠层|负一层/.test(textForVertical) ||
+    /(?:^|[。；;，,\n\s])地下(?:有|设|建|分布|包含|是|区|通道|水道|暗河|迷宫)/.test(
+      textForVertical,
+    );
 
-  const explicitSingle = /(?:单层|平铺|一层平铺)/.test(text) && surfaceCount <= 1 && !hasUndergroundTier;
+  const explicitSingle =
+    /(?:单层|平铺|一层平铺)/.test(textForVertical) && surfaceCount <= 1 && !hasUndergroundTier;
   const hasDeckSignal =
-    /上下城|上下双层|双层甲板|叠层|甲板|赛博|浮空层|双穹|上下层甲板/.test(text);
+    /上下城|上下双层|双层甲板|叠层|甲板|赛博|浮空层|双穹|上下层甲板/.test(textForVertical);
   const hasCitadelSignal =
-    /阶梯|塔城|白城|拾级|多层|逐层|同心|山城|高台/.test(text);
+    /阶梯|塔城|白城|拾级|多层|逐层|山城|高台/.test(textForVertical);
 
   let stackMode: CityStackMode;
   if (explicitSingle) {
@@ -1385,15 +1761,210 @@ function detectClauseTier(
   const midHit = matchHeader(/^\s*(?:中层|中间层|商业层|公会层)/, midSurface);
   if (midHit) return midHit;
 
-  // 5) Bottom / Lower deck
+  // 5) Bottom / Lower deck (require explicit "层" for 外城层 so horizontal "外城有..." binds to ringHint)
   const botHit = matchHeader(
-    /^\s*(?:底层|最底层|下城|下层|外城层?|平民层)/,
+    /^\s*(?:底层|最底层|下城|下层|外城层|平民层)/,
     bottomSurface,
     /^\s*下城/.test(clause),
   );
   if (botHit) return botHit;
 
   return null;
+}
+
+interface ClauseRingMatch {
+  ringHint: CityLandmarkRingHint;
+  consumedPrefixLength: number;
+}
+
+function detectClauseRingHint(clause: string): ClauseRingMatch | null {
+  const rules: Array<[RegExp, CityLandmarkRingHint]> = [
+    [
+      /^\s*(?:外郭城墙?内|外郭城区?|外郭|外城区?|外环)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))/i,
+      'outer',
+    ],
+    [
+      /^\s*(?:中郭|中城区?|中环)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))/i,
+      'middle',
+    ],
+    [
+      /^\s*(?:内城区?|内环)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))/i,
+      'inner',
+    ],
+    [
+      /^\s*(?:宫城区?|皇城区?|王宫区?|内宫|紫禁城)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))/i,
+      'palace',
+    ],
+  ];
+
+  for (const [rx, ringHint] of rules) {
+    const m = rx.exec(clause);
+    if (!m) continue;
+    let consumed = m[0].length;
+    const after = clause.slice(consumed);
+    const sepMatch =
+      /^(?:\s*(?:内|中|里)?\s*(?:[：:,，\-·]|是|为|有|含|设有|建有|分布着|坐落着|包含|包括))+/i.exec(
+        after,
+      );
+    if (sepMatch) {
+      consumed += sepMatch[0].length;
+    }
+    return { ringHint, consumedPrefixLength: consumed };
+  }
+  return null;
+}
+
+function detectWallRingsFromPrompt(
+  text: string,
+  settlementKind: SettlementKind,
+): CityWallRingCount | undefined {
+  // 1) Explicit ring count phrases take top priority over inferred mentions
+  if (/无城墙|开放式|开放城|不设城墙|没有城墙|敞开式|open\s+city|no\s+walls?|unwalled/i.test(text)) {
+    return 0;
+  }
+  if (/三重城墙|三道城墙|三环城墙|三圈城墙|三层城墙|triple[\s-]*(?:ring|wall)/i.test(text)) {
+    return 3;
+  }
+  if (
+    /双重城墙|两重城墙|两道城墙|二道城墙|两层城墙|双层城墙|双环城墙|内外双城|double[\s-]*(?:ring|wall)/i.test(
+      text,
+    )
+  ) {
+    return 2;
+  }
+  if (/单城墙|单重城墙|一道城墙|single[\s-]*wall/i.test(text)) {
+    return 1;
+  }
+
+  // 2) Infer ring count from named ring bands
+  const hasOuterMention = /外城|外郭/.test(text) && !/外城(?:平民)?层/.test(text);
+  const hasInnerMention = /内城/.test(text);
+  const hasPalaceRingMention = /宫城|皇城|紫禁城/.test(text);
+
+  if (
+    /外郭城墙/.test(text) ||
+    (hasOuterMention && hasInnerMention && hasPalaceRingMention)
+  ) {
+    return 3;
+  }
+  if (
+    /内城墙|内外城/.test(text) ||
+    (hasOuterMention && (hasInnerMention || hasPalaceRingMention)) ||
+    (hasInnerMention && hasPalaceRingMention)
+  ) {
+    return 2;
+  }
+  if (/城墙/.test(text)) {
+    return 1;
+  }
+  if (settlementKind === 'village') return 0;
+  return undefined;
+}
+
+function detectMorphologyFromPrompt(
+  text: string,
+  settlementKind: SettlementKind,
+): CityMorphology | undefined {
+  if (
+    /棋盘|长安|唐风|坊市|中轴|对称|纵横大街|仪仗皇城|罗马方城|方城|皇城布局|imperial[\s_-]*grid|grid[\s_-]*city|orthogonal/i.test(
+      text,
+    )
+  ) {
+    return 'imperial_grid';
+  }
+  if (/水城|运河网|纵横运河|威尼斯|运河城|水上都市|河道纵横|canal[\s_-]*venice|venice|canal\s*city/i.test(text)) {
+    return 'canal_venice';
+  }
+  if (
+    /弯月海湾|月牙湾|海湾|港都|商港|海港|港湾|港口|良港|港城|crescent[\s_-]*harbor|harbor[\s_-]*city|bay\s*port/i.test(
+      text,
+    )
+  ) {
+    return 'crescent_harbor';
+  }
+  if (/中世纪|有机古城|欧洲古城|medieval|organic/i.test(text)) {
+    return 'organic_medieval';
+  }
+  if (
+    /穿城河|穿城大河|大河穿城|河心岛|江心洲|江心岛|双岸|临江大都|河都|river[\s_-]*metropolis|river[\s_-]*city/i.test(
+      text,
+    )
+  ) {
+    return 'river_metropolis';
+  }
+  if (settlementKind === 'port') return 'crescent_harbor';
+  return undefined;
+}
+
+function detectWaterFeatureModeFromPrompt(
+  text: string,
+  morphology?: CityMorphology,
+): CityWaterFeatureMode | undefined {
+  if (/无水|干旱|沙漠城|旱城|无河|no\s*water/i.test(text)) {
+    return 'none';
+  }
+  if (/河心岛|江心洲|江心岛|湖心岛|river[\s_-]*island/i.test(text)) {
+    return 'river_island';
+  }
+  if (/纵横运河|运河网|运河|水城|威尼斯|canal[\s_-]*network|canals?/i.test(text)) {
+    return 'canal_network';
+  }
+  if (/弯月海湾|月牙湾|海湾|临海|海港|港湾|港都|商港|港口|港城|coastal|harbor|bay/i.test(text)) {
+    return 'coastal_harbor';
+  }
+  if (/穿城大河|穿城河|大河穿城|跨河|河流穿过|大河|江河|河流|through[\s_-]*river|river/i.test(text)) {
+    return 'through_river';
+  }
+  if (/护城河|城壕|壕沟|moat/i.test(text)) {
+    return 'moat_ring';
+  }
+  if (/码头|船坞|dock/i.test(text)) {
+    return morphology === 'crescent_harbor' ? 'coastal_harbor' : 'through_river';
+  }
+  if (morphology === 'crescent_harbor') return 'coastal_harbor';
+  if (morphology === 'canal_venice') return 'canal_network';
+  if (morphology === 'river_metropolis') return 'through_river';
+  return undefined;
+}
+
+function detectCityScaleFromPrompt(
+  text: string,
+  settlementKind: SettlementKind,
+): CityScaleTier | undefined {
+  if (/巨都|大帝都|帝都|超级都市|巨城|超大城|大都市|megacity/i.test(text)) {
+    return 'megacity';
+  }
+  if (/小镇|小城|村镇|边陲镇|集镇|村庄|村落|town|village/i.test(text)) {
+    return 'town';
+  }
+  if (/大城|王都|大都|重镇|港都|都城|皇城|grand[\s_-]*city/i.test(text)) {
+    return 'grand_city';
+  }
+  if (settlementKind === 'village' || settlementKind === 'town') return 'town';
+  return undefined;
+}
+
+function detectProsperityFromPrompt(
+  text: string,
+  cityScale?: CityScaleTier,
+  settlementKind?: SettlementKind,
+): CityProsperityTier | undefined {
+  if (
+    /寸土寸金|百万人口|极度繁华|人烟稠密|鳞次栉比|熙熙攘攘|摩肩接踵|大帝都|巨都|metropolis|packed|ultra[\s-]*dense/i.test(
+      text,
+    )
+  ) {
+    return 'metropolis';
+  }
+  if (/清幽|宁静|寂静|稀落|冷清|偏僻|幽静|稀疏|quiet|sparse|peaceful/i.test(text)) {
+    return 'quiet';
+  }
+  if (/繁华|热闹|兴盛|兴旺|商贾云集|bustling|busy|lively/i.test(text)) {
+    return 'bustling';
+  }
+  if (cityScale === 'megacity') return 'metropolis';
+  if (settlementKind === 'village') return 'quiet';
+  return undefined;
 }
 
 function splitPromptIntoTierClauses(text: string): string[] {
@@ -1403,7 +1974,7 @@ function splitPromptIntoTierClauses(text: string): string[] {
     .filter((s) => s.length > 0);
 
   const tierTransitionRegex =
-    /(?=[，,：:]\s*(?:底层|中层|顶层|一层|二层|三层|四层|五层|六层|七层|1层|2层|3层|4层|5层|6层|7层|1F|2F|3F|4F|5F|6F|7F|B1|上城|下城|上层|下层|地下层|地下暗渠|地下城|地下(?:有|是|为|设|建)))/gi;
+    /(?=[，,：:]\s*(?:底层|中层|顶层|一层|二层|三层|四层|五层|六层|七层|1层|2层|3层|4层|5层|6层|7层|1F|2F|3F|4F|5F|6F|7F|B1|上城|下城|上层|下层|地下层|地下暗渠|地下城|地下(?:有|是|为|设|建)|(?:外郭城?|外城区?|中郭|中城区?|内城区?|宫城区?|皇城区?|紫禁城)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))))/gi;
 
   const out: string[] = [];
   for (const seg of majorSegments) {
@@ -1488,6 +2059,16 @@ export function parseCityBlueprintPrompt(
   const tiers: CityTierSpec[] = plan.tiers.map((t) => ({ ...t }));
   const tierMap = new Map<string, CityTierSpec>(tiers.map((t) => [t.id, t]));
 
+  const detectedMorphology = detectMorphologyFromPrompt(rawPrompt, settlementKind);
+  const detectedWallRings = detectWallRingsFromPrompt(rawPrompt, settlementKind);
+  const detectedWaterMode = detectWaterFeatureModeFromPrompt(rawPrompt, detectedMorphology);
+  const detectedCityScale = detectCityScaleFromPrompt(rawPrompt, settlementKind);
+  const detectedProsperity = detectProsperityFromPrompt(
+    rawPrompt,
+    detectedCityScale,
+    settlementKind,
+  );
+
   const landmarks: CityLandmarkSpec[] = [];
   const namedStreets: CityNamedStreetSpec[] = [];
   const usedLandmarkNames = new Set<string>();
@@ -1522,23 +2103,28 @@ export function parseCityBlueprintPrompt(
 
   const clauses = splitPromptIntoTierClauses(rawPrompt);
   let activeTierId: string | null = null;
+  let activeRingHint: CityLandmarkRingHint | undefined;
 
   for (const clause of clauses) {
     const tierHit = detectClauseTier(clause, tiers);
+    let bodyText = clause.trim();
     if (tierHit) {
       activeTierId = tierHit.tierId;
+      activeRingHint = undefined;
       if (tierHit.customLabel) {
         const t = tierMap.get(tierHit.tierId);
         if (t) {
           t.label = tierHit.customLabel;
         }
       }
+      bodyText = clause.slice(tierHit.consumedPrefixLength).trim();
     }
 
-    // Remove exact consumed tier header prefix so landmarks like "3F: 星辉王宫" stay intact
-    const bodyText = tierHit
-      ? clause.slice(tierHit.consumedPrefixLength).trim()
-      : clause.trim();
+    const ringHit = detectClauseRingHint(bodyText);
+    if (ringHit) {
+      activeRingHint = ringHit.ringHint;
+      bodyText = bodyText.slice(ringHit.consumedPrefixLength).trim();
+    }
 
     if (bodyText.length === 0) continue;
 
@@ -1652,6 +2238,7 @@ export function parseCityBlueprintPrompt(
             tierId: targetTierId,
             size: meta.defaultSize,
             districtHint: meta.defaultDistrict,
+            ...(activeRingHint ? { ringHint: activeRingHint } : {}),
             summary: meta.defaultSummary,
           });
         }
@@ -1673,6 +2260,7 @@ export function parseCityBlueprintPrompt(
           tierId: targetTierId,
           size: meta.defaultSize,
           districtHint: meta.defaultDistrict,
+          ...(activeRingHint ? { ringHint: activeRingHint } : {}),
           summary: meta.defaultSummary,
         });
       }
@@ -1764,6 +2352,11 @@ export function parseCityBlueprintPrompt(
       title,
       settlementKind,
       stackMode: plan.stackMode,
+      ...(detectedMorphology !== undefined ? { morphology: detectedMorphology } : {}),
+      ...(detectedWallRings !== undefined ? { wallRings: detectedWallRings } : {}),
+      ...(detectedWaterMode !== undefined ? { waterFeatureMode: detectedWaterMode } : {}),
+      ...(detectedCityScale !== undefined ? { cityScale: detectedCityScale } : {}),
+      ...(detectedProsperity !== undefined ? { prosperity: detectedProsperity } : {}),
       tiers,
       landmarks,
       namedStreets,
@@ -2008,6 +2601,10 @@ export function normalizeCityBlueprintSpec(
       VALID_DISTRICT_HINTS.has(item.districtHint as CityLandmarkDistrictHint)
         ? (item.districtHint as CityLandmarkDistrictHint)
         : meta.defaultDistrict;
+    const ringHint: CityLandmarkRingHint | undefined =
+      typeof item.ringHint === 'string' && VALID_RING_HINT_SET.has(item.ringHint)
+        ? (item.ringHint as CityLandmarkRingHint)
+        : undefined;
     const summary =
       typeof item.summary === 'string' && item.summary.trim().length > 0
         ? item.summary.trim().slice(0, 280)
@@ -2020,6 +2617,7 @@ export function normalizeCityBlueprintSpec(
       tierId,
       size,
       districtHint,
+      ...(ringHint !== undefined ? { ringHint } : {}),
       summary,
     });
   }
@@ -2084,11 +2682,40 @@ export function normalizeCityBlueprintSpec(
     typeof rec.presetId === 'string' && rec.presetId.trim().length > 0
       ? rec.presetId.trim().slice(0, 64)
       : undefined;
+  const morphology: CityMorphology | undefined =
+    typeof rec.morphology === 'string' && VALID_MORPHOLOGY_SET.has(rec.morphology)
+      ? (rec.morphology as CityMorphology)
+      : undefined;
+  let wallRings: CityWallRingCount | undefined;
+  if (typeof rec.wallRings === 'number' && Number.isFinite(rec.wallRings)) {
+    const clampedRings = Math.max(0, Math.min(3, Math.round(rec.wallRings)));
+    if (VALID_WALL_RING_SET.has(clampedRings)) {
+      wallRings = clampedRings as CityWallRingCount;
+    }
+  }
+  const waterFeatureMode: CityWaterFeatureMode | undefined =
+    typeof rec.waterFeatureMode === 'string' &&
+    VALID_WATER_FEATURE_MODE_SET.has(rec.waterFeatureMode)
+      ? (rec.waterFeatureMode as CityWaterFeatureMode)
+      : undefined;
+  const cityScale: CityScaleTier | undefined =
+    typeof rec.cityScale === 'string' && VALID_CITY_SCALE_SET.has(rec.cityScale)
+      ? (rec.cityScale as CityScaleTier)
+      : undefined;
+  const prosperity: CityProsperityTier | undefined =
+    typeof rec.prosperity === 'string' && VALID_PROSPERITY_SET.has(rec.prosperity)
+      ? (rec.prosperity as CityProsperityTier)
+      : undefined;
 
   return {
     ...(rawTitle !== undefined ? { title: rawTitle } : {}),
     ...(rawSettlementKind !== undefined ? { settlementKind: rawSettlementKind } : {}),
     stackMode,
+    ...(morphology !== undefined ? { morphology } : {}),
+    ...(wallRings !== undefined ? { wallRings } : {}),
+    ...(waterFeatureMode !== undefined ? { waterFeatureMode } : {}),
+    ...(cityScale !== undefined ? { cityScale } : {}),
+    ...(prosperity !== undefined ? { prosperity } : {}),
     tiers,
     landmarks,
     namedStreets,

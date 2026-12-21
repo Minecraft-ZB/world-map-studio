@@ -50,6 +50,9 @@ export const ALL_CONTINENT_TEMPLATES = [
 ] as const;
 export type ContinentTemplate = (typeof ALL_CONTINENT_TEMPLATES)[number];
 
+export const ALL_ROAD_DENSITY_TIERS = ['sparse', 'standard', 'dense'] as const;
+export type RoadDensityTier = (typeof ALL_ROAD_DENSITY_TIERS)[number];
+
 export const ALL_LAYER_IDS = [
   'terrain',
   'biomes',
@@ -208,6 +211,8 @@ export interface GeneratorParams {
   realmCount: number;
   /** Procedural settlement density in [0, 1]. */
   settlementDensity: number;
+  /** Initial procedural overworld road density ('sparse' | 'standard' | 'dense', default 'standard'). */
+  roadDensity?: RoadDensityTier;
 }
 
 export interface GeneratorConfig {
@@ -824,6 +829,7 @@ export function createDefaultGeneratorParams(): GeneratorParams {
     moisture: 0.55,
     realmCount: 6,
     settlementDensity: 0.5,
+    roadDensity: 'standard',
   };
 }
 

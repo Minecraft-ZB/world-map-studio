@@ -120,6 +120,24 @@ export {
 } from './drawStreetLayout';
 
 export {
+  derivePitchedRoofColors,
+  computePitchedRoofFacets,
+  orientRingForNonZero,
+  resolveStreetWallRings,
+  resolveWallRingRole,
+  computeDockedSailboats,
+  solveMegacityLabels,
+  type PitchedRoofShadingColors,
+  type PitchedRoofFacetGeometry,
+  type DockedSailboat,
+  type PlacedLandmarkLabelItem,
+  type PlacedVerticalLinkPillItem,
+  type PlacedDistrictLabelItem,
+  type MegacityLabelSolution,
+  type SolveMegacityLabelsOptions,
+} from './streetLayoutGeometry';
+
+export {
   MapCanvasRenderer,
   extractContourSegments,
   resolveCellBathymetryZone,

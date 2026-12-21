@@ -32,8 +32,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ALL_ROAD_DENSITY_TIERS,
   ERA_PRESET_CONFIG,
   type BiomeId,
+  type RoadDensityTier,
   type RouteKind,
   type SettlementKind,
 } from '../schema';
@@ -49,6 +51,7 @@ import {
   ERA_PRESET_LABELS,
   PAINTABLE_BIOMES,
   REALM_TOOL_MODE_LABELS,
+  ROAD_DENSITY_LABELS,
   ROUTE_KIND_LABELS,
   SETTLEMENT_KIND_LABELS,
 } from './labelsZh';
@@ -356,12 +359,47 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
             </div>
           )}
 
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-[var(--wms-text-muted)]">
+              补全路网密度
+            </span>
+            <div
+              role="group"
+              aria-label="选择智能补全路网密度"
+              className="grid grid-cols-3 gap-0.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-0.5"
+            >
+              {ALL_ROAD_DENSITY_TIERS.map((tier: RoadDensityTier) => {
+                const info = ROAD_DENSITY_LABELS[tier];
+                const active = toolSettings.roadDensity === tier;
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    aria-label={`选择路网密度：${info.label}`}
+                    aria-pressed={active}
+                    title={info.desc}
+                    onClick={() => updateToolSettings({ roadDensity: tier })}
+                    className={`min-h-[26px] whitespace-nowrap rounded-lg px-1 py-0.5 text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                        : 'text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]'
+                    }`}
+                  >
+                    {info.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <button
             type="button"
-            onClick={() => smartCompleteRoadNetwork()}
+            onClick={() =>
+              smartCompleteRoadNetwork({ density: toolSettings.roadDensity })
+            }
             disabled={doc.layers.settlements.length < 2}
             aria-label="智能补全邻城路网"
-            title="按地理邻近与海岸跨海情况，自动补全所有尚未连通的邻城公路与航线（单步 Ctrl+Z 可撤销）"
+            title="按所选密度与地理地形自动补全邻城公路与海港航线（零交叉，单步 Ctrl+Z 可撤销）"
             className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-2.5 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90 disabled:opacity-45"
           >
             <Zap className="h-3.5 w-3.5 shrink-0" />

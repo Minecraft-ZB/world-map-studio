@@ -19,10 +19,21 @@
 import { normalizeCityBlueprintSpec } from '../engine';
 import {
   ALL_CITY_LANDMARK_CATEGORIES,
+  ALL_CITY_LANDMARK_RING_HINTS,
+  ALL_CITY_MORPHOLOGIES,
+  ALL_CITY_PROSPERITY_TIERS,
+  ALL_CITY_SCALE_TIERS,
   ALL_CITY_STACK_MODES,
+  ALL_CITY_WALL_RING_COUNTS,
+  ALL_CITY_WATER_FEATURE_MODES,
   type BBox,
   type CityBlueprintSpec,
+  type CityMorphology,
+  type CityProsperityTier,
+  type CityScaleTier,
   type CityStackMode,
+  type CityWallRingCount,
+  type CityWaterFeatureMode,
   type SettlementKind,
 } from '../schema';
 import {
@@ -292,6 +303,11 @@ export interface PlanCityBlueprintWithAiOptions {
     cityName?: string;
     settlementKind?: SettlementKind;
     preferredStackMode?: CityStackMode;
+    preferredMorphology?: CityMorphology;
+    preferredWallRings?: CityWallRingCount;
+    preferredWaterFeatureMode?: CityWaterFeatureMode;
+    preferredCityScale?: CityScaleTier;
+    preferredProsperity?: CityProsperityTier;
     existingAnchorsSummary?: string[];
     worldbookExcerpt?: string;
   };
@@ -3053,15 +3069,26 @@ function buildCityBlueprintPlannerPrompts(
   options: PlanCityBlueprintWithAiOptions,
 ): { systemPrompt: string; userPrompt: string } {
   const stackModes = ALL_CITY_STACK_MODES.join(' | ');
+  const morphologies = ALL_CITY_MORPHOLOGIES.join(' | ');
+  const wallRingsList = ALL_CITY_WALL_RING_COUNTS.join(' | ');
+  const waterModes = ALL_CITY_WATER_FEATURE_MODES.join(' | ');
+  const scaleTiers = ALL_CITY_SCALE_TIERS.join(' | ');
+  const prosperityTiers = ALL_CITY_PROSPERITY_TIERS.join(' | ');
+  const ringHints = ALL_CITY_LANDMARK_RING_HINTS.join(' | ');
   const landmarkCategories = ALL_CITY_LANDMARK_CATEGORIES.join(' | ');
 
   const systemPrompt = [
-    '你是资深架空世界与 TRPG 跑团城池建筑规划师。请将用户的城池自然语言描述或世界书设定，整理并适度扩写为严格合法的 JSON 格式《多层城池蓝图（CityBlueprintSpec）》。',
+    '你是资深架空世界与 TRPG 跑团城池建筑规划师。请将用户的城池自然语言描述或世界书设定，整理并适度扩写为严格合法的 JSON 格式《多形态/多环/多层城池蓝图（CityBlueprintSpec）》。',
     '',
     '【严格 JSON 结构要求】只输出一个纯 JSON 对象，不要附加任何解释或 Markdown 前后缀：',
     '{',
     '  "title": "城池中文名",',
     `  "stackMode": "${stackModes} 三选一（single=单层平铺；tiered_citadel=阶梯多层塔城，逐层向内收窄抬升；stacked_decks=同宽叠层巨构如上下城）",`,
+    `  "morphology": "${morphologies} 五选一（organic_medieval=中世纪有机古城；imperial_grid=东方长安/罗马棋盘帝都；river_metropolis=穿城大河都城；crescent_harbor=弯月海湾港都；canal_venice=纵横运河水城）",`,
+    `  "wallRings": ${wallRingsList}（数字 0=无城墙开放；1=单环城墙；2=外城+内城双重城墙；3=外郭+内城+宫城三重城墙）`,
+    `  "waterFeatureMode": "${waterModes} 七选一（auto=自动；none=无水；through_river=穿城大河；river_island=河心岛分流；canal_network=纵横运河网；coastal_harbor=弯月海湾；moat_ring=环形护城河）",`,
+    `  "cityScale": "${scaleTiers} 三选一（town=小镇；grand_city=大城；megacity=巨都/大帝都）",`,
+    `  "prosperity": "${prosperityTiers} 三选一（quiet=清幽；bustling=繁华；metropolis=寸土寸金超高密度）",`,
     '  "tiers": [',
     '    {',
     '      "id": "floor-1f（或 floor-2f / floor-3f / floor-b1 等唯一短 ID）",',
@@ -3081,6 +3108,7 @@ function buildCityBlueprintPlannerPrompts(
     '      "tierId": "对应 tiers 中的某个 id",',
     '      "size": "monumental | large | medium | small",',
     '      "districtHint": "core | commercial | residential | workshop | waterfront | gate | underworld",',
+    `      "ringHint": "${ringHints}（可选：双重/三重城墙时标明该地标归属 outer=外城 / middle=中郭 / inner=内城 / palace=宫城）",`,
     '      "summary": "一句20~50字生动有画面感的跑团场景简介，方便主持人直接带团"',
     '    }',
     '  ],',
@@ -3096,10 +3124,11 @@ function buildCityBlueprintPlannerPrompts(
     '}',
     '',
     '【规划准则】',
-    '1. 忠实保留用户点名的每一个楼层、建筑与街道。如果用户写了数量词（如“三家旅店”“两座酒馆”），务必展开为对应数量的独立地标并起各具特色的雅致名称。',
-    '2. 主地表/底层 zIndex 必须为 0（shortCode 为 "1F"），地上高层依次为 1、2、3…（2F、3F…），地下暗渠/黑市层为 -1、-2（B1、B2）。',
+    '1. 忠实保留用户点名的每一个楼层、环带（外城/内城/宫城）、建筑与街道。如果用户写了数量词（如“三家旅店”“两座酒馆”），务必展开为对应数量的独立地标并起各具特色的雅致名称。',
+    '2. 主地表/底层 zIndex 必须为 0（shortCode 为 "1F"），地上高层依次为 1、2、3…（2F、3F…），地下暗渠/黑市层为 -1、-2（B1、B2）。注意区分“垂直多层（tiered_citadel / stacked_decks）”与“水平多环城墙（wallRings: 2 | 3）”，二者可以自由组合。',
     '3. tiered_citadel 模式下，1F radiusRatio=1.0，上层逐层向内收窄（如 2F≈0.72，3F≈0.48）。',
-    '4. 可以在忠实原意的基础上，为缺少建筑的楼层自然补足 1~3 处契合氛围的 RPG 特色地标与 1~2 条命名主街，每处地标必须写出 1 句生动跑团简介。',
+    '4. 若包含任何海港/码头（category="harbor"），务必设置合适的水系模式（coastal_harbor / through_river / river_island / canal_network），绝不可设成无水旱港。',
+    '5. 可以在忠实原意的基础上，为缺少建筑的楼层或环带自然补足 1~3 处契合氛围的 RPG 特色地标与 1~2 条命名主街，每处地标必须写出 1 句生动跑团简介。',
   ].join('\n');
 
   const ctx = options.context;
@@ -3111,7 +3140,22 @@ function buildCityBlueprintPlannerPrompts(
     userLines.push(`【聚落规模类型】${ctx.settlementKind}`);
   }
   if (ctx?.preferredStackMode) {
-    userLines.push(`【用户倾向的空间形态】${ctx.preferredStackMode}`);
+    userLines.push(`【用户倾向的立体形态】${ctx.preferredStackMode}`);
+  }
+  if (ctx?.preferredMorphology) {
+    userLines.push(`【用户倾向的城市骨架】${ctx.preferredMorphology}`);
+  }
+  if (ctx?.preferredWallRings !== undefined) {
+    userLines.push(`【用户倾向的平面城墙环数】${ctx.preferredWallRings}`);
+  }
+  if (ctx?.preferredWaterFeatureMode) {
+    userLines.push(`【用户倾向的水系格局】${ctx.preferredWaterFeatureMode}`);
+  }
+  if (ctx?.preferredCityScale) {
+    userLines.push(`【用户倾向的城池尺度】${ctx.preferredCityScale}`);
+  }
+  if (ctx?.preferredProsperity) {
+    userLines.push(`【用户倾向的繁华密度】${ctx.preferredProsperity}`);
   }
   if (ctx?.existingAnchorsSummary && ctx.existingAnchorsSummary.length > 0) {
     userLines.push(`【承接的外部父图路口】${ctx.existingAnchorsSummary.join('、')}`);

@@ -82,7 +82,8 @@
             "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
             "moisture": { "type": "number", "minimum": 0, "maximum": 1 },
             "realmCount": { "type": "integer", "minimum": 0, "maximum": 32 },
-            "settlementDensity": { "type": "number", "minimum": 0, "maximum": 1 }
+            "settlementDensity": { "type": "number", "minimum": 0, "maximum": 1 },
+            "roadDensity": { "enum": ["sparse", "standard", "dense"], "default": "standard" }
           }
         }
       }

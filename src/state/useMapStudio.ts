@@ -140,6 +140,7 @@ import {
   type ProvinceEntity,
   type RenderScene,
   type RenderedCityLandmark,
+  type RoadDensityTier,
   type RouteEntity,
   type ScaleUpdateMutation,
   type SettlementEntity,
@@ -676,6 +677,22 @@ function closeCanvasSource(source: CanvasImageSource | null): void {
   }
 }
 
+function resolveProceduralCityTheme(
+  currentTheme: ThemeId,
+  eraPreset?: EraPresetId,
+): ThemeId {
+  if (currentTheme !== 'tracing-overlay') {
+    return currentTheme;
+  }
+  return eraPreset === 'modern' ? 'modern-atlas' : 'parchment-fantasy';
+}
+
+const ROAD_DENSITY_TOAST_LABELS: Record<RoadDensityTier, string> = {
+  sparse: '精简主干',
+  standard: '标准路网',
+  dense: '繁华密网',
+};
+
 function createInitialStudioBundle(): {
   config: StudioRuntimeConfig;
   document: MapDocumentV1;
@@ -743,6 +760,7 @@ export interface UseMapStudioReturn {
   atlasBreadcrumb: MapNodeStub[];
   materializedNodes: MapNodeStub[];
   nodesById: Record<string, MapDocumentV1>;
+  getNodeDocument: (nodeId: string) => MapDocumentV1 | null;
   getChildNodeForEntity: (
     entityId: string,
     layer?: MapNodeParentAnchorRef['layer'],
@@ -761,10 +779,12 @@ export interface UseMapStudioReturn {
   navigateToAtlasNode: (nodeId: string) => void;
   navigateToParentNode: () => void;
   rerollStreetLayout: () => boolean;
+  rerollChildCityNode: (childNodeId: string) => boolean;
   cityBlueprintModalState: CityBlueprintModalState;
   openCityBlueprintModal: (opts: {
     mode: CityBlueprintModalMode;
     targetSettlementId?: string | null;
+    targetChildNodeId?: string | null;
   }) => void;
   closeCityBlueprintModal: () => void;
   generateCityFromBlueprint: (
@@ -777,7 +797,9 @@ export interface UseMapStudioReturn {
   ) => string | null;
 
   // Smart Road Completion & Scale Calibration / Two-Point Calibration
-  smartCompleteRoadNetwork: () => { created: number; skipped: number };
+  smartCompleteRoadNetwork: (options?: {
+    density?: RoadDensityTier;
+  }) => { created: number; skipped: number };
   scalePopoverOpen: boolean;
   openScalePopover: () => void;
   closeScalePopover: () => void;
@@ -1102,6 +1124,7 @@ export function useMapStudio(): UseMapStudioReturn {
     useState<CityBlueprintModalState>({
       open: false,
       targetSettlementId: null,
+      targetChildNodeId: null,
       mode: 'create-child',
     });
 
@@ -1141,6 +1164,7 @@ export function useMapStudio(): UseMapStudioReturn {
   const [toolSettings, setToolSettings] = useState<ToolSettings>(() => ({
     settlementKind: 'town',
     routeKind: 'railway',
+    roadDensity: 'standard',
     annotationKind: 'pin',
     annotationPreset: 'pin',
     terrainBrushMode: 'raise',
@@ -2963,50 +2987,59 @@ export function useMapStudio(): UseMapStudioReturn {
 
   /* ---- Smart Road Completion & Scale Calibration ---- */
 
-  const smartCompleteRoadNetwork = useCallback((): {
-    created: number;
-    skipped: number;
-  } => {
-    const curDoc = docRef.current;
-    const curScene = sceneRef.current;
-    if (curDoc.layers.settlements.length < 2) {
-      showToast('地图上至少需要 2 座城镇才能智能补全路网', 'warning');
-      return { created: 0, skipped: 0 };
-    }
+  const smartCompleteRoadNetwork = useCallback(
+    (options?: {
+      density?: RoadDensityTier;
+    }): {
+      created: number;
+      skipped: number;
+    } => {
+      const curDoc = docRef.current;
+      const curScene = sceneRef.current;
+      if (curDoc.layers.settlements.length < 2) {
+        showToast('地图上至少需要 2 座城镇才能智能补全路网', 'warning');
+        return { created: 0, skipped: 0 };
+      }
 
-    const plan = planSmartRoadNetwork(curDoc, curScene);
-    if (plan.routesToCreate.length === 0) {
-      showToast(
-        plan.skippedExistingPairs > 0
-          ? `邻近城镇已全部连通（跳过 ${plan.skippedExistingPairs} 对已连通城对），无需重复补路`
-          : '当前暂无需要补全的邻城路线',
-        'info',
+      const density: RoadDensityTier =
+        options?.density ?? toolSettingsRef.current.roadDensity ?? 'standard';
+      const densityLabel = ROAD_DENSITY_TOAST_LABELS[density] ?? '标准路网';
+
+      const plan = planSmartRoadNetwork(curDoc, curScene, { density });
+      if (plan.routesToCreate.length === 0) {
+        showToast(
+          plan.skippedExistingPairs > 0
+            ? `当前「${densityLabel}」档位的邻近城镇已全部连通（跳过 ${plan.skippedExistingPairs} 对已连通城对）`
+            : '当前暂无需要补全的邻城路线',
+          'info',
+        );
+        return { created: 0, skipped: plan.skippedExistingPairs };
+      }
+
+      const mutations: SingleWorldMutation[] = plan.routesToCreate.map((route) => ({
+        type: 'route:create',
+        route,
+      }));
+      const summary = `按「${densityLabel}」智能补全 ${plan.routesToCreate.length} 条邻城路线`;
+      runMutation(
+        {
+          type: 'world:batch',
+          mutations,
+          summary,
+        },
+        { actor: 'user', summary },
       );
-      return { created: 0, skipped: plan.skippedExistingPairs };
-    }
-
-    const mutations: SingleWorldMutation[] = plan.routesToCreate.map((route) => ({
-      type: 'route:create',
-      route,
-    }));
-    const summary = `智能补全 ${plan.routesToCreate.length} 条邻城路线`;
-    runMutation(
-      {
-        type: 'world:batch',
-        mutations,
-        summary,
-      },
-      { actor: 'user', summary },
-    );
-    showToast(
-      `已智能补全 ${plan.routesToCreate.length} 条邻城路线（跳过 ${plan.skippedExistingPairs} 对已连通城对，可 Ctrl+Z 撤销）`,
-      'success',
-    );
-    return {
-      created: plan.routesToCreate.length,
-      skipped: plan.skippedExistingPairs,
-    };
-  }, [runMutation, showToast]);
+      showToast(
+        `已按「${densityLabel}」智能补全 ${plan.routesToCreate.length} 条邻城路线（跳过 ${plan.skippedExistingPairs} 对已连通城对，可 Ctrl+Z 撤销）`,
+        'success',
+      );
+      return {
+        created: plan.routesToCreate.length,
+        skipped: plan.skippedExistingPairs,
+      };
+    },
+    [runMutation, showToast],
+  );
 
   const openScalePopover = useCallback(() => {
     setTwoPointCalibration({ active: false, pointA: null, pointB: null });
@@ -4264,6 +4297,14 @@ export function useMapStudio(): UseMapStudioReturn {
     [clearLiveBackdropReference, hydrateBackdropForDoc, replaceDocumentState],
   );
 
+  const getNodeDocument = useCallback((nodeId: string): MapDocumentV1 | null => {
+    if (!nodeId) return null;
+    if (nodeId === activeNodeIdRef.current) {
+      return docRef.current;
+    }
+    return nodesByIdRef.current[nodeId] ?? null;
+  }, []);
+
   const getChildNodeForEntity = useCallback(
     (
       entityId: string,
@@ -4543,6 +4584,15 @@ export function useMapStudio(): UseMapStudioReturn {
               ? 'settlement-street'
               : 'child-skeleton');
 
+        const resolvedChildThemeId: ThemeId = ingestedBackdrop
+          ? 'tracing-overlay'
+          : resolvedChildGeneratorId === 'settlement-street'
+            ? resolveProceduralCityTheme(
+                parentDoc.view.themeId,
+                parentDoc.view.eraPreset,
+              )
+            : parentDoc.view.themeId;
+
         const materialized = materializeChildNode(
           atlasManifestRef.current,
           parentDoc,
@@ -4558,7 +4608,7 @@ export function useMapStudio(): UseMapStudioReturn {
             generatorId: resolvedChildGeneratorId,
             title: options?.title,
             scaleKind: options?.scaleKind,
-            themeId: ingestedBackdrop ? 'tracing-overlay' : parentDoc.view.themeId,
+            themeId: resolvedChildThemeId,
             backdrop: ingestedBackdrop,
             cityBlueprint: options?.cityBlueprint,
             settlementKind: options?.cityBlueprint?.settlementKind,
@@ -4695,160 +4745,272 @@ export function useMapStudio(): UseMapStudioReturn {
     ],
   );
 
-  const rerollStreetLayout = useCallback((): boolean => {
-    const curDoc = docRef.current;
-    const curScene = sceneRef.current;
-    const curNodeId = activeNodeIdRef.current;
-    const curManifest = atlasManifestRef.current;
-    const curStub = curManifest.nodes[curNodeId];
-    const streetPlugin = getMapGenerator('settlement-street');
-
-    if (!streetPlugin) {
-      showToast('街道生成器卡带尚未注册', 'error');
-      return false;
-    }
-
-    const parentDoc = curStub?.parentNodeId
-      ? nodesByIdRef.current[curStub.parentNodeId]
-      : undefined;
-    const parentSettlement =
-      parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
-        ? parentDoc.layers.settlements.find(
-            (s) => s.id === curStub.parentAnchorRef?.entityId,
-          )
-        : undefined;
-
-    const settlementKind: SettlementKind =
-      curScene.streetLayout?.settlementKind ??
-      parentSettlement?.kind ??
-      'city';
-
-    const atlasExt = curDoc.extensions['wms.atlas'] as
-      | { boundaryAnchors?: typeof curScene.boundaryAnchors }
-      | undefined;
-    const boundaryAnchors = deepClone(
-      curScene.boundaryAnchors ??
-        curStub?.boundaryAnchors ??
-        atlasExt?.boundaryAnchors ??
-        [],
-    );
-
-    const newSeed = generateRandomSeed();
-    const resolvedTheme =
-      curDoc.view.themeId === 'tracing-overlay'
-        ? 'parchment-fantasy'
-        : curDoc.view.themeId;
-
-    const curBlueprint = curDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
-      | unknown
-      | undefined as CityBlueprintSpec | undefined;
-
-    const regenerated = streetPlugin.generate({
-      seed: newSeed,
-      title: curDoc.meta.title,
-      themeId: resolvedTheme,
-      scaleKind: curDoc.scaleKind ?? curStub?.scaleKind ?? 'settlement',
-      boundaryAnchors,
-      parentNodeId: curStub?.parentNodeId ?? null,
-      parentAnchorRef: curStub?.parentAnchorRef,
-      nodeId: curNodeId,
-      worldKey: curStub?.worldKey ?? 'main',
-      atlasId: curManifest.atlasId,
-      settlementKind,
-      ...(curBlueprint ? { cityBlueprint: deepClone(curBlueprint) } : {}),
-      childBounds: {
-        width: curDoc.coordinateSystem.width,
-        height: curDoc.coordinateSystem.height,
+  const rebuildCityNodeInPlace = useCallback(
+    (
+      targetNodeId: string,
+      opts: {
+        blueprint?: CityBlueprintSpec;
+        seed?: string;
+        isReroll: boolean;
       },
-    });
+    ): boolean => {
+      const curManifest = atlasManifestRef.current;
+      const targetStub = curManifest.nodes[targetNodeId];
+      const isActiveTarget = targetNodeId === activeNodeIdRef.current;
+      const prevTargetDoc = isActiveTarget
+        ? docRef.current
+        : nodesByIdRef.current[targetNodeId];
 
-    // Preserve atlas linkage metadata losslessly
-    const existingAtlasMeta = (curDoc.extensions['wms.atlas'] ?? {}) as Record<
-      string,
-      unknown
-    >;
-    regenerated.extensions['wms.atlas'] = {
-      ...existingAtlasMeta,
-      atlasId: curManifest.atlasId,
-      nodeId: curNodeId,
-      worldKey: curStub?.worldKey ?? 'main',
-      parentNodeId: curStub?.parentNodeId ?? null,
-      ...(curStub?.parentAnchorRef
-        ? { parentAnchorRef: deepClone(curStub.parentAnchorRef) }
-        : {}),
-      boundaryAnchors: deepClone(boundaryAnchors),
-    };
-    if (!regenerated.extensionsUsed.includes('wms.atlas')) {
-      regenerated.extensionsUsed = [...regenerated.extensionsUsed, 'wms.atlas'].sort(
-        (a, b) => a.localeCompare(b),
+      if (!prevTargetDoc) {
+        showToast('目标城池节点不存在或尚未生成', 'warning');
+        return false;
+      }
+
+      const streetPlugin = getMapGenerator('settlement-street');
+      if (!streetPlugin) {
+        showToast('街道生成器卡带尚未注册', 'error');
+        return false;
+      }
+
+      const parentDoc = targetStub?.parentNodeId
+        ? targetStub.parentNodeId === activeNodeIdRef.current
+          ? docRef.current
+          : nodesByIdRef.current[targetStub.parentNodeId]
+        : undefined;
+      const parentSettlement =
+        parentDoc && targetStub?.parentAnchorRef?.layer === 'settlements'
+          ? parentDoc.layers.settlements.find(
+              (s) => s.id === targetStub.parentAnchorRef?.entityId,
+            )
+          : undefined;
+
+      const prevLayout = prevTargetDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
+        | { settlementKind?: SettlementKind }
+        | undefined;
+      const settlementKind: SettlementKind =
+        opts.blueprint?.settlementKind ??
+        (isActiveTarget ? sceneRef.current.streetLayout?.settlementKind : undefined) ??
+        prevLayout?.settlementKind ??
+        parentSettlement?.kind ??
+        'city';
+
+      const atlasExt = prevTargetDoc.extensions['wms.atlas'] as
+        | { boundaryAnchors?: typeof sceneRef.current.boundaryAnchors }
+        | undefined;
+      const boundaryAnchors = deepClone(
+        (isActiveTarget ? sceneRef.current.boundaryAnchors : undefined) ??
+          targetStub?.boundaryAnchors ??
+          atlasExt?.boundaryAnchors ??
+          [],
       );
-    }
 
-    hasUserActedRef.current = true;
-    setTimelinePlaying(false);
+      const savedBlueprint = prevTargetDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+        | unknown
+        | undefined as CityBlueprintSpec | undefined;
+      const effectiveBlueprint = opts.blueprint
+        ? normalizeCityBlueprintSpec(opts.blueprint, {
+            title: opts.blueprint.title?.trim() || prevTargetDoc.meta.title,
+            settlementKind,
+          })
+        : savedBlueprint
+          ? deepClone(savedBlueprint)
+          : undefined;
 
-    const nextScene = buildRenderScene(regenerated);
-    docRef.current = regenerated;
-    sceneRef.current = nextScene;
-    revisionRef.current += 1;
+      const nextSeed = opts.seed?.trim() || generateRandomSeed();
+      const resolvedTheme = resolveProceduralCityTheme(
+        prevTargetDoc.view.themeId,
+        parentDoc?.view.eraPreset ?? prevTargetDoc.view.eraPreset,
+      );
+      const resolvedTitle =
+        opts.blueprint?.title?.trim() || prevTargetDoc.meta.title;
 
-    undoManagerRef.current.push(regenerated);
-    syncUndoFlags();
+      const regenerated = streetPlugin.generate({
+        seed: nextSeed,
+        title: resolvedTitle,
+        themeId: resolvedTheme,
+        scaleKind: prevTargetDoc.scaleKind ?? targetStub?.scaleKind ?? 'settlement',
+        boundaryAnchors,
+        parentNodeId: targetStub?.parentNodeId ?? null,
+        parentAnchorRef: targetStub?.parentAnchorRef,
+        nodeId: targetNodeId,
+        worldKey: targetStub?.worldKey ?? 'main',
+        atlasId: curManifest.atlasId,
+        settlementKind,
+        ...(effectiveBlueprint ? { cityBlueprint: effectiveBlueprint } : {}),
+        childBounds: {
+          width: prevTargetDoc.coordinateSystem.width,
+          height: prevTargetDoc.coordinateSystem.height,
+        },
+      });
 
-    if (curStub) {
+      // Preserve document ID, eraPreset & atlas linkage losslessly
+      regenerated.meta.id = prevTargetDoc.meta.id;
+      if (prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset) {
+        regenerated.view.eraPreset =
+          prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset;
+      }
+      const existingAtlasMeta = (prevTargetDoc.extensions['wms.atlas'] ?? {}) as Record<
+        string,
+        unknown
+      >;
+      regenerated.extensions['wms.atlas'] = {
+        ...existingAtlasMeta,
+        atlasId: curManifest.atlasId,
+        nodeId: targetNodeId,
+        worldKey: targetStub?.worldKey ?? 'main',
+        parentNodeId: targetStub?.parentNodeId ?? null,
+        ...(targetStub?.parentAnchorRef
+          ? { parentAnchorRef: deepClone(targetStub.parentAnchorRef) }
+          : {}),
+        boundaryAnchors: deepClone(boundaryAnchors),
+      };
+      if (!regenerated.extensionsUsed.includes('wms.atlas')) {
+        regenerated.extensionsUsed = [...regenerated.extensionsUsed, 'wms.atlas'].sort(
+          (a, b) => a.localeCompare(b),
+        );
+      }
+
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+
+      // Persist previously active node's viewport when entering the reshaped/rerolled child node
+      const prevActiveId = activeNodeIdRef.current;
+      const nextNodes: Record<string, MapDocumentV1> = {
+        ...nodesByIdRef.current,
+        ...(!isActiveTarget
+          ? {
+              [prevActiveId]: {
+                ...docRef.current,
+                view: {
+                  ...docRef.current.view,
+                  viewport: viewportTransformToState(viewportRef.current),
+                },
+              },
+            }
+          : {}),
+        [targetNodeId]: regenerated,
+      };
+      nodesByIdRef.current = nextNodes;
+
+      // Single Undo checkpoint: 1x Ctrl+Z inside targetNodeId restores the pre-reshape/pre-reroll city
+      let targetUndo = undoManagersByNodeRef.current.get(targetNodeId);
+      if (!targetUndo) {
+        targetUndo = createUndoManager(prevTargetDoc, 50);
+        undoManagersByNodeRef.current.set(targetNodeId, targetUndo);
+      }
+      targetUndo.push(regenerated);
+      undoManagerRef.current = targetUndo;
+
       const now = new Date().toISOString();
       const updatedManifest: AtlasManifest = {
         ...curManifest,
+        activeNodeId: targetNodeId,
         updatedAt: now,
-        nodes: {
-          ...curManifest.nodes,
-          [curNodeId]: {
-            ...curStub,
-            seed: newSeed,
-            generatorId: 'settlement-street',
-            metersPerUnit: inferMetersPerUnitFromScale(
-              regenerated.coordinateSystem.scale,
-            ),
-            updatedAt: now,
-          },
-        },
+        nodes: targetStub
+          ? {
+              ...curManifest.nodes,
+              [targetNodeId]: {
+                ...targetStub,
+                title: regenerated.meta.title,
+                seed: nextSeed,
+                generatorId: 'settlement-street',
+                boundaryAnchors: deepClone(boundaryAnchors),
+                zLayerIds: regenerated.zLayers?.map((z) => z.id) ?? targetStub.zLayerIds,
+                metersPerUnit: inferMetersPerUnitFromScale(
+                  regenerated.coordinateSystem.scale,
+                ),
+                updatedAt: now,
+              },
+            }
+          : curManifest.nodes,
       };
       atlasManifestRef.current = updatedManifest;
+      activeNodeIdRef.current = targetNodeId;
+
+      const nextScene = buildRenderScene(regenerated);
+      docRef.current = regenerated;
+      sceneRef.current = nextScene;
+      revisionRef.current += 1;
+
       setAtlasManifest(updatedManifest);
-    }
+      setNodesById(nextNodes);
+      setActiveNodeId(targetNodeId);
+      clearLiveBackdropReference();
+      setBackdropOverviewSafely(null);
+      setBackdropImportState({ stage: 'idle', percent: 0 });
+      setDocument(regenerated);
+      setScene(nextScene);
+      setRevision(revisionRef.current);
+      setSelection(null);
+      setRouteDraft(null);
+      setPolygonDraft([]);
+      setAiCropRect(null);
+      setScalePopoverOpen(false);
+      setTwoPointCalibration({ active: false, pointA: null, pointB: null });
+      syncUndoFlags();
+      syncRealmBrushDefault(regenerated);
 
-    clearLiveBackdropReference();
-    setBackdropOverviewSafely(null);
-    setBackdropImportState({ stage: 'idle', percent: 0 });
-    setDocument(regenerated);
-    setScene(nextScene);
-    setRevision(revisionRef.current);
-    setSelection(null);
-    setRouteDraft(null);
-    syncRealmBrushDefault(regenerated);
-    scheduleAutoSave(regenerated);
+      if (!isActiveTarget) {
+        const vp = viewportRef.current;
+        const fitted = fitSceneToViewport(
+          nextScene.width,
+          nextScene.height,
+          vp.viewportWidth,
+          vp.viewportHeight,
+          24,
+        );
+        animateViewportTo(fitted, true);
+      }
 
-    showToast(
-      `已换种子（${newSeed}）重摇「${regenerated.meta.title}」街区布局（支持 Ctrl+Z 撤销）`,
-      'success',
-    );
-    return true;
-  }, [
-    clearLiveBackdropReference,
-    scheduleAutoSave,
-    setBackdropOverviewSafely,
-    showToast,
-    syncRealmBrushDefault,
-    syncUndoFlags,
-  ]);
+      scheduleAutoSave(regenerated);
+
+      if (opts.isReroll) {
+        showToast(
+          `已换种子（${nextSeed}）重摇「${regenerated.meta.title}」街区布局（支持 Ctrl+Z 一键撤销）`,
+          'success',
+        );
+      } else if (effectiveBlueprint) {
+        showToast(
+          `已按蓝图重塑「${regenerated.meta.title}」（${effectiveBlueprint.tiers.length} 层 · ${effectiveBlueprint.landmarks.length} 处地标，按 Ctrl+Z 可一键还原）`,
+          'success',
+        );
+      }
+      return true;
+    },
+    [
+      animateViewportTo,
+      clearLiveBackdropReference,
+      scheduleAutoSave,
+      setBackdropOverviewSafely,
+      showToast,
+      syncRealmBrushDefault,
+      syncUndoFlags,
+    ],
+  );
+
+  const rerollStreetLayout = useCallback((): boolean => {
+    return rebuildCityNodeInPlace(activeNodeIdRef.current, { isReroll: true });
+  }, [rebuildCityNodeInPlace]);
+
+  const rerollChildCityNode = useCallback(
+    (childNodeId: string): boolean => {
+      return rebuildCityNodeInPlace(childNodeId, { isReroll: true });
+    },
+    [rebuildCityNodeInPlace],
+  );
 
   const openCityBlueprintModal = useCallback(
-    (opts: { mode: CityBlueprintModalMode; targetSettlementId?: string | null }) => {
+    (opts: {
+      mode: CityBlueprintModalMode;
+      targetSettlementId?: string | null;
+      targetChildNodeId?: string | null;
+    }) => {
       setScalePopoverOpen(false);
       setCityBlueprintModalState({
         open: true,
         mode: opts.mode,
         targetSettlementId: opts.targetSettlementId ?? null,
+        targetChildNodeId: opts.targetChildNodeId ?? null,
       });
     },
     [],
@@ -4867,10 +5029,6 @@ export function useMapStudio(): UseMapStudioReturn {
     ): Promise<boolean> => {
       const modalState = cityBlueprintModalState;
       const curDoc = docRef.current;
-      const curScene = sceneRef.current;
-      const curNodeId = activeNodeIdRef.current;
-      const curManifest = atlasManifestRef.current;
-      const curStub = curManifest.nodes[curNodeId];
 
       const cleanBlueprint = normalizeCityBlueprintSpec(blueprint, {
         title: blueprint.title?.trim() || curDoc.meta.title,
@@ -4914,151 +5072,40 @@ export function useMapStudio(): UseMapStudioReturn {
         return true;
       }
 
+      if (modalState.mode === 'reshape-child') {
+        const targetChildId = modalState.targetChildNodeId;
+        if (!targetChildId) {
+          showToast('未指定需要重塑的子城池节点', 'warning');
+          return false;
+        }
+        const ok = rebuildCityNodeInPlace(targetChildId, {
+          blueprint: cleanBlueprint,
+          seed: options?.seed,
+          isReroll: false,
+        });
+        if (ok) {
+          setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
+        }
+        return ok;
+      }
+
       // `mode === 'reshape-current'`: rebuild current city street map in-place as a single Undo checkpoint
-      const streetPlugin = getMapGenerator('settlement-street');
-      if (!streetPlugin) {
-        showToast('街道生成器卡带尚未注册', 'error');
-        return false;
-      }
-
-      const parentDoc = curStub?.parentNodeId
-        ? nodesByIdRef.current[curStub.parentNodeId]
-        : undefined;
-      const parentSettlement =
-        parentDoc && curStub?.parentAnchorRef?.layer === 'settlements'
-          ? parentDoc.layers.settlements.find(
-              (s) => s.id === curStub.parentAnchorRef?.entityId,
-            )
-          : undefined;
-
-      const settlementKind: SettlementKind =
-        cleanBlueprint.settlementKind ??
-        curScene.streetLayout?.settlementKind ??
-        parentSettlement?.kind ??
-        'city';
-
-      const atlasExt = curDoc.extensions['wms.atlas'] as
-        | { boundaryAnchors?: typeof curScene.boundaryAnchors }
-        | undefined;
-      const boundaryAnchors = deepClone(
-        curScene.boundaryAnchors ??
-          curStub?.boundaryAnchors ??
-          atlasExt?.boundaryAnchors ??
-          [],
-      );
-
-      const nextSeed = options?.seed?.trim() || generateRandomSeed();
-      const resolvedTheme =
-        curDoc.view.themeId === 'tracing-overlay'
-          ? 'parchment-fantasy'
-          : curDoc.view.themeId;
-
-      const regenerated = streetPlugin.generate({
-        seed: nextSeed,
-        title: cleanBlueprint.title?.trim() || curDoc.meta.title,
-        themeId: resolvedTheme,
-        scaleKind: curDoc.scaleKind ?? curStub?.scaleKind ?? 'settlement',
-        boundaryAnchors,
-        parentNodeId: curStub?.parentNodeId ?? null,
-        parentAnchorRef: curStub?.parentAnchorRef,
-        nodeId: curNodeId,
-        worldKey: curStub?.worldKey ?? 'main',
-        atlasId: curManifest.atlasId,
-        settlementKind,
-        cityBlueprint: cleanBlueprint,
-        childBounds: {
-          width: curDoc.coordinateSystem.width,
-          height: curDoc.coordinateSystem.height,
-        },
+      const ok = rebuildCityNodeInPlace(activeNodeIdRef.current, {
+        blueprint: cleanBlueprint,
+        seed: options?.seed,
+        isReroll: false,
       });
-
-      // Preserve document id & atlas linkage losslessly
-      regenerated.meta.id = curDoc.meta.id;
-      const existingAtlasMeta = (curDoc.extensions['wms.atlas'] ?? {}) as Record<
-        string,
-        unknown
-      >;
-      regenerated.extensions['wms.atlas'] = {
-        ...existingAtlasMeta,
-        atlasId: curManifest.atlasId,
-        nodeId: curNodeId,
-        worldKey: curStub?.worldKey ?? 'main',
-        parentNodeId: curStub?.parentNodeId ?? null,
-        ...(curStub?.parentAnchorRef
-          ? { parentAnchorRef: deepClone(curStub.parentAnchorRef) }
-          : {}),
-        boundaryAnchors: deepClone(boundaryAnchors),
-      };
-      if (!regenerated.extensionsUsed.includes('wms.atlas')) {
-        regenerated.extensionsUsed = [...regenerated.extensionsUsed, 'wms.atlas'].sort(
-          (a, b) => a.localeCompare(b),
-        );
+      if (ok) {
+        setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
       }
-
-      hasUserActedRef.current = true;
-      setTimelinePlaying(false);
-
-      const nextScene = buildRenderScene(regenerated);
-      docRef.current = regenerated;
-      sceneRef.current = nextScene;
-      revisionRef.current += 1;
-
-      // Single Undo checkpoint: 1x Ctrl+Z restores the complete pre-reshape multi-tier city
-      undoManagerRef.current.push(regenerated);
-      syncUndoFlags();
-
-      if (curStub) {
-        const now = new Date().toISOString();
-        const updatedManifest: AtlasManifest = {
-          ...curManifest,
-          updatedAt: now,
-          nodes: {
-            ...curManifest.nodes,
-            [curNodeId]: {
-              ...curStub,
-              title: regenerated.meta.title,
-              seed: nextSeed,
-              generatorId: 'settlement-street',
-              zLayerIds: regenerated.zLayers?.map((z) => z.id) ?? curStub.zLayerIds,
-              metersPerUnit: inferMetersPerUnitFromScale(
-                regenerated.coordinateSystem.scale,
-              ),
-              updatedAt: now,
-            },
-          },
-        };
-        atlasManifestRef.current = updatedManifest;
-        setAtlasManifest(updatedManifest);
-      }
-
-      clearLiveBackdropReference();
-      setBackdropOverviewSafely(null);
-      setBackdropImportState({ stage: 'idle', percent: 0 });
-      setDocument(regenerated);
-      setScene(nextScene);
-      setRevision(revisionRef.current);
-      setSelection(null);
-      setRouteDraft(null);
-      syncRealmBrushDefault(regenerated);
-      scheduleAutoSave(regenerated);
-      setCityBlueprintModalState((prev) => ({ ...prev, open: false }));
-
-      showToast(
-        `已按蓝图重塑「${regenerated.meta.title}」（${cleanBlueprint.tiers.length} 层 · ${cleanBlueprint.landmarks.length} 处地标，按 Ctrl+Z 可一键还原）`,
-        'success',
-      );
-      return true;
+      return ok;
     },
     [
       cityBlueprintModalState,
-      clearLiveBackdropReference,
       createAndEnterChildNode,
-      scheduleAutoSave,
+      rebuildCityNodeInPlace,
       selection,
-      setBackdropOverviewSafely,
       showToast,
-      syncRealmBrushDefault,
-      syncUndoFlags,
     ],
   );
 
@@ -6943,12 +6990,14 @@ export function useMapStudio(): UseMapStudioReturn {
     atlasBreadcrumb,
     materializedNodes,
     nodesById,
+    getNodeDocument,
     getChildNodeForEntity,
     createAndEnterChildNode,
     enterChildNode,
     navigateToAtlasNode,
     navigateToParentNode,
     rerollStreetLayout,
+    rerollChildCityNode,
     cityBlueprintModalState,
     openCityBlueprintModal,
     closeCityBlueprintModal,

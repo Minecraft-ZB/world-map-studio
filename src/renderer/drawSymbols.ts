@@ -1829,6 +1829,11 @@ export interface DrawBoundaryAnchorsOptions {
    * north-gate / north-waterway badges. Defaults to safe clearance (`>= 76` world units).
    */
   northSafeTopWorld?: number;
+  /**
+   * Extra world-space bottom clearance (upward from `y = sceneHeight`) for `edge === 'south'`
+   * signpost capsules so the floating bottom `TimelineBar` never covers south-gate badges.
+   */
+  southSafeBottomWorld?: number;
 }
 
 /**
@@ -1860,6 +1865,14 @@ export function drawBoundaryAnchors(
   const northEdgeInset = Math.min(
     maxNorthInset,
     Math.max(76, 82 * inv, requestedNorthInset),
+  );
+  const maxSouthInset = Math.max(96, sceneHeight * 0.14);
+  const requestedSouthInset = Number.isFinite(options.southSafeBottomWorld)
+    ? options.southSafeBottomWorld!
+    : 0;
+  const southEdgeInset = Math.min(
+    maxSouthInset,
+    Math.max(edgeInset, requestedSouthInset),
   );
   const stubLen = 28 * inv;
 
@@ -1930,7 +1943,8 @@ export function drawBoundaryAnchors(
       inwardY = 1;
     } else if (anchor.edge === 'south') {
       cx = Math.max(pillW * 0.5 + 10, Math.min(sceneWidth - pillW * 0.5 - 10, rawX));
-      cy = sceneHeight - edgeInset - pillH * 0.5;
+      activeInset = southEdgeInset;
+      cy = sceneHeight - activeInset - pillH * 0.5;
       let overlapTier = 0;
       const minX = cx - pillW * 0.5 - 4;
       const maxX = cx + pillW * 0.5 + 4;
@@ -1949,14 +1963,14 @@ export function drawBoundaryAnchors(
       cx = edgeInset + pillW * 0.5;
       cy = Math.max(
         northEdgeInset + pillH * 0.5,
-        Math.min(sceneHeight - pillH * 0.5 - 14, rawY),
+        Math.min(sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5, rawY),
       );
       inwardX = 1;
     } else {
       cx = sceneWidth - edgeInset - pillW * 0.5;
       cy = Math.max(
         northEdgeInset + pillH * 0.5,
-        Math.min(sceneHeight - pillH * 0.5 - 14, rawY),
+        Math.min(sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5, rawY),
       );
       inwardX = -1;
     }
@@ -1980,12 +1994,24 @@ export function drawBoundaryAnchors(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Crisp entry anchor marker right at the map border so extended north leader reads unmistakably
+    // Crisp entry anchor marker right at the map border so extended north/south leaders read unmistakably
     if (anchor.edge === 'north') {
       ctx.fillStyle = accent;
       ctx.globalAlpha = 0.85;
       ctx.beginPath();
       ctx.arc(edgePtX, Math.max(3, 3.2 * inv), Math.max(2.4, 3.0 * inv), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (anchor.edge === 'south' && activeInset > edgeInset + 6) {
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(
+        edgePtX,
+        Math.min(sceneHeight - 3, sceneHeight - 3.2 * inv),
+        Math.max(2.4, 3.0 * inv),
+        0,
+        Math.PI * 2,
+      );
       ctx.fill();
     }
     ctx.restore();

@@ -14,6 +14,7 @@ import type {
   BiomeId,
   EmbedControlsMode,
   GeneratorParams,
+  RoadDensityTier,
   RouteKind,
   SettlementKind,
   Vec2,
@@ -119,6 +120,7 @@ export interface BathymetryHoverInfo {
 export interface ToolSettings {
   settlementKind: SettlementKind;
   routeKind: RouteKind;
+  roadDensity: RoadDensityTier;
   annotationKind: AnnotationKind;
   annotationPreset: AnnotationPresetKind;
   terrainBrushMode: TerrainBrushMode;
@@ -163,11 +165,15 @@ export interface AiAutoExtractionState {
   worldbookName: string | null;
 }
 
-export type CityBlueprintModalMode = 'create-child' | 'reshape-current';
+export type CityBlueprintModalMode =
+  | 'create-child'
+  | 'reshape-current'
+  | 'reshape-child';
 
 export interface CityBlueprintModalState {
   open: boolean;
   targetSettlementId: string | null;
+  targetChildNodeId?: string | null;
   mode: CityBlueprintModalMode;
 }
 

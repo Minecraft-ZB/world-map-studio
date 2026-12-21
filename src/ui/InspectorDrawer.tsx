@@ -21,6 +21,7 @@ import {
   Code2,
   Copy,
   Crosshair,
+  Dices,
   Image as ImageIcon,
   Landmark,
   Layers,
@@ -751,6 +752,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     getChildNodeForEntity,
     createAndEnterChildNode,
     enterChildNode,
+    rerollChildCityNode,
     openCityBlueprintModal,
     upsertActiveZLayerAnnotation,
     removeActiveZLayerAnnotation,
@@ -970,6 +972,34 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                 潜入查看 / 编辑
                 <ArrowRight className="h-3.5 w-3.5 shrink-0" />
               </button>
+              {!isReadOnly && !isFloorLandmark && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openCityBlueprintModal({
+                        mode: 'reshape-child',
+                        targetSettlementId: stl.id,
+                        targetChildNodeId: childNode.nodeId,
+                      })
+                    }
+                    aria-label={`重新定制「${stl.name}」城池蓝图`}
+                    className="inline-flex min-h-[32px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                  >
+                    <Landmark className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                    重新定制城池
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rerollChildCityNode(childNode.nodeId)}
+                    aria-label={`换种子重摇「${stl.name}」城池布局`}
+                    className="inline-flex min-h-[32px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                  >
+                    <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                    换种子重摇
+                  </button>
+                </div>
+              )}
             </>
           ) : isReadOnly ? (
             <p className="m-0 text-[12px] text-[var(--wms-text-muted)]">

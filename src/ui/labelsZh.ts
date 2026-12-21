@@ -14,6 +14,7 @@ import type {
   OverlayPinKind,
   RealmType,
   RegionKind,
+  RoadDensityTier,
   RouteKind,
   RouteStatus,
   SettlementKind,
@@ -93,6 +94,15 @@ export const ROUTE_KIND_LABELS: Record<RouteKind, string> = {
   road: '公路',
   sea_lane: '航线',
   air_lane: '飞行航线',
+};
+
+export const ROAD_DENSITY_LABELS: Record<
+  RoadDensityTier,
+  { label: string; desc: string }
+> = {
+  sparse: { label: '精简主干', desc: '仅保留连通主干道与少量区域环路' },
+  standard: { label: '标准路网', desc: '均衡连接各级城镇与省际商路' },
+  dense: { label: '繁华密网', desc: '密布区域支线、跨界商道与多线海港航路' },
 };
 
 export const ROUTE_STATUS_LABELS: Record<RouteStatus, string> = {

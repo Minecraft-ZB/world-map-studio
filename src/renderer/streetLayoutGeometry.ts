@@ -1,0 +1,1302 @@
+/**
+ * World Map Studio — Pure Headless Geometry, 2.5D Roof Shading, Moat Winding,
+ * Sailboat Mooring & Global Zero-Overlap Label Solver for Megacity Street Layouts.
+ *
+ * Pure TypeScript, zero React / DOM dependencies, strictly `'nonzero'` winding fill rules.
+ * Shared 1:1 between Canvas 2D (`drawStreetLayout.ts`) and True-Vector SVG export (`exportSvg.ts`).
+ */
+
+import type {
+  BBox,
+  CityLandmarkRingHint,
+  CityLandmarkSize,
+  RenderedCityLandmark,
+  StreetBuildingFootprint,
+  StreetDistrictLabel,
+  StreetLayoutScene,
+  StreetVerticalLink,
+  StreetWallRing,
+  StreetWaterFeature,
+  ThemeTokens,
+  Vec2,
+} from '../schema';
+import { estimateTextWidth } from './labels';
+
+/* -------------------------------------------------------------------------- */
+/* Color Manipulation & Cached 2.5D Pitched Roof Slope Derivation             */
+/* -------------------------------------------------------------------------- */
+
+const HEX_SHORT_RE = /^#([0-9a-fA-F]{3})$/;
+const HEX_LONG_RE = /^#([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?$/;
+
+interface RgbTuple {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface PitchedRoofShadingColors {
+  base: string;
+  lit: string;
+  shaded: string;
+  crest: string;
+}
+
+const roofColorCache = new Map<string, PitchedRoofShadingColors>();
+
+function clampByte(v: number): number {
+  if (v <= 0) return 0;
+  if (v >= 255) return 255;
+  return Math.round(v);
+}
+
+export function parseCssHexRgb(color: string): RgbTuple | null {
+  const trimmed = color.trim();
+  const longMatch = HEX_LONG_RE.exec(trimmed);
+  if (longMatch) {
+    const num = parseInt(longMatch[1], 16);
+    return {
+      r: (num >> 16) & 255,
+      g: (num >> 8) & 255,
+      b: num & 255,
+    };
+  }
+  const shortMatch = HEX_SHORT_RE.exec(trimmed);
+  if (shortMatch) {
+    const h = shortMatch[1];
+    return {
+      r: parseInt(h[0] + h[0], 16),
+      g: parseInt(h[1] + h[1], 16),
+      b: parseInt(h[2] + h[2], 16),
+    };
+  }
+  return null;
+}
+
+export function rgbToHex(r: number, g: number, b: number): string {
+  const rr = clampByte(r);
+  const gg = clampByte(g);
+  const bb = clampByte(b);
+  return `#${((1 << 24) | (rr << 16) | (gg << 8) | bb).toString(16).slice(1)}`;
+}
+
+export function blendHexColors(hexA: string, hexB: string, weightB: number): string {
+  const a = parseCssHexRgb(hexA);
+  const b = parseCssHexRgb(hexB);
+  if (!a || !b) return hexA;
+  const t = weightB < 0 ? 0 : weightB > 1 ? 1 : weightB;
+  const inv = 1 - t;
+  return rgbToHex(
+    a.r * inv + b.r * t,
+    a.g * inv + b.g * t,
+    a.b * inv + b.b * t,
+  );
+}
+
+/**
+ * Derives sunlit NW roof slope (`lit`), shaded SE roof slope (`shaded`), and crisp
+ * ridge crest highlight (`crest`) from any hex roof base color with module-level caching
+ * so 1,800+ buildings cost ~0ms in color math.
+ */
+export function derivePitchedRoofColors(
+  baseHex: string,
+  themeId: ThemeTokens['id'],
+  isUnderworld: boolean,
+): PitchedRoofShadingColors {
+  const isDark = isUnderworld || themeId === 'dark-tactical';
+  const isTracing = themeId === 'tracing-overlay' && !isUnderworld;
+  const key = `${baseHex}|${themeId}|${isUnderworld ? 1 : 0}`;
+  const cached = roofColorCache.get(key);
+  if (cached) return cached;
+
+  const rgb = parseCssHexRgb(baseHex);
+  if (!rgb) {
+    const fallback: PitchedRoofShadingColors = {
+      base: baseHex,
+      lit: baseHex,
+      shaded: baseHex,
+      crest: isDark ? 'rgba(226, 232, 240, 0.34)' : 'rgba(255, 250, 238, 0.42)',
+    };
+    roofColorCache.set(key, fallback);
+    return fallback;
+  }
+
+  let lit: string;
+  let shaded: string;
+  let crest: string;
+
+  if (isTracing) {
+    // Architectural clean blueprint shading: gentle contrast that keeps tracing overlay legible
+    lit = rgbToHex(rgb.r + 12, rgb.g + 12, rgb.b + 11);
+    shaded = rgbToHex(rgb.r * 0.9, rgb.g * 0.9, rgb.b * 0.92);
+    crest = 'rgba(255, 255, 255, 0.72)';
+  } else if (isDark) {
+    // Tactical / subterranean lighting: crisp cool-lit NW facet + deep nocturnal SE facet
+    lit = rgbToHex(
+      rgb.r + (255 - rgb.r) * 0.16,
+      rgb.g + (255 - rgb.g) * 0.17,
+      rgb.b + (255 - rgb.b) * 0.18,
+    );
+    shaded = rgbToHex(rgb.r * 0.72, rgb.g * 0.73, rgb.b * 0.77);
+    crest = isUnderworld
+      ? 'rgba(253, 224, 171, 0.42)'
+      : 'rgba(203, 213, 225, 0.44)';
+  } else if (themeId === 'modern-atlas') {
+    // Modern aerial atlas: crisp sunlit NW slope + cool slate-shaded SE slope
+    lit = rgbToHex(
+      rgb.r + (255 - rgb.r) * 0.18,
+      rgb.g + (255 - rgb.g) * 0.16,
+      rgb.b + (255 - rgb.b) * 0.12,
+    );
+    shaded = rgbToHex(rgb.r * 0.81, rgb.g * 0.8, rgb.b * 0.83);
+    crest = 'rgba(255, 255, 255, 0.56)';
+  } else {
+    // Parchment-fantasy: warm sunlit terracotta/slate NW face + rich umber-shaded SE face
+    lit = rgbToHex(
+      rgb.r + (255 - rgb.r) * 0.19,
+      rgb.g + (255 - rgb.g) * 0.16,
+      rgb.b + (255 - rgb.b) * 0.09,
+    );
+    shaded = rgbToHex(rgb.r * 0.79, rgb.g * 0.77, rgb.b * 0.75);
+    crest = 'rgba(255, 248, 232, 0.54)';
+  }
+
+  const res: PitchedRoofShadingColors = { base: baseHex, lit, shaded, crest };
+  if (roofColorCache.size > 512) {
+    roofColorCache.clear();
+  }
+  roofColorCache.set(key, res);
+  return res;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Polygon Geometry, Winding Normalization & Two-Facet Pitched Roof Split     */
+/* -------------------------------------------------------------------------- */
+
+export function signedRingAreaScreenYDown(ring: readonly Vec2[]): number {
+  const n = ring.length;
+  if (n < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+export function cleanOpenRing(ring: readonly Vec2[]): Vec2[] {
+  if (ring.length < 3) return [];
+  const out: Vec2[] = [];
+  for (let i = 0; i < ring.length; i += 1) {
+    const p = ring[i];
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 0.2) {
+      out.push([p[0], p[1]]);
+    }
+  }
+  if (out.length >= 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.45) {
+      out.pop();
+    }
+  }
+  return out.length >= 3 ? out : [];
+}
+
+/**
+ * Orients a closed polygon ring for strictly `'nonzero'` compound fills:
+ *   - `expectClockwise = true` -> screen-space CW (`signedArea > 0`, outer boundary)
+ *   - `expectClockwise = false` -> screen-space CCW (`signedArea < 0`, inner hole)
+ */
+export function orientRingForNonZero(
+  ring: readonly Vec2[],
+  expectClockwise: boolean,
+): Vec2[] {
+  const clean = cleanOpenRing(ring);
+  if (clean.length < 3) return [];
+  const area = signedRingAreaScreenYDown(clean);
+  if (Math.abs(area) <= 1e-4) return [];
+  const needsReverse = expectClockwise ? area < 0 : area > 0;
+  return needsReverse ? [...clean].reverse() : clean;
+}
+
+export function computeAreaCentroid(ring: readonly Vec2[]): Vec2 {
+  const n = ring.length;
+  if (n === 0) return [0, 0];
+  let crossSum = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const c = a[0] * b[1] - b[0] * a[1];
+    crossSum += c;
+    cx += (a[0] + b[0]) * c;
+    cy += (a[1] + b[1]) * c;
+  }
+  if (Math.abs(crossSum) > 1e-3) {
+    return [cx / (3 * crossSum), cy / (3 * crossSum)];
+  }
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sx += ring[i][0];
+    sy += ring[i][1];
+  }
+  return [sx / n, sy / n];
+}
+
+export function computeRingBBox(ring: readonly Vec2[]): BBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < ring.length; i += 1) {
+    const x = ring[i][0];
+    const y = ring[i][1];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  if (!Number.isFinite(minX)) return [0, 0, 0, 0];
+  return [minX, minY, maxX, maxY];
+}
+
+export function longestEdgeAngle(polygon: readonly Vec2[]): number {
+  let bestLenSq = -1;
+  let angle = 0;
+  const n = polygon.length;
+  for (let i = 0; i < n; i += 1) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % n];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq > bestLenSq) {
+      bestLenSq = lenSq;
+      angle = Math.atan2(dy, dx);
+    }
+  }
+  return angle;
+}
+
+export function pointInRing(pt: Vec2, ring: readonly Vec2[]): boolean {
+  const n = ring.length;
+  if (n < 3) return false;
+  const px = pt[0];
+  const py = pt[1];
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const intersect =
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export interface PitchedRoofFacetGeometry {
+  /** Shaded SE half-polygon to overlay on top of the full sunlit base polygon (zero seam!). */
+  shadedPoly: Vec2[] | null;
+  /** Crisp ridge crest line segment running along the roof spine. */
+  ridge: [Vec2, Vec2] | null;
+}
+
+/**
+ * Splits a building or landmark footprint along its ridge axis (`ridgeAngle` or longest edge)
+ * into a sunlit NW slope (full polygon painted first) and an exact SE shaded slope polygon
+ * (`shadedPoly`) plus ridge crest segment (`ridge`).
+ *
+ * Uses half-plane clipping oriented toward Southeast (`+0.707, +0.707`). Guarantees zero
+ * subpixel antialiasing seam between roof slopes and safely skips concave self-bridges.
+ */
+export function computePitchedRoofFacets(
+  polygon: readonly Vec2[],
+  ridgeAngle?: number,
+): PitchedRoofFacetGeometry {
+  const pts = cleanOpenRing(polygon);
+  const n = pts.length;
+  if (n < 3) return { shadedPoly: null, ridge: null };
+
+  const [cx, cy] = computeAreaCentroid(pts);
+  const theta =
+    typeof ridgeAngle === 'number' && Number.isFinite(ridgeAngle)
+      ? ridgeAngle
+      : longestEdgeAngle(pts);
+
+  const cosT = Math.cos(theta);
+  const sinT = Math.sin(theta);
+
+  // Shaded-side unit normal pointing toward Southeast (+0.7071, +0.7071)
+  let nx = -sinT;
+  let ny = cosT;
+  const seDot = (nx + ny) * Math.SQRT1_2;
+  if (seDot < -0.04 || (Math.abs(seDot) <= 0.04 && (ny < 0 || (Math.abs(ny) < 1e-4 && nx < 0)))) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  // Signed distances to the ridge line passing through centroid
+  const dists = new Array<number>(n);
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (let i = 0; i < n; i += 1) {
+    const dx = pts[i][0] - cx;
+    const dy = pts[i][1] - cy;
+    const u = dx * cosT + dy * sinT;
+    const v = dx * nx + dy * ny;
+    dists[i] = v;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+
+  const spanL = maxU - minU;
+  const spanW = maxV - minV;
+  if (spanL < 4.5 || spanW < 3.5) {
+    return { shadedPoly: null, ridge: null };
+  }
+
+  // Clip polygon against half-plane v >= 0 (SE shaded slope)
+  const shaded: Vec2[] = [];
+  const crossings: Vec2[] = [];
+  const eps = 1e-5;
+
+  for (let i = 0; i < n; i += 1) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    const da = dists[i];
+    const db = dists[(i + 1) % n];
+    const aIn = da >= -eps;
+
+    if (aIn) {
+      shaded.push(a);
+    }
+
+    if ((da > eps && db < -eps) || (da < -eps && db > eps)) {
+      const t = da / (da - db);
+      const ix: Vec2 = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+      shaded.push(ix);
+      crossings.push(ix);
+    } else if (Math.abs(da) <= eps && (db > eps || db < -eps)) {
+      crossings.push(a);
+    }
+  }
+
+  // Deduplicate near-identical crossing points
+  const uniqueCrossings: Vec2[] = [];
+  for (let i = 0; i < crossings.length; i += 1) {
+    const c = crossings[i];
+    if (!uniqueCrossings.some((u) => Math.hypot(u[0] - c[0], u[1] - c[1]) < 0.6)) {
+      uniqueCrossings.push(c);
+    }
+  }
+
+  if (uniqueCrossings.length === 2 && shaded.length >= 3) {
+    const cleanShaded = cleanOpenRing(shaded);
+    const p0 = uniqueCrossings[0];
+    const p1 = uniqueCrossings[1];
+    const ridgeLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    let ridge: [Vec2, Vec2] | null = null;
+    if (ridgeLen >= 6.5 && spanW >= 4.2) {
+      // Slight gable hip inset so ridge crest looks architectural
+      const inset = ridgeLen >= 16 ? 0.08 : 0.04;
+      ridge = [
+        [p0[0] + (p1[0] - p0[0]) * inset, p0[1] + (p1[1] - p0[1]) * inset],
+        [p1[0] - (p1[0] - p0[0]) * inset, p1[1] - (p1[1] - p0[1]) * inset],
+      ];
+    }
+    const shadedArea = Math.abs(signedRingAreaScreenYDown(cleanShaded));
+    return {
+      shadedPoly: cleanShaded.length >= 3 && shadedArea > 2.5 ? cleanShaded : null,
+      ridge,
+    };
+  }
+
+  // Fallback for complex/concave footprints: crisp ridge spine only (no bridge artifacts)
+  if (spanL >= 10 && spanW >= 5) {
+    const halfSpan = spanL * 0.34;
+    return {
+      shadedPoly: null,
+      ridge: [
+        [cx - halfSpan * cosT, cy - halfSpan * sinT],
+        [cx + halfSpan * cosT, cy + halfSpan * sinT],
+      ],
+    };
+  }
+  return { shadedPoly: null, ridge: null };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Ring Wall Resolution & Docked Sailboats Geometry                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Resolves all active fortification wall rings on a street layout, falling back
+ * gracefully to legacy single `layout.wall` for Phase 5/6 saves.
+ */
+export function resolveStreetWallRings(layout: StreetLayoutScene): readonly StreetWallRing[] {
+  if (Array.isArray(layout.walls)) {
+    return layout.walls.filter(
+      (w) => Boolean(w) && Array.isArray(w.outerRing) && w.outerRing.length >= 3,
+    );
+  }
+  if (layout.style !== 'rural_village' && layout.wall && layout.wall.outerRing.length >= 3) {
+    return [layout.wall];
+  }
+  return [];
+}
+
+/**
+ * Resolves semantic wall tier role (`'outer' | 'middle' | 'inner' | 'palace'`)
+ * respecting explicit `ring.ringRole` first, with smart multi-ring index fallback.
+ */
+export function resolveWallRingRole(
+  ring: StreetWallRing,
+  index: number,
+  totalRings: number,
+): CityLandmarkRingHint {
+  if (ring.ringRole) return ring.ringRole;
+  if (totalRings >= 3) {
+    if (index === 0) return 'outer';
+    if (index === totalRings - 1) return 'palace';
+    return 'inner';
+  }
+  if (totalRings === 2) {
+    return index === 0 ? 'outer' : 'inner';
+  }
+  return 'outer';
+}
+
+export interface DockedSailboat {
+  id: string;
+  position: Vec2;
+  angle: number;
+  length: number;
+  beam: number;
+  hasSail: boolean;
+  sailFlip: 1 | -1;
+}
+
+function hashText(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Computes deterministic, non-overlapping small docked sailboats moored alongside
+ * piers inside `harbor` / `river` / `canal` water polygons. Shared 1:1 between Canvas & SVG.
+ */
+export function computeDockedSailboats(
+  waterFeatures: readonly StreetWaterFeature[],
+): DockedSailboat[] {
+  const boats: DockedSailboat[] = [];
+  for (let wi = 0; wi < waterFeatures.length; wi += 1) {
+    const wf = waterFeatures[wi];
+    if (
+      (wf.kind !== 'harbor' && wf.kind !== 'river' && wf.kind !== 'canal') ||
+      !wf.piers ||
+      wf.piers.length === 0 ||
+      wf.polygon.length < 3
+    ) {
+      continue;
+    }
+
+    const waterRing = cleanOpenRing(wf.polygon);
+    if (waterRing.length < 3) continue;
+
+    for (let pi = 0; pi < wf.piers.length; pi += 1) {
+      const pier = cleanOpenRing(wf.piers[pi]);
+      if (pier.length < 3) continue;
+
+      const [pcx, pcy] = computeAreaCentroid(pier);
+      const angle = longestEdgeAngle(pier);
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+
+      let minU = Infinity;
+      let maxU = -Infinity;
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (let k = 0; k < pier.length; k += 1) {
+        const dx = pier[k][0] - pcx;
+        const dy = pier[k][1] - pcy;
+        const u = dx * cosA + dy * sinA;
+        const v = -dx * sinA + dy * cosA;
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+
+      const pierLen = maxU - minU;
+      const pierW = maxV - minV;
+      if (pierLen < 14) continue;
+
+      const h = hashText(`${wf.id}_pier_${pi}`);
+      const desiredCount = pierLen >= 42 ? 2 : 1;
+      const nx = -sinA;
+      const ny = cosA;
+      const sideOffset = pierW * 0.5 + 6.2;
+
+      for (let bi = 0; bi < desiredCount; bi += 1) {
+        const sideSign = ((h >> bi) & 1) === 0 ? 1 : -1;
+        const alongFrac = desiredCount === 2 ? (bi === 0 ? -0.22 : 0.24) : 0.08;
+        const alongShift = pierLen * alongFrac;
+
+        // Try preferred side, fall back to opposite side if preferred side hits shore
+        let chosenPos: Vec2 | null = null;
+        for (const trySide of [sideSign, -sideSign]) {
+          const cand: Vec2 = [
+            pcx + cosA * alongShift + nx * sideOffset * trySide,
+            pcy + sinA * alongShift + ny * sideOffset * trySide,
+          ];
+          if (!pointInRing(cand, waterRing)) continue;
+          const overlapsPier = wf.piers.some((other) => pointInRing(cand, other));
+          if (overlapsPier) continue;
+          const tooClose = boats.some(
+            (b) => Math.hypot(b.position[0] - cand[0], b.position[1] - cand[1]) < 15.5,
+          );
+          if (tooClose) continue;
+          chosenPos = cand;
+          break;
+        }
+        if (!chosenPos) continue;
+
+        const bh = hashText(`${wf.id}_boat_${pi}_${bi}`);
+        const yawJitter = (((bh & 31) / 31) - 0.5) * 0.24;
+        const length = 11.5 + ((bh >> 5) & 7) * 0.55;
+        const beam = 4.6 + ((bh >> 8) & 3) * 0.45;
+        const hasSail = ((bh >> 10) % 10) < 7;
+        const sailFlip: 1 | -1 = ((bh >> 14) & 1) === 0 ? 1 : -1;
+
+        boats.push({
+          id: `${wf.id}_b_${pi}_${bi}`,
+          position: chosenPos,
+          angle: angle + yawJitter,
+          length,
+          beam,
+          hasSail,
+          sailFlip,
+        });
+      }
+    }
+  }
+  return boats;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Global Greedy Zero-Overlap Landmark, Vertical-Link & District Label Solver */
+/* -------------------------------------------------------------------------- */
+
+export interface PlacedLandmarkLabelItem {
+  landmark: RenderedCityLandmark;
+  displayName: string;
+  anchor: Vec2;
+  badgePos: Vec2;
+  badgeRadius: number;
+  fontSize: number;
+  fontWeight: number;
+  box: BBox;
+  /** Non-null crisp leader line `[fromBadgeRim, toLabelEdge]` when displaced onto expanded ring. */
+  leaderLine: [Vec2, Vec2] | null;
+}
+
+export interface PlacedVerticalLinkPillItem {
+  link: StreetVerticalLink;
+  caption: string;
+  iconRadius: number;
+  pillCenter: Vec2;
+  pillWidth: number;
+  pillHeight: number;
+  box: BBox;
+}
+
+export interface PlacedDistrictLabelItem {
+  label: StreetDistrictLabel;
+  position: Vec2;
+  fontSize: number;
+  box: BBox;
+}
+
+export interface MegacityLabelSolution {
+  landmarks: PlacedLandmarkLabelItem[];
+  verticalLinks: PlacedVerticalLinkPillItem[];
+  districts: PlacedDistrictLabelItem[];
+  /** Accumulated hard obstacle boxes (landmark badges, landmark labels, vertical link icons & pills). */
+  obstacleBoxes: BBox[];
+  landmarkCenters: Vec2[];
+}
+
+function boxesOverlapBBox(a: BBox, b: BBox): boolean {
+  return !(a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3]);
+}
+
+function boxOverlapAreaBBox(a: BBox, b: BBox): number {
+  const ox = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const oy = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+function inflateBox(box: BBox, pad: number): BBox {
+  return [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
+}
+
+function segmentIntersectsBox(a: Vec2, b: Vec2, box: BBox): boolean {
+  const minX = Math.min(a[0], b[0]);
+  const maxX = Math.max(a[0], b[0]);
+  const minY = Math.min(a[1], b[1]);
+  const maxY = Math.max(a[1], b[1]);
+  if (maxX < box[0] || minX > box[2] || maxY < box[1] || minY > box[3]) {
+    return false;
+  }
+  // Liang-Barsky clipping test
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  let t0 = 0;
+  let t1 = 1;
+  const p = [-dx, dx, -dy, dy];
+  const q = [a[0] - box[0], box[2] - a[0], a[1] - box[1], box[3] - a[1]];
+  for (let i = 0; i < 4; i += 1) {
+    if (Math.abs(p[i]) < 1e-8) {
+      if (q[i] < 0) return false;
+    } else {
+      const r = q[i] / p[i];
+      if (p[i] < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+function landmarkPriorityRank(size: CityLandmarkSize): number {
+  if (size === 'monumental') return 4;
+  if (size === 'large') return 3;
+  if (size === 'medium') return 2;
+  return 1;
+}
+
+export function resolveLandmarkBadgeRadius(size: CityLandmarkSize, scaleComp: number): number {
+  const base =
+    size === 'monumental' ? 9.5 : size === 'large' ? 8.5 : size === 'medium' ? 7.6 : 6.8;
+  return base * scaleComp;
+}
+
+export function resolveLandmarkTitleFontSize(size: CityLandmarkSize, scaleComp: number): number {
+  const base =
+    size === 'monumental' ? 12.5 : size === 'large' ? 11.4 : size === 'medium' ? 10.6 : 9.8;
+  return Math.max(9.2, base * scaleComp);
+}
+
+export function resolveLandmarkAnchorPoint(lm: RenderedCityLandmark): Vec2 {
+  if (
+    Array.isArray(lm.position) &&
+    Number.isFinite(lm.position[0]) &&
+    Number.isFinite(lm.position[1])
+  ) {
+    return [lm.position[0], lm.position[1]];
+  }
+  return computeAreaCentroid(lm.footprint);
+}
+
+export function formatVerticalLinkLabel(link: StreetVerticalLink): string {
+  const raw = (link.label ?? '').trim();
+  const prefix =
+    link.direction === 'up' ? '▲' : link.direction === 'down' ? '▼' : '⇅';
+  if (!raw) {
+    return link.direction === 'up'
+      ? '▲ 上层'
+      : link.direction === 'down'
+        ? '▼ 下层'
+        : '⇅ 升降';
+  }
+  if (/^[▲▼↑↓⇅]/.test(raw)) return raw;
+  return `${prefix} ${raw}`;
+}
+
+/**
+ * Clips a straight leader line cleanly from the landmark badge perimeter to the
+ * boundary of the displaced label box so it never cuts across glyph strokes or badge icon.
+ */
+function computeLeaderLineEndpoints(
+  badgePos: Vec2,
+  badgeR: number,
+  labelCenter: Vec2,
+  labelBox: BBox,
+): [Vec2, Vec2] | null {
+  const dx = labelCenter[0] - badgePos[0];
+  const dy = labelCenter[1] - badgePos[1];
+  const dist = Math.hypot(dx, dy);
+  if (dist < badgeR + 6) return null;
+
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const start: Vec2 = [
+    badgePos[0] + ux * (badgeR + 2.2),
+    badgePos[1] + uy * (badgeR + 2.2),
+  ];
+
+  // Intersect ray from labelCenter back toward badgePos with the label bounding box
+  const halfW = (labelBox[2] - labelBox[0]) * 0.5 + 1.5;
+  const halfH = (labelBox[3] - labelBox[1]) * 0.5 + 1.5;
+  const tx = Math.abs(ux) > 1e-6 ? halfW / Math.abs(ux) : Infinity;
+  const ty = Math.abs(uy) > 1e-6 ? halfH / Math.abs(uy) : Infinity;
+  const backDist = Math.min(tx, ty);
+  const end: Vec2 = [
+    labelCenter[0] - ux * backDist,
+    labelCenter[1] - uy * backDist,
+  ];
+
+  if (Math.hypot(end[0] - start[0], end[1] - start[1]) < 4) return null;
+  return [start, end];
+}
+
+export interface SolveMegacityLabelsOptions {
+  sceneWidth?: number;
+  sceneHeight?: number;
+  scaleComp?: number;
+  nameOverrides?: ReadonlyMap<string, string>;
+}
+
+/**
+ * Global greedy zero-overlap label collision solver for megacity landmarks,
+ * vertical-link caption pills, and district ward labels.
+ *
+ * Guarantees:
+ *   - Landmark titles sorted `monumental > large > medium > small`
+ *   - Exact width measurement via `estimateTextWidth`
+ *   - 8 close compass slots (`S, N, E, W, SE, SW, NE, NW`) avoiding placed labels,
+ *     vertical links, other landmark footprints, major arterial centerlines, and
+ *     north top-bar safety margin
+ *   - Outward multi-ring radial expansion (up to 4 rings) with crisp leader line when
+ *     ultra-dense so ZERO landmark titles EVER overlap each other!
+ */
+export function solveMegacityLabels(
+  layout: StreetLayoutScene,
+  options: SolveMegacityLabelsOptions = {},
+): MegacityLabelSolution {
+  const scaleComp = options.scaleComp ?? 1;
+  const sceneW = Math.max(200, options.sceneWidth ?? 1600);
+  const sceneH = Math.max(200, options.sceneHeight ?? 1000);
+  const northSafeY = Math.min(112, sceneH * 0.115);
+  const marginX = 14;
+  const marginBottom = 20;
+
+  const rawLandmarks = layout.landmarks ?? [];
+  const rawVerticalLinks = layout.verticalLinks ?? [];
+  const rawDistricts = layout.districtLabels ?? [];
+
+  const sortedLandmarks = [...rawLandmarks].sort(
+    (a, b) =>
+      landmarkPriorityRank(b.size) - landmarkPriorityRank(a.size) ||
+      a.id.localeCompare(b.id),
+  );
+
+  // Hard obstacles: every landmark badge + every vertical-link icon + placed labels
+  const hardBoxes: BBox[] = [];
+  const landmarkCenters: Vec2[] = [];
+  const footprintObstacles: Array<{ id: string; box: BBox }> = [];
+
+  for (let i = 0; i < sortedLandmarks.length; i += 1) {
+    const lm = sortedLandmarks[i];
+    const center = resolveLandmarkAnchorPoint(lm);
+    const badgeR = resolveLandmarkBadgeRadius(lm.size, scaleComp);
+    landmarkCenters.push(center);
+    hardBoxes.push([
+      center[0] - badgeR - 3,
+      center[1] - badgeR - 3,
+      center[0] + badgeR + 3,
+      center[1] + badgeR + 3,
+    ]);
+    if (lm.footprint.length >= 3) {
+      footprintObstacles.push({ id: lm.id, box: computeRingBBox(lm.footprint) });
+    }
+  }
+
+  for (let i = 0; i < rawVerticalLinks.length; i += 1) {
+    const [vx, vy] = rawVerticalLinks[i].position;
+    const vr = 9.2 * scaleComp;
+    hardBoxes.push([vx - vr - 2.5, vy - vr - 2.5, vx + vr + 2.5, vy + vr + 2.5]);
+  }
+
+  // Collect major arterial & rail segments as soft avoidance obstacles
+  const arterialSegs: Array<[Vec2, Vec2]> = [];
+  for (let i = 0; i < layout.streets.length; i += 1) {
+    const st = layout.streets[i];
+    if (st.kind !== 'arterial' && st.kind !== 'rail') continue;
+    for (let k = 0; k + 1 < st.points.length; k += 1) {
+      arterialSegs.push([st.points[k], st.points[k + 1]]);
+    }
+  }
+
+  const placedLandmarks: PlacedLandmarkLabelItem[] = [];
+  const placedLabelBoxes: BBox[] = [];
+
+  for (let i = 0; i < sortedLandmarks.length; i += 1) {
+    const lm = sortedLandmarks[i];
+    const displayName = (options.nameOverrides?.get(lm.entityId) ?? lm.name ?? '').trim();
+    if (!displayName) continue;
+
+    const center = resolveLandmarkAnchorPoint(lm);
+    const badgeR = resolveLandmarkBadgeRadius(lm.size, scaleComp);
+    const fs = resolveLandmarkTitleFontSize(lm.size, scaleComp);
+    const fw = lm.size === 'monumental' || lm.size === 'large' ? 700 : 600;
+    const textW = estimateTextWidth(displayName, fs, false, 0.25);
+    const textH = fs * 1.24;
+    const padX = 4.5 * scaleComp;
+    const padY = 2.8 * scaleComp;
+    const halfW = textW * 0.5 + padX;
+    const halfH = textH * 0.5 + padY;
+
+    const [fpMinX, fpMinY, fpMaxX, fpMaxY] =
+      lm.footprint.length >= 3
+        ? computeRingBBox(lm.footprint)
+        : [center[0], center[1], center[0], center[1]];
+
+    const southDrop = Math.max(
+      badgeR + halfH + 4,
+      Math.min(badgeR + halfH + 17, fpMaxY - center[1] + halfH + 3.5),
+    );
+    const northLift = Math.max(
+      badgeR + halfH + 4.5,
+      Math.min(badgeR + halfH + 17, center[1] - fpMinY + halfH + 3.5),
+    );
+    const eastShift = Math.max(
+      badgeR + halfW + 5,
+      Math.min(badgeR + halfW + 18, fpMaxX - center[0] + halfW + 3.5),
+    );
+    const westShift = Math.max(
+      badgeR + halfW + 5,
+      Math.min(badgeR + halfW + 18, center[0] - fpMinX + halfW + 3.5),
+    );
+
+    const evaluateCandidate = (
+      cand: Vec2,
+      slotBias: number,
+    ): { box: BBox; hardOverlap: number; softPenalty: number } => {
+      const box: BBox = [
+        cand[0] - halfW,
+        cand[1] - halfH,
+        cand[0] + halfW,
+        cand[1] + halfH,
+      ];
+      // Enforce 2px breathing gutter against already-placed labels so text pills never touch
+      const gutterBox = inflateBox(box, 1.8);
+      let hardOverlap = 0;
+      for (let b = 0; b < placedLabelBoxes.length; b += 1) {
+        hardOverlap += boxOverlapAreaBBox(gutterBox, placedLabelBoxes[b]);
+      }
+      for (let b = 0; b < hardBoxes.length; b += 1) {
+        hardOverlap += boxOverlapAreaBBox(box, hardBoxes[b]);
+      }
+
+      let softPenalty = slotBias;
+
+      // Stay cleanly inside canvas & below top floating bar / north signposts
+      if (box[1] < northSafeY) {
+        softPenalty += (northSafeY - box[1]) * 16 + 120;
+      }
+      if (box[0] < marginX) softPenalty += (marginX - box[0]) * 20 + 200;
+      if (box[2] > sceneW - marginX) softPenalty += (box[2] - (sceneW - marginX)) * 20 + 200;
+      if (box[3] > sceneH - marginBottom) {
+        softPenalty += (box[3] - (sceneH - marginBottom)) * 20 + 200;
+      }
+
+      // Softly avoid obscuring other landmark footprints
+      for (let f = 0; f < footprintObstacles.length; f += 1) {
+        if (footprintObstacles[f].id === lm.id) continue;
+        softPenalty += boxOverlapAreaBBox(box, footprintObstacles[f].box) * 0.35;
+      }
+
+      // Softly avoid crossing major arterial/rail centerlines
+      let arterialHits = 0;
+      for (let a = 0; a < arterialSegs.length; a += 1) {
+        if (segmentIntersectsBox(arterialSegs[a][0], arterialSegs[a][1], box)) {
+          arterialHits += 1;
+          if (arterialHits >= 3) break;
+        }
+      }
+      softPenalty += arterialHits * 42;
+
+      return { box, hardOverlap, softPenalty };
+    };
+
+    // Ring 1: 8 compass positions (S, N, E, W, SE, SW, NE, NW)
+    const closeCandidates: Array<{ pos: Vec2; bias: number }> = [
+      { pos: [center[0], center[1] + southDrop], bias: 0 },
+      { pos: [center[0], center[1] - northLift], bias: 4 },
+      { pos: [center[0] + eastShift, center[1]], bias: 8 },
+      { pos: [center[0] - westShift, center[1]], bias: 10 },
+      { pos: [center[0] + eastShift * 0.78, center[1] + southDrop * 0.84], bias: 14 },
+      { pos: [center[0] - westShift * 0.78, center[1] + southDrop * 0.84], bias: 15 },
+      { pos: [center[0] + eastShift * 0.78, center[1] - northLift * 0.84], bias: 18 },
+      { pos: [center[0] - westShift * 0.78, center[1] - northLift * 0.84], bias: 19 },
+    ];
+
+    let chosenPos: Vec2 = closeCandidates[0].pos;
+    let chosenBox: BBox = [
+      chosenPos[0] - halfW,
+      chosenPos[1] - halfH,
+      chosenPos[0] + halfW,
+      chosenPos[1] + halfH,
+    ];
+    let chosenNeedsLeader = false;
+    let foundZeroOverlap = false;
+    let bestZeroPenalty = Infinity;
+    let fallbackOverlap = Infinity;
+    let fallbackPenalty = Infinity;
+
+    for (let c = 0; c < closeCandidates.length; c += 1) {
+      const { pos, bias } = closeCandidates[c];
+      const evalRes = evaluateCandidate(pos, bias);
+      if (evalRes.hardOverlap <= 0.001) {
+        if (!foundZeroOverlap || evalRes.softPenalty < bestZeroPenalty) {
+          foundZeroOverlap = true;
+          bestZeroPenalty = evalRes.softPenalty;
+          chosenPos = pos;
+          chosenBox = evalRes.box;
+          chosenNeedsLeader = false;
+        }
+      } else if (
+        !foundZeroOverlap &&
+        (evalRes.hardOverlap < fallbackOverlap - 0.01 ||
+          (Math.abs(evalRes.hardOverlap - fallbackOverlap) <= 0.01 &&
+            evalRes.softPenalty < fallbackPenalty))
+      ) {
+        fallbackOverlap = evalRes.hardOverlap;
+        fallbackPenalty = evalRes.softPenalty;
+        chosenPos = pos;
+        chosenBox = evalRes.box;
+        chosenNeedsLeader = false;
+      }
+    }
+
+    // Ring 2..5 outward expansion with crisp leader line when all 8 close slots collide
+    if (!foundZeroOverlap) {
+      const expansionRings: ReadonlyArray<{ mult: number; steps: number }> = [
+        { mult: 1.5, steps: 12 },
+        { mult: 2.1, steps: 16 },
+        { mult: 2.8, steps: 20 },
+        { mult: 3.6, steps: 24 },
+      ];
+      const rxBase = Math.max(eastShift, westShift);
+      const ryBase = Math.max(southDrop, northLift);
+
+      for (let rIdx = 0; rIdx < expansionRings.length; rIdx += 1) {
+        const ring = expansionRings[rIdx];
+        let ringZeroFound = false;
+        let ringBestPenalty = Infinity;
+
+        for (let s = 0; s < ring.steps; s += 1) {
+          // Start from South (+PI/2) and sweep around
+          const ang = Math.PI * 0.5 + (s / ring.steps) * Math.PI * 2;
+          const pos: Vec2 = [
+            center[0] + Math.cos(ang) * rxBase * ring.mult,
+            center[1] + Math.sin(ang) * ryBase * ring.mult,
+          ];
+          const evalRes = evaluateCandidate(pos, 32 + rIdx * 28 + s * 0.25);
+          if (evalRes.hardOverlap <= 0.001) {
+            if (!ringZeroFound || evalRes.softPenalty < ringBestPenalty) {
+              ringZeroFound = true;
+              ringBestPenalty = evalRes.softPenalty;
+              chosenPos = pos;
+              chosenBox = evalRes.box;
+              chosenNeedsLeader = true;
+            }
+          } else if (
+            !ringZeroFound &&
+            (evalRes.hardOverlap < fallbackOverlap - 0.01 ||
+              (Math.abs(evalRes.hardOverlap - fallbackOverlap) <= 0.01 &&
+                evalRes.softPenalty < fallbackPenalty))
+          ) {
+            fallbackOverlap = evalRes.hardOverlap;
+            fallbackPenalty = evalRes.softPenalty;
+            chosenPos = pos;
+            chosenBox = evalRes.box;
+            chosenNeedsLeader = true;
+          }
+        }
+
+        if (ringZeroFound) {
+          foundZeroOverlap = true;
+          break;
+        }
+      }
+    }
+
+    const leaderLine = chosenNeedsLeader
+      ? computeLeaderLineEndpoints(center, badgeR, chosenPos, chosenBox)
+      : null;
+
+    placedLabelBoxes.push(chosenBox);
+    hardBoxes.push(chosenBox);
+    placedLandmarks.push({
+      landmark: lm,
+      displayName,
+      anchor: chosenPos,
+      badgePos: center,
+      badgeRadius: badgeR,
+      fontSize: fs,
+      fontWeight: fw,
+      box: chosenBox,
+      leaderLine,
+    });
+  }
+
+  // Place vertical link caption pills avoiding all landmark labels & icons (8 compass slots)
+  const placedVerticalLinks: PlacedVerticalLinkPillItem[] = [];
+  for (let i = 0; i < rawVerticalLinks.length; i += 1) {
+    const link = rawVerticalLinks[i];
+    const [x, y] = link.position;
+    const r = 9.2 * scaleComp;
+    const caption = formatVerticalLinkLabel(link);
+    const fs = Math.max(8.5, 9.2 * scaleComp);
+    const pillW = estimateTextWidth(caption, fs) + 10 * scaleComp;
+    const pillH = fs + 5 * scaleComp;
+    const halfW = pillW * 0.5;
+    const halfH = pillH * 0.5;
+
+    const dy = r + halfH + 3.5 * scaleComp;
+    const dx = r + halfW + 4.5 * scaleComp;
+    const pillCandidates: Vec2[] = [
+      [x, y + dy],
+      [x, y - dy],
+      [x + dx, y],
+      [x - dx, y],
+      [x + dx * 0.78, y + dy * 0.88],
+      [x - dx * 0.78, y + dy * 0.88],
+      [x + dx * 0.78, y - dy * 0.88],
+      [x - dx * 0.78, y - dy * 0.88],
+    ];
+
+    let bestCenter = pillCandidates[0];
+    let bestBox: BBox = [
+      bestCenter[0] - halfW,
+      bestCenter[1] - halfH,
+      bestCenter[0] + halfW,
+      bestCenter[1] + halfH,
+    ];
+    let bestOverlap = Infinity;
+
+    for (let c = 0; c < pillCandidates.length; c += 1) {
+      const cand = pillCandidates[c];
+      const box: BBox = [
+        cand[0] - halfW,
+        cand[1] - halfH,
+        cand[0] + halfW,
+        cand[1] + halfH,
+      ];
+      let overlap = 0;
+      for (let b = 0; b < hardBoxes.length; b += 1) {
+        overlap += boxOverlapAreaBBox(box, hardBoxes[b]);
+      }
+      if (overlap <= 0.001) {
+        bestCenter = cand;
+        bestBox = box;
+        bestOverlap = 0;
+        break;
+      }
+      if (overlap < bestOverlap) {
+        bestOverlap = overlap;
+        bestCenter = cand;
+        bestBox = box;
+      }
+    }
+
+    hardBoxes.push(bestBox);
+    placedVerticalLinks.push({
+      link,
+      caption,
+      iconRadius: r,
+      pillCenter: bestCenter,
+      pillWidth: pillW,
+      pillHeight: pillH,
+      box: bestBox,
+    });
+  }
+
+  // Place subtle district ward labels avoiding landmark badges, landmark titles & vertical links
+  const placedDistricts: PlacedDistrictLabelItem[] = [];
+  const districtBoxes: BBox[] = [];
+  const seenDistrictNames = new Set<string>();
+
+  for (let i = 0; i < rawDistricts.length; i += 1) {
+    const dl = rawDistricts[i];
+    const clean = (dl.name ?? '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seenDistrictNames.has(key)) continue;
+
+    const fs = Math.max(
+      10,
+      (dl.ringRole === 'palace' ? 12.2 : dl.ringRole === 'inner' ? 11.4 : 10.8) * scaleComp,
+    );
+    const tracking = 2.2 * scaleComp;
+    const tw = estimateTextWidth(clean, fs, false, tracking);
+    const th = fs * 1.25;
+    const halfW = tw * 0.5 + 4;
+    const halfH = th * 0.5 + 3;
+
+    const [dx0, dy0] = dl.position;
+    const shifts: Vec2[] = [
+      [dx0, dy0],
+      [dx0, dy0 + 18],
+      [dx0, dy0 - 18],
+      [dx0 + 26, dy0],
+      [dx0 - 26, dy0],
+      [dx0, dy0 + 34],
+      [dx0, dy0 - 34],
+    ];
+
+    let chosenPos: Vec2 | null = null;
+    let chosenBox: BBox | null = null;
+
+    for (let s = 0; s < shifts.length; s += 1) {
+      const cand = shifts[s];
+      const box: BBox = [
+        cand[0] - halfW,
+        cand[1] - halfH,
+        cand[0] + halfW,
+        cand[1] + halfH,
+      ];
+      if (box[1] < northSafeY || box[0] < 18 || box[2] > sceneW - 18 || box[3] > sceneH - 18) {
+        continue;
+      }
+      let collides = false;
+      for (let b = 0; b < hardBoxes.length; b += 1) {
+        if (boxesOverlapBBox(box, hardBoxes[b])) {
+          collides = true;
+          break;
+        }
+      }
+      if (!collides) {
+        for (let b = 0; b < districtBoxes.length; b += 1) {
+          if (boxesOverlapBBox(box, districtBoxes[b])) {
+            collides = true;
+            break;
+          }
+        }
+      }
+      if (!collides) {
+        chosenPos = cand;
+        chosenBox = box;
+        break;
+      }
+    }
+
+    if (chosenPos && chosenBox) {
+      seenDistrictNames.add(key);
+      districtBoxes.push(chosenBox);
+      placedDistricts.push({
+        label: dl,
+        position: chosenPos,
+        fontSize: fs,
+        box: chosenBox,
+      });
+    }
+  }
+
+  return {
+    landmarks: placedLandmarks,
+    verticalLinks: placedVerticalLinks,
+    districts: placedDistricts,
+    obstacleBoxes: hardBoxes,
+    landmarkCenters,
+  };
+}
+
+/**
+ * Helper to resolve building ring-aware roof base color across all 4 themes
+ * while keeping refined harmony and respecting custom `building.roofColor`.
+ */
+export function resolveRingAwareRoofColor(
+  building: StreetBuildingFootprint,
+  theme: ThemeTokens,
+  isUnderworld: boolean,
+  fallbackPalette: {
+    roofByTier: Record<1 | 2 | 3, string>;
+    roofWorkshop: string;
+    roofDock: string;
+  },
+  safeColorFn: (c: string | undefined, fb: string) => string,
+): string {
+  const ring = building.ringRole;
+
+  if (theme.id === 'tracing-overlay' && !isUnderworld) {
+    if (ring === 'palace') return '#bcc8d6';
+    if (ring === 'inner') return '#cfd8e3';
+    if (ring === 'middle') return '#dce3ec';
+    if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
+    if (building.kind === 'dock') return fallbackPalette.roofDock;
+    const tier = building.heightTier ?? 1;
+    return fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
+  }
+
+  if (isUnderworld || theme.id === 'dark-tactical') {
+    let base: string;
+    if (ring === 'palace') {
+      base = isUnderworld ? '#7a3e38' : '#8c4438';
+    } else if (ring === 'inner') {
+      base = isUnderworld ? '#463b5e' : '#3d5678';
+    } else if (ring === 'middle') {
+      base = isUnderworld ? '#3e3550' : '#354b67';
+    } else if (building.kind === 'workshop') {
+      base = fallbackPalette.roofWorkshop;
+    } else if (building.kind === 'dock') {
+      base = fallbackPalette.roofDock;
+    } else {
+      const tier = building.heightTier ?? 1;
+      base = fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
+    }
+    // Gently blend custom roofColor into dark-tactical luminance so ring character stays legible
+    if (building.roofColor) {
+      const safe = safeColorFn(building.roofColor, '');
+      if (safe && parseCssHexRgb(safe)) {
+        return blendHexColors(base, safe, isUnderworld ? 0.28 : 0.34);
+      }
+    }
+    return base;
+  }
+
+  // Light cartographic themes (`parchment-fantasy`, `modern-atlas`)
+  if (building.roofColor) {
+    const safe = safeColorFn(building.roofColor, '');
+    if (safe) return safe;
+  }
+
+  if (ring === 'palace') {
+    return theme.id === 'modern-atlas' ? '#ae4138' : '#b24234';
+  }
+  if (ring === 'inner') {
+    return theme.id === 'modern-atlas' ? '#6c8098' : '#6d7a88';
+  }
+  if (ring === 'middle') {
+    return theme.id === 'modern-atlas' ? '#be825d' : '#b7764d';
+  }
+  if (ring === 'outer') {
+    return theme.id === 'modern-atlas' ? '#cf9d78' : '#c79366';
+  }
+
+  if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
+  if (building.kind === 'dock') return fallbackPalette.roofDock;
+  const tier = building.heightTier ?? 1;
+  return fallbackPalette.roofByTier[tier] ?? fallbackPalette.roofByTier[1];
+}

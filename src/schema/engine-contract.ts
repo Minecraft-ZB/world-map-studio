@@ -151,6 +151,38 @@ export interface RenderedProvince {
   locked?: boolean;
 }
 
+export const ALL_CITY_MORPHOLOGIES = [
+  'organic_medieval',
+  'imperial_grid',
+  'river_metropolis',
+  'crescent_harbor',
+  'canal_venice',
+] as const;
+export type CityMorphology = (typeof ALL_CITY_MORPHOLOGIES)[number];
+
+export const ALL_CITY_WALL_RING_COUNTS = [0, 1, 2, 3] as const;
+export type CityWallRingCount = (typeof ALL_CITY_WALL_RING_COUNTS)[number];
+
+export const ALL_CITY_WATER_FEATURE_MODES = [
+  'auto',
+  'none',
+  'through_river',
+  'river_island',
+  'canal_network',
+  'coastal_harbor',
+  'moat_ring',
+] as const;
+export type CityWaterFeatureMode = (typeof ALL_CITY_WATER_FEATURE_MODES)[number];
+
+export const ALL_CITY_SCALE_TIERS = ['town', 'grand_city', 'megacity'] as const;
+export type CityScaleTier = (typeof ALL_CITY_SCALE_TIERS)[number];
+
+export const ALL_CITY_PROSPERITY_TIERS = ['quiet', 'bustling', 'metropolis'] as const;
+export type CityProsperityTier = (typeof ALL_CITY_PROSPERITY_TIERS)[number];
+
+export const ALL_CITY_LANDMARK_RING_HINTS = ['outer', 'middle', 'inner', 'palace'] as const;
+export type CityLandmarkRingHint = (typeof ALL_CITY_LANDMARK_RING_HINTS)[number];
+
 export type StreetBlockKind =
   | 'core'
   | 'commercial'
@@ -167,6 +199,8 @@ export interface StreetBuildingFootprint {
   kind: StreetBlockKind;
   roofColor?: string;
   heightTier?: 1 | 2 | 3;
+  ringRole?: CityLandmarkRingHint;
+  ridgeAngle?: number;
 }
 
 export interface StreetBlockZone {
@@ -190,6 +224,33 @@ export interface StreetWallRing {
   outerRing: Vec2[];
   gates: StreetWallGate[];
   thickness: number;
+  ringRole?: CityLandmarkRingHint;
+  label?: string;
+  hasMoat?: boolean;
+  moatOuterRing?: Vec2[];
+  moatInnerRing?: Vec2[];
+  bastions?: Vec2[];
+}
+
+export interface StreetDistrictLabel {
+  name: string;
+  position: Vec2;
+  kind: StreetBlockKind;
+  ringRole?: string;
+}
+
+export interface StreetMarketStall {
+  center: Vec2;
+  angle: number;
+  width: number;
+  height: number;
+  awningColor: string;
+}
+
+export interface StreetTreeDot {
+  position: Vec2;
+  radius: number;
+  kind: 'park' | 'avenue' | 'grove';
 }
 
 export interface StreetWaterFeature {
@@ -258,6 +319,7 @@ export interface CityLandmarkSpec {
   tierId: string;
   size?: CityLandmarkSize;
   districtHint?: CityLandmarkDistrictHint;
+  ringHint?: CityLandmarkRingHint;
   summary?: string;
 }
 
@@ -278,6 +340,11 @@ export interface CityBlueprintSpec {
   namedStreets: CityNamedStreetSpec[];
   rawPrompt?: string;
   presetId?: string;
+  morphology?: CityMorphology;
+  wallRings?: CityWallRingCount;
+  waterFeatureMode?: CityWaterFeatureMode;
+  cityScale?: CityScaleTier;
+  prosperity?: CityProsperityTier;
 }
 
 export interface CityBlueprintPreset {
@@ -340,10 +407,16 @@ export interface StreetLayoutScene {
   settlementKind: SettlementKind;
   style: 'walled_city' | 'port_city' | 'rural_village';
   groundTint?: string;
+  morphology?: CityMorphology;
   wall?: StreetWallRing;
+  walls?: StreetWallRing[];
   waterFeatures: StreetWaterFeature[];
   streets: StreetSegment[];
   blocks: StreetBlockZone[];
+  suburbZones?: StreetBlockZone[];
+  districtLabels?: StreetDistrictLabel[];
+  marketStalls?: StreetMarketStall[];
+  trees?: StreetTreeDot[];
   tierMeta?: StreetTierMeta;
   landmarks?: RenderedCityLandmark[];
   verticalLinks?: StreetVerticalLink[];
