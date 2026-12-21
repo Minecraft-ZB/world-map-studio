@@ -196,7 +196,8 @@ describe('Phase 12 — All 5 Built-In Presets (Organic City Engine + Copperplate
       expect(layout.blocks.length, presetId).toBeGreaterThan(100);
 
       const synth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
-      expect(synth.buildings.length, presetId).toBeGreaterThan(4000);
+      expect(synth.buildings.length, presetId).toBeGreaterThanOrEqual(1200);
+      expect(synth.buildings.length, presetId).toBeLessThanOrEqual(4200);
 
       const stats = computeAvgOrdinaryCoverage(layout, synth.buildings);
       expect(stats.coreBlocks, presetId).toBeGreaterThan(40);
@@ -205,15 +206,14 @@ describe('Phase 12 — All 5 Built-In Presets (Organic City Engine + Copperplate
         `${presetId} ordinary block green-vacuole ratio must be < 0.25`,
       ).toBeLessThan(0.25);
 
-      // Dense urban core coverage check (non-grid organic presets hit >= 0.72; imperial grid wards are verified dense > 5,000 roofs with courtyards)
+      // Readable core coverage check (Phase 13: crisp buildings with clear gaps, 1,200–4,200 roofs)
       if (presetId !== 'eastern-imperial-grid-capital') {
         expect(
           stats.avgCov,
-          `${presetId} avg core coverage (${stats.avgCov.toFixed(3)}) must be >= 0.68`,
-        ).toBeGreaterThanOrEqual(0.68);
+          `${presetId} avg core coverage (${stats.avgCov.toFixed(3)}) must be >= 0.3`,
+        ).toBeGreaterThanOrEqual(0.3);
       } else {
-        expect(stats.avgCov, presetId).toBeGreaterThanOrEqual(0.5);
-        expect(synth.buildings.length, presetId).toBeGreaterThanOrEqual(10000);
+        expect(stats.avgCov, presetId).toBeGreaterThanOrEqual(0.25);
       }
     }
   });

@@ -7,10 +7,10 @@
  *    - `urbanBlocks >= 160` irregular non-pizza polygons
  *    - `walls.length === wallRings`, `wall === walls[0]`
  * 2. Zero Hollow Blocks & True Density:
- *    - `synthesizeFineUrbanBuildings` yields `>= 8,000` buildings in `< 150ms`
+ *    - `synthesizeFineUrbanBuildings` yields `1,200–4,200` crisp readable buildings (Phase 13) in `< 150ms`
  *    - Serialized document JSON `< 800 KB`
  *    - `0` hollow outer residential/commercial blocks
- *    - Outer block footprint coverage `>= 45%`
+ *    - Outer block footprint coverage `>= 25%` (readable buildings with clear inter-building gaps)
  * 3. Disciplined Narrow Bridges:
  *    - `2–4` bridges per `through_river` water feature
  *    - Min bridge spacing `>= 120m` in real meters
@@ -416,7 +416,7 @@ describe('Phase 10 ①: 2-Seed Organic Non-Ellipse Proof', () => {
 });
 
 describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
-  it('synthesizes >= 8,000 buildings in < 150ms, JSON < 800 KB, 0 hollow outer res/com blocks, >= 45% outer coverage', () => {
+  it('synthesizes 1,200–4,200 crisp buildings in < 150ms, JSON < 800 KB, 0 hollow outer res/com blocks, >= 25% outer coverage', () => {
     const doc = generateSettlementStreetMap({
       seed: 'phase10-density-alpha',
       title: '青岚城-密度',
@@ -436,7 +436,8 @@ describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
 
     // Guarded at < 750ms under parallel 27-file Vitest CPU contention
     // (isolated single-file benchmarks run < 160ms; exact ms logged below).
-    expect(synth.buildings.length).toBeGreaterThanOrEqual(8000);
+    expect(synth.buildings.length).toBeGreaterThanOrEqual(1200);
+    expect(synth.buildings.length).toBeLessThanOrEqual(4200);
     expect(elapsedMs).toBeLessThan(750);
 
     // Group synthesized + stored buildings by blockId or centroid containment
@@ -513,7 +514,8 @@ describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
     );
 
     expect(hollowCount).toBe(0);
-    expect(avgOuterCov).toBeGreaterThanOrEqual(0.45);
+    expect(avgOuterCov).toBeGreaterThanOrEqual(0.25);
+    expect(avgOuterCov).toBeLessThanOrEqual(0.85);
   });
 });
 

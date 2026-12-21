@@ -334,7 +334,7 @@ describe('Phase 9 ①: Calibrated getSettlementMetersPerUnit across kinds & expl
 /* -------------------------------------------------------------------------- */
 
 describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrbanBuildings (all 5 presets)', () => {
-  it('enforces real-meter proportions, >= 180 urban blocks, < 800KB JSON, and >= 4,000 clean roofs in < 150ms across all 5 presets', () => {
+  it('enforces real-meter proportions, >= 180 urban blocks, < 800KB JSON, and 1,200–4,200 crisp readable roofs in < 150ms across all 5 presets', () => {
     expect(CITY_BLUEPRINT_PRESETS.length).toBe(5);
 
     const urbanBlockKinds = new Set(['core', 'commercial', 'residential', 'workshop', 'dock']);
@@ -406,14 +406,19 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
         expect(stallWidthM, `${preset.id} stall width >= 3m`).toBeGreaterThanOrEqual(3);
       }
 
-      // On-demand fine urban building synthesis: >= 4,000 buildings + deterministic cache hit.
+      // On-demand fine urban building synthesis (Phase 13 clarity standard): 1,200–4,200 crisp,
+      // readable buildings (no waffle bricks) + deterministic cache hit.
       // Guarded at < 400ms here to tolerate parallel 25-file Vitest CPU contention
       // (isolated single-file benchmarks run < 110-125ms).
       const coldSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(
         coldSynth.buildings.length,
-        `${preset.id} synthesized buildings >= 4000 (got ${coldSynth.buildings.length})`,
-      ).toBeGreaterThanOrEqual(4000);
+        `${preset.id} synthesized buildings >= 1200 (got ${coldSynth.buildings.length})`,
+      ).toBeGreaterThanOrEqual(1200);
+      expect(
+        coldSynth.buildings.length,
+        `${preset.id} synthesized buildings <= 4200 (got ${coldSynth.buildings.length})`,
+      ).toBeLessThanOrEqual(4200);
       expect(
         coldSynth.synthesisMs,
         `${preset.id} cold synthesis must finish < 750ms under 27-file parallel suite load (got ${coldSynth.synthesisMs.toFixed(1)}ms)`,
@@ -422,19 +427,20 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       const warmSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(warmSynth).toBe(coldSynth);
 
-      // Ordinary residential building physical dimensions: every house in 8m..24m, average in 10m..18m
+      // Ordinary residential building physical dimensions (Phase 13): longest side of every house in
+      // 16m..30m (house footprints ~16–30m × 13–22m), average in 18m..26m
       const residential = coldSynth.buildings.filter((b) => b.kind === 'residential');
-      expect(residential.length).toBeGreaterThan(500);
+      expect(residential.length).toBeGreaterThan(300);
       let resWidthSum = 0;
       for (const b of residential) {
         const widthM = measureBuildingWidthMeters(b, mpu);
-        expect(widthM, `${preset.id} residential width in [8m, 24m]`).toBeGreaterThanOrEqual(8);
-        expect(widthM, `${preset.id} residential width in [8m, 24m]`).toBeLessThanOrEqual(24);
+        expect(widthM, `${preset.id} residential width in [16m, 30m]`).toBeGreaterThanOrEqual(16);
+        expect(widthM, `${preset.id} residential width in [16m, 30m]`).toBeLessThanOrEqual(30);
         resWidthSum += widthM;
       }
       const avgResWidthM = resWidthSum / residential.length;
-      expect(avgResWidthM, `${preset.id} avg residential width in [10m, 18m]`).toBeGreaterThanOrEqual(10);
-      expect(avgResWidthM, `${preset.id} avg residential width in [10m, 18m]`).toBeLessThanOrEqual(18);
+      expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeGreaterThanOrEqual(18);
+      expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeLessThanOrEqual(26);
 
       // Palace & Cathedral landmarks (across all vertical tiers for multi-tier cities) must tower >= 4× wider than average residential houses
       const layoutsByLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as

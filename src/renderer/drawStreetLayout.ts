@@ -53,6 +53,7 @@ import {
   CLASSICAL_SERIF_FONT,
   computeBridgeDimensions,
   computeDockedSailboats,
+  computeFarmFurrowControl,
   computeFarmHedgerowDots,
   computeFarmOrchardTrees,
   computeMonumentalBridgeGeometry,
@@ -60,9 +61,14 @@ import {
   computeTreeCanopyLobes,
   computeWaterRippleSegments,
   derivePitchedRoofColors,
+  EMPTY_LABEL_OBSTACLE_FIELD,
   isElevatedMonumentalStreet,
   jitterClosedRing,
   jitterPolyline,
+  orientedLabelHitsBridge,
+  orientedLabelHitsWall,
+  orientedLabelHitsWater,
+  orientedLabelRoofHits,
   orientRingForNonZero,
   resolveDistrictLabelTracking,
   resolveRingAwareRoofColor,
@@ -70,6 +76,8 @@ import {
   resolveWallRingRole,
   solveMegacityLabels,
   type DockedSailboat,
+  type LabelObstacleField,
+  type OrientedLabelBox,
   type PitchedRoofFacetGeometry,
   type PlacedDistrictLabelItem,
   type PlacedVerticalLinkPillItem,
@@ -2056,11 +2064,19 @@ function computeRotatedBox(
  * prioritizing `isLandmarkStreet === true` while avoiding overlap with landmark titles
  * and badges. Shared between Canvas 2D and SVG export.
  */
+function streetLabelKindRank(kind: StreetSegment['kind']): number {
+  if (kind === 'arterial') return 3;
+  if (kind === 'street') return 2;
+  if (kind === 'alley') return 1;
+  return 0;
+}
+
 export function computeStreetLabelPlacements(
   streets: readonly StreetSegment[],
   obstacleBoxes: readonly BBox[] = [],
   landmarkCenters: readonly Vec2[] = [],
   scaleComp = 1,
+  obstacleField: LabelObstacleField = EMPTY_LABEL_OBSTACLE_FIELD,
 ): StreetLabelPlacement[] {
   const named = streets.filter(
     (s) =>
@@ -2071,10 +2087,14 @@ export function computeStreetLabelPlacements(
   );
   if (named.length === 0) return [];
 
+  // Priority: landmark avenues -> major arterials -> streets -> alleys (wider first, id tiebreak)
   const sorted = [...named].sort((a, b) => {
     const la = a.isLandmarkStreet ? 1 : 0;
     const lb = b.isLandmarkStreet ? 1 : 0;
     if (lb !== la) return lb - la;
+    const ka = streetLabelKindRank(a.kind);
+    const kb = streetLabelKindRank(b.kind);
+    if (kb !== ka) return kb - ka;
     if (b.width !== a.width) return b.width - a.width;
     return a.id.localeCompare(b.id);
   });
@@ -2114,9 +2134,11 @@ export function computeStreetLabelPlacements(
     );
     const estW = estimateTextWidth(cleanName, fontSize, false, 0.35 * scaleComp);
     const estH = fontSize * 1.22;
+    // Minor lanes too short to carry their own name are dropped rather than overhanging into soup
+    if (!isLandmark && estW > totalLen * 1.1) continue;
     const tangentHalfWindow = Math.min(18, Math.max(6, totalLen * 0.14));
 
-    const ratios = [0.5, 0.38, 0.62, 0.28, 0.72, 0.44, 0.56];
+    const ratios = [0.5, 0.38, 0.62, 0.28, 0.72, 0.44, 0.56, 0.2, 0.8, 0.33, 0.67];
     let chosen: StreetLabelPlacement | null = null;
     let fallback: { placement: StreetLabelPlacement; score: number } | null = null;
 
@@ -2139,20 +2161,47 @@ export function computeStreetLabelPlacements(
       const ny = Math.cos(angleRad);
       const nudgeDist = Math.max(8.5 * scaleComp, seg.width * 0.5 + fontSize * 0.55);
 
-      const offsets = isLandmark ? [0, -nudgeDist, nudgeDist] : [0, -nudgeDist];
+      // Small probes along the street normal (on-road first, then clear verge bands)
+      const offsets = [0, -nudgeDist, nudgeDist, -nudgeDist * 1.8, nudgeDist * 1.8];
       for (let oi = 0; oi < offsets.length; oi += 1) {
         const off = offsets[oi];
         const candPos: Vec2 = [pos[0] + nx * off, pos[1] + ny * off];
         const box = computeRotatedBox(candPos, estW, estH, angleRad, scaleComp);
+        const oriented: OrientedLabelBox = {
+          center: candPos,
+          halfW: estW * 0.5 + 2.5 * scaleComp,
+          halfH: estH * 0.5 + 1.8 * scaleComp,
+          angle: angleRad,
+        };
 
         let penalty = Math.abs(off) * 0.4;
-        let collided = false;
+        // Hard collisions: other labels / badges, wall strokes, monumental roofs
+        let hardCollided = false;
         for (let b = 0; b < usedBoxes.length; b += 1) {
           if (boxesOverlap(box, usedBoxes[b])) {
-            collided = true;
+            hardCollided = true;
             penalty += boxOverlapArea(box, usedBoxes[b]) + 80;
           }
         }
+        if (orientedLabelHitsWall(obstacleField, oriented, 2.4 * scaleComp)) {
+          hardCollided = true;
+          penalty += 160;
+        }
+        if (orientedLabelHitsBridge(obstacleField, oriented, 2.8 * scaleComp)) {
+          hardCollided = true;
+          penalty += 180;
+        }
+        if (orientedLabelHitsWater(obstacleField, oriented, 2.0 * scaleComp)) {
+          hardCollided = true;
+          penalty += 160;
+        }
+        const roofHits = orientedLabelRoofHits(obstacleField, oriented, 1.4 * scaleComp);
+        if (roofHits > 0) {
+          hardCollided = true;
+          penalty += 120 * roofHits;
+        }
+        // Soft collision: too close to a landmark badge center
+        let softCollided = false;
         const lmClearance = 22 * scaleComp;
         for (let lc = 0; lc < landmarkCenters.length; lc += 1) {
           const d = Math.hypot(
@@ -2160,7 +2209,7 @@ export function computeStreetLabelPlacements(
             candPos[1] - landmarkCenters[lc][1],
           );
           if (d < lmClearance) {
-            collided = true;
+            softCollided = true;
             penalty += (lmClearance - d) * 18;
           }
         }
@@ -2176,7 +2225,7 @@ export function computeStreetLabelPlacements(
           box,
         };
 
-        if (!collided) {
+        if (!hardCollided && !softCollided) {
           chosen = candidate;
           break;
         }
@@ -2189,7 +2238,7 @@ export function computeStreetLabelPlacements(
 
     const finalPlacement = chosen ?? (isLandmark && fallback ? fallback.placement : null);
     if (finalPlacement) {
-      usedBoxes.push(finalPlacement.box);
+      usedBoxes.push(inflateLabelBox(finalPlacement.box, 1.2 * scaleComp));
       seenNames.add(nameKey);
       placements.push(finalPlacement);
     }
@@ -2198,6 +2247,9 @@ export function computeStreetLabelPlacements(
   return placements;
 }
 
+function inflateLabelBox(box: BBox, pad: number): BBox {
+  return [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
+}
 /* -------------------------------------------------------------------------- */
 /* Vertical Link Helpers (Shared Canvas 2D + Headless SVG)                    */
 /* -------------------------------------------------------------------------- */
@@ -4490,10 +4542,39 @@ export function renderStreetLayoutToContext(
         palette.farmFills[deterministicHash(blk.id) % palette.farmFills.length];
       const farmRing = jitterClosedRing(blk.polygon, `farm_${blk.id}`, farmAmp, 22);
 
+      // Feathered watercolor bleed beyond the hedge line: fields melt softly into the paper
+      // instead of reading as stark floating green islands.
+      ctx.beginPath();
+      tracePoly(ctx, farmRing);
+      ctx.strokeStyle = fill;
+      ctx.globalAlpha = 0.1;
+      ctx.lineWidth = Math.max(6, 18 * unitScale);
+      ctx.stroke();
+      ctx.globalAlpha = 0.16;
+      ctx.lineWidth = Math.max(3, 9 * unitScale);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
       ctx.beginPath();
       tracePoly(ctx, farmRing);
       ctx.fillStyle = fill;
       ctx.fill();
+
+      // Pooled pigment along the inner edge (clipped to the parcel)
+      ctx.save();
+      ctx.beginPath();
+      tracePoly(ctx, farmRing);
+      ctx.clip('nonzero');
+      ctx.strokeStyle = palette.treeCanopyDark;
+      ctx.globalAlpha = 0.09;
+      ctx.lineWidth = Math.max(5, 15 * unitScale);
+      ctx.beginPath();
+      tracePoly(ctx, farmRing);
+      ctx.stroke();
+      ctx.globalAlpha = 0.11;
+      ctx.lineWidth = Math.max(2.4, 6 * unitScale);
+      ctx.stroke();
+      ctx.restore();
 
       const furrows = computeFarmFurrows(blk.polygon, Math.max(6.2, 8.8 * Math.max(0.7, unitScale)));
       if (furrows.length > 0) {
@@ -4502,12 +4583,9 @@ export function renderStreetLayoutToContext(
         ctx.beginPath();
         for (let f = 0; f < furrows.length; f += 1) {
           const [p0, p1] = furrows[f];
-          const mid: Vec2 = [
-            (p0[0] + p1[0]) * 0.5,
-            (p0[1] + p1[1]) * 0.5 + (((f + i) % 3) - 1) * 0.35 * unitScale,
-          ];
+          const ctrl = computeFarmFurrowControl(p0, p1, i, f, unitScale);
           ctx.moveTo(p0[0], p0[1]);
-          ctx.quadraticCurveTo(mid[0], mid[1], p1[0], p1[1]);
+          ctx.quadraticCurveTo(ctrl[0], ctrl[1], p1[0], p1[1]);
         }
         ctx.stroke();
       }
@@ -4565,6 +4643,12 @@ export function renderStreetLayoutToContext(
 
       ctx.beginPath();
       tracePoly(ctx, farmRing);
+      // Soft hand-inked hedgerow band under the fine ink border
+      ctx.strokeStyle = palette.treeCanopyDark;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = Math.max(1.0, 1.8 * unitScale);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
       ctx.strokeStyle = palette.farmBorder;
       ctx.lineWidth = Math.max(0.45, 0.78 * Math.min(unitScale, scaleComp));
       ctx.stroke();
@@ -5065,7 +5149,7 @@ export function renderStreetLayoutToContext(
           }
           litArr.push(idx);
 
-          if (f.shadedPoly && f.shadedPoly.length >= 3) {
+          if ((f.shadedPoly && f.shadedPoly.length >= 3) || (f.extraParts && f.extraParts.length > 0)) {
             let shArr = shadedGroups.get(shades.shaded);
             if (!shArr) {
               shArr = [];
@@ -5074,7 +5158,7 @@ export function renderStreetLayoutToContext(
             shArr.push(idx);
           }
 
-          if (f.ridge) {
+          if (f.ridge || (f.extraParts && f.extraParts.length > 0)) {
             let crArr = crestGroups.get(shades.crest);
             if (!crArr) {
               crArr = [];
@@ -5113,8 +5197,14 @@ export function renderStreetLayoutToContext(
           ctx.fillStyle = color;
           ctx.beginPath();
           for (let k = 0; k < group.length; k += 1) {
-            const sp = facets[group[k]].shadedPoly;
-            if (sp && sp.length >= 3) tracePoly(ctx, sp);
+            const fg = facets[group[k]];
+            if (fg.shadedPoly && fg.shadedPoly.length >= 3) tracePoly(ctx, fg.shadedPoly);
+            if (fg.extraParts) {
+              for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
+                const esp = fg.extraParts[ep].shadedPoly;
+                if (esp && esp.length >= 3) tracePoly(ctx, esp);
+              }
+            }
           }
           ctx.fill('nonzero');
         }
@@ -5128,26 +5218,34 @@ export function renderStreetLayoutToContext(
             ? clampVal(0.55 / viewportScale, 0.05, 0.28)
             : Math.max(0.14, 0.26 * unitScale);
           ctx.beginPath();
-          for (let k = 0; k < indices.length; k += 1) {
-            const idx = indices[k];
-            const sp = facets[idx].shadedPoly;
-            const r = facets[idx].ridge;
-            if (!sp || !r) continue;
+          const hatchMin = (isCloseZoom ? 3.5 : 5.5) * Math.max(0.5, unitScale);
+          const hatchUs = Math.max(0.5, unitScale);
+          const addRoofHatch = (r: readonly [Vec2, Vec2]): void => {
             const dx = r[1][0] - r[0][0];
             const dy = r[1][1] - r[0][1];
             const rLen = Math.hypot(dx, dy);
-            if (rLen < (isCloseZoom ? 3.5 : 5.5) * Math.max(0.5, unitScale)) continue;
-            const steps = Math.min(5, Math.max(2, Math.floor(rLen / (4.2 * Math.max(0.5, unitScale)))));
+            if (rLen < hatchMin) return;
+            const steps = Math.min(5, Math.max(2, Math.floor(rLen / (4.2 * hatchUs))));
             const nx = -dy / rLen;
             const ny = dx / rLen;
             const seSign = nx + ny >= 0 ? 1 : -1;
-            const hLen = Math.min(2.6 * Math.max(0.5, unitScale), rLen * 0.22);
+            const hLen = Math.min(2.6 * hatchUs, rLen * 0.22);
             for (let s = 1; s < steps; s += 1) {
               const t = s / steps;
               const hx = r[0][0] + dx * t;
               const hy = r[0][1] + dy * t;
               ctx.moveTo(hx, hy);
               ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
+            }
+          };
+          for (let k = 0; k < indices.length; k += 1) {
+            const fh = facets[indices[k]];
+            if (fh.shadedPoly && fh.ridge) addRoofHatch(fh.ridge);
+            if (fh.extraParts) {
+              for (let ep = 0; ep < fh.extraParts.length; ep += 1) {
+                const part = fh.extraParts[ep];
+                if (part.shadedPoly && part.ridge) addRoofHatch(part.ridge);
+              }
             }
           }
           ctx.stroke();
@@ -5159,13 +5257,44 @@ export function renderStreetLayoutToContext(
           ctx.strokeStyle = color;
           ctx.beginPath();
           for (let k = 0; k < group.length; k += 1) {
-            const r = facets[group[k]].ridge;
-            if (r) {
-              ctx.moveTo(r[0][0], r[0][1]);
-              ctx.lineTo(r[1][0], r[1][1]);
+            const fg = facets[group[k]];
+            if (fg.ridge) {
+              ctx.moveTo(fg.ridge[0][0], fg.ridge[0][1]);
+              ctx.lineTo(fg.ridge[1][0], fg.ridge[1][1]);
+            }
+            if (fg.extraParts) {
+              for (let ep = 0; ep < fg.extraParts.length; ep += 1) {
+                const er = fg.extraParts[ep].ridge;
+                if (er) {
+                  ctx.moveTo(er[0][0], er[0][1]);
+                  ctx.lineTo(er[1][0], er[1][1]);
+                }
+              }
             }
           }
           ctx.stroke();
+        }
+
+        // Compound L-shape / courtyard roofs: crisp valley seams where gable wings meet
+        if (isCloseZoom || tierNum >= 2) {
+          let seamStarted = false;
+          for (let k = 0; k < indices.length; k += 1) {
+            const sm = facets[indices[k]].seams;
+            if (!sm || sm.length === 0) continue;
+            if (!seamStarted) {
+              ctx.strokeStyle = isUnderworld || theme.id === 'dark-tactical'
+                ? 'rgba(12, 10, 18, 0.46)'
+                : 'rgba(72, 44, 24, 0.38)';
+              ctx.lineWidth = Math.max(0.1, ridgeW * 0.8);
+              ctx.beginPath();
+              seamStarted = true;
+            }
+            for (let s = 0; s < sm.length; s += 1) {
+              ctx.moveTo(sm[s][0][0], sm[s][0][1]);
+              ctx.lineTo(sm[s][1][0], sm[s][1][1]);
+            }
+          }
+          if (seamStarted) ctx.stroke();
         }
 
         // Batched architectural perimeter outlines:
@@ -5197,6 +5326,44 @@ export function renderStreetLayoutToContext(
           ctx.beginPath();
           for (let k = 0; k < group.length; k += 1) {
             tracePoly(ctx, jitteredPolys[group[k]]);
+          }
+          ctx.stroke();
+        }
+
+        // Close-up copperplate engraving: sunlit NW eave highlight just inside the ink outline
+        // so every single house reads as a distinct hand-lit volume at 300%-600% zoom.
+        if (viewportScale >= 2.4 && indices.length <= 2600) {
+          const rimInset = outlineW * 1.25;
+          ctx.strokeStyle =
+            isUnderworld || theme.id === 'dark-tactical'
+              ? 'rgba(226, 232, 240, 0.26)'
+              : 'rgba(255, 246, 220, 0.52)';
+          ctx.lineWidth = Math.max(0.05, outlineW * 0.7);
+          ctx.beginPath();
+          for (let k = 0; k < indices.length; k += 1) {
+            const ring = jitteredPolys[indices[k]];
+            const rn = ring.length;
+            if (rn < 3) continue;
+            let area2 = 0;
+            for (let v = 0; v < rn; v += 1) {
+              const pa = ring[v];
+              const pb = ring[(v + 1) % rn];
+              area2 += pa[0] * pb[1] - pb[0] * pa[1];
+            }
+            const outSign = area2 >= 0 ? 1 : -1;
+            for (let v = 0; v < rn; v += 1) {
+              const pa = ring[v];
+              const pb = ring[(v + 1) % rn];
+              const ex = pb[0] - pa[0];
+              const ey = pb[1] - pa[1];
+              const eLen = Math.hypot(ex, ey);
+              if (eLen < 1.2) continue;
+              const onx = (ey / eLen) * outSign;
+              const ony = (-ex / eLen) * outSign;
+              if (-(onx + ony) * Math.SQRT1_2 < 0.5) continue;
+              ctx.moveTo(pa[0] - onx * rimInset, pa[1] - ony * rimInset);
+              ctx.lineTo(pb[0] - onx * rimInset, pb[1] - ony * rimInset);
+            }
           }
           ctx.stroke();
         }
@@ -5347,6 +5514,15 @@ export function renderStreetLayoutToContext(
           ctx.fillStyle = mainShades.shaded;
           ctx.fill('nonzero');
         }
+        if (mainFacets.extraParts && mainFacets.extraParts.length > 0) {
+          ctx.fillStyle = mainShades.shaded;
+          ctx.beginPath();
+          for (let ep = 0; ep < mainFacets.extraParts.length; ep += 1) {
+            const esp = mainFacets.extraParts[ep].shadedPoly;
+            if (esp && esp.length >= 3) tracePoly(ctx, esp);
+          }
+          ctx.fill('nonzero');
+        }
 
         // Crisp dark masonry outline + vibrant category accent trim for monumental/large halls
         ctx.beginPath();
@@ -5487,6 +5663,7 @@ export function renderStreetLayoutToContext(
       labelSolution.obstacleBoxes,
       labelSolution.landmarkCenters,
       labelScaleComp,
+      labelSolution.obstacleField,
     );
     if (streetLabels.length > 0) {
       ctx.save();
@@ -6218,16 +6395,19 @@ export function buildStreetLayoutSvg(
         '#dfd4b3',
       );
       farmItems.push(
-        `<path d="${polyD}" fill="${fill}" stroke="${safeColor(palette.farmBorder, 'rgba(92,74,48,0.38)')}" stroke-width="${farmBorderW}" stroke-linejoin="round"/>`,
+        `<path d="${polyD}" fill="none" stroke="${fill}" stroke-opacity="0.1" stroke-width="${fmt(Math.max(6, 18 * unitScale))}" stroke-linejoin="round"/>`,
+        `<path d="${polyD}" fill="none" stroke="${fill}" stroke-opacity="0.16" stroke-width="${fmt(Math.max(3, 9 * unitScale))}" stroke-linejoin="round"/>`,
+        `<path d="${polyD}" fill="${fill}" stroke="none"/>`,
+        `<path d="${polyD}" fill="none" stroke="${safeColor(palette.treeCanopyDark, '#5b7042')}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(1.0, 1.8 * unitScale))}" stroke-linejoin="round"/>`,
+        `<path d="${polyD}" fill="none" stroke="${safeColor(palette.farmBorder, 'rgba(92,74,48,0.38)')}" stroke-width="${farmBorderW}" stroke-linejoin="round"/>`,
       );
       const furrows = computeFarmFurrows(blk.polygon, Math.max(6.2, 8.8 * Math.max(0.7, unitScale)));
       if (furrows.length > 0) {
         let fD = '';
         for (let f = 0; f < furrows.length; f += 1) {
           const [p0, p1] = furrows[f];
-          const midX = (p0[0] + p1[0]) * 0.5;
-          const midY = (p0[1] + p1[1]) * 0.5 + (((f + i) % 3) - 1) * 0.35 * unitScale;
-          fD += `M${fmt(p0[0])},${fmt(p0[1])}Q${fmt(midX)},${fmt(midY)} ${fmt(p1[0])},${fmt(p1[1])}`;
+          const ctrl = computeFarmFurrowControl(p0, p1, i, f, unitScale);
+          fD += `M${fmt(p0[0])},${fmt(p0[1])}Q${fmt(ctrl[0])},${fmt(ctrl[1])} ${fmt(p1[0])},${fmt(p1[1])}`;
         }
         farmItems.push(
           `<path d="${fD}" fill="none" stroke="${safeColor(palette.farmFurrow, 'rgba(96,78,50,0.24)')}" stroke-width="${farmFurrowW}" stroke-linecap="round"/>`,
@@ -6627,6 +6807,7 @@ export function buildStreetLayoutSvg(
     const shadedByColor = new Map<string, string[]>();
     const strokeByStyle = new Map<string, string[]>();
     const ridgeByColor = new Map<string, string[]>();
+    const seamParts: string[] = [];
 
     const pushBucket = (map: Map<string, string[]>, key: string, seg: string): void => {
       if (!seg) return;
@@ -6657,6 +6838,27 @@ export function buildStreetLayoutSvg(
           shades.crest,
           `M${fmt(facets.ridge[0][0])},${fmt(facets.ridge[0][1])}L${fmt(facets.ridge[1][0])},${fmt(facets.ridge[1][1])}`,
         );
+      }
+      if (facets.extraParts) {
+        for (const part of facets.extraParts) {
+          if (part.shadedPoly && part.shadedPoly.length >= 3) {
+            pushBucket(shadedByColor, shades.shaded, polyPathSvg(part.shadedPoly, fmt));
+          }
+          if (part.ridge) {
+            pushBucket(
+              ridgeByColor,
+              shades.crest,
+              `M${fmt(part.ridge[0][0])},${fmt(part.ridge[0][1])}L${fmt(part.ridge[1][0])},${fmt(part.ridge[1][1])}`,
+            );
+          }
+        }
+      }
+      if (facets.seams) {
+        for (const sm of facets.seams) {
+          seamParts.push(
+            `M${fmt(sm[0][0])},${fmt(sm[0][1])}L${fmt(sm[1][0])},${fmt(sm[1][1])}`,
+          );
+        }
       }
 
       const stroke = safeColor(
@@ -6698,6 +6900,11 @@ export function buildStreetLayoutSvg(
     for (const [crest, segs] of ridgeByColor.entries()) {
       bldgParts.push(
         `<path d="${segs.join('')}" fill="none" stroke="${crest}" stroke-width="${svgRidgeW}" stroke-linecap="round"/>`,
+      );
+    }
+    if (seamParts.length > 0) {
+      bldgParts.push(
+        `<path d="${seamParts.join('')}" fill="none" stroke="${palette.isUnderworld || theme.id === 'dark-tactical' ? 'rgba(12,10,18,0.46)' : 'rgba(72,44,24,0.38)'}" stroke-width="${svgRidgeW}" stroke-linecap="round"/>`,
       );
     }
     for (const [styleKey, paths] of strokeByStyle.entries()) {
@@ -7049,6 +7256,15 @@ export function buildStreetLayoutSvg(
             `<polygon points="${polyPointsSvg(mainFacets.shadedPoly, fmt)}" fill="${safeColor(mainShades.shaded, '#855336')}"/>`,
           );
         }
+        if (mainFacets.extraParts) {
+          for (const part of mainFacets.extraParts) {
+            if (part.shadedPoly && part.shadedPoly.length >= 3) {
+              pieces.push(
+                `<polygon points="${polyPointsSvg(part.shadedPoly, fmt)}" fill="${safeColor(mainShades.shaded, '#855336')}"/>`,
+              );
+            }
+          }
+        }
         pieces.push(buildLandmarkRoofDetailSvg(lm, colors, palette, fmt));
       }
 
@@ -7147,6 +7363,7 @@ export function buildStreetLayoutSvg(
       labelSolution.obstacleBoxes,
       labelSolution.landmarkCenters,
       1,
+      labelSolution.obstacleField,
     );
     if (streetLabels.length > 0) {
       const streetFamily = escapeXmlAttr(

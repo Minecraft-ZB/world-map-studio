@@ -307,11 +307,138 @@ export function pointInRing(pt: Vec2, ring: readonly Vec2[]): boolean {
   return inside;
 }
 
+export interface PitchedRoofPart {
+  shadedPoly: Vec2[] | null;
+  ridge: [Vec2, Vec2] | null;
+}
+
 export interface PitchedRoofFacetGeometry {
   /** Shaded SE half-polygon to overlay on top of the full sunlit base polygon (zero seam!). */
   shadedPoly: Vec2[] | null;
   /** Crisp ridge crest line segment running along the roof spine. */
   ridge: [Vec2, Vec2] | null;
+  /**
+   * L-shape / courtyard compound roofs: every additional convex wing beyond the first
+   * carries its own shaded SE slope + ridge so each wing reads as a distinct gable.
+   */
+  extraParts?: PitchedRoofPart[];
+  /** Valley / hip seam segments where compound roof wings meet (empty for simple roofs). */
+  seams?: Array<[Vec2, Vec2]>;
+}
+
+function isReflexAt(ring: readonly Vec2[], i: number, areaSign: number): boolean {
+  const n = ring.length;
+  const p = ring[(i + n - 1) % n];
+  const v = ring[i];
+  const q = ring[(i + 1) % n];
+  const cross = (v[0] - p[0]) * (q[1] - v[1]) - (v[1] - p[1]) * (q[0] - v[0]);
+  return cross * areaSign < -0.02;
+}
+
+function rayHitRingEdge(
+  origin: Vec2,
+  dir: Vec2,
+  ring: readonly Vec2[],
+  skipA: number,
+  skipB: number,
+): { t: number; edge: number } | null {
+  const n = ring.length;
+  let best: { t: number; edge: number } | null = null;
+  for (let j = 0; j < n; j += 1) {
+    if (j === skipA || j === skipB) continue;
+    const a = ring[j];
+    const b = ring[(j + 1) % n];
+    const ex = b[0] - a[0];
+    const ey = b[1] - a[1];
+    const den = dir[0] * ey - dir[1] * ex;
+    if (Math.abs(den) < 1e-9) continue;
+    const ox = a[0] - origin[0];
+    const oy = a[1] - origin[1];
+    const t = (ox * ey - oy * ex) / den;
+    const s = (ox * dir[1] - oy * dir[0]) / den;
+    if (t > 0.05 && s >= -1e-6 && s <= 1 + 1e-6 && (!best || t < best.t)) {
+      best = { t, edge: j };
+    }
+  }
+  return best;
+}
+
+/**
+ * Splits a concave footprint (L-shape / U-shape / courtyard compound) into convex wings by
+ * extending an edge through its reflex vertex until it meets the opposite boundary.
+ * Returns `null` when the ring is already convex or cannot be split safely.
+ */
+function splitConcaveRingIntoWings(
+  ring: readonly Vec2[],
+  seams: Array<[Vec2, Vec2]>,
+  depth: number,
+): Vec2[][] {
+  const n = ring.length;
+  if (n < 5 || depth > 3) return [[...ring]];
+  const areaSign = signedRingAreaScreenYDown(ring) >= 0 ? 1 : -1;
+  let reflex = -1;
+  for (let i = 0; i < n; i += 1) {
+    if (isReflexAt(ring, i, areaSign)) {
+      reflex = i;
+      break;
+    }
+  }
+  if (reflex < 0) return [[...ring]];
+
+  const v = ring[reflex];
+  const prev = ring[(reflex + n - 1) % n];
+  const next = ring[(reflex + 1) % n];
+  const candidates: Array<{ dir: Vec2 }> = [
+    { dir: [v[0] - prev[0], v[1] - prev[1]] },
+    { dir: [v[0] - next[0], v[1] - next[1]] },
+  ];
+  let bestHit: { t: number; edge: number; dirUnit: Vec2 } | null = null;
+  for (const c of candidates) {
+    const len = Math.hypot(c.dir[0], c.dir[1]);
+    if (len < 1e-6) continue;
+    const dirUnit: Vec2 = [c.dir[0] / len, c.dir[1] / len];
+    const hit = rayHitRingEdge(
+      v,
+      dirUnit,
+      ring,
+      (reflex + n - 1) % n,
+      reflex,
+    );
+    if (hit && (!bestHit || hit.t < bestHit.t)) {
+      bestHit = { ...hit, dirUnit };
+    }
+  }
+  if (!bestHit) return [[...ring]];
+
+  const q: Vec2 = [v[0] + bestHit.dirUnit[0] * bestHit.t, v[1] + bestHit.dirUnit[1] * bestHit.t];
+  const j = bestHit.edge;
+  const pieceA: Vec2[] = [];
+  for (let k = reflex; ; k = (k + 1) % n) {
+    pieceA.push(ring[k]);
+    if (k === j) break;
+  }
+  pieceA.push(q);
+  const pieceB: Vec2[] = [q];
+  for (let k = (j + 1) % n; ; k = (k + 1) % n) {
+    pieceB.push(ring[k]);
+    if (k === reflex) break;
+  }
+
+  const cleanA = cleanOpenRing(pieceA);
+  const cleanB = cleanOpenRing(pieceB);
+  if (
+    cleanA.length < 3 ||
+    cleanB.length < 3 ||
+    Math.abs(signedRingAreaScreenYDown(cleanA)) < 0.8 ||
+    Math.abs(signedRingAreaScreenYDown(cleanB)) < 0.8
+  ) {
+    return [[...ring]];
+  }
+  seams.push([v, q]);
+  return [
+    ...splitConcaveRingIntoWings(cleanA, seams, depth + 1),
+    ...splitConcaveRingIntoWings(cleanB, seams, depth + 1),
+  ];
 }
 
 /**
@@ -323,6 +450,33 @@ export interface PitchedRoofFacetGeometry {
  * subpixel antialiasing seam between roof slopes and safely skips concave self-bridges.
  */
 export function computePitchedRoofFacets(
+  polygon: readonly Vec2[],
+  ridgeAngle?: number,
+): PitchedRoofFacetGeometry {
+  const ring = cleanOpenRing(polygon);
+  if (ring.length >= 5) {
+    const seams: Array<[Vec2, Vec2]> = [];
+    const wings = splitConcaveRingIntoWings(ring, seams, 0);
+    if (wings.length >= 2 && wings.length <= 8) {
+      const parts = wings.map((w) => computeConvexPitchedRoofFacets(w));
+      const main = parts.find((p) => p.shadedPoly || p.ridge) ?? parts[0];
+      const extra: PitchedRoofPart[] = [];
+      for (const p of parts) {
+        if (p === main) continue;
+        if (p.shadedPoly || p.ridge) extra.push({ shadedPoly: p.shadedPoly, ridge: p.ridge });
+      }
+      return {
+        shadedPoly: main.shadedPoly,
+        ridge: main.ridge,
+        extraParts: extra,
+        seams,
+      };
+    }
+  }
+  return computeConvexPitchedRoofFacets(polygon, ridgeAngle);
+}
+
+function computeConvexPitchedRoofFacets(
   polygon: readonly Vec2[],
   ridgeAngle?: number,
 ): PitchedRoofFacetGeometry {
@@ -661,6 +815,8 @@ export interface MegacityLabelSolution {
   /** Accumulated hard obstacle boxes (landmark badges, landmark labels, vertical link icons & pills). */
   obstacleBoxes: BBox[];
   landmarkCenters: Vec2[];
+  /** Shared wall-stroke + landmark-roof registry consumed by street-name placement. */
+  obstacleField: LabelObstacleField;
 }
 
 function boxesOverlapBBox(a: BBox, b: BBox): boolean {
@@ -707,6 +863,340 @@ function segmentIntersectsBox(a: Vec2, b: Vec2, box: BBox): boolean {
     }
   }
   return t0 <= t1;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared Label Obstacle Registry (walls + monumental roofs, Canvas 2D == SVG) */
+/* -------------------------------------------------------------------------- */
+
+export interface LabelWallSegment {
+  a: Vec2;
+  b: Vec2;
+  /** Half of the drawn stroke thickness. */
+  halfWidth: number;
+  box: BBox;
+}
+
+export interface LabelRoofObstacle {
+  id: string;
+  ring: Vec2[];
+  box: BBox;
+}
+
+export interface LabelWaterObstacle {
+  id: string;
+  ring: Vec2[];
+  box: BBox;
+  /** Optional inner dry island ring (for annular fortification moats). */
+  innerRing?: Vec2[];
+}
+
+export interface LabelObstacleField {
+  walls: LabelWallSegment[];
+  roofs: LabelRoofObstacle[];
+  /** Elevated monumental bridge / viaduct deck corridors (segment + halfWidth). */
+  bridges: LabelWallSegment[];
+  /** Water feature polygons (rivers, canals, bays, harbors, lakes). */
+  waters: LabelWaterObstacle[];
+}
+
+export const EMPTY_LABEL_OBSTACLE_FIELD: LabelObstacleField = {
+  walls: [],
+  roofs: [],
+  bridges: [],
+  waters: [],
+};
+
+/**
+ * Collects every brick wall stroke segment, elevated monumental bridge corridor,
+ * water feature polygon, and landmark roof footprint (main hall + wings) once so
+ * landmark, district, and street labels can be tested deterministically across
+ * Canvas 2D and SVG export.
+ */
+export function buildLabelObstacleField(layout: StreetLayoutScene): LabelObstacleField {
+  const walls: LabelWallSegment[] = [];
+  const roofs: LabelRoofObstacle[] = [];
+  const bridges: LabelWallSegment[] = [];
+  const waters: LabelWaterObstacle[] = [];
+
+  const pushSegment = (
+    target: LabelWallSegment[],
+    a: Vec2,
+    b: Vec2,
+    halfWidth: number,
+  ): void => {
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-3) return;
+    target.push({
+      a,
+      b,
+      halfWidth,
+      box: [
+        Math.min(a[0], b[0]) - halfWidth,
+        Math.min(a[1], b[1]) - halfWidth,
+        Math.max(a[0], b[0]) + halfWidth,
+        Math.max(a[1], b[1]) + halfWidth,
+      ],
+    });
+  };
+
+  const rings = resolveStreetWallRings(layout);
+  for (let i = 0; i < rings.length; i += 1) {
+    const ring = rings[i];
+    const halfWidth = Math.max(1.2, (Number.isFinite(ring.thickness) ? ring.thickness : 6) * 0.5);
+    const lines: Vec2[][] =
+      ring.segments && ring.segments.length > 0
+        ? ring.segments.filter((s) => s.length >= 2)
+        : [[...ring.outerRing, ring.outerRing[0]]];
+    for (let l = 0; l < lines.length; l += 1) {
+      const pts = lines[l];
+      for (let k = 0; k + 1 < pts.length; k += 1) {
+        pushSegment(walls, pts[k], pts[k + 1], halfWidth);
+      }
+    }
+    if (
+      ring.hasMoat &&
+      ring.moatOuterRing &&
+      ring.moatOuterRing.length >= 3 &&
+      ring.moatInnerRing &&
+      ring.moatInnerRing.length >= 3
+    ) {
+      waters.push({
+        id: `moat_${i}`,
+        ring: ring.moatOuterRing,
+        box: computeRingBBox(ring.moatOuterRing),
+        innerRing: ring.moatInnerRing,
+      });
+    }
+  }
+
+  const streets = layout.streets ?? [];
+  for (let i = 0; i < streets.length; i += 1) {
+    const seg = streets[i];
+    if (!isElevatedMonumentalStreet(seg) || seg.points.length < 2) continue;
+    const deckW = Math.max(6.5, Number.isFinite(seg.width) ? seg.width : 8);
+    // Cover deck + stone parapets + abutment pylons + drop shadow corridor
+    const halfWidth = deckW * 0.5 + 3.0;
+    for (let k = 0; k + 1 < seg.points.length; k += 1) {
+      pushSegment(bridges, seg.points[k], seg.points[k + 1], halfWidth);
+    }
+  }
+
+  const waterFeatures = layout.waterFeatures ?? [];
+  for (let i = 0; i < waterFeatures.length; i += 1) {
+    const wf = waterFeatures[i];
+    if (wf.polygon && wf.polygon.length >= 3) {
+      waters.push({ id: wf.id, ring: wf.polygon, box: computeRingBBox(wf.polygon) });
+    }
+  }
+
+  const lms = layout.landmarks ?? [];
+  for (let i = 0; i < lms.length; i += 1) {
+    const lm = lms[i];
+    if (lm.footprint.length >= 3) {
+      roofs.push({ id: lm.id, ring: lm.footprint, box: computeRingBBox(lm.footprint) });
+    }
+    if (lm.wings) {
+      for (let w = 0; w < lm.wings.length; w += 1) {
+        if (lm.wings[w].length >= 3) {
+          roofs.push({
+            id: lm.id,
+            ring: lm.wings[w],
+            box: computeRingBBox(lm.wings[w]),
+          });
+        }
+      }
+    }
+  }
+
+  return { walls, roofs, bridges, waters };
+}
+
+function pointSegmentDistance(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq < 1e-12 ? 0 : Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lenSq));
+  return Math.hypot(p[0] - (a[0] + dx * t), p[1] - (a[1] + dy * t));
+}
+
+/** Oriented label rectangle (center, half extents, rotation) used by the shared registry. */
+export interface OrientedLabelBox {
+  center: Vec2;
+  halfW: number;
+  halfH: number;
+  angle: number;
+}
+
+function toLabelLocal(p: Vec2, o: OrientedLabelBox, cos: number, sin: number): Vec2 {
+  const dx = p[0] - o.center[0];
+  const dy = p[1] - o.center[1];
+  return [dx * cos + dy * sin, -dx * sin + dy * cos];
+}
+
+function orientedBoxAabb(o: OrientedLabelBox, pad: number): BBox {
+  const c = Math.abs(Math.cos(o.angle));
+  const s = Math.abs(Math.sin(o.angle));
+  const hx = o.halfW * c + o.halfH * s + pad;
+  const hy = o.halfW * s + o.halfH * c + pad;
+  return [o.center[0] - hx, o.center[1] - hy, o.center[0] + hx, o.center[1] + hy];
+}
+
+function orientedLabelHitsSegments(
+  segs: readonly LabelWallSegment[],
+  box: OrientedLabelBox,
+  pad: number,
+): boolean {
+  if (segs.length === 0) return false;
+  const aabb = orientedBoxAabb(box, pad);
+  const cos = Math.cos(box.angle);
+  const sin = Math.sin(box.angle);
+  const inner: BBox = [-box.halfW, -box.halfH, box.halfW, box.halfH];
+  const corners: Vec2[] = [
+    [inner[0], inner[1]],
+    [inner[2], inner[1]],
+    [inner[2], inner[3]],
+    [inner[0], inner[3]],
+  ];
+  const rectDist = (p: Vec2): number =>
+    Math.hypot(
+      Math.max(Math.abs(p[0]) - box.halfW, 0),
+      Math.max(Math.abs(p[1]) - box.halfH, 0),
+    );
+  for (let i = 0; i < segs.length; i += 1) {
+    const w = segs[i];
+    if (
+      w.box[2] + pad < aabb[0] ||
+      w.box[0] - pad > aabb[2] ||
+      w.box[3] + pad < aabb[1] ||
+      w.box[1] - pad > aabb[3]
+    ) {
+      continue;
+    }
+    const la = toLabelLocal(w.a, box, cos, sin);
+    const lb = toLabelLocal(w.b, box, cos, sin);
+    const reach = w.halfWidth + pad;
+    if (segmentIntersectsBox(la, lb, inner)) return true;
+    if (rectDist(la) <= reach || rectDist(lb) <= reach) return true;
+    for (let c = 0; c < 4; c += 1) {
+      if (pointSegmentDistance(corners[c], la, lb) <= reach) return true;
+    }
+  }
+  return false;
+}
+
+/** True when any drawn wall stroke (thickness + `pad`) touches the oriented label box. */
+export function orientedLabelHitsWall(
+  field: LabelObstacleField,
+  box: OrientedLabelBox,
+  pad: number,
+): boolean {
+  return orientedLabelHitsSegments(field.walls, box, pad);
+}
+
+/** True when any elevated monumental bridge/viaduct corridor touches the oriented label box. */
+export function orientedLabelHitsBridge(
+  field: LabelObstacleField,
+  box: OrientedLabelBox,
+  pad: number,
+): boolean {
+  return orientedLabelHitsSegments(field.bridges, box, pad);
+}
+
+function ringEdgesIntersectRect(
+  ring: readonly Vec2[],
+  box: OrientedLabelBox,
+  cos: number,
+  sin: number,
+  rect: BBox,
+): boolean {
+  const n = ring.length;
+  let prev = toLabelLocal(ring[n - 1], box, cos, sin);
+  for (let k = 0; k < n; k += 1) {
+    const cur = toLabelLocal(ring[k], box, cos, sin);
+    if (segmentIntersectsBox(prev, cur, rect)) return true;
+    prev = cur;
+  }
+  return false;
+}
+
+function orientedLabelHitsRing(
+  ring: readonly Vec2[],
+  ringBox: BBox,
+  box: OrientedLabelBox,
+  aabb: BBox,
+  cos: number,
+  sin: number,
+  rect: BBox,
+): boolean {
+  if (ringBox[2] < aabb[0] || ringBox[0] > aabb[2] || ringBox[3] < aabb[1] || ringBox[1] > aabb[3]) {
+    return false;
+  }
+  if (pointInRing(box.center, ring)) return true;
+  return ringEdgesIntersectRect(ring, box, cos, sin, rect);
+}
+
+/** True when any water polygon (river, canal, bay, harbor, lake, or moat) touches the label box. */
+export function orientedLabelHitsWater(
+  field: LabelObstacleField,
+  box: OrientedLabelBox,
+  pad: number,
+): boolean {
+  if (field.waters.length === 0) return false;
+  const aabb = orientedBoxAabb(box, pad);
+  const cos = Math.cos(box.angle);
+  const sin = Math.sin(box.angle);
+  const rect: BBox = [
+    -box.halfW - pad,
+    -box.halfH - pad,
+    box.halfW + pad,
+    box.halfH + pad,
+  ];
+  for (let i = 0; i < field.waters.length; i += 1) {
+    const w = field.waters[i];
+    if (w.box[2] < aabb[0] || w.box[0] > aabb[2] || w.box[3] < aabb[1] || w.box[1] > aabb[3]) {
+      continue;
+    }
+    if (w.innerRing && w.innerRing.length >= 3) {
+      if (pointInRing(box.center, w.ring) && !pointInRing(box.center, w.innerRing)) {
+        return true;
+      }
+      if (
+        ringEdgesIntersectRect(w.ring, box, cos, sin, rect) ||
+        ringEdgesIntersectRect(w.innerRing, box, cos, sin, rect)
+      ) {
+        return true;
+      }
+    } else if (orientedLabelHitsRing(w.ring, w.box, box, aabb, cos, sin, rect)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Counts landmark roof footprints (excluding `excludeId`) that the oriented label box touches. */
+export function orientedLabelRoofHits(
+  field: LabelObstacleField,
+  box: OrientedLabelBox,
+  pad: number,
+  excludeId?: string,
+): number {
+  if (field.roofs.length === 0) return 0;
+  const aabb = orientedBoxAabb(box, pad);
+  const cos = Math.cos(box.angle);
+  const sin = Math.sin(box.angle);
+  const rect: BBox = [
+    -box.halfW - pad,
+    -box.halfH - pad,
+    box.halfW + pad,
+    box.halfH + pad,
+  ];
+  let hits = 0;
+  for (let i = 0; i < field.roofs.length; i += 1) {
+    const r = field.roofs[i];
+    if (excludeId !== undefined && r.id === excludeId) continue;
+    if (orientedLabelHitsRing(r.ring, r.box, box, aabb, cos, sin, rect)) hits += 1;
+  }
+  return hits;
 }
 
 function landmarkPriorityRank(size: CityLandmarkSize): number {
@@ -826,6 +1316,7 @@ export function solveMegacityLabels(
   const rawLandmarks = layout.landmarks ?? [];
   const rawVerticalLinks = layout.verticalLinks ?? [];
   const rawDistricts = layout.districtLabels ?? [];
+  const obstacleField = buildLabelObstacleField(layout);
 
   const sortedLandmarks = [...rawLandmarks].sort(
     (a, b) =>
@@ -894,26 +1385,39 @@ export function solveMegacityLabels(
     const halfW = textW * 0.5 + padX;
     const halfH = textH * 0.5 + padY;
 
-    const [fpMinX, fpMinY, fpMaxX, fpMaxY] =
+    let [fpMinX, fpMinY, fpMaxX, fpMaxY] =
       lm.footprint.length >= 3
         ? computeRingBBox(lm.footprint)
         : [center[0], center[1], center[0], center[1]];
+    if (lm.wings && lm.wings.length > 0) {
+      for (let wi = 0; wi < lm.wings.length; wi += 1) {
+        if (lm.wings[wi].length < 3) continue;
+        const wb = computeRingBBox(lm.wings[wi]);
+        if (wb[0] < fpMinX) fpMinX = wb[0];
+        if (wb[1] < fpMinY) fpMinY = wb[1];
+        if (wb[2] > fpMaxX) fpMaxX = wb[2];
+        if (wb[3] > fpMaxY) fpMaxY = wb[3];
+      }
+    }
 
+    // Clear the full main-hall + wing eave outline (and SE drop shadow) at every zoom level
+    // instead of capping southDrop/northLift below large/monumental roof extents.
+    const eaveGap = Math.max(2.6, 4.5 * scaleComp);
     const southDrop = Math.max(
       badgeR + halfH + 4 * scaleComp,
-      Math.min(badgeR + halfH + 17 * scaleComp, fpMaxY - center[1] + halfH + 3.5 * scaleComp),
+      Math.min(72, Math.max(0, fpMaxY - center[1])) + halfH + eaveGap + 1.8,
     );
     const northLift = Math.max(
       badgeR + halfH + 4.5 * scaleComp,
-      Math.min(badgeR + halfH + 17 * scaleComp, center[1] - fpMinY + halfH + 3.5 * scaleComp),
+      Math.min(72, Math.max(0, center[1] - fpMinY)) + halfH + eaveGap,
     );
     const eastShift = Math.max(
       badgeR + halfW + 5 * scaleComp,
-      Math.min(badgeR + halfW + 18 * scaleComp, fpMaxX - center[0] + halfW + 3.5 * scaleComp),
+      Math.min(72, Math.max(0, fpMaxX - center[0])) + halfW + eaveGap,
     );
     const westShift = Math.max(
       badgeR + halfW + 5 * scaleComp,
-      Math.min(badgeR + halfW + 18 * scaleComp, center[0] - fpMinX + halfW + 3.5 * scaleComp),
+      Math.min(72, Math.max(0, center[0] - fpMinX)) + halfW + eaveGap,
     );
 
     const evaluateCandidate = (
@@ -935,8 +1439,29 @@ export function solveMegacityLabels(
       for (let b = 0; b < hardBoxes.length; b += 1) {
         hardOverlap += boxOverlapAreaBBox(box, hardBoxes[b]);
       }
+      // Brick wall strokes & elevated monumental bridges are hard obstacles for landmark titles
+      const lbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
+      if (
+        obstacleField.walls.length > 0 &&
+        orientedLabelHitsWall(obstacleField, lbox, 1.6 * scaleComp)
+      ) {
+        hardOverlap += 120;
+      }
+      if (
+        obstacleField.bridges.length > 0 &&
+        orientedLabelHitsBridge(obstacleField, lbox, 2.2 * scaleComp)
+      ) {
+        hardOverlap += 140;
+      }
 
       let softPenalty = slotBias;
+      // Strongly prefer dry land over river/canal/harbor water for landmark titles
+      if (
+        obstacleField.waters.length > 0 &&
+        orientedLabelHitsWater(obstacleField, lbox, 1.2 * scaleComp)
+      ) {
+        softPenalty += 110;
+      }
 
       // Stay cleanly inside canvas & below top floating bar / north signposts
       if (box[1] < northSafeY) {
@@ -952,6 +1477,16 @@ export function solveMegacityLabels(
       for (let f = 0; f < footprintObstacles.length; f += 1) {
         if (footprintObstacles[f].id === lm.id) continue;
         softPenalty += boxOverlapAreaBBox(box, footprintObstacles[f].box) * 0.35;
+      }
+      // Other landmarks' real roof outlines (not just their bounding boxes)
+      if (obstacleField.roofs.length > 0) {
+        softPenalty +=
+          orientedLabelRoofHits(
+            obstacleField,
+            { center: cand, halfW, halfH, angle: 0 },
+            0.8 * scaleComp,
+            lm.id,
+          ) * 90;
       }
 
       // Softly avoid crossing major arterial/rail centerlines
@@ -1197,6 +1732,19 @@ export function solveMegacityLabels(
       [dx0, dy0 + 36 * scaleComp],
       [dx0, dy0 - 36 * scaleComp],
     ];
+    // Wider deterministic probe rings (floored in world units so 300% zoom can still escape
+    // wide rivers/canals and monumental bridges cleanly onto dry district blocks).
+    const probeScale = Math.max(0.85, scaleComp);
+    for (const radius of [46, 68, 96, 132]) {
+      const dirs = radius >= 96 ? 12 : 8;
+      for (let a = 0; a < dirs; a += 1) {
+        const ang = (a / dirs) * Math.PI * 2 + Math.PI * 0.25;
+        shifts.push([
+          dx0 + Math.cos(ang) * radius * probeScale * 1.28,
+          dy0 + Math.sin(ang) * radius * probeScale * 0.86,
+        ]);
+      }
+    }
 
     let chosenPos: Vec2 | null = null;
     let chosenBox: BBox | null = null;
@@ -1214,9 +1762,21 @@ export function solveMegacityLabels(
       }
       let collides = false;
       for (let b = 0; b < hardBoxes.length; b += 1) {
-        if (boxesOverlapBBox(box, hardBoxes[b])) {
+        if (boxesOverlapBBox(inflateBox(box, 1.2 * scaleComp), hardBoxes[b])) {
           collides = true;
           break;
+        }
+      }
+      if (!collides) {
+        // District names stay off brick walls, elevated monumental bridges, water, and roofs
+        const dbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
+        if (
+          orientedLabelHitsWall(obstacleField, dbox, 2.2 * scaleComp) ||
+          orientedLabelHitsBridge(obstacleField, dbox, 3.0 * scaleComp) ||
+          orientedLabelHitsWater(obstacleField, dbox, 2.5 * scaleComp) ||
+          orientedLabelRoofHits(obstacleField, dbox, 1.5 * scaleComp) > 0
+        ) {
+          collides = true;
         }
       }
       if (!collides) {
@@ -1237,6 +1797,7 @@ export function solveMegacityLabels(
     if (chosenPos && chosenBox) {
       seenDistrictNames.add(key);
       districtBoxes.push(chosenBox);
+      hardBoxes.push(chosenBox);
       placedDistricts.push({
         label: dl,
         position: chosenPos,
@@ -1252,6 +1813,7 @@ export function solveMegacityLabels(
     districts: placedDistricts,
     obstacleBoxes: hardBoxes,
     landmarkCenters,
+    obstacleField,
   };
 }
 
@@ -1985,4 +2547,28 @@ export function computeFarmHedgerowDots(
     }
   }
   return out;
+}
+
+/**
+ * Deterministic bowed control point for one plowed furrow so every furrow reads as a
+ * hand-engraved gentle curve (never a ruler-straight scan line). Shared Canvas 2D == SVG.
+ */
+export function computeFarmFurrowControl(
+  p0: Vec2,
+  p1: Vec2,
+  blockIndex: number,
+  furrowIndex: number,
+  unitScale = 1,
+): Vec2 {
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return [p0[0], p0[1]];
+  const nx = -dy / len;
+  const ny = dx / len;
+  const blockSign = blockIndex % 2 === 0 ? 1 : -1;
+  const wave = Math.sin((furrowIndex + blockIndex * 1.7) * 0.83);
+  const bow = Math.min(len * 0.07, Math.max(0.6, 2.4 * Math.max(0.5, unitScale)));
+  const amt = bow * blockSign * (0.55 + 0.45 * wave);
+  return [(p0[0] + p1[0]) * 0.5 + nx * amt, (p0[1] + p1[1]) * 0.5 + ny * amt];
 }

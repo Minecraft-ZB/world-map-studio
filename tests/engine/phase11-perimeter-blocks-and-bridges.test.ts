@@ -201,7 +201,8 @@ describe('Phase 11 — Perimeter Blocks, River-Stopped Walls, Distinct Landmarks
     const layout = generateLayout('phase11-river-seed-a', 'Aurelia Ford', makeRiverBlueprint());
 
     const synth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
-    expect(synth.buildings.length).toBeGreaterThan(1500);
+    expect(synth.buildings.length).toBeGreaterThanOrEqual(1200);
+    expect(synth.buildings.length).toBeLessThanOrEqual(4200);
 
     // Measure ridgeAngle diversity across quantized 10° buckets (must NOT be a single-angle brickyard!)
     const buckets = new Set<number>();
