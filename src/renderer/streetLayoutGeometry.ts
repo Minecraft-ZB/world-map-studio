@@ -1169,13 +1169,13 @@ export function solveMegacityLabels(
 
     const fs = Math.max(
       1.6,
-      (dl.ringRole === 'palace' ? 12.2 : dl.ringRole === 'inner' ? 11.4 : 10.8) * scaleComp,
+      (dl.ringRole === 'palace' ? 11.8 : dl.ringRole === 'inner' ? 11.0 : 10.4) * scaleComp,
     );
-    const tracking = 2.2 * scaleComp;
+    const tracking = resolveDistrictLabelTracking(clean, scaleComp);
     const tw = estimateTextWidth(clean, fs, false, tracking);
     const th = fs * 1.25;
-    const halfW = tw * 0.5 + 4 * scaleComp;
-    const halfH = th * 0.5 + 3 * scaleComp;
+    const halfW = tw * 0.5 + 3.5 * scaleComp;
+    const halfH = th * 0.5 + 2.5 * scaleComp;
 
     const [dx0, dy0] = dl.position;
     const shifts: Vec2[] = [
@@ -1184,8 +1184,12 @@ export function solveMegacityLabels(
       [dx0, dy0 - 18 * scaleComp],
       [dx0 + 26 * scaleComp, dy0],
       [dx0 - 26 * scaleComp, dy0],
-      [dx0, dy0 + 34 * scaleComp],
-      [dx0, dy0 - 34 * scaleComp],
+      [dx0 + 22 * scaleComp, dy0 + 18 * scaleComp],
+      [dx0 - 22 * scaleComp, dy0 - 18 * scaleComp],
+      [dx0 + 22 * scaleComp, dy0 - 18 * scaleComp],
+      [dx0 - 22 * scaleComp, dy0 + 18 * scaleComp],
+      [dx0, dy0 + 36 * scaleComp],
+      [dx0, dy0 - 36 * scaleComp],
     ];
 
     let chosenPos: Vec2 | null = null;
@@ -1245,6 +1249,124 @@ export function solveMegacityLabels(
   };
 }
 
+export interface BridgeDrawDimensions {
+  halfLen: number;
+  halfW: number;
+  wingOut: number;
+  wingDrop: number;
+}
+
+/**
+ * Computes disciplined narrow stone-arch bridge dimensions from `bridge.width` and
+ * optional `bridge.length`, falling back conservatively for legacy saves omitting `length`.
+ * Shared 1:1 between Canvas 2D (`drawStreetLayout.ts`) and True-Vector SVG (`exportSvg.ts`).
+ */
+export function computeBridgeDimensions(
+  bridge: NonNullable<StreetWaterFeature['bridges']>[number],
+  unitScale = 1,
+): BridgeDrawDimensions {
+  const safeScale = Number.isFinite(unitScale) && unitScale > 0 ? unitScale : 1;
+  const bw = Math.max(1.2, Number.isFinite(bridge.width) ? bridge.width : 4 * safeScale);
+  const halfW = bw * 0.54;
+  const explicitLen =
+    typeof bridge.length === 'number' && Number.isFinite(bridge.length) && bridge.length > 0
+      ? bridge.length
+      : null;
+  const rawHalfLen =
+    explicitLen !== null
+      ? explicitLen * 0.5
+      : Math.max(9.5 * safeScale, Math.min(24 * safeScale, bw * 1.15));
+  const halfLen = Math.max(Math.max(4.5 * safeScale, bw * 0.72), rawHalfLen);
+  return {
+    halfLen,
+    halfW,
+    wingOut: Math.max(0.55, Math.min(2.2 * safeScale, bw * 0.24)),
+    wingDrop: Math.max(0.32, Math.min(1.0 * safeScale, bw * 0.12)),
+  };
+}
+
+export interface TreeCanopyLobe {
+  dx: number;
+  dy: number;
+  r: number;
+  tone: 'dark' | 'mid' | 'light';
+}
+
+/**
+ * Computes deterministic organic multi-lobe canopy geometry (2–4 softly overlapping lobes
+ * plus SE ground shadow offset & NW sunlit highlight) shared 1:1 between Canvas 2D and SVG.
+ */
+export function computeTreeCanopyLobes(
+  tx: number,
+  ty: number,
+  radius: number,
+  index: number,
+  kind: 'park' | 'avenue' | 'grove',
+): {
+  lobes: TreeCanopyLobe[];
+  shadowDx: number;
+  shadowDy: number;
+  highlightDx: number;
+  highlightDy: number;
+  highlightR: number;
+} {
+  const r = Math.max(0.55, Number.isFinite(radius) ? radius : 3);
+  const h = hashText(`${Math.round(tx * 2)}_${Math.round(ty * 2)}_${index}`);
+  const baseAng = ((h % 360) * Math.PI) / 180;
+
+  if (kind === 'avenue') {
+    const off = r * 0.26;
+    return {
+      lobes: [
+        { dx: r * 0.18, dy: r * 0.2, r: r * 0.84, tone: 'dark' },
+        {
+          dx: -Math.cos(baseAng) * off * 0.4,
+          dy: -Math.sin(baseAng) * off * 0.4,
+          r: r * 0.9,
+          tone: 'mid',
+        },
+      ],
+      shadowDx: r * 0.28,
+      shadowDy: r * 0.34,
+      highlightDx: -r * 0.22,
+      highlightDy: -r * 0.22,
+      highlightR: r * 0.42,
+    };
+  }
+
+  const lobeCount = 3 + (h % 2); // 3 or 4 organic clustered lobes
+  const lobes: TreeCanopyLobe[] = [];
+  for (let li = 0; li < lobeCount; li += 1) {
+    const jitter = ((((h >> (li * 4)) & 15) / 15) - 0.5) * 0.45;
+    const ang = baseAng + (li * Math.PI * 2) / lobeCount + jitter;
+    const dist = r * (0.24 + (((h >> (li * 3 + 2)) & 7) / 7) * 0.18);
+    const lr = r * (0.58 + (((h >> (li * 2 + 5)) & 7) / 7) * 0.24);
+    const dx = Math.cos(ang) * dist;
+    const dy = Math.sin(ang) * dist;
+    const seBias = dx + dy;
+    const tone: 'dark' | 'mid' | 'light' =
+      seBias > r * 0.14 ? 'dark' : seBias < -r * 0.14 ? 'light' : 'mid';
+    lobes.push({ dx, dy, r: lr, tone });
+  }
+  // Center anchor lobe keeps silhouettes cohesive
+  lobes.push({ dx: 0, dy: 0, r: r * 0.72, tone: 'mid' });
+
+  return {
+    lobes,
+    shadowDx: r * 0.34,
+    shadowDy: r * 0.4,
+    highlightDx: -r * 0.25,
+    highlightDy: -r * 0.25,
+    highlightR: r * 0.46,
+  };
+}
+
+export function resolveDistrictLabelTracking(name: string, scaleComp: number): number {
+  const len = name.trim().length;
+  const base = len >= 7 ? 0.9 : len >= 5 ? 1.35 : 2.0;
+  return base * scaleComp;
+}
+
 /**
  * Helper to resolve building ring-aware roof base color across all 4 themes
  * while keeping refined harmony and respecting custom `building.roofColor`.
@@ -1263,8 +1385,8 @@ export function resolveRingAwareRoofColor(
   const ring = building.ringRole;
 
   if (theme.id === 'tracing-overlay' && !isUnderworld) {
-    if (ring === 'palace') return '#bcc8d6';
-    if (ring === 'inner') return '#cfd8e3';
+    if (ring === 'palace') return '#c2cbd6';
+    if (ring === 'inner') return '#d0d8e2';
     if (ring === 'middle') return '#dce3ec';
     if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;
     if (building.kind === 'dock') return fallbackPalette.roofDock;
@@ -1275,11 +1397,11 @@ export function resolveRingAwareRoofColor(
   if (isUnderworld || theme.id === 'dark-tactical') {
     let base: string;
     if (ring === 'palace') {
-      base = isUnderworld ? '#7a3e38' : '#8c4438';
+      base = isUnderworld ? '#6b4540' : '#7a4d45';
     } else if (ring === 'inner') {
-      base = isUnderworld ? '#463b5e' : '#3d5678';
+      base = isUnderworld ? '#463d58' : '#405670';
     } else if (ring === 'middle') {
-      base = isUnderworld ? '#3e3550' : '#354b67';
+      base = isUnderworld ? '#3e364c' : '#364a62';
     } else if (building.kind === 'workshop') {
       base = fallbackPalette.roofWorkshop;
     } else if (building.kind === 'dock') {
@@ -1292,7 +1414,7 @@ export function resolveRingAwareRoofColor(
     if (building.roofColor) {
       const safe = safeColorFn(building.roofColor, '');
       if (safe && parseCssHexRgb(safe)) {
-        return blendHexColors(base, safe, isUnderworld ? 0.28 : 0.34);
+        return blendHexColors(base, safe, isUnderworld ? 0.24 : 0.28);
       }
     }
     return base;
@@ -1305,16 +1427,16 @@ export function resolveRingAwareRoofColor(
   }
 
   if (ring === 'palace') {
-    return theme.id === 'modern-atlas' ? '#ae4138' : '#b24234';
+    return theme.id === 'modern-atlas' ? '#9c6252' : '#9f5d4b';
   }
   if (ring === 'inner') {
-    return theme.id === 'modern-atlas' ? '#6c8098' : '#6d7a88';
+    return theme.id === 'modern-atlas' ? '#6d7f92' : '#707b86';
   }
   if (ring === 'middle') {
-    return theme.id === 'modern-atlas' ? '#be825d' : '#b7764d';
+    return theme.id === 'modern-atlas' ? '#b88868' : '#b27f5c';
   }
   if (ring === 'outer') {
-    return theme.id === 'modern-atlas' ? '#cf9d78' : '#c79366';
+    return theme.id === 'modern-atlas' ? '#caa07c' : '#c39772';
   }
 
   if (building.kind === 'workshop') return fallbackPalette.roofWorkshop;

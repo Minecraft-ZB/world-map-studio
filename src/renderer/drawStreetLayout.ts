@@ -49,10 +49,13 @@ import {
 } from './drawRoutes';
 import { estimateTextWidth } from './labels';
 import {
+  computeBridgeDimensions,
   computeDockedSailboats,
   computePitchedRoofFacets,
+  computeTreeCanopyLobes,
   derivePitchedRoofColors,
   orientRingForNonZero,
+  resolveDistrictLabelTracking,
   resolveRingAwareRoofColor,
   resolveStreetWallRings,
   resolveWallRingRole,
@@ -69,6 +72,8 @@ export interface StreetLayoutPalette {
   farmFills: readonly string[];
   farmFurrow: string;
   farmBorder: string;
+  microContourMinor: string;
+  microContourIndex: string;
   suburbFill: string;
   suburbStroke: string;
   waterFill: string;
@@ -390,8 +395,10 @@ export function getStreetLayoutPalette(
       ground: baseGround,
       outerMeadow: outerCavern,
       farmFills: ['#24202f', '#21262d', '#28222d', '#1f232c', '#262333', '#23272b'],
-      farmFurrow: 'rgba(217, 155, 84, 0.22)',
-      farmBorder: 'rgba(148, 163, 184, 0.26)',
+      farmFurrow: 'rgba(217, 165, 108, 0.14)',
+      farmBorder: 'rgba(148, 163, 184, 0.2)',
+      microContourMinor: 'rgba(214, 178, 128, 0.14)',
+      microContourIndex: 'rgba(232, 194, 138, 0.24)',
       suburbFill: 'rgba(38, 32, 48, 0.72)',
       suburbStroke: 'rgba(217, 163, 102, 0.18)',
       waterFill: '#0e3247',
@@ -466,11 +473,11 @@ export function getStreetLayoutPalette(
       innerWallCrest: '#fbbf24',
       innerTowerFill: '#5a4a68',
       innerTowerStroke: '#fde68a',
-      palaceWallOuter: '#291218',
-      palaceWallCore: '#7f3330',
-      palaceWallCrest: '#fbbf24',
-      palaceTowerFill: '#8c3c36',
-      palaceTowerStroke: '#fde68a',
+      palaceWallOuter: '#1c1115',
+      palaceWallCore: '#6b423f',
+      palaceWallCrest: '#bfa06a',
+      palaceTowerFill: '#784b47',
+      palaceTowerStroke: '#d4be8d',
       gateFill: '#2a2130',
       gateStroke: '#f59e0b',
       railGateAccent: '#fbbf24',
@@ -507,9 +514,11 @@ export function getStreetLayoutPalette(
     return {
       ground: defaultGround,
       outerMeadow: '#101822',
-      farmFills: ['#1c2d29', '#1f322a', '#233126', '#192a2b', '#263024', '#1b2c2e'],
-      farmFurrow: 'rgba(110, 231, 183, 0.2)',
-      farmBorder: 'rgba(148, 163, 184, 0.28)',
+      farmFills: ['#1c2b28', '#1f2e28', '#232e26', '#1a2728', '#252d25', '#1c292b'],
+      farmFurrow: 'rgba(148, 196, 172, 0.12)',
+      farmBorder: 'rgba(148, 163, 184, 0.2)',
+      microContourMinor: 'rgba(148, 163, 184, 0.16)',
+      microContourIndex: 'rgba(186, 204, 224, 0.28)',
       suburbFill: 'rgba(24, 35, 51, 0.72)',
       suburbStroke: 'rgba(148, 163, 184, 0.2)',
       waterFill: '#0e2c48',
@@ -584,11 +593,11 @@ export function getStreetLayoutPalette(
       innerWallCrest: '#7dd3fc',
       innerTowerFill: '#5b718c',
       innerTowerStroke: '#e0f2fe',
-      palaceWallOuter: '#1c1218',
-      palaceWallCore: '#7c3438',
-      palaceWallCrest: '#fbbf24',
-      palaceTowerFill: '#923d3e',
-      palaceTowerStroke: '#fde68a',
+      palaceWallOuter: '#18141a',
+      palaceWallCore: '#6a4a46',
+      palaceWallCrest: '#c4a672',
+      palaceTowerFill: '#7a554f',
+      palaceTowerStroke: '#d9c496',
       gateFill: '#1e293b',
       gateStroke: '#38bdf8',
       railGateAccent: '#38bdf8',
@@ -628,9 +637,11 @@ export function getStreetLayoutPalette(
           ? safeColor(layout.groundTint, defaultGround)
           : defaultGround,
       outerMeadow: '#e4ecd6',
-      farmFills: ['#dde8c3', '#e7ecc8', '#d4e2ba', '#e3e4be', '#d8e6c7', '#ebe7c4'],
-      farmFurrow: 'rgba(92, 118, 66, 0.3)',
-      farmBorder: 'rgba(107, 128, 78, 0.45)',
+      farmFills: ['#d9e2cf', '#e4e0cd', '#cfd8c1', '#ded8c7', '#d4decb', '#e2decb'],
+      farmFurrow: 'rgba(98, 114, 84, 0.18)',
+      farmBorder: 'rgba(104, 118, 90, 0.30)',
+      microContourMinor: 'rgba(116, 108, 92, 0.22)',
+      microContourIndex: 'rgba(96, 86, 68, 0.34)',
       suburbFill: 'rgba(232, 235, 226, 0.82)',
       suburbStroke: 'rgba(100, 116, 139, 0.26)',
       waterFill: '#8ac0de',
@@ -657,7 +668,7 @@ export function getStreetLayoutPalette(
         commercial: '#f2e8da',
         residential: '#eaece7',
         workshop: '#e2e6eb',
-        farm: '#dde8c3',
+        farm: '#d9e2cf',
         dock: '#dfe6ed',
         plaza: '#e4e7ec',
         park: '#c4dfb7',
@@ -705,11 +716,11 @@ export function getStreetLayoutPalette(
       innerWallCrest: '#475569',
       innerTowerFill: '#7c8fa6',
       innerTowerStroke: '#0f172a',
-      palaceWallOuter: '#5b1e20',
-      palaceWallCore: '#a63636',
-      palaceWallCrest: '#f59e0b',
-      palaceTowerFill: '#ba443e',
-      palaceTowerStroke: '#78350f',
+      palaceWallOuter: '#4a3d36',
+      palaceWallCore: '#8e6357',
+      palaceWallCrest: '#b59863',
+      palaceTowerFill: '#a17669',
+      palaceTowerStroke: '#665043',
       gateFill: '#f8fafc',
       gateStroke: '#334155',
       railGateAccent: '#1f2937',
@@ -746,9 +757,11 @@ export function getStreetLayoutPalette(
     return {
       ground: defaultGround,
       outerMeadow: '#f1f3ea',
-      farmFills: ['#eef2e5', '#f3f4e8', '#e9efe2', '#f1efe3', '#edf1e7', '#f4f2e6'],
-      farmFurrow: 'rgba(100, 116, 139, 0.26)',
-      farmBorder: 'rgba(100, 116, 139, 0.42)',
+      farmFills: ['#ecefe5', '#f1f0e8', '#e7ece2', '#edeae1', '#eaeee6', '#f0ede4'],
+      farmFurrow: 'rgba(100, 116, 139, 0.15)',
+      farmBorder: 'rgba(100, 116, 139, 0.26)',
+      microContourMinor: 'rgba(100, 116, 139, 0.18)',
+      microContourIndex: 'rgba(71, 85, 105, 0.28)',
       suburbFill: 'rgba(241, 243, 245, 0.78)',
       suburbStroke: 'rgba(100, 116, 139, 0.28)',
       waterFill: '#dbeafe',
@@ -823,11 +836,11 @@ export function getStreetLayoutPalette(
       innerWallCrest: '#334155',
       innerTowerFill: '#cbd5e1',
       innerTowerStroke: '#0f172a',
-      palaceWallOuter: '#0f172a',
+      palaceWallOuter: '#1e293b',
       palaceWallCore: '#cbd5e1',
-      palaceWallCrest: '#b45309',
-      palaceTowerFill: '#e2e8f0',
-      palaceTowerStroke: '#0f172a',
+      palaceWallCrest: '#9a7e4a',
+      palaceTowerFill: '#dde3eb',
+      palaceTowerStroke: '#334155',
       gateFill: '#ffffff',
       gateStroke: '#1e293b',
       railGateAccent: '#0f172a',
@@ -864,9 +877,11 @@ export function getStreetLayoutPalette(
   return {
     ground: layout?.groundTint ? safeColor(layout.groundTint, defaultGround) : defaultGround,
     outerMeadow: '#e4dbb9',
-    farmFills: ['#d9d6a1', '#e4d69e', '#cad39c', '#dfce94', '#d4d8a8', '#e6dca8'],
-    farmFurrow: 'rgba(116, 94, 52, 0.34)',
-    farmBorder: 'rgba(122, 98, 58, 0.48)',
+    farmFills: ['#e2dac0', '#ced5b8', '#d2d1b2', '#d8cab0', '#c8d1b5', '#ded6b8'],
+    farmFurrow: 'rgba(116, 100, 72, 0.19)',
+    farmBorder: 'rgba(122, 104, 72, 0.30)',
+    microContourMinor: 'rgba(134, 106, 70, 0.22)',
+    microContourIndex: 'rgba(112, 84, 50, 0.34)',
     suburbFill: 'rgba(232, 221, 194, 0.84)',
     suburbStroke: 'rgba(118, 92, 58, 0.32)',
     waterFill: '#a8c6ce',
@@ -893,7 +908,7 @@ export function getStreetLayoutPalette(
       commercial: '#e5d7bb',
       residential: '#eadfc6',
       workshop: '#dfd5be',
-      farm: '#d9d6a1',
+      farm: '#d9d5b9',
       dock: '#d9ccb2',
       plaza: '#dfd2b4',
       park: '#c5d1a3',
@@ -941,11 +956,11 @@ export function getStreetLayoutPalette(
     innerWallCrest: '#5f462d',
     innerTowerFill: '#a89374',
     innerTowerStroke: '#382413',
-    palaceWallOuter: '#4c1d18',
-    palaceWallCore: '#9c362c',
-    palaceWallCrest: '#eab308',
-    palaceTowerFill: '#b24536',
-    palaceTowerStroke: '#78350f',
+    palaceWallOuter: '#4c382c',
+    palaceWallCore: '#915c4e',
+    palaceWallCrest: '#b89a61',
+    palaceTowerFill: '#a67462',
+    palaceTowerStroke: '#5c4333',
     gateFill: '#f5ecd9',
     gateStroke: '#4c331e',
     railGateAccent: '#3a2617',
@@ -1552,10 +1567,10 @@ interface LandmarkVisualStyle {
 
 const LANDMARK_CATEGORY_FALLBACK_STYLE: Record<CityLandmarkCategory, LandmarkVisualStyle> = {
   palace: {
-    roof: '#c98a2e',
-    wingRoof: '#b57b31',
-    accent: '#f59e0b',
-    courtyard: '#f1e4c2',
+    roof: '#a16b52',
+    wingRoof: '#8c5d48',
+    accent: '#b59352',
+    courtyard: '#ede4d2',
   },
   alchemy_guild: {
     roof: '#5c4b8a',
@@ -1582,10 +1597,10 @@ const LANDMARK_CATEGORY_FALLBACK_STYLE: Record<CityLandmarkCategory, LandmarkVis
     courtyard: '#e7d6bc',
   },
   cathedral: {
-    roof: '#5e7391',
-    wingRoof: '#4f637f',
-    accent: '#eab308',
-    courtyard: '#ece8de',
+    roof: '#5f7288',
+    wingRoof: '#506276',
+    accent: '#b59a5c',
+    courtyard: '#eae5da',
   },
   academy: {
     roof: '#3f5f8f',
@@ -2073,13 +2088,11 @@ function drawBridgeCanvas(
   unitScale = 1,
 ): void {
   const [x, y] = bridge.position;
-  const bw = Math.max(1.8, bridge.width);
-  const halfLen = Math.max(13 * unitScale, bw * 1.15);
-  const halfW = bw * 0.58;
-  const shX = 2.2 * unitScale;
-  const shY = 2.6 * unitScale;
-  const wingOut = Math.max(0.8, 2.4 * unitScale);
-  const wingDrop = Math.max(0.45, 1.15 * unitScale);
+  const dims = computeBridgeDimensions(bridge, unitScale);
+  const { halfLen, halfW, wingOut, wingDrop } = dims;
+  const shX = Math.max(0.55, Math.min(2.0 * unitScale, halfW * 0.48));
+  const shY = Math.max(0.65, Math.min(2.3 * unitScale, halfW * 0.56));
+  const parapetW = Math.max(0.32, Math.min(halfW * 0.34, 1.35 * Math.min(unitScale, scaleComp)));
 
   ctx.save();
   ctx.translate(x, y);
@@ -2087,14 +2100,27 @@ function drawBridgeCanvas(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  // Subtle drop shadow cast onto water strictly beneath the slim bridge span
   ctx.fillStyle = palette.bridgeShadow;
   ctx.fillRect(-halfLen + shX, -halfW + shY, halfLen * 2, halfW * 2);
 
+  // Crisp narrow stone bridge deck
   ctx.fillStyle = palette.bridgeDeck;
   ctx.fillRect(-halfLen, -halfW, halfLen * 2, halfW * 2);
 
+  // Subtle central stone arch rib line hinting at vaulted masonry span
   ctx.strokeStyle = palette.bridgeParapet;
-  ctx.lineWidth = Math.max(0.36, 1.65 * Math.min(unitScale, scaleComp));
+  ctx.globalAlpha = 0.24;
+  ctx.lineWidth = Math.max(0.24, parapetW * 0.65);
+  ctx.beginPath();
+  ctx.moveTo(0, -halfW);
+  ctx.lineTo(0, halfW);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Thin stone parapets with delicate splayed wing-wall abutments
+  ctx.strokeStyle = palette.bridgeParapet;
+  ctx.lineWidth = parapetW;
   ctx.beginPath();
   ctx.moveTo(-halfLen - wingOut, -halfW - wingDrop);
   ctx.lineTo(-halfLen, -halfW);
@@ -2387,75 +2413,135 @@ function drawTreesCanvas(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Pass 1: Batched soft SE tree ground shadows
-  ctx.fillStyle = palette.treeShadow;
-  ctx.beginPath();
+  const visible: Array<{ tree: StreetTreeDot; geom: ReturnType<typeof computeTreeCanopyLobes> }> = [];
   for (let i = 0; i < trees.length; i += 1) {
     const t = trees[i];
-    if (clipBounds && !isPointNearClip(t.position, clipBounds, 16)) continue;
-    const r = Math.max(0.55, t.radius);
-    const sx = t.position[0] + r * 0.34;
-    const sy = t.position[1] + r * 0.4;
-    ctx.moveTo(sx + r * 1.02, sy);
-    ctx.arc(sx, sy, r * 1.02, 0, Math.PI * 2);
+    if (clipBounds && !isPointNearClip(t.position, clipBounds, 18)) continue;
+    visible.push({
+      tree: t,
+      geom: computeTreeCanopyLobes(t.position[0], t.position[1], t.radius, i, t.kind),
+    });
+  }
+  if (visible.length === 0) {
+    ctx.restore();
+    return;
+  }
+
+  // Pass 1: Batched soft SE multi-lobe ground shadows
+  ctx.fillStyle = palette.treeShadow;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    const sx = tree.position[0] + geom.shadowDx;
+    const sy = tree.position[1] + geom.shadowDy;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      const lx = sx + lobe.dx;
+      const ly = sy + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+    }
   }
   ctx.fill('nonzero');
 
-  // Pass 2: Layered botanical foliage crowns
-  const baseStrokeW =
-    safeZoom >= 1.5
-      ? clampVal(0.75 / safeZoom, 0.08, 0.55)
-      : Math.max(0.22, 0.72 * Math.min(unitScale, scaleComp));
-  for (let i = 0; i < trees.length; i += 1) {
-    const t = trees[i];
-    if (clipBounds && !isPointNearClip(t.position, clipBounds, 16)) continue;
-    const [tx, ty] = t.position;
-    const r = Math.max(0.55, t.radius);
-    const strokeW = Math.min(r * 0.28, baseStrokeW);
-
-    if (t.kind === 'avenue') {
-      // Manicured ceremonial boulevard tree crown
-      ctx.fillStyle = palette.treeAvenueFill;
-      ctx.strokeStyle = palette.treeStroke;
-      ctx.lineWidth = strokeW;
-      ctx.beginPath();
-      ctx.arc(tx, ty, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Sunlit NW crown highlight
-      ctx.fillStyle = palette.treeCanopyLight;
-      ctx.beginPath();
-      ctx.arc(tx - r * 0.24, ty - r * 0.24, r * 0.46, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      // Organic 3-puff layered canopy cluster (`park` / `grove`)
-      const h = deterministicHash(`${Math.round(tx * 2)}_${Math.round(ty * 2)}_${i}`);
-      const ang = ((h % 360) * Math.PI) / 180;
-      const off = r * 0.32;
-
-      // Shaded SE lower puff
-      ctx.fillStyle = palette.treeCanopyDark;
-      ctx.beginPath();
-      ctx.arc(tx + r * 0.2, ty + r * 0.22, r * 0.86, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Main mid crown puff
-      ctx.fillStyle = palette.treeCanopyMid;
-      ctx.strokeStyle = palette.treeStroke;
-      ctx.lineWidth = strokeW;
-      ctx.beginPath();
-      ctx.arc(tx + Math.cos(ang) * off * 0.5, ty + Math.sin(ang) * off * 0.5, r * 0.94, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Sunlit NW upper crown puff
-      ctx.fillStyle = palette.treeCanopyLight;
-      ctx.beginPath();
-      ctx.arc(tx - r * 0.26, ty - r * 0.26, r * 0.54, 0, Math.PI * 2);
-      ctx.fill();
+  // Pass 2: Shaded SE base lobes (batched)
+  ctx.fillStyle = palette.treeCanopyDark;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      if (lobe.tone !== 'dark') continue;
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
     }
   }
+  ctx.fill('nonzero');
+
+  // Pass 3: Subtle perimeter stroke on outer canopy cluster (never heavy marble outlines)
+  const baseStrokeW =
+    safeZoom >= 1.5
+      ? clampVal(0.6 / safeZoom, 0.06, 0.42)
+      : Math.max(0.18, 0.56 * Math.min(unitScale, scaleComp));
+  ctx.strokeStyle = palette.treeStroke;
+  ctx.globalAlpha = 0.58;
+  ctx.lineWidth = baseStrokeW;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+    }
+  }
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Pass 4: Mid-tone foliage lobes (batched; avenue uses manicured boulevard tint)
+  ctx.fillStyle = palette.treeCanopyMid;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    if (tree.kind === 'avenue') continue;
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      if (lobe.tone !== 'mid') continue;
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+    }
+  }
+  ctx.fill('nonzero');
+
+  ctx.fillStyle = palette.treeAvenueFill;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    if (tree.kind !== 'avenue') continue;
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      if (lobe.tone !== 'mid') continue;
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+    }
+  }
+  ctx.fill('nonzero');
+
+  // Pass 5: Sunlit NW crown highlights (batched)
+  ctx.fillStyle = palette.treeCanopyLight;
+  ctx.beginPath();
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    const [tx, ty] = tree.position;
+    for (let li = 0; li < geom.lobes.length; li += 1) {
+      const lobe = geom.lobes[li];
+      if (lobe.tone !== 'light') continue;
+      const lx = tx + lobe.dx;
+      const ly = ty + lobe.dy;
+      ctx.moveTo(lx + lobe.r, ly);
+      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
+    }
+  }
+  for (let i = 0; i < visible.length; i += 1) {
+    const { tree, geom } = visible[i];
+    const hx = tree.position[0] + geom.highlightDx;
+    const hy = tree.position[1] + geom.highlightDy;
+    ctx.moveTo(hx + geom.highlightR, hy);
+    ctx.arc(hx, hy, geom.highlightR, 0, Math.PI * 2);
+  }
+  ctx.fill('nonzero');
 
   ctx.restore();
 }
@@ -2720,7 +2806,7 @@ function drawDistrictLabelsCanvas(
     const item = districts[i];
     const text = item.label.name.trim();
     if (!text) continue;
-    const spacing = 2.2 * scaleComp;
+    const spacing = resolveDistrictLabelTracking(text, scaleComp);
     ctx.font = `600 ${item.fontSize}px ${family}`;
 
     const chars = Array.from(text);
@@ -3443,6 +3529,59 @@ function drawVerticalLinkCanvas(
   ctx.restore();
 }
 
+function drawMicroContoursCanvas(
+  ctx: CanvasRenderingContext2D,
+  layout: StreetLayoutScene,
+  palette: StreetLayoutPalette,
+  scaleComp: number,
+  unitScale: number,
+  clipBounds?: BBox,
+): void {
+  const levels = layout.microContours;
+  if (!levels || levels.length === 0) return;
+  const strokeScale = Math.min(Math.max(0.55, unitScale), scaleComp);
+  const minorW = Math.max(0.32, 0.72 * strokeScale);
+  const indexW = Math.max(0.52, 1.12 * strokeScale);
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Pass A: Thin delicate minor terrain contours
+  ctx.strokeStyle = palette.microContourMinor;
+  ctx.lineWidth = minorW;
+  ctx.beginPath();
+  for (let i = 0; i < levels.length; i += 1) {
+    const lvl = levels[i];
+    if (lvl.isIndex) continue;
+    for (let p = 0; p < lvl.polylines.length; p += 1) {
+      const poly = lvl.polylines[p];
+      if (poly.length < 2) continue;
+      if (clipBounds && !isPolyNearClip(poly, clipBounds, 32)) continue;
+      traceLine(ctx, poly);
+    }
+  }
+  ctx.stroke();
+
+  // Pass B: Slightly bolder index terrain contours
+  ctx.strokeStyle = palette.microContourIndex;
+  ctx.lineWidth = indexW;
+  ctx.beginPath();
+  for (let i = 0; i < levels.length; i += 1) {
+    const lvl = levels[i];
+    if (!lvl.isIndex) continue;
+    for (let p = 0; p < lvl.polylines.length; p += 1) {
+      const poly = lvl.polylines[p];
+      if (poly.length < 2) continue;
+      if (clipBounds && !isPolyNearClip(poly, clipBounds, 32)) continue;
+      traceLine(ctx, poly);
+    }
+  }
+  ctx.stroke();
+
+  ctx.restore();
+}
+
 /**
  * Renders the full structured settlement / multi-tier citadel / underworld / village
  * street layout onto a Canvas 2D context.
@@ -3726,7 +3865,12 @@ export function renderStreetLayoutToContext(
   const suburbZones = layout.suburbZones ?? [];
   const hasExplicitTrees = Array.isArray(layout.trees) && layout.trees.length > 0;
 
-  // 1. Organic patchwork agricultural farm parcels (`kind === 'farm'`) with longest-edge plowed furrows
+  // 0. Subtle city micro-terrain contour lines drawn underneath farm parcels, blocks & roads
+  if (layout.microContours && layout.microContours.length > 0) {
+    drawMicroContoursCanvas(ctx, layout, palette, scaleComp, unitScale, options.clipBounds);
+  }
+
+  // 1. Organic watercolor patchwork agricultural farm parcels (`kind === 'farm'`) with delicate furrows
   const farmBlocks = layout.blocks.filter((b) => b.kind === 'farm');
   if (farmBlocks.length > 0) {
     ctx.save();
@@ -3744,10 +3888,10 @@ export function renderStreetLayoutToContext(
       ctx.fillStyle = fill;
       ctx.fill();
 
-      const furrows = computeFarmFurrows(blk.polygon, 7.5);
+      const furrows = computeFarmFurrows(blk.polygon, 9.5);
       if (furrows.length > 0) {
         ctx.strokeStyle = palette.farmFurrow;
-        ctx.lineWidth = Math.max(0.7, 0.9 * scaleComp);
+        ctx.lineWidth = Math.max(0.42, 0.65 * Math.min(unitScale, scaleComp));
         ctx.beginPath();
         for (let f = 0; f < furrows.length; f += 1) {
           const [p0, p1] = furrows[f];
@@ -3760,7 +3904,7 @@ export function renderStreetLayoutToContext(
       ctx.beginPath();
       tracePoly(ctx, blk.polygon);
       ctx.strokeStyle = palette.farmBorder;
-      ctx.lineWidth = Math.max(0.8, 1.05 * scaleComp);
+      ctx.lineWidth = Math.max(0.5, 0.78 * Math.min(unitScale, scaleComp));
       ctx.stroke();
     }
     ctx.restore();
@@ -5005,22 +5149,56 @@ export function buildStreetLayoutSvg(
     }
   }
 
-  // 1. Farms (`kind === 'farm'`) with boundary-aligned plowed furrows
+  // 0b. Subtle city micro-terrain contour lines drawn underneath farm parcels, blocks & roads
+  if (layout.microContours && layout.microContours.length > 0) {
+    const strokeScale = Math.max(0.55, unitScale);
+    const minorW = fmt(Math.max(0.32, 0.72 * strokeScale));
+    const indexW = fmt(Math.max(0.52, 1.12 * strokeScale));
+    let minorD = '';
+    let indexD = '';
+    for (let i = 0; i < layout.microContours.length; i += 1) {
+      const lvl = layout.microContours[i];
+      for (let p = 0; p < lvl.polylines.length; p += 1) {
+        const d = linePathSvg(lvl.polylines[p], fmt);
+        if (!d) continue;
+        if (lvl.isIndex) indexD += d;
+        else minorD += d;
+      }
+    }
+    const mcItems: string[] = [];
+    if (minorD) {
+      mcItems.push(
+        `<path data-micro-contour="minor" d="${minorD}" fill="none" stroke="${safeColor(palette.microContourMinor, 'rgba(134,106,70,0.22)')}" stroke-width="${minorW}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    if (indexD) {
+      mcItems.push(
+        `<path data-micro-contour="index" d="${indexD}" fill="none" stroke="${safeColor(palette.microContourIndex, 'rgba(112,84,50,0.34)')}" stroke-width="${indexW}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    if (mcItems.length > 0) {
+      parts.push(`<g id="street-micro-contours">${mcItems.join('')}</g>`);
+    }
+  }
+
+  // 1. Organic watercolor farms (`kind === 'farm'`) with delicate boundary-aligned furrows
   const farmBlocks = layout.blocks.filter((b) => b.kind === 'farm');
   if (farmBlocks.length > 0) {
     const farmItems: string[] = [];
+    const farmBorderW = fmt(Math.max(0.5, 0.78 * unitScale));
+    const farmFurrowW = fmt(Math.max(0.42, 0.65 * unitScale));
     for (let i = 0; i < farmBlocks.length; i += 1) {
       const blk = farmBlocks[i];
       const polyD = polyPathSvg(blk.polygon, fmt);
       if (!polyD) continue;
       const fill = safeColor(
         palette.farmFills[deterministicHash(blk.id) % palette.farmFills.length],
-        '#d9d6a1',
+        '#ded6b8',
       );
       farmItems.push(
-        `<path d="${polyD}" fill="${fill}" stroke="${safeColor(palette.farmBorder, '#8b7b4e')}" stroke-width="1" stroke-linejoin="round"/>`,
+        `<path d="${polyD}" fill="${fill}" stroke="${safeColor(palette.farmBorder, 'rgba(122,104,72,0.30)')}" stroke-width="${farmBorderW}" stroke-linejoin="round"/>`,
       );
-      const furrows = computeFarmFurrows(blk.polygon, 7.5);
+      const furrows = computeFarmFurrows(blk.polygon, 9.5);
       if (furrows.length > 0) {
         let fD = '';
         for (let f = 0; f < furrows.length; f += 1) {
@@ -5028,7 +5206,7 @@ export function buildStreetLayoutSvg(
           fD += `M${fmt(p0[0])},${fmt(p0[1])}L${fmt(p1[0])},${fmt(p1[1])}`;
         }
         farmItems.push(
-          `<path d="${fD}" fill="none" stroke="${safeColor(palette.farmFurrow, 'rgba(116,94,52,0.34)')}" stroke-width="0.9" stroke-linecap="round"/>`,
+          `<path d="${fD}" fill="none" stroke="${safeColor(palette.farmFurrow, 'rgba(116,100,72,0.19)')}" stroke-width="${farmFurrowW}" stroke-linecap="round"/>`,
         );
       }
     }
@@ -5263,19 +5441,19 @@ export function buildStreetLayoutSvg(
   for (const wf of layout.waterFeatures) {
     if (!wf.bridges) continue;
     for (const br of wf.bridges) {
-      const bw = Math.max(1.8, br.width);
-      const halfLen = Math.max(13 * unitScale, bw * 1.15);
-      const halfW = bw * 0.58;
-      const shX = 2.2 * unitScale;
-      const shY = 2.6 * unitScale;
-      const wingOut = Math.max(0.8, 2.4 * unitScale);
-      const wingDrop = Math.max(0.45, 1.15 * unitScale);
+      const dims = computeBridgeDimensions(br, unitScale);
+      const { halfLen, halfW, wingOut, wingDrop } = dims;
+      const shX = Math.max(0.55, Math.min(2.0 * unitScale, halfW * 0.48));
+      const shY = Math.max(0.65, Math.min(2.3 * unitScale, halfW * 0.56));
+      const parapetW = Math.max(0.32, Math.min(halfW * 0.34, 1.35 * unitScale));
       const deg = (br.angle * 180) / Math.PI;
+      const parapetColor = safeColor(palette.bridgeParapet, '#5a4028');
       bridgeItems.push(
         `<g transform="translate(${fmt(br.position[0])},${fmt(br.position[1])}) rotate(${fmt(deg)})">` +
           `<rect x="${fmt(-halfLen + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>` +
           `<rect x="${fmt(-halfLen)}" y="${fmt(-halfW)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
-          `<path d="M${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)}L${fmt(-halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)}M${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}L${fmt(-halfLen)},${fmt(halfW)}L${fmt(halfLen)},${fmt(halfW)}L${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)}" fill="none" stroke="${safeColor(palette.bridgeParapet, '#5a4028')}" stroke-width="${fmt(Math.max(0.42, 1.65 * unitScale))}" stroke-linecap="round" stroke-linejoin="round"/>` +
+          `<line x1="0" y1="${fmt(-halfW)}" x2="0" y2="${fmt(halfW)}" stroke="${parapetColor}" stroke-opacity="0.24" stroke-width="${fmt(Math.max(0.24, parapetW * 0.65))}"/>` +
+          `<path d="M${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)}L${fmt(-halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)}M${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}L${fmt(-halfLen)},${fmt(halfW)}L${fmt(halfLen)},${fmt(halfW)}L${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(parapetW)}" stroke-linecap="round" stroke-linejoin="round"/>` +
           `</g>`,
       );
     }
@@ -5434,39 +5612,64 @@ export function buildStreetLayoutSvg(
     parts.push(`<g id="street-market-stalls">${stallItems.join('')}</g>`);
   }
 
-  // 6c. Layered botanical trees (`trees`: `park` / `avenue` / `grove`)
+  // 6c. Multi-lobe clustered canopy trees (`trees`: `park` / `avenue` / `grove`)
   if (hasExplicitTrees && layout.trees) {
-    const treeItems: string[] = [];
     const tShadow = safeColor(palette.treeShadow, 'rgba(66,46,24,0.2)');
     const tDark = safeColor(palette.treeCanopyDark, '#6f8554');
     const tMid = safeColor(palette.treeCanopyMid, '#8ea36d');
     const tLight = safeColor(palette.treeCanopyLight, '#adc087');
     const tAve = safeColor(palette.treeAvenueFill, '#839b66');
     const tStroke = safeColor(palette.treeStroke, '#435737');
-    const baseTreeSw = Math.max(0.22, 0.72 * unitScale);
+    const baseTreeSw = fmt(Math.max(0.18, 0.56 * unitScale));
+
+    const shadowItems: string[] = [];
+    const darkItems: string[] = [];
+    const midItems: string[] = [];
+    const aveItems: string[] = [];
+    const lightItems: string[] = [];
+    const outlineItems: string[] = [];
 
     for (let i = 0; i < layout.trees.length; i += 1) {
       const t = layout.trees[i];
       const [tx, ty] = t.position;
-      const r = Math.max(0.55, t.radius);
-      const sw = fmt(Math.min(r * 0.28, baseTreeSw));
-      treeItems.push(
-        `<circle cx="${fmt(tx + r * 0.34)}" cy="${fmt(ty + r * 0.4)}" r="${fmt(r * 1.02)}" fill="${tShadow}"/>`,
-      );
-      if (t.kind === 'avenue') {
-        treeItems.push(
-          `<circle cx="${fmt(tx)}" cy="${fmt(ty)}" r="${fmt(r)}" fill="${tAve}" stroke="${tStroke}" stroke-width="${sw}"/>`,
-          `<circle cx="${fmt(tx - r * 0.24)}" cy="${fmt(ty - r * 0.24)}" r="${fmt(r * 0.46)}" fill="${tLight}"/>`,
-        );
-      } else {
-        treeItems.push(
-          `<circle cx="${fmt(tx + r * 0.2)}" cy="${fmt(ty + r * 0.22)}" r="${fmt(r * 0.86)}" fill="${tDark}"/>`,
-          `<circle cx="${fmt(tx)}" cy="${fmt(ty)}" r="${fmt(r * 0.94)}" fill="${tMid}" stroke="${tStroke}" stroke-width="${sw}"/>`,
-          `<circle cx="${fmt(tx - r * 0.26)}" cy="${fmt(ty - r * 0.26)}" r="${fmt(r * 0.54)}" fill="${tLight}"/>`,
-        );
+      const geom = computeTreeCanopyLobes(tx, ty, t.radius, i, t.kind);
+      const sx = tx + geom.shadowDx;
+      const sy = ty + geom.shadowDy;
+      for (let li = 0; li < geom.lobes.length; li += 1) {
+        const lobe = geom.lobes[li];
+        const rFmt = fmt(lobe.r);
+        shadowItems.push(`<circle cx="${fmt(sx + lobe.dx)}" cy="${fmt(sy + lobe.dy)}" r="${rFmt}"/>`);
+        const circleSvg = `<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${rFmt}"/>`;
+        outlineItems.push(circleSvg);
+        if (lobe.tone === 'dark') {
+          darkItems.push(circleSvg);
+        } else if (lobe.tone === 'light') {
+          lightItems.push(circleSvg);
+        } else if (t.kind === 'avenue') {
+          aveItems.push(circleSvg);
+        } else {
+          midItems.push(circleSvg);
+        }
       }
+      lightItems.push(
+        `<circle cx="${fmt(tx + geom.highlightDx)}" cy="${fmt(ty + geom.highlightDy)}" r="${fmt(geom.highlightR)}"/>`,
+      );
     }
-    parts.push(`<g id="street-trees">${treeItems.join('')}</g>`);
+
+    const treeGroups: string[] = [];
+    if (shadowItems.length > 0) treeGroups.push(`<g fill="${tShadow}">${shadowItems.join('')}</g>`);
+    if (darkItems.length > 0) treeGroups.push(`<g fill="${tDark}">${darkItems.join('')}</g>`);
+    if (outlineItems.length > 0) {
+      treeGroups.push(
+        `<g fill="none" stroke="${tStroke}" stroke-opacity="0.58" stroke-width="${baseTreeSw}">${outlineItems.join('')}</g>`,
+      );
+    }
+    if (midItems.length > 0) treeGroups.push(`<g fill="${tMid}">${midItems.join('')}</g>`);
+    if (aveItems.length > 0) treeGroups.push(`<g fill="${tAve}">${aveItems.join('')}</g>`);
+    if (lightItems.length > 0) treeGroups.push(`<g fill="${tLight}">${lightItems.join('')}</g>`);
+    if (treeGroups.length > 0) {
+      parts.push(`<g id="street-trees">${treeGroups.join('')}</g>`);
+    }
   }
 
   // 7. Multi-ring stone fortifications (`walls`, falling back gracefully to `wall`; strictly omitted when empty)
@@ -5604,10 +5807,10 @@ export function buildStreetLayoutSvg(
     );
     const distFill = safeColor(palette.districtLabelFill, 'rgba(78,54,32,0.56)');
     const distHalo = safeColor(palette.districtLabelHalo, 'rgba(250,242,224,0.86)');
-    const distItems = labelSolution.districts.map(
-      (dl, idx) =>
-        `<text id="street-district-${idx}" data-district-kind="${escapeXmlAttr(dl.label.kind)}" x="${fmt(dl.position[0])}" y="${fmt(dl.position[1])}" text-anchor="middle" dominant-baseline="central" font-family="${distFamily}" font-size="${fmt(dl.fontSize)}" font-weight="600" letter-spacing="2.2" fill="${distFill}" stroke="${distHalo}" stroke-width="2.8" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(dl.label.name)}</text>`,
-    );
+    const distItems = labelSolution.districts.map((dl, idx) => {
+      const tracking = fmt(resolveDistrictLabelTracking(dl.label.name, 1));
+      return `<text id="street-district-${idx}" data-district-kind="${escapeXmlAttr(dl.label.kind)}" x="${fmt(dl.position[0])}" y="${fmt(dl.position[1])}" text-anchor="middle" dominant-baseline="central" font-family="${distFamily}" font-size="${fmt(dl.fontSize)}" font-weight="600" letter-spacing="${tracking}" fill="${distFill}" stroke="${distHalo}" stroke-width="2.6" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(dl.label.name)}</text>`;
+    });
     parts.push(`<g id="street-district-labels">${distItems.join('')}</g>`);
   }
 

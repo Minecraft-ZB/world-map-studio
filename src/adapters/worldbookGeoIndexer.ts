@@ -490,10 +490,15 @@ function parseLocaleNumber(raw: string): number | undefined {
 }
 
 function stripParentheticalTags(raw: string): string {
-  return raw
-    .replace(/[（(][^()（）]{0,24}[）)]/g, '')
-    .replace(/[[【][^[\]【】]{0,20}[\]】]/g, '')
-    .trim();
+  let current = raw;
+  for (let i = 0; i < 4; i += 1) {
+    const next = current
+      .replace(/[（(][^()（）]{0,120}[）)]/g, '')
+      .replace(/[[【][^[\]【】]{0,120}[\]】]/g, '');
+    if (next === current) break;
+    current = next;
+  }
+  return current.trim();
 }
 
 /**
@@ -954,11 +959,11 @@ const ANCHOR_KIND_RULES: ReadonlyArray<{ kind: WorldbookAnchorKind; re: RegExp }
   { kind: 'snow', re: /(?:冰原|雪原|冰川|极地|冰盖|永冻冰|glacier|snowfield|ice\s*sheet)/i },
   { kind: 'tundra', re: /(?:冻土|苔原|寒原|冻原|荒原|tundra|permafrost)/i },
   { kind: 'farmland', re: /(?:农田|粮仓|沃野|耕地|田园|农场|种植园|farmland|cropland|orchard)/i },
+  { kind: 'basin', re: /(?:盆地|裂谷|大峡谷|峡谷|洼地|河谷|basin|valley|rift|canyon)/i },
+  { kind: 'plains', re: /(?:大草原|平原|草原|牧场|草场|原野|plains|steppe|grassland|savanna|prairie)/i },
   { kind: 'plateau', re: /(?:高原|台地|高地|plateau|highland|mesa)/i },
   { kind: 'mountain', re: /(?:山脉|山系|雪山|火山|主峰|高峰|山峰|山岭|山口|山岳|mountain|peak|range|volcano)/i },
   { kind: 'hill', re: /(?:丘陵|岗地|山丘|高丘|hill|hills)/i },
-  { kind: 'basin', re: /(?:盆地|裂谷|大峡谷|峡谷|洼地|河谷|basin|valley|rift|canyon)/i },
-  { kind: 'plains', re: /(?:大草原|平原|草原|牧场|草场|原野|plains|steppe|grassland|savanna|prairie)/i },
   { kind: 'lake', re: /(?:大湖|内陆湖|咸水湖|淡水湖|湖泊|湖|lake|lagoon)/i },
   { kind: 'river', re: /(?:大河|河流|江河|河系|流域|运河|河口|三角洲|水系|river|estuary|delta|canal)/i },
   { kind: 'sea', re: /(?:大洋|海洋|海域|内海|海湾|海峡|洋|sea|ocean|bay|gulf|strait)/i },
@@ -982,26 +987,35 @@ function classifyAnchorKind(
     }
   }
 
-  // Priority 2: entity name suffix / keywords
+  // Priority 2: entity name suffix / keywords (check low-relief biomes/basins BEFORE mountain/plateau!)
   const cleanName = name.trim();
   if (/(?:帝国|王国|共和国|联邦|公国|汗国|酋长国|教国|联合体)$/.test(cleanName)) {
     return 'polity';
+  }
+  if (/(?:沙漠|大漠|戈壁|荒漠|赤漠|沙海|沙丘)$/.test(cleanName)) return 'desert';
+  if (/(?:沼泽|湿地|水泽|泥潭)$/.test(cleanName)) return 'wetland';
+  if (/(?:冰原|雪原|冰川)$/.test(cleanName)) return 'snow';
+  if (/(?:冻土|苔原|寒原|冻原|荒原)$/.test(cleanName)) return 'tundra';
+  if (/(?:盆地|峡谷|裂谷|谷地|洼地)$/.test(cleanName)) return 'basin';
+  if (/(?:农田|粮仓|沃野)$/.test(cleanName)) return 'farmland';
+  if (/(?:平原|大草原|草原|原野)$/.test(cleanName)) return 'plains';
+  if (/(?:雨林|丛林)$/.test(cleanName)) return 'tropical_forest';
+  if (/(?:针叶林|泰加林|松林)$/.test(cleanName)) return 'taiga';
+  if (/(?:森林|林海|密林|树海)$/.test(cleanName)) return 'forest';
+  if (/(?:沙海|沙漠|大漠|戈壁|荒漠|沙丘)/.test(cleanName) && !/(?:城|市|镇|村|堡|关|港)$/.test(cleanName)) {
+    return 'desert';
+  }
+  if (/(?:盆地|沼泽|湿地|苔原|冻原|平原)/.test(cleanName) && !/(?:城|市|镇|村|堡|关|港)$/.test(cleanName)) {
+    if (/盆地/.test(cleanName)) return 'basin';
+    if (/沼泽|湿地/.test(cleanName)) return 'wetland';
+    if (/苔原|冻原/.test(cleanName)) return 'tundra';
+    return 'plains';
   }
   if (/(?:山脉|雪山|主峰|高峰|山峰|山岭|火山|峰|岭|山)$/.test(cleanName)) {
     return 'mountain';
   }
   if (/(?:高原|高地|台地)$/.test(cleanName)) return 'plateau';
   if (/(?:丘陵|山丘)$/.test(cleanName)) return 'hill';
-  if (/(?:盆地|峡谷|裂谷|谷地)$/.test(cleanName)) return 'basin';
-  if (/(?:雨林|丛林)$/.test(cleanName)) return 'tropical_forest';
-  if (/(?:针叶林|泰加林|松林)$/.test(cleanName)) return 'taiga';
-  if (/(?:森林|林海|密林|树海)$/.test(cleanName)) return 'forest';
-  if (/(?:沙漠|大漠|戈壁|荒漠|沙海)$/.test(cleanName)) return 'desert';
-  if (/(?:沼泽|湿地|水泽)$/.test(cleanName)) return 'wetland';
-  if (/(?:冰原|雪原|冰川)$/.test(cleanName)) return 'snow';
-  if (/(?:冻土|苔原|荒原)$/.test(cleanName)) return 'tundra';
-  if (/(?:农田|粮仓|沃野)$/.test(cleanName)) return 'farmland';
-  if (/(?:平原|草原)$/.test(cleanName)) return 'plains';
   if (/(?:海峡|海湾|大洋|海洋|海域|内海|海|洋|湾)$/.test(cleanName)) return 'sea';
   if (/(?:湖泊|大湖|盐湖|湖)$/.test(cleanName)) return 'lake';
   if (/(?:大河|河流|江|河|运河|水道|水系)$/.test(cleanName)) return 'river';
@@ -2478,9 +2492,23 @@ export function queryWorldbookForCity(
   }
 
   // Analyze walls, water, morphology, scale, prosperity, districts, streets, landmarks
+  // Read full long entries (up to 12,000 chars each) so 3,000+ char multi-district entries are NEVER truncated!
   const combinedCorpus = matchedEntries
-    .map((e) => `${e.cleanTitle}\n${e.content.slice(0, 1200)}`)
+    .map((e) => `${e.cleanTitle}\n${e.content.slice(0, 12_000)}`)
     .join('\n');
+
+  const isInlandNoSea =
+    /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i.test(
+      combinedCorpus,
+    );
+  const hasTerraceClue =
+    /(?:台地|高地|阶梯|层台|台城|坡地|依山而建|高低错落|高差|起伏|丘陵|highland|terrace|hilltop|tiered)/i.test(
+      combinedCorpus,
+    );
+  const hasAqueductOrBridgeClue =
+    /(?:绕经|引水渠|水渠|拱桥|石桥|跨河|渡口|支流|运河|河道|河畔|河岸|aqueduct|canal|arch\s*bridge)/i.test(
+      combinedCorpus,
+    );
 
   const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(combinedCorpus);
   const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(combinedCorpus);
@@ -2510,12 +2538,24 @@ export function queryWorldbookForCity(
     suggestedWaterMode = 'canal_network';
   } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(combinedCorpus)) {
     suggestedWaterMode = 'river_island';
-  } else if (/(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(combinedCorpus)) {
+  } else if (
+    !isInlandNoSea &&
+    /(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(
+      combinedCorpus,
+    )
+  ) {
     suggestedWaterMode = 'coastal_harbor';
-  } else if (/(?:穿城河|穿城大河|横贯.*河|流经.*城|跨河大桥|河畔|河岸|运河|码头|river|canal)/i.test(combinedCorpus)) {
+  } else if (
+    hasAqueductOrBridgeClue ||
+    /(?:穿城河|穿城大河|横贯.*河|流经.*城|跨河大桥|河畔|河岸|运河|码头|river|canal)/i.test(
+      combinedCorpus,
+    )
+  ) {
     suggestedWaterMode = 'through_river';
   } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(combinedCorpus)) {
     suggestedWaterMode = 'moat_ring';
+  } else if (isInlandNoSea) {
+    suggestedWaterMode = 'none';
   }
 
   let suggestedMorphology: CityMorphology | undefined;
@@ -2523,7 +2563,7 @@ export function queryWorldbookForCity(
     suggestedMorphology = 'imperial_grid';
   } else if (suggestedWaterMode === 'canal_network' || suggestedWaterMode === 'river_island') {
     suggestedMorphology = 'canal_venice';
-  } else if (suggestedWaterMode === 'coastal_harbor') {
+  } else if (!isInlandNoSea && suggestedWaterMode === 'coastal_harbor') {
     suggestedMorphology = 'crescent_harbor';
   } else if (suggestedWaterMode === 'through_river') {
     suggestedMorphology = 'river_metropolis';
@@ -2606,11 +2646,15 @@ export function queryWorldbookForCity(
       parentPolity: inferredParentPolity,
       mode: 'landmark',
     });
+    const hasPhysicalBuildingSuffix =
+      /(?:官署|衙署|府|院|馆|阁|堂|殿|宫|楼|塔|坊|铺|站|营|署|所|市|行|庄|堡|祠|庙|寺|场|栈|厅|司|局|库|仓|桥|门|关|台|苑|园|窑|厂|炉|港|坞|陵|墓|坛|祠)$/.test(
+        cleanedName,
+      );
     if (
       cleanedName.length < 2 ||
       cleanedName.length > 14 ||
       isCityNoiseTitle(cleanedName) ||
-      NON_PHYSICAL_FEATURE_NAME_RE.test(cleanedName) ||
+      (!hasPhysicalBuildingSuffix && NON_PHYSICAL_FEATURE_NAME_RE.test(cleanedName)) ||
       GENERIC_NON_PLACE_WORDS.has(cleanedName) ||
       TRAILING_META_SEGMENT_RE.test(cleanedName)
     ) {
@@ -2638,6 +2682,228 @@ export function queryWorldbookForCity(
       }
     }
     return -1;
+  };
+
+  const splitOutsideParens = (rawValue: string): string[] => {
+    const out: string[] = [];
+    let buf = '';
+    let depth = 0;
+    for (let i = 0; i < rawValue.length; i += 1) {
+      const ch = rawValue[i];
+      if (ch === '(' || ch === '（' || ch === '[' || ch === '【' || ch === '「' || ch === '『') {
+        depth += 1;
+        buf += ch;
+      } else if (
+        ch === ')' ||
+        ch === '）' ||
+        ch === ']' ||
+        ch === '】' ||
+        ch === '」' ||
+        ch === '』'
+      ) {
+        depth = Math.max(0, depth - 1);
+        buf += ch;
+      } else if (
+        depth === 0 &&
+        (ch === '；' ||
+          ch === ';' ||
+          ch === '、' ||
+          ch === '/' ||
+          ch === '／' ||
+          ch === '，' ||
+          ch === ',' ||
+          ch === '|' ||
+          ch === '｜')
+      ) {
+        const piece = buf.trim();
+        if (piece) out.push(piece);
+        buf = '';
+      } else {
+        buf += ch;
+      }
+    }
+    const tail = buf.trim();
+    if (tail) out.push(tail);
+    return out;
+  };
+
+  const stripLeadingVerboseItemPrefix = (rawItem: string): string =>
+    rawItem
+      .replace(/^(?:[-*•·+]\s*)/, '')
+      .replace(/\*\*/g, '')
+      .replace(/^(?:例如|比如|譬如|包括|包含|主要有|设有|建有|拥有|常见|分布着|坐落着|位于|如|及|以及|还有|含)\s*/g, '')
+      .replace(/[。！!？?等]+$/g, '')
+      .trim();
+
+  const inferDistrictRingFromSemantics = (
+    heading: string,
+    rawDescriptor: string,
+  ): CityLandmarkRingHint | undefined => {
+    const text = `${heading} ${rawDescriptor}`;
+    if (
+      /(?:王宫|皇宫|帝宫|宫殿|宫城|皇城|内廷|禁城|禁苑|紫禁|御苑|王室|皇室|元首|最高法院|大法院|最高议政|palace|imperial\s*core|royal)/i.test(
+        text,
+      )
+    ) {
+      return 'palace';
+    }
+    if (
+      /(?:内城|内环|核心环|贵族|官署|政务|行政|议会|议政|枢密|元老|部省|学院|学宫|大学|圣殿|大教堂|神殿|神庙|教堂|图书馆|档案馆|academy|cathedral|chancery|noble|inner\s*(?:ring|wall|city))/i.test(
+        text,
+      )
+    ) {
+      return 'inner';
+    }
+    if (/(?:中城|中环|中圈|内郭|商会总|行会总|middle\s*(?:ring|wall|city))/i.test(text)) {
+      return 'middle';
+    }
+    if (
+      /(?:外城|外环|外郭|外圈|关厢|集市|市集|商业|商贸|交易|市场|工坊|匠作|锻造|手工|公会|酒馆|旅店|客栈|黑市|暗市|暗巷|贫民|平民|下城|码头|货栈|仓库|城门|兵营|卫戍|军营|market|workshop|guild|tavern|inn|black\s*market|outer\s*(?:ring|wall|city))/i.test(
+        text,
+      )
+    ) {
+      return 'outer';
+    }
+    return undefined;
+  };
+
+  const inferLandmarkRingFromCategory = (
+    category: CityLandmarkCategory,
+  ): CityLandmarkRingHint | undefined => {
+    if (category === 'palace') return 'palace';
+    if (category === 'academy' || category === 'cathedral' || category === 'library') {
+      return 'inner';
+    }
+    if (
+      category === 'market' ||
+      category === 'smith' ||
+      category === 'adventurer_guild' ||
+      category === 'alchemy_guild' ||
+      category === 'tavern' ||
+      category === 'inn' ||
+      category === 'black_market' ||
+      category === 'guardhouse' ||
+      category === 'harbor' ||
+      category === 'station'
+    ) {
+      return 'outer';
+    }
+    return undefined;
+  };
+
+  const NON_DISTRICT_SECTION_TITLE_RE =
+    /^(?:总览|概览|概要|简介|介绍|说明|备注|背景|历史|沿革|地理|地形|水系|地理与水利|水利|气候|交通|路线|交通与方位|方位|比例尺|坐标|规则|注意事项|目录|索引|总结|小结|城防|治安|经济|文化|宗教|人口|建筑风格|城市布局|整体格局|整体布局|城市概览)$/;
+
+  const parseDistrictHeadingLine = (
+    rawLine: string,
+  ): { cleanName: string; descriptor: string } | null => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.length > 160) return null;
+
+    // Pattern A: `1. 【XX区（...）】` / `1、【XX区】` / `【1. XX区】` / `① 【XX区】`
+    const mNumBracket =
+      /^(?:[-*•·]\s*)?(?:\d+\s*[.、)）]\s*|（\d+）\s*|\(\d+\)\s*|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]\s*)?[[【]\s*([^\]】]+?)\s*[\]】]\s*[:：\-—]?\s*(.*)$/.exec(
+        trimmed,
+      );
+    // Pattern B: `一、XX区（...）` / `二、XX区`
+    const mCnNum =
+      /^(?:[一二三四五六七八九十百]{1,3})\s*[、.．]\s*(?:\*\*)?([^:：*]{2,42})(?:\*\*)?\s*[:：]?\s*$/.exec(
+        trimmed,
+      );
+    // Pattern C: `### XX区（...）` / `#### XX区`
+    const mMd = /^#{2,6}\s*(?:\d+[.、)）]\s*)?(.+?)\s*#*$/.exec(trimmed);
+    // Pattern D: `**1. XX区（...）**` / `**XX区**`
+    const mBold =
+      /^(?:[-*•·]\s*)?\*\*\s*(?:\d+[.、)）]\s*)?([^*]{2,48}?)\s*\*\*\s*[:：]?\s*$/.exec(trimmed);
+
+    const rawCandidate =
+      mNumBracket?.[1] ?? mCnNum?.[1] ?? mMd?.[1] ?? mBold?.[1] ?? null;
+    if (!rawCandidate) return null;
+    const isExplicitDistrictShape = Boolean(
+      mNumBracket || mCnNum || /(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|市|带)$/.test(stripParentheticalTags(rawCandidate)),
+    );
+    if (!isExplicitDistrictShape) return null;
+
+    const inner = rawCandidate
+      .trim()
+      .replace(/^(?:\d+\s*[.、)）]\s*|[一二三四五六七八九十]{1,2}\s*[、.．]\s*|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]\s*)/, '')
+      .replace(/\*\*/g, '')
+      .trim();
+
+    // Capture parenthetical descriptor before stripping
+    const parenMatches = inner.match(/[（(]([^()（）]*)[）)]/g) ?? [];
+    const descriptorParts = parenMatches.map((p) => p.slice(1, -1).trim());
+    if (mNumBracket?.[2]) descriptorParts.push(mNumBracket[2].trim());
+    const descriptor = descriptorParts.join(' ');
+
+    const cleanName = stripParentheticalTags(inner)
+      .replace(/[:：\-—·\s]+$/g, '')
+      .trim();
+
+    if (
+      cleanName.length < 2 ||
+      cleanName.length > 14 ||
+      NON_DISTRICT_SECTION_TITLE_RE.test(cleanName) ||
+      isCityNoiseTitle(cleanName) ||
+      NON_PHYSICAL_FEATURE_NAME_RE.test(cleanName)
+    ) {
+      return null;
+    }
+
+    // Reject obvious field labels formatted in brackets/bold like `【核心地标】`
+    if (/^(?:核心地标|特色地标|特殊地点|主要建筑|代表建筑|街道举例|主要街道|代表街道|街道|地点|地标|地理与水利|水系|水利)$/.test(cleanName)) {
+      return null;
+    }
+
+    // Must either look like a district name suffix OR be explicitly numbered bracket heading
+    const hasDistrictSuffix =
+      /(?:区|环|城|坊|园|苑|港|关|厢|湾|岛|台|殿|署|院|街|带|市|郭)$/.test(cleanName);
+    const hasLeadingOrdinal =
+      /^(?:\d+\s*[.、)）]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]|[一二三四五六七八九十]+\s*[、.．]|【\s*\d+\s*[.、])/.test(
+        trimmed,
+      );
+    if (!hasDistrictSuffix && !hasLeadingOrdinal) return null;
+
+    return { cleanName, descriptor };
+  };
+
+  const STRUCTURED_LANDMARK_FIELD_RE =
+    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:核心地标|特色地标|标志地标|主要地标|特殊地点|重要地点|代表地点|主要建筑|代表建筑|核心建筑|标志建筑|代表性建筑|重点建筑|主要场所|关键地点|地标建筑|地点|地标|建筑)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const STRUCTURED_STREET_FIELD_RE =
+    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:街道举例|代表街道|主要街道|著名街道|核心街道|道路举例|主要道路|常见街道|街巷举例|街道|街巷|道路)(?:\*\*)?\s*[:：]\s*(.+)$/;
+  const STRUCTURED_HYDRO_FIELD_RE =
+    /^(?:[-*•·+]\s*)?(?:\*\*)?(?:地理与水利|地形与水利|水系与地理|地理水系|水系|水利|地理|地形|地势|位置与地形)(?:\*\*)?\s*[:：]\s*(.+)$/;
+
+  const sanitizeShortLandmarkToken = (rawItem: string): string => {
+    let s = stripLeadingVerboseItemPrefix(rawItem);
+    // Strip parenthetical explanations
+    s = stripParentheticalTags(s);
+    // If item carries `roleLabel: RealName` or `RealName: long description`, pick the concise name
+    const cIdx = findColonOutsideBrackets(s);
+    if (cIdx > 0) {
+      const left = s.slice(0, cIdx).trim();
+      const right = s.slice(cIdx + 1).trim();
+      if (
+        /^(?:地标|核心|特色|建筑|酒馆|旅店|公会|黑市|市场|集市|工坊|神殿|圣殿|学院|图书馆|王宫|皇宫)$/.test(
+          left,
+        ) &&
+        right.length >= 2 &&
+        right.length <= 12
+      ) {
+        s = right;
+      } else if (left.length >= 2) {
+        s = left;
+      }
+    }
+    // Strip trailing dash commentary
+    s = s.split(/\s*[—–]\s*/)[0]?.trim() ?? s;
+    s = s.replace(/^[「『“"'`《]+|[」』”"'`》]+$/g, '').trim();
+    s = s.replace(/^[:：\-—·\s]+|[:：\-—·\s。！!？?等]+$/g, '').trim();
+    if (s.length > 10) {
+      const head = s.split(/[，,。；;！？!?\s]+/)[0]?.trim() ?? s;
+      if (head.length >= 2 && head.length <= 12) s = head;
+    }
+    return s;
   };
 
   for (const entry of matchedEntries) {
@@ -2720,12 +2986,82 @@ export function queryWorldbookForCity(
       }
     }
 
-    // Also scan concise bullet lines inside matched city entries for embedded landmark buildings
-    if (entry.bucket === 'cities' && landmarks.length < 32) {
-      const bodyLines = entry.content.split(/\r?\n/);
-      for (const rawLine of bodyLines) {
-        const lineTrimmed = rawLine.trim();
-        if (!/^[-*•·]/.test(lineTrimmed)) continue;
+    // Deep multi-district structured scan across FULL entry text (handles 3,000+ char single-entry capitals!)
+    const bodyLines = entry.content.split(/\r?\n/);
+    let currentDistrictName: string | undefined;
+    let currentDistrictRing: CityLandmarkRingHint | undefined = ringHint;
+
+    for (const rawLine of bodyLines) {
+      const lineTrimmed = rawLine.trim();
+      if (!lineTrimmed) continue;
+
+      // 1) District heading line (e.g. `1. 【XX区（...）】`, `【2. XX区】`, `一、XX区`, `### XX区`)
+      const districtHeading = parseDistrictHeadingLine(lineTrimmed);
+      if (districtHeading) {
+        addDistrict(districtHeading.cleanName);
+        currentDistrictName = districtHeading.cleanName;
+        currentDistrictRing =
+          inferDistrictRingFromSemantics(
+            districtHeading.cleanName,
+            districtHeading.descriptor,
+          ) ??
+          inferLandmarkRingHint(districtHeading.cleanName, districtHeading.descriptor) ??
+          ringHint;
+        continue;
+      }
+
+      // 2) Structured Landmark field (`核心地标:` / `特殊地点:` / `主要建筑:` / `代表建筑:` / `地点:` / `地标:`)
+      const lmFieldMatch = STRUCTURED_LANDMARK_FIELD_RE.exec(lineTrimmed);
+      if (lmFieldMatch?.[1] && landmarks.length < 48) {
+        const items = splitOutsideParens(lmFieldMatch[1]);
+        for (const rawItem of items) {
+          if (landmarks.length >= 48) break;
+          const cleanItem = sanitizeShortLandmarkToken(rawItem);
+          if (cleanItem.length < 2 || cleanItem.length > 12) continue;
+          if (/[[\]【】]/.test(cleanItem)) continue;
+          if (isCityNoiseTitle(cleanItem)) continue;
+          const cat = inferLandmarkCategory(cleanItem, rawItem);
+          const itemRing =
+            inferDistrictRingFromSemantics(cleanItem, rawItem) ??
+            currentDistrictRing ??
+            inferLandmarkRingFromCategory(cat);
+          const itemSummary =
+            /[（(]([^()（）]{3,78})[）)]/.exec(rawItem)?.[1]?.trim() ??
+            (currentDistrictName ? `位于${currentDistrictName}` : undefined);
+          addLandmark({
+            name: cleanItem,
+            category: cat,
+            ...(itemRing ? { ringHint: itemRing } : {}),
+            ...(itemSummary ? { summary: itemSummary.slice(0, 78) } : {}),
+            sourceEntryUid: entry.uid,
+          });
+        }
+        continue;
+      }
+
+      // 3) Structured Street field (`街道举例:` / `主要街道:` / `街道:`)
+      const stFieldMatch = STRUCTURED_STREET_FIELD_RE.exec(lineTrimmed);
+      if (stFieldMatch?.[1] && streets.length < 28) {
+        const items = splitOutsideParens(stFieldMatch[1]);
+        for (const rawItem of items) {
+          if (streets.length >= 28) break;
+          const cleanSt = sanitizeShortLandmarkToken(rawItem);
+          if (cleanSt.length >= 2 && cleanSt.length <= 12) {
+            addStreet(cleanSt);
+          }
+        }
+        continue;
+      }
+
+      // 4) Structured Hydro/Terrain field (`地理与水利:` / `水系:` / `地形:`)
+      const hydroFieldMatch = STRUCTURED_HYDRO_FIELD_RE.exec(lineTrimmed);
+      if (hydroFieldMatch?.[1]) {
+        // Already included in combinedCorpus full scan; skip treating it as a landmark bullet
+        continue;
+      }
+
+      // 5) Concise bullet lines inside matched city entries for embedded landmark buildings
+      if (entry.bucket === 'cities' && landmarks.length < 48 && /^[-*•·]/.test(lineTrimmed)) {
         const bulletBody = lineTrimmed.replace(/^[-*•·]\s*/, '').replace(/\*\*/g, '').trim();
         // Split on `:`/`：` strictly OUTSIDE `[...]`/`【...】`/`(...)` so `[px: 123, 456]` is never cut in half!
         const bColon = findColonOutsideBrackets(bulletBody);
@@ -2744,7 +3080,10 @@ export function queryWorldbookForCity(
         if (cleanHead.length >= 2 && cleanHead.length <= 12 && !isCityNoiseTitle(cleanHead)) {
           const cat = inferLandmarkCategory(cleanHead, '');
           if (cat !== 'custom') {
-            const lineRing = inferLandmarkRingHint(rawHead, bulletBody) ?? ringHint;
+            const lineRing =
+              inferLandmarkRingHint(rawHead, bulletBody) ??
+              currentDistrictRing ??
+              inferLandmarkRingFromCategory(cat);
             const lineSummary =
               bColon > 0 ? bulletBody.slice(bColon + 1).trim().slice(0, 78) : undefined;
             addLandmark({
@@ -2756,26 +3095,26 @@ export function queryWorldbookForCity(
             });
           }
         }
-        if (landmarks.length >= 32) break;
       }
     }
 
     // Scan entry text for named streets
-    if (streets.length < 18) {
+    if (streets.length < 28) {
       let m: RegExpExecArray | null;
       STREET_NAME_EXTRACT_RE.lastIndex = 0;
       while ((m = STREET_NAME_EXTRACT_RE.exec(entry.content)) !== null) {
         addStreet(m[1]);
-        if (streets.length >= 18) break;
+        if (streets.length >= 28) break;
       }
     }
   }
 
   // Build compact aggregatedText up to ~12,000 chars across ALL matched entries (up to maxEntries)
+  // Allow single long entries up to 6,000 chars instead of chopping them at 900 chars!
   const perEntryBudget = clamp(
     Math.floor((MAX_CITY_AGGREGATED_CHARS - matchedEntries.length * 32) / matchedEntries.length),
     180,
-    900,
+    6000,
   );
   const aggregatedParts: string[] = [];
   let usedChars = 0;
@@ -2830,6 +3169,12 @@ export function queryWorldbookForCity(
 
   const introPieces = [scaleZh, morphZh, wallZh, waterZh].filter(Boolean);
   promptSegments.push(`${targetClean}是一座${introPieces.join('、')}的城市。`);
+  if (isInlandNoSea) {
+    promptSegments.push('内陆无海。');
+  }
+  if (hasTerraceClue) {
+    promptSegments.push('地势特征：台地高地阶梯起伏，城池依地势错落布局。');
+  }
 
   // Category cue map matching `parseCityBlueprintPrompt`'s `LANDMARK_KEYWORD_RULES`
   // so landmarks classified from entry body text retain both name & category in 0-cost parsing.
@@ -2915,7 +3260,7 @@ export function queryWorldbookForCity(
     palace: [],
     general: [],
   };
-  for (const lm of landmarks.slice(0, 28)) {
+  for (const lm of landmarks.slice(0, 48)) {
     const bucketKey = lm.ringHint ?? 'general';
     byRing[bucketKey].push(formatLandmarkToken(lm));
   }
@@ -2923,7 +3268,7 @@ export function queryWorldbookForCity(
     promptSegments.push(`城内重要地标建筑：${byRing.general.join('、')}。`);
   }
   if (streets.length > 0) {
-    promptSegments.push(`主要命名街道：${streets.slice(0, 12).join('、')}。`);
+    promptSegments.push(`主要命名街道：${streets.slice(0, 24).join('、')}。`);
   }
   if (byRing.outer.length > 0) {
     promptSegments.push(`外城有${byRing.outer.join('、')}。`);
@@ -2938,7 +3283,7 @@ export function queryWorldbookForCity(
     promptSegments.push(`宫城有${byRing.palace.join('、')}。`);
   }
   if (districts.length > 0) {
-    promptSegments.push(`主要街区与环带：${districts.slice(0, 14).join('、')}。`);
+    promptSegments.push(`城区有：${districts.slice(0, 24).join('、')}。`);
   }
 
   return {
@@ -3038,7 +3383,7 @@ export function buildGeographySculptPlanFromWorldbook(
   sceneWidth: number,
   sceneHeight: number,
   backdropBounds?: BBox,
-  options?: { hasBackdrop?: boolean },
+  options?: { hasBackdrop?: boolean; forceSculptOnBackdrop?: boolean },
 ): WorldbookGeographySculptPlan {
   const safeW = Math.max(1, Number.isFinite(sceneWidth) ? sceneWidth : 1600);
   const safeH = Math.max(1, Number.isFinite(sceneHeight) ? sceneHeight : 1000);
@@ -3056,6 +3401,8 @@ export function buildGeographySculptPlanFromWorldbook(
   const bw = Math.max(1, bounds[2] - bx0);
   const bh = Math.max(1, bounds[3] - by0);
   const diag = Math.hypot(bw, bh);
+  const safeSemanticOnly =
+    options?.hasBackdrop === true && !options?.forceSculptOnBackdrop;
 
   const toWorld = (nx: number, ny: number): Vec2 => [
     round2(bx0 + clamp(nx, 0, 1) * bw),
@@ -3266,6 +3613,32 @@ export function buildGeographySculptPlanFromWorldbook(
     }
   }
 
+  if (safeSemanticOnly) {
+    // Backdrop-safe semantic empower: preserve user artwork completely!
+    // Return scaleConfig, non-duplicate settlements, realms & preferred routes ONLY.
+    const sculptInput: GeographySculptInput = {
+      baseLandFill: false,
+      elevationAnchors: [],
+      biomeZones: [],
+      lakes: [],
+      riverSeedAnchors: [],
+      skipSyntheticRivers: true,
+      ...(scaleConfig ? { scaleOverride: scaleConfig } : {}),
+    };
+    const preferredRoutePairs: PreferredRoadPair[] = index.routes.map((r) => ({
+      fromName: r.fromName,
+      toName: r.toName,
+      kind: r.kind,
+    }));
+    return {
+      sculptInput,
+      settlementsToCreate,
+      realmsToCreate,
+      preferredRoutePairs,
+      ...(scaleConfig ? { scaleConfig } : {}),
+    };
+  }
+
   const macroSlope: GeographySculptMacroSlope | undefined =
     index.macroRelief.westToEast !== undefined ||
     index.macroRelief.northToSouth !== undefined ||
@@ -3299,7 +3672,7 @@ export function buildGeographySculptPlanFromWorldbook(
     ...(elevationAnchors.length > 0 ? { elevationAnchors } : {}),
     ...(biomeZones.length > 0 ? { biomeZones } : {}),
     ...(riverSeedAnchors.length > 0 ? { riverSeedAnchors } : {}),
-    skipSyntheticRivers: Boolean(options?.hasBackdrop),
+    skipSyntheticRivers: Boolean(options?.hasBackdrop && !options?.forceSculptOnBackdrop),
     ...(lakes.length > 0 ? { lakes } : {}),
     ...(scaleConfig ? { scaleOverride: scaleConfig } : {}),
   };

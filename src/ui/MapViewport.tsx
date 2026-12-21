@@ -55,6 +55,7 @@ import {
   computeNative1to1Scale,
   getZoomLodTier,
   panViewport,
+  resolveBackdropBounds,
   screenToWorld,
   worldToScreen,
   zoomAtPoint,
@@ -2039,40 +2040,62 @@ export function MapViewport({ studio }: MapViewportProps) {
           setHoveredEntityId(nextHover);
         }
 
-        if (activeZLayer.kind === 'bathymetry' && hit) {
-          const info = hit.terrainInfo;
-          if (
-            info &&
-            !info.isLand &&
-            !info.isLake &&
-            info.waterDepthMeters !== undefined &&
-            info.bathymetryZone
-          ) {
-            setBathymetryHover({
-              depthMeters: info.waterDepthMeters,
-              zone: info.bathymetryZone,
-              worldPoint: worldPt,
-            });
-          } else {
-            setBathymetryHover(null);
-          }
-        }
+        const insideBackdrop = !activeBackdrop
+          ? true
+          : (() => {
+              const [bx0, by0, bx1, by1] = resolveBackdropBounds(
+                activeBackdrop,
+                scene.width,
+                scene.height,
+              );
+              return (
+                worldPt[0] >= bx0 &&
+                worldPt[0] <= bx1 &&
+                worldPt[1] >= by0 &&
+                worldPt[1] <= by1
+              );
+            })();
 
-        if (shouldShowTerrainHover) {
-          const nowHover = performance.now();
-          if (nowHover - lastTerrainHoverTimeRef.current >= 45) {
-            lastTerrainHoverTimeRef.current = nowHover;
-            const sample = sampleTerrainAtPoint(scene, worldPt[0], worldPt[1]);
-            setTerrainHover((prev) => {
-              if (!sample) return prev ? null : prev;
-              if (prev && prev.summaryZh === sample.summaryZh) return prev;
-              return sample;
-            });
+        if (!insideBackdrop) {
+          setBathymetryHover(null);
+          setTerrainHover(null);
+        } else {
+          if (activeZLayer.kind === 'bathymetry' && hit) {
+            const info = hit.terrainInfo;
+            if (
+              info &&
+              !info.isLand &&
+              !info.isLake &&
+              info.waterDepthMeters !== undefined &&
+              info.bathymetryZone
+            ) {
+              setBathymetryHover({
+                depthMeters: info.waterDepthMeters,
+                zone: info.bathymetryZone,
+                worldPoint: worldPt,
+              });
+            } else {
+              setBathymetryHover(null);
+            }
+          }
+
+          if (shouldShowTerrainHover) {
+            const nowHover = performance.now();
+            if (nowHover - lastTerrainHoverTimeRef.current >= 45) {
+              lastTerrainHoverTimeRef.current = nowHover;
+              const sample = sampleTerrainAtPoint(scene, worldPt[0], worldPt[1]);
+              setTerrainHover((prev) => {
+                if (!sample) return prev ? null : prev;
+                if (prev && prev.summaryZh === sample.summaryZh) return prev;
+                return sample;
+              });
+            }
           }
         }
       }
     },
     [
+      activeBackdrop,
       activeTool,
       activeZLayer.annotations,
       activeZLayer.kind,

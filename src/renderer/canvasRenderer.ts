@@ -44,6 +44,7 @@ import {
 import {
   drawBackdropToContext,
   hasRenderableBackdrop,
+  resolveBackdropBounds,
   type CanvasBackdropSource,
 } from './backdropRenderer';
 import { computeRouteScaleComp, drawRoutes } from './drawRoutes';
@@ -316,6 +317,21 @@ export function resolveBathymetryContourColor(
   if (d <= 1200) return isDark ? '#38bdf8' : '#0284c7';
   if (d <= 2400) return isDark ? '#60a5fa' : '#1d4ed8';
   return isDark ? '#818cf8' : '#1e3a8a';
+}
+
+function applyBackdropRectClip(
+  ctx: CanvasRenderingContext2D,
+  bounds: BBox,
+): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(
+    bounds[0],
+    bounds[1],
+    Math.max(0, bounds[2] - bounds[0]),
+    Math.max(0, bounds[3] - bounds[1]),
+  );
+  ctx.clip();
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -3585,6 +3601,10 @@ export class MapCanvasRenderer {
       options.safeInsets,
     );
     const hasBackdrop = hasRenderableBackdrop(options.backdropSource);
+    const bdBounds =
+      hasBackdrop && options.backdropSource
+        ? resolveBackdropBounds(options.backdropSource.config, scene.width, scene.height)
+        : null;
     const isBackdropTracing =
       activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
 
@@ -3934,6 +3954,10 @@ export class MapCanvasRenderer {
         dpr,
       );
 
+      if (bdBounds) {
+        applyBackdropRectClip(ctx, bdBounds);
+      }
+
       if (shouldDrawBackdropHypsometricWash(scene, visibility)) {
         renderHypsometricBackdropOverlayToContext(
           ctx,
@@ -3997,18 +4021,8 @@ export class MapCanvasRenderer {
         );
       }
 
-      if (
-        scene.hasSculptedTerrain &&
-        visibility.hypsometric === true &&
-        visibility.terrain &&
-        visibility.vegetation !== false &&
-        scene.featureSymbols.length > 0
-      ) {
-        drawFeatureSymbols(ctx, scene.featureSymbols, theme, {
-          lodTier: options.disableLodFiltering ? undefined : lodTier,
-          visibleWorldBounds: visibleBounds,
-        });
-      }
+      // Phase 10 Contract ③: Never draw cartoon procedural featureSymbols (triangle peaks,
+      // stick trees, dune icons) over user hand-drawn artwork on tracing-overlay backdrops.
 
       if (visibility.realms) {
         drawRealmHighlights(
@@ -4034,6 +4048,17 @@ export class MapCanvasRenderer {
         );
       }
 
+      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+        drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+          ignoreZoomLod: options.disableLodFiltering,
+          visibleWorldBounds: visibleBounds,
+        });
+      }
+
+      if (bdBounds) {
+        ctx.restore();
+      }
+
       if (visibility.routes && scene.routes.length > 0) {
         drawRoutes(ctx, scene.routes, theme, {
           selectedEntityId: options.selectedEntityId,
@@ -4043,13 +4068,6 @@ export class MapCanvasRenderer {
           lodTier,
           disableLodFiltering: options.disableLodFiltering,
           settlements: scene.settlements,
-        });
-      }
-
-      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
-        drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
-          ignoreZoomLod: options.disableLodFiltering,
-          visibleWorldBounds: visibleBounds,
         });
       }
 
@@ -4232,6 +4250,9 @@ export class MapCanvasRenderer {
             options.viewport,
             dpr,
           );
+          if (bdBounds) {
+            applyBackdropRectClip(ctx, bdBounds);
+          }
           if (shouldDrawBackdropHypsometricWash(scene, visibility)) {
             renderHypsometricBackdropOverlayToContext(
               ctx,
@@ -4242,6 +4263,9 @@ export class MapCanvasRenderer {
               { subtleContourWash: visibility.hypsometric !== true },
             );
           }
+          if (bdBounds) {
+            ctx.restore();
+          }
         }
 
         // Half-pixel snapped live coordinate grid (zero 1px panning shimmer across map & outer ocean)
@@ -4251,6 +4275,10 @@ export class MapCanvasRenderer {
           } else if (theme.id === 'dark-tactical' && background === 'theme') {
             drawExtendedCoordinateGrid(ctx, scene, theme, options.viewport, true, dpr);
           }
+        }
+
+        if (bdBounds) {
+          applyBackdropRectClip(ctx, bdBounds);
         }
 
         if (visibility.realms && scene.realms.length > 0) {
@@ -4278,6 +4306,14 @@ export class MapCanvasRenderer {
             }
           }
         }
+
+        if (bdBounds) {
+          ctx.restore();
+        }
+      }
+
+      if (bdBounds) {
+        applyBackdropRectClip(ctx, bdBounds);
       }
 
       // Secondary administrative provinces (hidden at world overview LOD, crisp dashed borders at region/detail)
@@ -4358,6 +4394,17 @@ export class MapCanvasRenderer {
         );
       }
 
+      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+        drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+          ignoreZoomLod: options.disableLodFiltering,
+          visibleWorldBounds: visibleBounds,
+        });
+      }
+
+      if (bdBounds) {
+        ctx.restore();
+      }
+
       // Crisp live vector routes (railways, roads, sea lanes, air lanes, construction/disrupted states)
       if (visibility.routes && scene.routes.length > 0) {
         drawRoutes(ctx, scene.routes, theme, {
@@ -4368,14 +4415,6 @@ export class MapCanvasRenderer {
           lodTier,
           disableLodFiltering: options.disableLodFiltering,
           settlements: scene.settlements,
-        });
-      }
-
-      // Italic major river labels along mid-channel tangents (`region` / `detail` tiers)
-      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
-        drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
-          ignoreZoomLod: options.disableLodFiltering,
-          visibleWorldBounds: visibleBounds,
         });
       }
 
@@ -4563,6 +4602,10 @@ export function renderSceneToContext(
       )
     : undefined;
   const hasBackdrop = hasRenderableBackdrop(options.backdropSource);
+  const bdBounds =
+    hasBackdrop && options.backdropSource
+      ? resolveBackdropBounds(options.backdropSource.config, scene.width, scene.height)
+      : null;
   const isBackdropTracing =
     activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
 
@@ -4708,6 +4751,9 @@ export function renderSceneToContext(
       options.viewport,
       dpr,
     );
+    if (bdBounds) {
+      applyBackdropRectClip(ctx, bdBounds);
+    }
     if (shouldDrawBackdropHypsometricWash(scene, visibility)) {
       renderHypsometricBackdropOverlayToContext(
         ctx,
@@ -4757,14 +4803,36 @@ export function renderSceneToContext(
         drawCoastlines: false,
       });
     }
-    if (
-      scene.hasSculptedTerrain &&
-      visibility.hypsometric === true &&
-      visibility.terrain &&
-      visibility.vegetation !== false &&
-      scene.featureSymbols.length > 0
-    ) {
-      drawFeatureSymbols(ctx, scene.featureSymbols, theme);
+    // Phase 10 Contract ③: Never draw cartoon procedural featureSymbols over tracing-overlay backdrops.
+    if (visibility.realms) {
+      drawRealmHighlights(
+        ctx,
+        scene.realms,
+        theme,
+        options.selectedEntityId,
+        options.highlightedEntityIds,
+        options.highlightColors,
+        scaleComp,
+      );
+    }
+    if (visibility.provinces !== false) {
+      drawProvinceHighlights(
+        ctx,
+        scene.provinces,
+        theme,
+        options.selectedEntityId,
+        options.highlightedEntityIds,
+        options.highlightColors,
+        scaleComp,
+      );
+    }
+    if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+      drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+        ignoreZoomLod: true,
+      });
+    }
+    if (bdBounds) {
+      ctx.restore();
     }
   } else {
     renderGeographyBaseToContext(
@@ -4789,16 +4857,19 @@ export function renderSceneToContext(
         options.viewport,
         dpr,
       );
-      if (shouldDrawBackdropHypsometricWash(scene, visibility)) {
-        renderHypsometricBackdropOverlayToContext(
-          ctx,
-          scene,
-          theme,
-          visibility,
-          undefined,
-          { subtleContourWash: visibility.hypsometric !== true },
-        );
-      }
+    }
+    if (bdBounds) {
+      applyBackdropRectClip(ctx, bdBounds);
+    }
+    if (hasBackdrop && shouldDrawBackdropHypsometricWash(scene, visibility)) {
+      renderHypsometricBackdropOverlayToContext(
+        ctx,
+        scene,
+        theme,
+        visibility,
+        undefined,
+        { subtleContourWash: visibility.hypsometric !== true },
+      );
     }
     if (visibility.realms) {
       renderRealmsToContext(ctx, scene, theme, {
@@ -4843,29 +4914,36 @@ export function renderSceneToContext(
     ) {
       drawFeatureSymbols(ctx, scene.featureSymbols, theme);
     }
-  }
-
-  if (visibility.realms) {
-    drawRealmHighlights(
-      ctx,
-      scene.realms,
-      theme,
-      options.selectedEntityId,
-      options.highlightedEntityIds,
-      options.highlightColors,
-      scaleComp,
-    );
-  }
-  if (visibility.provinces !== false) {
-    drawProvinceHighlights(
-      ctx,
-      scene.provinces,
-      theme,
-      options.selectedEntityId,
-      options.highlightedEntityIds,
-      options.highlightColors,
-      scaleComp,
-    );
+    if (visibility.realms) {
+      drawRealmHighlights(
+        ctx,
+        scene.realms,
+        theme,
+        options.selectedEntityId,
+        options.highlightedEntityIds,
+        options.highlightColors,
+        scaleComp,
+      );
+    }
+    if (visibility.provinces !== false) {
+      drawProvinceHighlights(
+        ctx,
+        scene.provinces,
+        theme,
+        options.selectedEntityId,
+        options.highlightedEntityIds,
+        options.highlightColors,
+        scaleComp,
+      );
+    }
+    if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+      drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
+        ignoreZoomLod: true,
+      });
+    }
+    if (bdBounds) {
+      ctx.restore();
+    }
   }
 
   if (visibility.routes && scene.routes.length > 0) {
@@ -4876,12 +4954,6 @@ export function renderSceneToContext(
       viewportScale: options.viewport.scale,
       disableLodFiltering: true,
       settlements: scene.settlements,
-    });
-  }
-
-  if (visibility.water && visibility.labels && scene.rivers.length > 0) {
-    drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
-      ignoreZoomLod: true,
     });
   }
 

@@ -5284,6 +5284,69 @@ export function sculptGeographyFromFeatures(
     }
   };
 
+  // Compute smooth suppression mask for explicit basins, valleys, seas, and low-relief biomes
+  // (desert / wetland / tundra / grassland / farmland / savanna) so `macroSlope.centerUplift`
+  // and stacked continent anchors NEVER turn deserts/basins/swamps into 2,500m alpine volcanoes!
+  const LOW_RELIEF_BIOMES = new Set<BiomeId>([
+    'desert',
+    'wetland',
+    'tundra',
+    'grassland',
+    'farmland',
+    'savanna',
+  ]);
+  const lowReliefSuppression = new Float32Array(n);
+  const mountainDominance = new Float32Array(n);
+  const inputBiomeZones = input.biomeZones ?? [];
+
+  for (let aIdx = 0; aIdx < anchors.length; aIdx += 1) {
+    const anchor = anchors[aIdx];
+    if (!anchor || !Array.isArray(anchor.position)) continue;
+    const isLowAnchor =
+      anchor.kind === 'basin' || anchor.kind === 'valley' || anchor.kind === 'sea';
+    const isHighAnchor = anchor.kind === 'mountain' || anchor.kind === 'peak';
+    if (!isLowAnchor && !isHighAnchor) continue;
+    const [ax, ay] = anchor.position;
+    const r = Math.max(18, Number.isFinite(anchor.radius) ? anchor.radius : 120);
+    const cutoff = r * 1.65;
+    const cutoffSq = cutoff * cutoff;
+    const sigma = r * 0.72;
+    const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+    for (let i = 0; i < n; i += 1) {
+      const dx = mesh.points[i * 2] - ax;
+      const dy = mesh.points[i * 2 + 1] - ay;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > cutoffSq) continue;
+      const w = Math.exp(-d2 * invTwoSigmaSq);
+      if (isLowAnchor && w > lowReliefSuppression[i]) {
+        lowReliefSuppression[i] = w;
+      }
+      if (isHighAnchor && w > mountainDominance[i]) {
+        mountainDominance[i] = w;
+      }
+    }
+  }
+  for (let zIdx = 0; zIdx < inputBiomeZones.length; zIdx += 1) {
+    const zone = inputBiomeZones[zIdx];
+    if (!zone || !LOW_RELIEF_BIOMES.has(zone.biome)) continue;
+    const [zx, zy] = zone.position;
+    const r = Math.max(18, Number.isFinite(zone.radius) ? zone.radius : 95);
+    const cutoff = r * 1.55;
+    const cutoffSq = cutoff * cutoff;
+    const sigma = r * 0.8;
+    const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+    for (let i = 0; i < n; i += 1) {
+      const dx = mesh.points[i * 2] - zx;
+      const dy = mesh.points[i * 2 + 1] - zy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > cutoffSq) continue;
+      const w = Math.exp(-d2 * invTwoSigmaSq);
+      if (w > lowReliefSuppression[i]) {
+        lowReliefSuppression[i] = w;
+      }
+    }
+  }
+
   // Order: 2. Continents -> 3. Macro slope -> 4. Seas -> 5. Highlands/Mountains -> 6. Basins/Valleys
   applyAnchorGroup(anchors.filter((a) => a.kind === 'continent'));
 
@@ -5315,7 +5378,11 @@ export function sculptGeographyFromFeatures(
           delta += (0.5 - ny) * n2s * 0.22;
         }
         if (Math.abs(centerUp) > 1e-4) {
-          delta += (0.55 - radial * 0.65) * centerUp * 0.24;
+          const upliftRaw = (0.55 - radial * 0.65) * centerUp * 0.24;
+          // Suppress positive centerUplift around explicit basin/valley/sea/desert/wetland/tundra/plains
+          const upliftFactor =
+            upliftRaw > 0 ? Math.max(0, 1 - lowReliefSuppression[i] * 1.15) : 1;
+          delta += upliftRaw * upliftFactor;
         }
         if (coastalRing && radial > 0.78) {
           const rimT = clamp01((radial - 0.78) / 0.34);
@@ -5347,6 +5414,22 @@ export function sculptGeographyFromFeatures(
     ),
   );
   applyAnchorGroup(anchors.filter((a) => a.kind === 'basin' || a.kind === 'valley'));
+
+  // Gently keep explicit desert/wetland/tundra/plains/farmland/basin zones at realistic lowland relief (~100–450m)
+  // unless an explicit mountain/peak anchor strongly dominates right on top of the cell.
+  const lowReliefCapMin = metersToNormalizedElevation(180, seaLevel);
+  const lowReliefCapMax = metersToNormalizedElevation(430, seaLevel);
+  for (let i = 0; i < n; i += 1) {
+    const supp = lowReliefSuppression[i];
+    if (supp < 0.25 || targetElev[i] < seaLevel) continue;
+    if (mountainDominance[i] > 0.48) continue;
+    const capElev = lowReliefCapMax - (lowReliefCapMax - lowReliefCapMin) * clamp01(supp * 0.55);
+    if (targetElev[i] > capElev) {
+      const blend = clamp01((supp - 0.2) * 1.25) * (1 - mountainDominance[i]);
+      targetElev[i] = clamp01(targetElev[i] + (capElev - targetElev[i]) * blend);
+      touched[i] = 1;
+    }
+  }
 
   // Commit sculpted elevation overrides and sync `targetElev` to exact 4-decimal committed values
   let modifiedCells = 0;

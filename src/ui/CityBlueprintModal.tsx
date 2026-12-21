@@ -1015,6 +1015,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       waterFeatureMode: parsed.waterFeatureMode ?? prev.waterFeatureMode,
       cityScale: parsed.cityScale ?? prev.cityScale,
       prosperity: parsed.prosperity ?? prev.prosperity,
+      ...(parsed.districts && parsed.districts.length > 0
+        ? { districts: parsed.districts }
+        : prev.districts && prev.districts.length > 0
+          ? { districts: prev.districts }
+          : {}),
     }));
     setAiMissingKeyHint(false);
     setPlannerNotice({

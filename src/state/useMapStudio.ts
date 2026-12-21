@@ -846,6 +846,7 @@ export function buildCityBlueprintFromWorldbookQuery(
       prosperity: queryRes.suggestedProsperity ?? parsed.prosperity,
       landmarks: realLandmarks,
       namedStreets: realStreets,
+      ...(queryRes.districts.length > 0 ? { districts: queryRes.districts } : {}),
       rawPrompt: nextPrompt,
     },
     {
@@ -1083,7 +1084,7 @@ export interface UseMapStudioReturn {
   mountWorldbookFile: (file: File) => Promise<WorldbookGeoIndex | null>;
   mountWorldbookText: (raw: string, name?: string) => WorldbookGeoIndex | null;
   clearMountedWorldbook: () => void;
-  applyMountedWorldbookToWorld: () => {
+  applyMountedWorldbookToWorld: (options?: { forceSculptOnBackdrop?: boolean }) => {
     modifiedCells: number;
     settlementsAdded: number;
     realmsAdded: number;
@@ -2681,12 +2682,17 @@ export function useMapStudio(): UseMapStudioReturn {
           };
           baseDoc.overrides = createEmptyOverrides();
           baseDoc.layers = createEmptyLayers();
-          if (baseDoc.extensions['wms.streetLayout']) {
-            delete baseDoc.extensions['wms.streetLayout'];
-            baseDoc.extensionsUsed = baseDoc.extensionsUsed.filter(
-              (ns) => ns !== 'wms.streetLayout',
-            );
+          const clearedExtensions = new Set<string>([
+            STREET_LAYOUT_EXTENSION_KEY,
+            STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+            CUSTOM_GEOGRAPHY_EXTENSION_KEY,
+          ]);
+          for (const ns of clearedExtensions) {
+            delete baseDoc.extensions[ns];
           }
+          baseDoc.extensionsUsed = baseDoc.extensionsUsed.filter(
+            (ns) => !clearedExtensions.has(ns),
+          );
           baseDoc.assets = {
             [cleanAssetRecord.id]: cleanAssetRecord,
           };
@@ -2702,6 +2708,8 @@ export function useMapStudio(): UseMapStudioReturn {
               routes: true,
               labels: true,
               annotations: true,
+              contours: false,
+              hypsometric: false,
             },
             ...(shouldSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
           };
@@ -3612,14 +3620,15 @@ export function useMapStudio(): UseMapStudioReturn {
     showToast('已卸载当前会话世界书', 'info');
   }, [showToast]);
 
-  const applyMountedWorldbookToWorld = useCallback((): {
-    modifiedCells: number;
-    settlementsAdded: number;
-    realmsAdded: number;
-    riversAdded: number;
-    lakesAdded: number;
-    routesAdded: number;
-  } | null => {
+  const applyMountedWorldbookToWorld = useCallback(
+    (options?: { forceSculptOnBackdrop?: boolean }): {
+      modifiedCells: number;
+      settlementsAdded: number;
+      realmsAdded: number;
+      riversAdded: number;
+      lakesAdded: number;
+      routesAdded: number;
+    } | null => {
     const wb = mountedWorldbookRef.current;
     if (!wb) {
       showToast('请先导入并挂载世界书文件（.json / .txt）', 'warning');
@@ -3638,12 +3647,15 @@ export function useMapStudio(): UseMapStudioReturn {
       : undefined;
 
     const hasBackdrop = Boolean(curDoc.view.backdrop || curBackdrop);
+    const forceSculpt = options?.forceSculptOnBackdrop === true;
+    const isSafeBackdropEmpower = hasBackdrop && !forceSculpt;
+
     const plan = buildGeographySculptPlanFromWorldbook(
       wb,
       curScene.width,
       curScene.height,
       backdropBounds,
-      { hasBackdrop },
+      { hasBackdrop, forceSculptOnBackdrop: forceSculpt },
     );
 
     const sculptInputWithScale = {
@@ -3658,21 +3670,44 @@ export function useMapStudio(): UseMapStudioReturn {
         : {}),
     };
 
-    const sculpted = sculptGeographyFromFeatures(
-      curDoc,
-      curScene,
-      sculptInputWithScale,
-    );
+    const sculpted = isSafeBackdropEmpower
+      ? (() => {
+          const nextDoc = deepClone(curDoc);
+          if (plan.scaleConfig) {
+            nextDoc.coordinateSystem = {
+              ...nextDoc.coordinateSystem,
+              scale: {
+                ...nextDoc.coordinateSystem.scale,
+                units: plan.scaleConfig.units,
+                unitsPerLogicalUnit: plan.scaleConfig.unitsPerLogicalUnit,
+              },
+            };
+          }
+          return {
+            document: nextDoc,
+            scene: buildRenderScene(nextDoc),
+            modifiedCells: 0,
+            riversAdded: 0,
+            lakesAdded: 0,
+          };
+        })()
+      : sculptGeographyFromFeatures(curDoc, curScene, sculptInputWithScale);
 
     let workingDoc = sculpted.document;
     let workingScene = sculpted.scene;
 
     // Non-destructively merge new realms & settlements from worldbook (preserve all existing!)
+    // Strong dedup: normalized name equality OR tight proximity (<= 24u) with similar/overlapping names
+    const normEntityKey = (raw: string): string =>
+      raw
+        .trim()
+        .toLowerCase()
+        .replace(/[\s·\-—_'"「」『』《》【】[\]()（）]+/g, '');
     const existingRealmNames = new Set(
-      workingDoc.layers.realms.map((r) => r.name.trim().toLowerCase()),
+      workingDoc.layers.realms.map((r) => normEntityKey(r.name)),
     );
     const existingSettlementNames = new Set(
-      workingDoc.layers.settlements.map((s) => s.name.trim().toLowerCase()),
+      workingDoc.layers.settlements.map((s) => normEntityKey(s.name)),
     );
     const entityMutations: SingleWorldMutation[] = [];
     let realmsAdded = 0;
@@ -3680,8 +3715,18 @@ export function useMapStudio(): UseMapStudioReturn {
     let realmColorIdx = workingDoc.layers.realms.length;
 
     for (const r of plan.realmsToCreate) {
-      const key = r.name.trim().toLowerCase();
+      const key = normEntityKey(r.name);
       if (!key || existingRealmNames.has(key)) continue;
+      const tooCloseSameRealm = workingDoc.layers.realms.some((ex) => {
+        const exKey = normEntityKey(ex.name);
+        if (!exKey) return false;
+        const anchor = ex.labelAnchor;
+        const close =
+          Boolean(anchor) &&
+          Math.hypot(anchor![0] - r.position[0], anchor![1] - r.position[1]) <= 24;
+        return close && (exKey.includes(key) || key.includes(exKey));
+      });
+      if (tooCloseSameRealm) continue;
       existingRealmNames.add(key);
       entityMutations.push({
         type: 'realm:create',
@@ -3700,14 +3745,19 @@ export function useMapStudio(): UseMapStudioReturn {
     }
 
     for (const s of plan.settlementsToCreate) {
-      const key = s.name.trim().toLowerCase();
+      const key = normEntityKey(s.name);
       if (!key || existingSettlementNames.has(key)) continue;
-      const tooCloseSame = workingDoc.layers.settlements.some(
-        (ex) =>
-          Math.hypot(ex.position[0] - s.position[0], ex.position[1] - s.position[1]) <= 14 &&
-          (ex.name.trim().toLowerCase().includes(key) ||
-            key.includes(ex.name.trim().toLowerCase())),
-      );
+      const tooCloseSame = workingDoc.layers.settlements.some((ex) => {
+        const exKey = normEntityKey(ex.name);
+        const distUnits = Math.hypot(
+          ex.position[0] - s.position[0],
+          ex.position[1] - s.position[1],
+        );
+        if (distUnits <= 24 && (exKey.includes(key) || key.includes(exKey))) {
+          return true;
+        }
+        return false;
+      });
       if (tooCloseSame) continue;
       existingSettlementNames.add(key);
       entityMutations.push({
@@ -3760,18 +3810,23 @@ export function useMapStudio(): UseMapStudioReturn {
       }
     }
 
-    // Automatically turn ON contours (and translucent hypsometric wash on backdrops) so sculpted relief pops immediately
+    // Only auto-enable contours/hypsometric when we actually sculpted terrain!
+    // In backdrop-safe empower mode, NEVER flood the user's artwork with green ocean wash!
     const finalDoc = deepClone(workingDoc);
-    finalDoc.view = {
-      ...finalDoc.view,
-      layerVisibility: {
-        ...finalDoc.view.layerVisibility,
-        contours: true,
-        ...(hasBackdrop ? { hypsometric: true } : {}),
-      },
-    };
+    if (!isSafeBackdropEmpower) {
+      finalDoc.view = {
+        ...finalDoc.view,
+        layerVisibility: {
+          ...finalDoc.view.layerVisibility,
+          contours: true,
+          ...(hasBackdrop && forceSculpt ? { hypsometric: true } : {}),
+        },
+      };
+    }
     const waterFeaturesAdded = sculpted.riversAdded + sculpted.lakesAdded;
-    const summaryText = `从世界书「${wb.sourceName}」0费用赋能地形（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}）`;
+    const summaryText = isSafeBackdropEmpower
+      ? `按原画保护模式赋能世界书「${wb.sourceName}」（校准比例尺、补齐 ${settlementsAdded} 座城镇${realmsAdded > 0 ? `、${realmsAdded} 个政权` : ''}与 ${routesAdded} 条优先路线，未覆写原画海陆地形）`
+      : `从世界书「${wb.sourceName}」0费用赋能地形（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}）`;
     finalDoc.timeline.eventLog.push({
       id: `evt_wb_empower_${Date.now().toString(36)}`,
       timestamp: new Date().toISOString(),
@@ -3805,13 +3860,22 @@ export function useMapStudio(): UseMapStudioReturn {
       revision: nextRev,
       reason: 'edit',
       dirty: true,
-      changedLayers: ['terrain', 'biomes', 'water', 'realms', 'settlements', 'routes', 'labels'],
+      changedLayers: isSafeBackdropEmpower
+        ? ['realms', 'settlements', 'routes', 'labels']
+        : ['terrain', 'biomes', 'water', 'realms', 'settlements', 'routes', 'labels'],
     });
 
-    showToast(
-      `已从世界书赋能地形与等高线（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}，可 Ctrl+Z 撤销）`,
-      'success',
-    );
+    if (isSafeBackdropEmpower) {
+      showToast(
+        `已按原画保护模式赋能：校准比例尺、补齐 ${settlementsAdded} 座城镇与 ${routesAdded} 条优先路线（未覆写原画海陆地形）`,
+        'success',
+      );
+    } else {
+      showToast(
+        `已从世界书赋能地形与等高线（雕刻 ${sculpted.modifiedCells} 格、新增 ${settlementsAdded} 城镇、${waterFeaturesAdded} 条河湖${routesAdded > 0 ? `、${routesAdded} 条路线` : ''}，可 Ctrl+Z 撤销）`,
+        'success',
+      );
+    }
 
     return {
       modifiedCells: sculpted.modifiedCells,

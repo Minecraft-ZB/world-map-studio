@@ -1861,10 +1861,14 @@ function detectWallRingsFromPrompt(
   return undefined;
 }
 
+const INLAND_NO_SEA_RE =
+  /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i;
+
 function detectMorphologyFromPrompt(
   text: string,
   settlementKind: SettlementKind,
 ): CityMorphology | undefined {
+  const isInlandNoSea = INLAND_NO_SEA_RE.test(text);
   if (
     /棋盘|长安|唐风|坊市|中轴|对称|纵横大街|仪仗皇城|罗马方城|方城|皇城布局|imperial[\s_-]*grid|grid[\s_-]*city|orthogonal/i.test(
       text,
@@ -1876,6 +1880,7 @@ function detectMorphologyFromPrompt(
     return 'canal_venice';
   }
   if (
+    !isInlandNoSea &&
     /弯月海湾|月牙湾|海湾|港都|商港|海港|港湾|港口|良港|港城|crescent[\s_-]*harbor|harbor[\s_-]*city|bay\s*port/i.test(
       text,
     )
@@ -1886,13 +1891,13 @@ function detectMorphologyFromPrompt(
     return 'organic_medieval';
   }
   if (
-    /穿城河|穿城大河|大河穿城|河心岛|江心洲|江心岛|双岸|临江大都|河都|river[\s_-]*metropolis|river[\s_-]*city/i.test(
+    /穿城河|穿城大河|大河穿城|河心岛|江心洲|江心岛|双岸|临江大都|河都|绕经|引水渠|水渠|拱桥|river[\s_-]*metropolis|river[\s_-]*city/i.test(
       text,
     )
   ) {
     return 'river_metropolis';
   }
-  if (settlementKind === 'port') return 'crescent_harbor';
+  if (!isInlandNoSea && settlementKind === 'port') return 'crescent_harbor';
   return undefined;
 }
 
@@ -1900,31 +1905,120 @@ function detectWaterFeatureModeFromPrompt(
   text: string,
   morphology?: CityMorphology,
 ): CityWaterFeatureMode | undefined {
+  const isInlandNoSea = INLAND_NO_SEA_RE.test(text);
   if (/无水|干旱|沙漠城|旱城|无河|no\s*water/i.test(text)) {
     return 'none';
   }
   if (/河心岛|江心洲|江心岛|湖心岛|river[\s_-]*island/i.test(text)) {
     return 'river_island';
   }
-  if (/纵横运河|运河网|运河|水城|威尼斯|canal[\s_-]*network|canals?/i.test(text)) {
+  if (/纵横运河|运河网|水城|威尼斯|运河交错|canal[\s_-]*network/i.test(text)) {
     return 'canal_network';
   }
-  if (/弯月海湾|月牙湾|海湾|临海|海港|港湾|港都|商港|港口|港城|coastal|harbor|bay/i.test(text)) {
+  if (
+    !isInlandNoSea &&
+    /弯月海湾|月牙湾|海湾|临海|海港|港湾|港都|商港|港口|港城|coastal|harbor|bay/i.test(text)
+  ) {
     return 'coastal_harbor';
   }
-  if (/穿城大河|穿城河|大河穿城|跨河|河流穿过|大河|江河|河流|through[\s_-]*river|river/i.test(text)) {
+  if (
+    /穿城大河|穿城河|大河穿城|跨河|河流穿过|绕经|引水渠|水渠|运河|拱桥|石桥|大河|江河|河流|aqueduct|canal|through[\s_-]*river|river/i.test(
+      text,
+    )
+  ) {
     return 'through_river';
   }
   if (/护城河|城壕|壕沟|moat/i.test(text)) {
     return 'moat_ring';
   }
   if (/码头|船坞|dock/i.test(text)) {
-    return morphology === 'crescent_harbor' ? 'coastal_harbor' : 'through_river';
+    return !isInlandNoSea && morphology === 'crescent_harbor'
+      ? 'coastal_harbor'
+      : 'through_river';
   }
-  if (morphology === 'crescent_harbor') return 'coastal_harbor';
+  if (!isInlandNoSea && morphology === 'crescent_harbor') return 'coastal_harbor';
   if (morphology === 'canal_venice') return 'canal_network';
   if (morphology === 'river_metropolis') return 'through_river';
+  if (isInlandNoSea) return 'none';
   return undefined;
+}
+
+function splitTextOutsideParens(raw: string): string[] {
+  const out: string[] = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '(' || ch === '（' || ch === '[' || ch === '【') {
+      depth += 1;
+      buf += ch;
+    } else if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      depth = Math.max(0, depth - 1);
+      buf += ch;
+    } else if (depth === 0 && (ch === '、' || ch === '，' || ch === ',' || ch === '；' || ch === ';')) {
+      const piece = buf.trim();
+      if (piece) out.push(piece);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function extractDistrictsFromPrompt(rawPrompt: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const cleaned = raw
+      .replace(/^(?:\d+\s*[.、)）]\s*|[一二三四五六七八九十]+\s*[、.．]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)/, '')
+      .replace(/[（(][^()（）]{0,120}[）)]/g, '')
+      .replace(/[[【\]]/g, '')
+      .replace(/\*\*/g, '')
+      .replace(/^[「『“"'`\s]+|[」』”"'`。\s：:]+$/g, '')
+      .trim();
+    if (cleaned.length < 2 || cleaned.length > 16) return;
+    if (/^(?:总览|概览|简介|说明|地理与水利|核心地标|特殊地点|主要建筑|街道举例|交通|气候)$/.test(cleaned)) {
+      return;
+    }
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(cleaned);
+  };
+
+  // 1. Explicit `城区有：...` / `主要街区与环带：...` / `城区：...`
+  const listFieldRe =
+    /(?:城区有|主要城区|主要街区与环带|主要街区|行政区|街区|分区|城区)\s*[:：]\s*([^。\r\n]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = listFieldRe.exec(rawPrompt)) !== null) {
+    for (const part of splitTextOutsideParens(m[1])) {
+      push(part);
+    }
+  }
+
+  // 2. Numbered/bracketed district headings: `1. 【XX区（...）】`, `【2. XX区】`, `一、XX区`, `### XX区`
+  const lines = rawPrompt.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const hm =
+      /^(?:[-*•·]\s*)?(?:\d+\s*[.、)）]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)?[[【]\s*([^\]】]{2,80}?)\s*[\]】]/.exec(
+        line,
+      ) ??
+      /^(?:[一二三四五六七八九十]{1,2}\s*[、.．]\s*)([^:：。]{2,64}(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|带))/.exec(
+        line,
+      ) ??
+      /^#{2,6}\s*(?:\d+[.、)）]\s*)?([^#]{2,64}(?:区|环|坊|园|苑|港|关|厢|湾|岛|台|城|带))/.exec(
+        line,
+      );
+    if (hm?.[1]) {
+      push(hm[1]);
+    }
+  }
+
+  return out.slice(0, 32);
 }
 
 function detectCityScaleFromPrompt(
@@ -2068,6 +2162,7 @@ export function parseCityBlueprintPrompt(
     detectedCityScale,
     settlementKind,
   );
+  const extractedDistricts = extractDistrictsFromPrompt(rawPrompt);
 
   const landmarks: CityLandmarkSpec[] = [];
   const namedStreets: CityNamedStreetSpec[] = [];
@@ -2360,6 +2455,7 @@ export function parseCityBlueprintPrompt(
       tiers,
       landmarks,
       namedStreets,
+      ...(extractedDistricts.length > 0 ? { districts: extractedDistricts } : {}),
       ...(rawPrompt.length > 0 ? { rawPrompt } : {}),
     },
     { title, settlementKind },
@@ -2707,6 +2803,25 @@ export function normalizeCityBlueprintSpec(
       ? (rec.prosperity as CityProsperityTier)
       : undefined;
 
+  let districts: string[] | undefined;
+  if (Array.isArray(rec.districts)) {
+    const cleanedDistricts: string[] = [];
+    const seenDist = new Set<string>();
+    for (const d of rec.districts) {
+      if (typeof d !== 'string') continue;
+      const trimmed = d.trim().slice(0, 24);
+      if (trimmed.length < 2) continue;
+      const key = trimmed.toLowerCase();
+      if (seenDist.has(key)) continue;
+      seenDist.add(key);
+      cleanedDistricts.push(trimmed);
+      if (cleanedDistricts.length >= 32) break;
+    }
+    if (cleanedDistricts.length > 0) {
+      districts = cleanedDistricts;
+    }
+  }
+
   return {
     ...(rawTitle !== undefined ? { title: rawTitle } : {}),
     ...(rawSettlementKind !== undefined ? { settlementKind: rawSettlementKind } : {}),
@@ -2719,6 +2834,7 @@ export function normalizeCityBlueprintSpec(
     tiers,
     landmarks,
     namedStreets,
+    ...(districts !== undefined ? { districts } : {}),
     ...(rawPrompt !== undefined ? { rawPrompt } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
   };

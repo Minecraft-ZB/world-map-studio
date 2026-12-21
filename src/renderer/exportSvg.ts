@@ -28,6 +28,7 @@ import {
   type Vec2,
 } from '../schema';
 import { getThemeTokens } from '../themes';
+import { resolveBackdropBounds } from './backdropRenderer';
 import {
   extractContourSegments,
   getBathymetryZonePalette,
@@ -897,6 +898,12 @@ export function exportToSvg(
 
   const hasBackdropMeta = Boolean(doc.view.backdrop && doc.view.backdrop.assetId);
   const isBackdropTracingSvg = activeTheme.id === 'tracing-overlay' && hasBackdropMeta;
+  if (hasBackdropMeta && doc.view.backdrop) {
+    const bdBounds = resolveBackdropBounds(doc.view.backdrop, width, height);
+    defsParts.push(
+      `<clipPath id="wms-backdrop-clip"><rect x="${fmt(bdBounds[0])}" y="${fmt(bdBounds[1])}" width="${fmt(Math.max(0, bdBounds[2] - bdBounds[0]))}" height="${fmt(Math.max(0, bdBounds[3] - bdBounds[1]))}"/></clipPath>`,
+    );
+  }
   const hasStreetLayout = Boolean(scene.streetLayout);
   const activeZLayerId = scene.activeZLayerId ?? doc.view.activeZLayerId ?? 'surface';
   const activeZLayer =
@@ -1991,8 +1998,10 @@ export function exportToSvg(
   labelParts.push(...decorationTextParts);
 
   const biomesVisible = visibility.biomes || hypsometricActive || subtleBackdropContourWash;
-  const biomeGroupOpen =
-    landmassCombinedD && !isBackdropTracingSvg
+  const backdropClipAttr = hasBackdropMeta ? ' clip-path="url(#wms-backdrop-clip)"' : '';
+  const biomeGroupOpen = hasBackdropMeta
+    ? `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'}${backdropClipAttr}>`
+    : landmassCombinedD && !isBackdropTracingSvg
       ? `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'} clip-path="url(#wms-landmass-clip)">`
       : `<g id="layer-biomes"${biomesVisible ? '' : ' display="none"'}>`;
 
@@ -2008,13 +2017,13 @@ export function exportToSvg(
     `  <defs>${defsParts.join('')}</defs>`,
     `  <g id="layer-background">${bgParts.join('')}</g>`,
     `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
-    `  <g id="layer-terrain"${visibility.terrain || contoursActive ? '' : ' display="none"'}>${terrainParts.join('')}</g>`,
+    `  <g id="layer-terrain"${visibility.terrain || contoursActive ? '' : ' display="none"'}${backdropClipAttr}>${terrainParts.join('')}</g>`,
     ...(hasStreetLayout
       ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(scene.streetLayout!.style)}">${streetLayoutSvg}</g>`]
       : []),
-    `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}>${realmParts.join('')}</g>`,
-    `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}>${provinceParts.join('')}</g>`,
-    `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}>${waterParts.join('')}</g>`,
+    `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}${backdropClipAttr}>${realmParts.join('')}</g>`,
+    `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}${backdropClipAttr}>${provinceParts.join('')}</g>`,
+    `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}${backdropClipAttr}>${waterParts.join('')}</g>`,
     `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,
     `  <g id="layer-settlements"${visibility.settlements ? '' : ' display="none"'}>${settlementParts.join('')}</g>`,
     `  <g id="layer-annotations"${visibility.annotations || options.includeOverlays ? '' : ' display="none"'}>${annotationParts.join('')}</g>`,

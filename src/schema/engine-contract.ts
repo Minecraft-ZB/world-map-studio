@@ -273,12 +273,25 @@ export interface StreetTreeDot {
   kind: 'park' | 'avenue' | 'grove';
 }
 
+export interface StreetBridgeSpec {
+  position: Vec2;
+  angle: number;
+  width: number;
+  length?: number;
+}
+
+export interface StreetMicroContourLevel {
+  elevationMeters: number;
+  isIndex: boolean;
+  polylines: Vec2[][];
+}
+
 export interface StreetWaterFeature {
   id: string;
   kind: 'river' | 'harbor' | 'canal' | 'pond';
   polygon: Vec2[];
   centerline?: Vec2[];
-  bridges?: Array<{ position: Vec2; angle: number; width: number }>;
+  bridges?: StreetBridgeSpec[];
   piers?: Vec2[][];
 }
 
@@ -365,6 +378,7 @@ export interface CityBlueprintSpec {
   waterFeatureMode?: CityWaterFeatureMode;
   cityScale?: CityScaleTier;
   prosperity?: CityProsperityTier;
+  districts?: string[];
 }
 
 export interface CityBlueprintPreset {
@@ -444,6 +458,8 @@ export interface StreetLayoutScene {
   tierMeta?: StreetTierMeta;
   landmarks?: RenderedCityLandmark[];
   verticalLinks?: StreetVerticalLink[];
+  microContours?: StreetMicroContourLevel[];
+  coreCenter?: Vec2;
 }
 
 export interface FineUrbanBuildingSynthesisResult {
