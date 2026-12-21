@@ -1890,10 +1890,10 @@ function buildCanalNetworkWater(
   };
   quayStreets.push(grandQuayN, grandQuayS);
 
-  // Two crisp intersecting branch canals creating canal-ringed islands
+  // Two organically curving Venetian branch canals bowing outward around the central island (breaks stiff 井 pipes!)
   const branchConfigs = [
-    { xFrac: 0.37, amp: 24, phase: rng.range(0, Math.PI * 2), bridgeTs: [0.26, 0.74] },
-    { xFrac: 0.63, amp: -22, phase: rng.range(0, Math.PI * 2), bridgeTs: [0.26, 0.74] },
+    { xFrac: 0.31, bowAmp: -rng.range(48, 72), sAmp: rng.range(18, 28), phase: rng.range(-0.4, 0.4), bridgeTs: [0.24, 0.76] },
+    { xFrac: 0.69, bowAmp: rng.range(48, 72), sAmp: -rng.range(18, 28), phase: rng.range(-0.4, 0.4), bridgeTs: [0.24, 0.76] },
   ];
   for (let c = 0; c < branchConfigs.length; c += 1) {
     const bc = branchConfigs[c];
@@ -1901,12 +1901,16 @@ function buildCanalNetworkWater(
     const hws: number[] = [];
     const bHW = 9.5;
     const bQuayOff = bHW + 5.5;
-    for (let i = 0; i <= 32; i += 1) {
-      const t = i / 32;
-      const y = height * 0.14 + t * height * 0.72;
-      const x = width * bc.xFrac + Math.sin(t * Math.PI * 1.8 + bc.phase) * bc.amp;
+    for (let i = 0; i <= 36; i += 1) {
+      const t = i / 36;
+      const y = height * 0.10 + t * height * 0.80;
+      // Bow outward near the middle (sin(t*pi)) to embrace the central island, plus asymmetric S-meander
+      const bow = Math.sin(t * Math.PI) * bc.bowAmp;
+      const meander = Math.sin(t * Math.PI * 2.2 + bc.phase) * bc.sAmp;
+      const lean = (t - 0.5) * (c === 0 ? 46 : -46);
+      const x = width * bc.xFrac + bow + meander + lean;
       line.push([r2(x), r2(y)]);
-      hws.push(bHW);
+      hws.push(r2(bHW * (1 + Math.sin(t * Math.PI * 2.6 + c * 1.4) * 0.15)));
     }
     const poly = buildRibbonPolygon(line, hws);
     const bCache = buildPolyCache(poly);
@@ -2040,6 +2044,7 @@ function buildOrganicClosedHull(
   hasHarbor: boolean,
   harborCoastline: readonly Vec2[] | undefined,
   rng: Prng,
+  bounds?: { width: number; height: number; pad?: number },
 ): Vec2[] {
   const N = 84;
   if (morphology === 'imperial_grid') {
@@ -2068,27 +2073,43 @@ function buildOrganicClosedHull(
     return closeRing(ensurePositiveWinding(pts));
   }
 
-  // Smooth Fourier-harmonic organic curve (NO octagon, NO jagged gear!)
+  // Smooth asymmetric terrain-aware Fourier curve (NO compass-drawn ellipse, NO nested ovals, NO jagged gear!)
+  const p1 = rng.range(0, Math.PI * 2);
   const p2 = rng.range(0, Math.PI * 2);
   const p3 = rng.range(0, Math.PI * 2);
   const p4 = rng.range(0, Math.PI * 2);
   const p5 = rng.range(0, Math.PI * 2);
-  const a2 = rng.range(0.035, 0.085);
-  const a3 = rng.range(0.025, 0.068);
-  const a4 = rng.range(0.015, 0.042);
-  const a5 = rng.range(0.008, 0.024);
+  const a1 = rng.range(0.05, 0.092);
+  const a2 = rng.range(0.078, 0.132);
+  const a3 = rng.range(0.058, 0.108);
+  const a4 = rng.range(0.028, 0.062);
+  const a5 = rng.range(0.014, 0.032);
+  const skewX = rng.range(-0.10, 0.10);
+  const skewY = rng.range(-0.08, 0.08);
+
+  const pad = bounds?.pad ?? 48;
+  const maxW = bounds ? bounds.width - pad : Infinity;
+  const maxH = bounds ? bounds.height - pad : Infinity;
 
   const pts: Vec2[] = [];
   for (let i = 0; i < N; i += 1) {
     const theta = (i / N) * Math.PI * 2;
     const mod =
       1 +
+      a1 * Math.cos(theta + p1) +
       a2 * Math.cos(2 * theta + p2) +
       a3 * Math.cos(3 * theta + p3) +
       a4 * Math.cos(4 * theta + p4) +
       a5 * Math.cos(5 * theta + p5);
-    const px = cx + Math.cos(theta) * rx * mod;
-    let py = cy + Math.sin(theta) * ry * mod;
+    const localRx = rx * (1 + skewX * Math.sin(theta));
+    const localRy = ry * (1 + skewY * Math.cos(theta));
+    let px = cx + Math.cos(theta) * localRx * mod;
+    let py = cy + Math.sin(theta) * localRy * mod;
+    // Clamp outer walls strictly inside viewport bounds so North/East/South/West gates NEVER clip off-screen!
+    if (bounds) {
+      px = clamp(px, pad, maxW);
+      py = clamp(py, pad, maxH);
+    }
     // On crescent_harbor, smoothly clamp southern arc onto dry side of bay!
     if (hasHarbor && harborCoastline && harborCoastline.length >= 2) {
       let maxAllowedY = py;
@@ -2119,6 +2140,7 @@ function clipWallRingAgainstHazards(
   waters: readonly PolyCache[],
   bankSetback: number,
   keepOut: ReadonlyArray<{ line: readonly Vec2[]; clearance: number; box: BBox4 }>,
+  minSegLen = 26,
 ): { segments: Vec2[][]; towers: Vec2[] } {
   const open = stripClosingDuplicate(closedRing);
   const n = open.length;
@@ -2158,7 +2180,7 @@ function clipWallRingAgainstHazards(
   const towers: Vec2[] = [];
   let current: Vec2[] = [];
   const flush = (): void => {
-    if (current.length >= 3 && polylineLength(current) >= 26) {
+    if (current.length >= 3 && polylineLength(current) >= minSegLen) {
       const simp = simplifyRdp(current, 0.2).map(roundPt);
       segments.push(simp);
       towers.push(simp[0], simp[simp.length - 1]);
@@ -2236,6 +2258,7 @@ function buildWallsStep(
     isHarborCity,
     water.harborCoastline,
     rng,
+    { width, height, pad: 48 },
   );
 
   if (config.wallRings === 0) {
@@ -2270,12 +2293,47 @@ function buildWallsStep(
   const walls: StreetWallRing[] = [];
   const outerOpen = stripClosingDuplicate(baseOuter);
 
+  const outerBBox = bboxOfPts(outerOpen);
+  const outerMinX = outerBBox.minX;
+  const outerMaxX = outerBBox.maxX;
+  const outerMinY = outerBBox.minY;
+  const outerMaxY = outerBBox.maxY;
+
+  // Off-center historical expansion shift in BOTH X and Y for non-imperial morphologies
+  // On river cities, seat the inner/palace citadel cleanly on the dominant dry bank so it closes 360°!
+  let riverNorthSafeY = Infinity;
+  let riverIsHorizontal = false;
+  if (water.riverCenterlines.length > 0 && !isHarborCity) {
+    const mainCl = water.riverCenterlines[0];
+    const spanX = Math.max(...mainCl.map((p) => p[0])) - Math.min(...mainCl.map((p) => p[0]));
+    const spanY = Math.max(...mainCl.map((p) => p[1])) - Math.min(...mainCl.map((p) => p[1]));
+    riverIsHorizontal = spanX > spanY * 1.3;
+    if (riverIsHorizontal) {
+      const wf = water.waterFeatures[0];
+      if (wf) {
+        for (const p of wf.polygon) {
+          if (Math.abs(p[0] - coreCenter[0]) < rx * 0.48 && p[1] > coreCenter[1] - ry * 0.35) {
+            if (p[1] < riverNorthSafeY) riverNorthSafeY = p[1];
+          }
+        }
+      }
+    }
+  }
+  const shiftSignX = rng.chance(0.5) ? 1 : -1;
   const palaceCenter: Vec2 =
     config.morphology === 'imperial_grid'
       ? [coreCenter[0], coreCenter[1] - ry * 0.14]
       : water.riverCenterlines.length > 0 && !isHarborCity
-        ? [coreCenter[0], coreCenter[1] - ry * 0.14]
-        : [coreCenter[0], coreCenter[1]];
+        ? [
+            coreCenter[0] + shiftSignX * rx * rng.range(0.08, 0.15),
+            riverIsHorizontal && Number.isFinite(riverNorthSafeY)
+              ? Math.min(coreCenter[1] - ry * 0.22, riverNorthSafeY - ry * ratios[ringCount - 1] - 42)
+              : coreCenter[1] - ry * 0.18,
+          ]
+        : [
+            coreCenter[0] + shiftSignX * rx * rng.range(0.09, 0.16),
+            coreCenter[1] + (rng.chance(0.5) ? -1 : 1) * ry * rng.range(0.06, 0.12),
+          ];
 
   // Keep-out corridors fixed BEFORE walls: quays + bridge approaches (walls open around them)
   const keepOutBase: Array<{ line: Vec2[]; halfWidth: number }> = [];
@@ -2287,8 +2345,23 @@ function buildWallsStep(
   for (let r = 0; r < ringCount; r += 1) {
     const ratio = ratios[r];
     const role = roles[r];
-    const targetCx = r === 0 ? coreCenter[0] : coreCenter[0] + (palaceCenter[0] - coreCenter[0]) * (r / Math.max(1, ringCount - 1));
-    const targetCy = r === 0 ? coreCenter[1] : coreCenter[1] + (palaceCenter[1] - coreCenter[1]) * (r / Math.max(1, ringCount - 1));
+    const frac = r / Math.max(1, ringCount - 1);
+    const ringRx = rx * ratio;
+    const ringRy = ry * ratio * (r === ringCount - 1 ? 0.90 : 0.96);
+    let targetCx = r === 0 ? coreCenter[0] : coreCenter[0] + (palaceCenter[0] - coreCenter[0]) * frac;
+    let targetCy = r === 0 ? coreCenter[1] : coreCenter[1] + (palaceCenter[1] - coreCenter[1]) * frac;
+    if (r > 0) {
+      // Keep inner/palace center safely inside the outer wall with >= 38u margin
+      targetCx = clamp(targetCx, outerMinX + ringRx + 42, outerMaxX - ringRx - 42);
+      targetCy = clamp(targetCy, outerMinY + ringRy + 42, outerMaxY - ringRy - 42);
+      // On the palace ring of a horizontal-river city, bias upward onto the dry north bank to eliminate tiny stubs
+      if (role === 'palace' && riverIsHorizontal && Number.isFinite(riverNorthSafeY)) {
+        const dryMaxCy = riverNorthSafeY - ringRy - 26;
+        if (dryMaxCy >= outerMinY + ringRy + 32) {
+          targetCy = Math.min(targetCy, dryMaxCy);
+        }
+      }
+    }
 
     let ringPts: Vec2[];
     if (r === 0) {
@@ -2297,7 +2370,7 @@ function buildWallsStep(
       ringPts = buildOrganicClosedHull(
         targetCx,
         targetCy,
-        rx * ratio,
+        ringRx,
         ry * ratio * (r === ringCount - 1 ? 0.92 : 0.98),
         'imperial_grid',
         false,
@@ -2305,12 +2378,35 @@ function buildWallsStep(
         rng,
       );
     } else {
+      // Independent undulating Fourier hull (NOT a scaled concentric clone of outerOpen!)
+      const rawInner = buildOrganicClosedHull(
+        targetCx,
+        targetCy,
+        ringRx,
+        ringRy,
+        config.morphology,
+        false,
+        undefined,
+        rng,
+      );
+      // Guarantee every inner vertex stays comfortably inside the outer wall ring (>= 22u margin)
+      const outerCache = buildPolyCache(outerOpen);
       ringPts = closeRing(
         ensurePositiveWinding(
-          outerOpen.map(([x, y]) => [
-            r2(targetCx + (x - coreCenter[0]) * ratio),
-            r2(targetCy + (y - coreCenter[1]) * ratio),
-          ]),
+          stripClosingDuplicate(rawInner).map(([x, y]) => {
+            if (pointInPolyCache(x, y, outerCache) && minDistToOpenRing(x, y, outerOpen) >= 24) {
+              return [r2(x), r2(y)] as Vec2;
+            }
+            let tx = x;
+            let ty = y;
+            for (let k = 1; k <= 10; k += 1) {
+              const s = 1 - k * 0.06;
+              tx = targetCx + (x - targetCx) * s;
+              ty = targetCy + (y - targetCy) * s;
+              if (pointInPolyCache(tx, ty, outerCache) && minDistToOpenRing(tx, ty, outerOpen) >= 24) break;
+            }
+            return [r2(tx), r2(ty)] as Vec2;
+          }),
         ),
       );
     }
@@ -2319,17 +2415,20 @@ function buildWallsStep(
     const thickness = r2(mToUClamped(thicknessMeters, config.metersPerUnit, 2.8, 7.2));
     const wallHalf = thickness * 0.5;
 
-    // Harbor: wall wraps ONLY the dry inland sides (>= quay + wall + 3.9u clear of the waterfront)
+    // Harbor: wall wraps ONLY the dry inland sides (>= quay + wall + 3.2u clear of the waterfront)
     const keepOut = keepOutBase.map((k) => ({
       line: k.line,
-      clearance: wallHalf + k.halfWidth + 3.9,
+      clearance: wallHalf + k.halfWidth + 3.25,
       box: bboxOfPts(k.line),
     }));
+    // On inner/middle rings, drop tiny disconnected cross-river wall remnants (< 260u) so zero stubs float in open blocks
+    const minSegLen = r === 0 ? 48 : 260;
     const clipped = clipWallRingAgainstHazards(
       ringPts,
       water.waterCaches,
       isHarborCity ? bankSetback + 6 : bankSetback,
       keepOut,
+      minSegLen,
     );
     const openRing = stripClosingDuplicate(ringPts);
     const solidLines: Vec2[][] = clipped.segments.length > 0 ? clipped.segments : [closeRing(openRing)];
@@ -2685,8 +2784,23 @@ function buildArterialsAndExternalRoads(
   const orthogonal = config.morphology === 'imperial_grid';
   const STUB = 16;
 
-  // 1. Continuous waterfront / riverbank quay streets
-  streets.push(...water.quayStreets);
+  // 1. Continuous waterfront / riverbank quay streets (trim branch-canal quays strictly inside outerWall so 0 stub pokes into farmland!)
+  const outerForQuay = walls[0] ? buildPolyCache(stripClosingDuplicate(walls[0].outerRing)) : null;
+  for (const qs of water.quayStreets) {
+    if (outerForQuay && qs.id.startsWith('st-canal-quay-b')) {
+      const insideRuns = splitPolylineByPredicate(
+        qs.points,
+        (x, y) => pointInPolyCache(x, y, outerForQuay) && minDistToOpenRing(x, y, outerForQuay.open) >= 9.0,
+        2.0,
+      );
+      insideRuns.forEach((run, ri) => {
+        if (polylineLength(run) < 22) return;
+        streets.push({ ...qs, id: ri === 0 ? qs.id : `${qs.id}-in${ri}`, points: run });
+      });
+    } else {
+      streets.push(qs);
+    }
+  }
 
   // 2. Crisp bridge approach arterials (flush on quay centerlines, 0 stub overshoot!)
   for (let i = 0; i < water.bridgeSpecs.length; i += 1) {
@@ -2707,7 +2821,8 @@ function buildArterialsAndExternalRoads(
     if (orthogonal) {
       const openOuter = stripClosingDuplicate(outerWall.outerRing);
       const bb = computeBBox(openOuter);
-      const ext = outerWall.hasMoat ? 24 : 0;
+      // Terminate flush AT the outer wall gates (zero protruding round cap stub past the east moat bridge!)
+      const ext = 0;
       streets.push(
         {
           id: 'st-imp-axis-ns',
@@ -2844,7 +2959,14 @@ function buildArterialsAndExternalRoads(
         continue;
       }
 
-      const rawInward: Vec2[] = [gPt, ...buildCurvedArterial(stubIn, innerHub, false, rng.range(6, 16), rng)];
+      // Aim each inward arterial at a distinct perimeter point on a generous distributor ring (prevents 6–8 ray star hubs!)
+      const ringR = water.harborPoly ? 68 : 42;
+      const gAng = Math.atan2(gPt[1] - innerHub[1], gPt[0] - innerHub[0]);
+      const targetPt: Vec2 = roundPt([
+        innerHub[0] + Math.cos(gAng) * ringR,
+        innerHub[1] + Math.sin(gAng) * ringR,
+      ]);
+      const rawInward: Vec2[] = [gPt, ...buildCurvedArterial(stubIn, targetPt, false, rng.range(8, 20), rng)];
       const artW = water.harborPoly ? 7.4 : 7.6;
       if (water.waterCaches.length > 0) {
         // Strictly truncate AT first quay centerline or dry bank (>= halfW + 3u clear of water — ZERO overhanging stubs or bare water crossings!)
@@ -2873,8 +2995,12 @@ function buildArterialsAndExternalRoads(
         ? roundPt(polygonCentroid(stripClosingDuplicate(walls[walls.length - 1].outerRing)))
         : roundPt(coreCenter)
       : roundPt(coreCenter);
-    const fracs = outerWall ? [0.32, 0.5, 0.68] : [0.24, 0.42, 0.58, 0.76];
-    for (const frac of fracs) {
+    const fracs = outerWall ? [0.24, 0.5, 0.76] : [0.24, 0.42, 0.58, 0.76];
+    const portRingR = outerWall ? 68 : 0;
+    const portAngles = [-Math.PI * 0.78, Math.PI * 0.5, -Math.PI * 0.22]; // unused fallback
+    void portAngles;
+    for (let fi = 0; fi < fracs.length; fi += 1) {
+      const frac = fracs[fi];
       const targetX = outerWall ? hb[0] + (hb[2] - hb[0]) * frac : width * frac;
       let idx = 0;
       let bestDx = Infinity;
@@ -2887,10 +3013,12 @@ function buildArterialsAndExternalRoads(
       }
       idx = clamp(idx, 2, coast.length - 3);
       const quayTarget: Vec2 = [coast[idx][0], coast[idx][1] - 10];
+      // Stagger southern fan departure angles cleanly around the wide R=68 distributor ring (>= 48u spacing between rays!)
+      const fanAng = Math.atan2(quayTarget[1] - hubPt[1], quayTarget[0] - hubPt[0]) + (fi - 1) * 0.14;
       const start: Vec2 = outerWall
-        ? hubPt
+        ? roundPt([hubPt[0] + Math.cos(fanAng) * portRingR, hubPt[1] + Math.sin(fanAng) * portRingR])
         : [coreCenter[0] + (quayTarget[0] - coreCenter[0]) * 1.15, clamp(height * 0.08, 0, height)];
-      const raw = buildCurvedArterial(start, quayTarget, false, rng.range(6, 14), rng);
+      const raw = buildCurvedArterial(start, quayTarget, false, rng.range(10, 22), rng);
       const trunc = truncatePolylineAtQuayOrWater(raw, water.quayStreets, water.waterCaches, 12);
       if (trunc.points.length >= 2 && polylineLength(trunc.points) >= 12) {
         streets.push({
@@ -2933,13 +3061,13 @@ function classifyBlockKind(
 
   for (const wc of water.waterCaches) {
     if (
-      cx + 42 >= wc.minX &&
-      cx - 42 <= wc.maxX &&
-      cy + 42 >= wc.minY &&
-      cy - 42 <= wc.maxY &&
-      minDistToOpenRing(cx, cy, wc.open) < 34
+      cx + 60 >= wc.minX &&
+      cx - 60 <= wc.maxX &&
+      cy + 60 >= wc.minY &&
+      cy - 60 <= wc.maxY &&
+      minDistToOpenRing(cx, cy, wc.open) < (water.harborPoly ? 54 : 34)
     ) {
-      return { kind: rng.chance(0.5) ? 'dock' : 'commercial', ringRole };
+      return { kind: rng.chance(water.harborPoly ? 0.6 : 0.5) ? 'dock' : 'commercial', ringRole };
     }
   }
 
@@ -3195,9 +3323,6 @@ function buildBlocksAndAlleys(
 
   // ---- Leaves → street-bounded blocks (flush to walls, riverbanks & arterials)
   const ordinaryKinds = new Set<StreetBlockKind>(['core', 'commercial', 'residential', 'workshop']);
-  let gardenCount = 0;
-  let ordinaryCount = 0;
-  const courtDepth = 19.5 / mpu + 0.8 + 1.9;
   for (const leaf of bsp.leaves) {
     const poly = ensurePositiveWinding(leaf.map(roundPt));
     if (poly.length < 3) continue;
@@ -3217,15 +3342,24 @@ function buildBlocksAndAlleys(
     const id = `blk-${blocks.length}`;
     const blk: StreetBlockZone = { id, kind, polygon: closeRing(poly), buildings: [] };
     if (ordinaryKinds.has(kind)) {
-      ordinaryCount += 1;
-      const pCourt = isMega ? (isImperial ? 0.14 : 0.12) : isImperial ? 0.24 : 0.22;
+      const dn = clamp(dist(c, coreCenter) / Math.max(1, maxRadius), 0, 1);
+      // Density gradient: core/inner tight lightwells, middle/outer spacious green private rear gardens
+      // Keep courtyard polygons emitted on imperial_grid so >= 65% of siheyuan wards frame shaded inner yards
+      const pCourt = isImperial
+        ? 0.72
+        : dn < 0.38
+          ? (isMega ? 0.14 : 0.20)
+          : dn < 0.72
+            ? (isMega ? 0.32 : 0.40)
+            : (isMega ? 0.42 : 0.52);
       if (kind !== 'workshop' && rng.chance(pCourt)) {
-        const inner = insetPolygonByHalfPlanes(poly, courtDepth);
-        if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(40, area * 0.16)) {
+        const depthFactor = isImperial ? 16.5 : dn < 0.38 ? 19.5 : dn < 0.72 ? 15.0 : 12.5;
+        const inner = insetPolygonByHalfPlanes(poly, depthFactor / mpu + 0.4 + (dn < 0.38 ? 0.8 : 1.6));
+        if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(24, area * (isImperial ? 0.12 : dn < 0.38 ? 0.14 : 0.20))) {
           blk.courtyard = closeRing(ensurePositiveWinding(inner.map(roundPt)));
-          if (gardenCount < ordinaryCount * 0.12 && rng.chance(0.45)) {
+          const pGarden = isImperial ? 0.26 : dn < 0.38 ? 0.22 : dn < 0.72 ? 0.65 : 0.82;
+          if (rng.chance(pGarden)) {
             blk.hasCourtyardGarden = true;
-            gardenCount += 1;
           }
         }
       }
@@ -3652,6 +3786,16 @@ function placeTierLandmarksAndClaimParcels(
       if (desiredRing === 'outer') return r === 'outer';
       return true;
     };
+    const parseLmDir = (name: string) => {
+      const hasN = /北|玄武/.test(name);
+      const hasS = /南|朱雀/.test(name);
+      const hasE = /东|青龙/.test(name);
+      const hasW = /西|白虎/.test(name);
+      return { north: hasN && !hasS, south: hasS && !hasN, east: hasE && !hasW, west: hasW && !hasE };
+    };
+    const cityCx = (layout.coreCenter ?? hub)[0];
+    const cityCy = (layout.coreCenter ?? hub)[1];
+    const lmDir = parseLmDir(spec.name);
     const scoreAt = (x: number, y: number): number => {
       let score = 0;
       const role = ringOf(x, y);
@@ -3659,7 +3803,18 @@ function placeTierLandmarksAndClaimParcels(
       else if (desiredRing === 'inner') score += role === 'inner' ? 350 : role === 'palace' ? 150 : -120;
       else if (desiredRing === 'middle') score += role === 'middle' ? 300 : role === 'inner' ? 140 : role === 'outer' ? 90 : -100;
       else if (desiredRing === 'outer') score += role === 'outer' ? 340 : role === 'middle' ? 140 : -220;
-      if (isPalace) score += 260 - dist([x, y], hub) * 0.9;
+      if (isPalace) {
+        score += 420 - dist([x, y], hub) * 1.4;
+        if (walls.length > 0) {
+          const dWall = minDistToOpenRing(x, y, stripClosingDuplicate(walls[0].outerRing));
+          if (dWall < 65) score -= 500;
+        }
+      }
+      // Enforce directional hemisphere alignment for named landmarks (东*/西*/北*/南*)
+      if (lmDir.east) score += x > cityCx + 18 ? 900 : -900;
+      if (lmDir.west) score += x < cityCx - 18 ? 900 : -900;
+      if (lmDir.north) score += y < cityCy - 18 ? 900 : -900;
+      if (lmDir.south) score += y > cityCy + 18 ? 900 : -900;
       if (isWaterfront && waters.length > 0) {
         let minWD = Infinity;
         for (const w of waters) {
@@ -3696,8 +3851,11 @@ function placeTierLandmarksAndClaimParcels(
         if (bboxGap4(fb, rs.box) > rs.half + CLEAR + 0.5) continue;
         if (polySegDistance(fp, rs.a[0], rs.a[1], rs.b[0], rs.b[1]) < rs.half + CLEAR) return null;
       }
-      for (const pp of placedPolys) {
-        if (polyPolyDistance(fp, pp) < 10) return null;
+      for (let ppIdx = 0; ppIdx < placedPolys.length; ppIdx += 1) {
+        const pp = placedPolys[ppIdx];
+        // Leave a breathing plaza halo around the central palace so encircling ring roads never get choked!
+        const minGap = ppIdx === 0 && placed[0]?.category === 'palace' && !isPalace ? 26 : 10;
+        if (polyPolyDistance(fp, pp) < minGap) return null;
       }
       return fp;
     };
@@ -3799,17 +3957,20 @@ function bindNamedStreets(
   if (namedSpecs.length === 0) return;
   const landmarks = layout.landmarks ?? [];
   const districtLabels = layout.districtLabels ?? [];
+  const findLandmark = (name: string | undefined): RenderedCityLandmark | undefined => {
+    if (!name) return undefined;
+    return landmarks.find((l) => l.name === name) ?? landmarks.find((l) => l.name.includes(name) || name.includes(l.name));
+  };
   const findLandmarkPos = (name: string | undefined): Vec2 | undefined => {
     if (!name) return undefined;
-    const exact = landmarks.find((l) => l.name === name);
-    if (exact) return exact.position;
-    const partial = landmarks.find((l) => l.name.includes(name) || name.includes(l.name));
-    if (partial) return partial.position;
+    const lm = findLandmark(name);
+    if (lm) return lm.position;
     const exactDist = districtLabels.find((d) => d.name === name);
     if (exactDist) return exactDist.position;
     const partialDist = districtLabels.find((d) => d.name.includes(name) || name.includes(d.name));
     return partialDist?.position;
   };
+  const isCoastalName = (name: string): boolean => /海滨|滨海|海港|海岸|海畔|滨水|海风|帆.*大道|港.*大道/.test(name);
   const usedStreetIds = new Set<string>();
   const waterCaches = layout.waterFeatures.map((wf) => buildPolyCache(wf.polygon));
   const mpu = layout.metersPerUnit ?? 3.0;
@@ -3843,6 +4004,7 @@ function bindNamedStreets(
         const cl = primaryRiver.centerline;
         const hws = estimateRibbonHalfWidths(primaryRiver);
         const ordinaryBridges = primaryRiver.bridges ?? [];
+        const originLm = findLandmark(spec.connectsFrom);
         const total = polylineLength(cl);
         const projT = (p: Vec2): number => {
           let acc = 0;
@@ -3866,20 +4028,42 @@ function bindNamedStreets(
         };
         const tFrom = fromPt0 ? projT(fromPt0) : 0.5;
         const tTo = toPt0 ? projT(toPt0) : tFrom;
-        const tPref = fromPt0 && toPt0 ? tFrom * 0.7 + tTo * 0.3 : tFrom;
+        const tPref = fromPt0 && toPt0 ? tFrom * 0.62 + tTo * 0.38 : tFrom;
+        const wantDir = fromPt0 && toPt0 && dist(fromPt0, toPt0) > 20
+          ? [(toPt0[0] - fromPt0[0]) / dist(fromPt0, toPt0), (toPt0[1] - fromPt0[1]) / dist(fromPt0, toPt0)]
+          : null;
         let bestScore = -Infinity;
-        for (let t = 0.18; t <= 0.82; t += 0.01) {
+        for (let t = 0.16; t <= 0.84; t += 0.01) {
           const s = samplePolylineAtT(cl, t);
           const hw = hws[clamp(Math.round(t * (hws.length - 1)), 0, hws.length - 1)] ?? 30;
-          // Land abutments cleanly on riverbank quay corridors/forecourts instead of plowing 30u into blocks!
           const halfSpan = clamp(hw + 14, 38, Math.min(maxSpanU * 0.48, 86));
-          const A: Vec2 = [s.point[0] + s.normal[0] * halfSpan, s.point[1] + s.normal[1] * halfSpan];
-          const B: Vec2 = [s.point[0] - s.normal[0] * halfSpan, s.point[1] - s.normal[1] * halfSpan];
+          let A: Vec2 = [s.point[0] + s.normal[0] * halfSpan, s.point[1] + s.normal[1] * halfSpan];
+          let B: Vec2 = [s.point[0] - s.normal[0] * halfSpan, s.point[1] - s.normal[1] * halfSpan];
+          // Orient A on origin side, B on destination side
+          if (fromPt0 && dist(B, fromPt0) < dist(A, fromPt0)) {
+            const tmp = A;
+            A = B;
+            B = tmp;
+          }
+          // Anchor A gracefully near origin landmark's plaza edge if within reach (zero clipping!)
+          if (originLm && fromPt0 && dist(A, fromPt0) < 95) {
+            const ob = bboxOfPts(stripClosingDuplicate(originLm.footprint));
+            const lmR = Math.hypot((ob.maxX - ob.minX) * 0.5, (ob.maxY - ob.minY) * 0.5) + deckW * 0.5 + 5.0;
+            const dToRiver = dist(fromPt0, s.point);
+            if (dToRiver > lmR + hw * 0.7 && dToRiver + hw + 14 <= maxSpanU) {
+              const ux = (s.point[0] - fromPt0[0]) / Math.max(1e-6, dToRiver);
+              const uy = (s.point[1] - fromPt0[1]) / Math.max(1e-6, dToRiver);
+              const edgeA: Vec2 = [fromPt0[0] + ux * lmR, fromPt0[1] + uy * lmR];
+              if (!pointInAnyWater(edgeA[0], edgeA[1], waterCaches, 2.0)) {
+                A = edgeA;
+              }
+            }
+          }
           if (outerCache && (!pointInPolyCache(A[0], A[1], outerCache) || !pointInPolyCache(B[0], B[1], outerCache))) continue;
-          if (dist(A, B) > maxSpanU) continue;
+          if (dist(A, B) > maxSpanU || dist(A, B) < hw * 1.6) continue;
           let lmHit = false;
           for (const lm of landmarks) {
-            if (polySegDistance(stripClosingDuplicate(lm.footprint), A[0], A[1], B[0], B[1]) < deckW * 0.5 + 4) {
+            if (polySegDistance(stripClosingDuplicate(lm.footprint), A[0], A[1], B[0], B[1]) < deckW * 0.5 + 3.5) {
               lmHit = true;
               break;
             }
@@ -3887,7 +4071,12 @@ function bindNamedStreets(
           if (lmHit) continue;
           const minOrd =
             ordinaryBridges.length > 0 ? Math.min(...ordinaryBridges.map((br) => dist(br.position, s.point))) : 999;
-          if (minOrd < 36) continue;
+          // Check BOTH mid-river point and shifted A/B chord against ordinary bridges (>= 36u spacing!)
+          const minOrdChord =
+            ordinaryBridges.length > 0
+              ? Math.min(...ordinaryBridges.map((br) => Math.sqrt(pointToSegDistSq(br.position[0], br.position[1], A[0], A[1], B[0], B[1]))))
+              : 999;
+          if (minOrd < 36 || minOrdChord < 36) continue;
           let wallPenalty = 0;
           for (const wl of wallLines) {
             for (let k = 1; k < wl.line.length; k += 1) {
@@ -3899,7 +4088,14 @@ function bindNamedStreets(
               }
             }
           }
-          const score = -Math.abs(t - tPref) * 900 - wallPenalty + Math.min(90, minOrd) * 0.6;
+          let dirBonus = 0;
+          if (wantDir) {
+            const bl = Math.max(1e-6, dist(A, B));
+            const dot = ((B[0] - A[0]) * wantDir[0] + (B[1] - A[1]) * wantDir[1]) / bl;
+            dirBonus = Math.max(0, dot) * 140;
+          }
+          const originProx = fromPt0 ? -Math.min(180, dist(A, fromPt0)) * 1.4 : 0;
+          const score = -Math.abs(t - tPref) * 720 + dirBonus + originProx - wallPenalty + Math.min(90, minOrd) * 0.6;
           if (score > bestScore) {
             bestScore = score;
             fromPt = A;
@@ -3908,18 +4104,18 @@ function bindNamedStreets(
         }
       }
 
-      if ((!fromPt || !toPt) && fromPt0 && toPt0 && dist(fromPt0, toPt0) > 25) {
-        const spanLen = dist(fromPt0, toPt0);
-        const mx = (fromPt0[0] + toPt0[0]) * 0.5;
-        const my = (fromPt0[1] + toPt0[1]) * 0.5;
-        const ux = (toPt0[0] - fromPt0[0]) / spanLen;
-        const uy = (toPt0[1] - fromPt0[1]) / spanLen;
-        const hs = Math.min(spanLen, maxSpanU) * 0.48;
-        fromPt = [mx - ux * hs, my - uy * hs];
-        toPt = [mx + ux * hs, my + uy * hs];
-      }
+      // Helper: verify an elevated span genuinely crosses actual water (NEVER draw dry-land floating white decks!)
+      const spanCrossesWater = (a: Vec2, b: Vec2): boolean => {
+        if (waterCaches.length === 0) return false;
+        const steps = Math.max(8, Math.ceil(dist(a, b) / 4));
+        for (let k = 1; k < steps; k += 1) {
+          const t = k / steps;
+          if (pointInAnyWater(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, waterCaches, 0)) return true;
+        }
+        return false;
+      };
 
-      if (fromPt && toPt && dist(fromPt, toPt) > 25) {
+      if (fromPt && toPt && dist(fromPt, toPt) > 25 && spanCrossesWater(fromPt, toPt)) {
         const mid: Vec2 = [(fromPt[0] + toPt[0]) * 0.5, (fromPt[1] + toPt[1]) * 0.5];
         const monPts: Vec2[] = [roundPt(fromPt), roundPt(mid), roundPt(toPt)];
         layout.streets.push({
@@ -3955,18 +4151,30 @@ function bindNamedStreets(
             if (moved) break;
           }
         }
+        continue;
       }
+      // No valid water-crossing span found: skip floating elevated deck (never run over dry land!).
       continue;
     }
 
     const preferredKind = spec.style === 'grand_avenue' ? 'arterial' : spec.kind ?? 'street';
+    const specIsCoastal = isCoastalName(spec.name);
+    const sHasN = /北|玄武/.test(spec.name);
+    const sHasS = /南|朱雀/.test(spec.name);
+    const sHasE = /东|青龙/.test(spec.name);
+    const sHasW = /西|白虎/.test(spec.name);
+    const cityCx = layout.coreCenter?.[0] ?? 800;
+    const cityCy = layout.coreCenter?.[1] ?? 500;
     let best: StreetSegment | undefined;
     let bestScore = -Infinity;
     for (const st of layout.streets) {
       if (usedStreetIds.has(st.id) || st.name) continue;
       if (st.elevated) continue;
-      if (st.id.startsWith('st-quay-') || st.id.startsWith('st-canal-quay-') || st.id === 'st-harbor-quay') {
-        if (spec.style === 'grand_avenue') continue;
+      // Strict coastal promenade binding on crescent_harbor: NEVER mislabel st-harbor-quay as a tavern/alley street!
+      if (st.id === 'st-harbor-quay') {
+        if (!specIsCoastal) continue;
+      } else if (st.id.startsWith('st-quay-') || st.id.startsWith('st-canal-quay-')) {
+        if (spec.style === 'grand_avenue' && !specIsCoastal) continue;
       }
       if (st.kind === 'rail' && preferredKind !== 'rail') continue;
       if (st.kind === 'dirt_path' && preferredKind !== 'dirt_path') continue;
@@ -3974,6 +4182,14 @@ function bindNamedStreets(
       if (len < 36) continue;
       let score = len;
       if (st.kind === preferredKind) score += 260;
+      if (specIsCoastal && st.id === 'st-harbor-quay') score += 5000;
+      if (specIsCoastal && (st.id.startsWith('st-quay-') || st.id.startsWith('st-canal-quay-'))) score += 1200;
+      // Enforce directional hemisphere alignment for named streets (东*/西*/北*/南*)
+      const stMid = st.points[Math.floor(st.points.length * 0.5)];
+      if (sHasE && !sHasW) score += stMid[0] > cityCx + 15 ? 1200 : -1400;
+      if (sHasW && !sHasE) score += stMid[0] < cityCx - 15 ? 1200 : -1400;
+      if (sHasN && !sHasS) score += stMid[1] < cityCy - 15 ? 1200 : -1400;
+      if (sHasS && !sHasN) score += stMid[1] > cityCy + 15 ? 1200 : -1400;
       if (st.points.length >= 2) {
         const sDx = Math.abs(st.points[st.points.length - 1][0] - st.points[0][0]);
         const sDy = Math.abs(st.points[st.points.length - 1][1] - st.points[0][1]);
@@ -4171,6 +4387,261 @@ function ensureZeroBareWaterCrossings(layout: StreetLayoutScene): void {
  * Discards tiny isolated disconnected orphan road pills (e.g. fragments chopped off between a wall
  * and a landmark plaza) whose endpoints touch NO other road, NO gate, and NO map border.
  */
+/**
+ * Builds a true stone-paved encircling palace/core ring plaza road + compact paved bridgehead
+ * confluence aprons at every cross-river / cross-canal bridge landing, trimming approaching
+ * arterials flush onto the ring centerline (zero floating round-capped sausage stubs, zero 6-8 ray star hubs!).
+ */
+function buildCoreRingPlazaAndBridgeheads(layout: StreetLayoutScene): void {
+  const walls = layout.walls && layout.walls.length > 0 ? layout.walls : layout.wall ? [layout.wall] : [];
+  const waterCaches = layout.waterFeatures.map((wf) => buildPolyCache(wf.polygon)).filter((w) => w.open.length >= 3);
+  const landmarks = layout.landmarks ?? [];
+  const isOrth = layout.morphology === 'imperial_grid';
+
+  // 1. Stone bridgehead confluence aprons at every ordinary bridge's dry bank landings
+  let bhIdx = 0;
+  for (const wf of layout.waterFeatures) {
+    if (!wf.bridges || wf.bridges.length === 0) continue;
+    for (const br of wf.bridges) {
+      const halfLen = (br.length ?? Math.max(18, br.width * 2.5)) * 0.5;
+      const halfW = Math.max(6.8, br.width * 0.95);
+      const ca = Math.cos(br.angle);
+      const sa = Math.sin(br.angle);
+      const nx = -sa;
+      const ny = ca;
+      for (const side of [-1, 1] as const) {
+        const cx = br.position[0] + ca * side * (halfLen + 2.5);
+        const cy = br.position[1] + sa * side * (halfLen + 2.5);
+        if (pointInAnyWater(cx, cy, waterCaches, 0.5)) continue;
+        // Skip if colliding with any landmark
+        if (landmarks.some((lm) => pointToPolyDistance(cx, cy, stripClosingDuplicate(lm.footprint)) < 8)) continue;
+        const depth = Math.max(5.5, br.width * 0.72);
+        const widen = halfW + 2.8;
+        const pts: Vec2[] = [
+          [cx - ca * side * 2.2 - nx * halfW, cy - sa * side * 2.2 - ny * halfW],
+          [cx + ca * side * depth - nx * widen, cy + sa * side * depth - ny * widen],
+          [cx + ca * side * (depth + 2.4) - nx * (widen * 0.72), cy + sa * side * (depth + 2.4) - ny * (widen * 0.72)],
+          [cx + ca * side * (depth + 2.4) + nx * (widen * 0.72), cy + sa * side * (depth + 2.4) + ny * (widen * 0.72)],
+          [cx + ca * side * depth + nx * widen, cy + sa * side * depth + ny * widen],
+          [cx - ca * side * 2.2 + nx * halfW, cy - sa * side * 2.2 + ny * halfW],
+        ];
+        layout.blocks.push({
+          id: `plaza-bridgehead-${bhIdx}`,
+          kind: 'plaza',
+          polygon: closeRing(ensurePositiveWinding(pts.map(roundPt))),
+          buildings: [],
+        });
+        bhIdx += 1;
+      }
+    }
+  }
+
+  // 2. Encircling ring palace / distributor plaza + seamless closed ring road (ALL 4 non-imperial presets!)
+  if (isOrth || layout.style === 'rural_village') return;
+  const isHarbor = layout.morphology === 'crescent_harbor';
+  const palace = landmarks.find((l) => l.category === 'palace');
+  const innerWall = walls.length >= 2 ? walls[walls.length - 1] : walls[0];
+  const innerCache = innerWall ? buildPolyCache(innerWall.outerRing) : null;
+  const hubCenter: Vec2 = walls.length >= 2 ? [innerCache!.cx, innerCache!.cy] : layout.coreCenter ?? [800, 500];
+  const baseCenter: Vec2 = layout.coreCenter ?? [800, 500];
+  // On crescent_harbor, center the wide distributor ring at the arterial hub (breaks 6-8 ray star hubs!)
+  const centerCandidates: Vec2[] = isHarbor
+    ? (palace && dist(palace.position, hubCenter) < 95 ? [palace.position, hubCenter] : [hubCenter, ...(palace ? [palace.position] : [])])
+    : (palace ? [palace.position, hubCenter, baseCenter] : [hubCenter, baseCenter]);
+  // Add offset dry-bank fallback candidates (e.g. tight canal islands where palace sits right by Grand Canal)
+  for (const [ox, oy] of [[0, -44], [0, -70], [0, 44], [-44, 0], [44, 0]] as const) {
+    centerCandidates.push([baseCenter[0] + ox, baseCenter[1] + oy]);
+  }
+
+  const ringRoadW = isHarbor ? 7.0 : 6.6;
+  const ringHalf = ringRoadW * 0.5;
+  const N = 32;
+
+  const wallLines = walls.flatMap((w) =>
+    (w.segments && w.segments.length > 0 ? w.segments : [closeRing(stripClosingDuplicate(w.outerRing))]).map((line) => ({
+      line,
+      half: w.thickness * 0.5,
+    })),
+  );
+  const ptIsClear = (px: number, py: number): boolean => {
+    if (pointInAnyWater(px, py, waterCaches, ringHalf + 2.2)) return false;
+    for (const wl of wallLines) {
+      if (minDistToPolylineXY(px, py, wl.line) < wl.half + ringHalf + 3.4) return false;
+    }
+    for (const lm of landmarks) {
+      if (pointToPolyDistance(px, py, stripClosingDuplicate(lm.footprint)) < ringHalf + 3.4) return false;
+      for (const wing of lm.wings ?? []) {
+        if (pointToPolyDistance(px, py, stripClosingDuplicate(wing)) < ringHalf + 3.4) return false;
+      }
+    }
+    return true;
+  };
+  const ringIsClear = (pts: readonly Vec2[]): boolean => {
+    const open = stripClosingDuplicate(pts);
+    for (const p of open) {
+      if (!ptIsClear(p[0], p[1])) return false;
+    }
+    // Check segment midpoints too so no chord slices through a landmark corner or wall
+    for (let i = 0; i < open.length; i += 1) {
+      const a = open[i];
+      const b = open[(i + 1) % open.length];
+      if (!ptIsClear((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)) return false;
+    }
+    return true;
+  };
+
+  let chosenCenter: Vec2 = centerCandidates[0];
+  let chosenRing: Vec2[] | null = null;
+
+  for (const candCenter of centerCandidates) {
+    let baseRx = isHarbor ? 68 : 42;
+    let baseRy = isHarbor ? 56 : 36;
+    if (!isHarbor && palace && dist(candCenter, palace.position) < 2) {
+      const pb = bboxOfPts(stripClosingDuplicate(palace.footprint));
+      baseRx = Math.max(32, (pb.maxX - pb.minX) * 0.5 + ringHalf + 9.0);
+      baseRy = Math.max(28, (pb.maxY - pb.minY) * 0.5 + ringHalf + 9.0);
+    }
+    const buildRing = (rx: number, ry: number): Vec2[] => {
+      const pts: Vec2[] = [];
+      for (let i = 0; i < N; i += 1) {
+        const a = (i / N) * Math.PI * 2;
+        pts.push([r2(candCenter[0] + Math.cos(a) * rx), r2(candCenter[1] + Math.sin(a) * ry)]);
+      }
+      return closeRing(pts);
+    };
+    for (const sc of isHarbor ? [1.0, 0.90, 0.80, 1.08, 0.72, 0.62] : [1.0, 1.08, 0.94, 1.18, 0.88, 1.28, 0.80, 0.70]) {
+      const cand = buildRing(baseRx * sc, baseRy * sc);
+      if (ringIsClear(cand)) {
+        chosenRing = cand;
+        chosenCenter = candCenter;
+        break;
+      }
+    }
+    if (chosenRing) break;
+
+    // Fallback: organically deflect individual ring vertices radially outward/inward to clear tight obstacles
+    const adaptive: Vec2[] = [];
+    let okAdaptive = true;
+    for (let i = 0; i < N; i += 1) {
+      const a = (i / N) * Math.PI * 2;
+      let found: Vec2 | null = null;
+      for (const rs of [1.0, 1.12, 1.24, 1.36, 0.90, 0.80, 1.48, 0.70]) {
+        const px = r2(candCenter[0] + Math.cos(a) * baseRx * rs);
+        const py = r2(candCenter[1] + Math.sin(a) * baseRy * rs);
+        if (ptIsClear(px, py)) {
+          found = [px, py];
+          break;
+        }
+      }
+      if (!found) { okAdaptive = false; break; }
+      adaptive.push(found);
+    }
+    if (okAdaptive && adaptive.length >= N) {
+      const smoothed = closeRing(chaikinSmoothOpen([...adaptive, adaptive[0]], 1).slice(0, N).map(roundPt));
+      if (ringIsClear(smoothed)) {
+        chosenRing = smoothed;
+        chosenCenter = candCenter;
+        break;
+      }
+    }
+  }
+  if (!chosenRing) return;
+
+  // Paved plaza apron slightly outside the ring road center
+  const apronPts: Vec2[] = stripClosingDuplicate(chosenRing).map((p) => {
+    const dx = p[0] - chosenCenter[0];
+    const dy = p[1] - chosenCenter[1];
+    const l = Math.max(1e-6, Math.hypot(dx, dy));
+    return roundPt([p[0] + (dx / l) * (ringHalf + 1.5), p[1] + (dy / l) * (ringHalf + 1.5)]);
+  });
+  layout.blocks.unshift({
+    id: 'plaza-palace-ring',
+    kind: 'plaza',
+    polygon: closeRing(ensurePositiveWinding(apronPts)),
+    buildings: [],
+  });
+  layout.streets.push({
+    id: 'st-core-ring-plaza',
+    kind: 'arterial',
+    points: chosenRing,
+    width: ringRoadW,
+  });
+
+  // Trim approaching inward arterials & port fan boulevards cleanly onto the ring road centerline
+  const ringCache = buildPolyCache(chosenRing);
+  for (const st of layout.streets) {
+    if (!st.id.startsWith('st-art-in-') && !st.id.startsWith('st-port-fan-')) continue;
+    if (st.elevated || st.points.length < 2) continue;
+    const trimmed: Vec2[] = [];
+    for (let i = 0; i < st.points.length; i += 1) {
+      const p = st.points[i];
+      const inside = pointInPolyCache(p[0], p[1], ringCache);
+      if (i > 0) {
+        const prev = st.points[i - 1];
+        const prevIn = pointInPolyCache(prev[0], prev[1], ringCache);
+        if (prevIn !== inside) {
+          let hitPt: Vec2 | null = null;
+          let bestT = Infinity;
+          for (let k = 1; k < chosenRing.length; k += 1) {
+            const hit = segIntersectParams(
+              prev[0], prev[1], p[0], p[1],
+              chosenRing[k - 1][0], chosenRing[k - 1][1], chosenRing[k][0], chosenRing[k][1],
+            );
+            if (hit && hit[0] < bestT) {
+              bestT = hit[0];
+              hitPt = roundPt([prev[0] + (p[0] - prev[0]) * hit[0], prev[1] + (p[1] - prev[1]) * hit[0]]);
+            }
+          }
+          if (hitPt) {
+            if (!prevIn) {
+              trimmed.push(hitPt);
+              break;
+            }
+            trimmed.length = 0;
+            trimmed.push(hitPt);
+            continue;
+          }
+        }
+      }
+      if (!inside) trimmed.push(p);
+    }
+    if (trimmed.length >= 2 && polylineLength(trimmed) >= 14) {
+      // Snap last point (if facing ring) cleanly onto the ring road so zero floating gap or overlapping slab occurs!
+      const p0 = trimmed[0];
+      const pLast = trimmed[trimmed.length - 1];
+      if (pointInPolyCache(p0[0], p0[1], ringCache)) continue;
+      if (st.id.startsWith('st-port-fan-') && minDistToOpenRing(pLast[0], pLast[1], ringCache.open) < 28) {
+        continue;
+      }
+      st.points = trimmed;
+    } else if (trimmed.length < 2 && polylineLength(st.points) < 40) {
+      st.points = [];
+    }
+  }
+  layout.streets = layout.streets.filter((s) => s.points.length >= 2);
+}
+
+function finalizeWallRoadAndLabels(layout: StreetLayoutScene): void {
+  // Deduplicate repeated names when a named arterial is split into -w1..-w6 segments: keep name on longest chunk only
+  const byBase = new Map<string, StreetSegment[]>();
+  for (const st of layout.streets) {
+    if (!st.name) continue;
+    const key = st.name;
+    const list = byBase.get(key);
+    if (list) list.push(st);
+    else byBase.set(key, [st]);
+  }
+  for (const list of byBase.values()) {
+    if (list.length <= 1) continue;
+    list.sort((a, b) => polylineLength(b.points) - polylineLength(a.points));
+    for (let i = 1; i < list.length; i += 1) {
+      if (list[i].isLandmarkStreet) {
+        delete list[i].name;
+      }
+    }
+  }
+}
+
 function pruneOrphanRoadFragments(layout: StreetLayoutScene): void {
   const walls = layout.walls && layout.walls.length > 0 ? layout.walls : layout.wall ? [layout.wall] : [];
   const gates: Vec2[] = [];
@@ -4476,6 +4947,7 @@ function enforceWallRoadContract(layout: StreetLayoutScene): void {
 
   // Drop tiny disconnected orphan road pills and re-prune any gate left roadless
   pruneOrphanRoadFragments(layout);
+  finalizeWallRoadAndLabels(layout);
   for (const w of walls) {
     w.gates = w.gates.filter(
       (g) =>
@@ -4499,18 +4971,18 @@ interface BuildingTypeSpec {
   dMax: number;
 }
 
-/** Real-meter architectural catalogue (ordinary houses strictly 16–30m × 13–22m). */
-const HOUSE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 17.5, wMax: 27.5, dMin: 13.5, dMax: 19.5 };
-const MEGA_HOUSE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 20.5, wMax: 29.0, dMin: 16.5, dMax: 21.8 };
-const COTTAGE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 17.5, wMax: 24.5, dMin: 13.5, dMax: 17.5 };
-const HALL_SPEC: BuildingTypeSpec = { kind: 'commercial', wMin: 25, wMax: 39, dMin: 17, dMax: 25 };
-const MEGA_HALL_SPEC: BuildingTypeSpec = { kind: 'commercial', wMin: 38, wMax: 58, dMin: 26, dMax: 38 };
-const WORKSHOP_SPEC: BuildingTypeSpec = { kind: 'workshop', wMin: 22, wMax: 34, dMin: 15, dMax: 22 };
-const MEGA_WORKSHOP_SPEC: BuildingTypeSpec = { kind: 'workshop', wMin: 34, wMax: 52, dMin: 24, dMax: 34 };
-const MANOR_SPEC: BuildingTypeSpec = { kind: 'core', wMin: 26, wMax: 40, dMin: 19, dMax: 27 };
-const MEGA_MANOR_SPEC: BuildingTypeSpec = { kind: 'core', wMin: 38, wMax: 58, dMin: 28, dMax: 40 };
-const WAREHOUSE_SPEC: BuildingTypeSpec = { kind: 'dock', wMin: 28, wMax: 44, dMin: 16, dMax: 24 };
-const MEGA_WAREHOUSE_SPEC: BuildingTypeSpec = { kind: 'dock', wMin: 40, wMax: 60, dMin: 24, dMax: 34 };
+/** Real-meter architectural catalogue (residential rowhouses strictly 12m–28m × 11m–22m; substantial guildhalls/manors/warehouses on megacities). */
+const HOUSE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 12.5, wMax: 27.5, dMin: 12.5, dMax: 20.5 };
+const MEGA_HOUSE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 18.0, wMax: 28.0, dMin: 17.5, dMax: 22.0 };
+const COTTAGE_SPEC: BuildingTypeSpec = { kind: 'residential', wMin: 12.0, wMax: 22.0, dMin: 11.0, dMax: 16.5 };
+const HALL_SPEC: BuildingTypeSpec = { kind: 'commercial', wMin: 18, wMax: 28, dMin: 14, dMax: 22 };
+const MEGA_HALL_SPEC: BuildingTypeSpec = { kind: 'commercial', wMin: 36, wMax: 58, dMin: 24, dMax: 36 };
+const WORKSHOP_SPEC: BuildingTypeSpec = { kind: 'workshop', wMin: 16, wMax: 28, dMin: 13, dMax: 20 };
+const MEGA_WORKSHOP_SPEC: BuildingTypeSpec = { kind: 'workshop', wMin: 32, wMax: 52, dMin: 22, dMax: 32 };
+const MANOR_SPEC: BuildingTypeSpec = { kind: 'core', wMin: 20, wMax: 28, dMin: 15, dMax: 22 };
+const MEGA_MANOR_SPEC: BuildingTypeSpec = { kind: 'core', wMin: 36, wMax: 58, dMin: 26, dMax: 38 };
+const WAREHOUSE_SPEC: BuildingTypeSpec = { kind: 'dock', wMin: 22, wMax: 38, dMin: 14, dMax: 21 };
+const MEGA_WAREHOUSE_SPEC: BuildingTypeSpec = { kind: 'dock', wMin: 38, wMax: 60, dMin: 22, dMax: 32 };
 
 function pickBuildingSpec(blockKind: StreetBlockKind, isMega: boolean, rng: Prng): BuildingTypeSpec {
   const r = rng.next();
@@ -4668,10 +5140,156 @@ function normalizeAngle(a: number): number {
   return Math.atan2(Math.sin(a), Math.cos(a));
 }
 
+function isSimplePoly(poly: readonly Vec2[]): boolean {
+  const n = poly.length;
+  if (n < 3) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    if (dist(a, b) < 1e-4) return false;
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      if (properCrossPoint(a, b, poly[j], poly[(j + 1) % n]) !== null) return false;
+    }
+  }
+  return Math.abs(signedArea(poly)) > 1e-3;
+}
+
 /**
- * Packs 1–16 crisp, clearly separated standalone buildings per block: perimeter frontage houses
- * (>= 1.55u gaps), up to 2 corner-wrapped L compounds, and tidy multi-row interior halls /
- * workshops / manors when no courtyard garden is reserved.
+ * Packs true enclosed 4-sided siheyuan courtyard compounds inside orthogonal `imperial_grid` wards:
+ * North main hall (tier 2–3), East & West side wings (tier 1–2), South gatehouse wing (tier 1),
+ * framing crisp rectangular inner courtyards with abutting seams (0.12–0.28u, zero overlap!).
+ */
+function packSiheyuanBlock(
+  blk: StreetBlockZone,
+  role: CityLandmarkRingHint,
+  dn: number,
+  mpu: number,
+  rng: Prng,
+  ctx: BuildingCtx,
+  scope: BlockClearScope,
+  Fc: PolyCache,
+  F: readonly Vec2[],
+  cap: number,
+  idPrefix: string,
+): StreetBuildingFootprint[] {
+  const bb = bboxOfPts(F);
+  const bW = bb.maxX - bb.minX;
+  const bH = bb.maxY - bb.minY;
+  const palette = ROOF_PALETTES_BY_RING[role];
+  const out: StreetBuildingFootprint[] = [];
+  const placed: Array<{ poly: Vec2[]; bb: BBox4 }> = [];
+  const SEAM = 0.16;
+
+  // Choose compound grid (1×1, 2×1, 1×2, or 2×2) sized cleanly to the ward and budget
+  const minCellW = Math.max(12.5, (38 / mpu));
+  const minCellH = Math.max(12.5, (38 / mpu));
+  const maxCols = dn < 0.45 ? 2 : bW >= minCellW * 2.15 ? 2 : 1;
+  const maxRows = dn < 0.45 ? 2 : bH >= minCellH * 2.15 ? 2 : 1;
+  const nCols = Math.max(1, Math.min(maxCols, Math.floor(bW / minCellW)));
+  const nRows = Math.max(1, Math.min(maxRows, Math.floor(bH / minCellH)));
+  const lane = dn < 0.45 ? 1.4 : dn < 0.78 ? 2.4 : 3.2;
+  const cellW = (bW - lane * (nCols - 1)) / nCols;
+  const cellH = (bH - lane * (nRows - 1)) / nRows;
+  if (cellW < 9.5 || cellH < 9.5) return [];
+
+  const commit = (poly: Vec2[], kind: StreetBlockKind, ridge: number, heightTier: 1 | 2 | 3): boolean => {
+    if (!isSimplePoly(poly)) return false;
+    for (const p of poly) if (!pointInPolyCache(p[0], p[1], Fc)) return false;
+    const pbb = bboxOfPts(poly);
+    for (const q of placed) {
+      if (bboxGap4(pbb, q.bb) >= 0.08) continue;
+      if (polyPolyDistance(poly, q.poly) < 0.08) return false;
+    }
+    if (!buildingIsClear(poly, ctx, scope)) return false;
+    placed.push({ poly, bb: pbb });
+    out.push({
+      id: `${idPrefix}-${blk.id}-${out.length}`,
+      polygon: closeRing(poly.map(roundPt)),
+      kind,
+      roofColor: palette[rng.nextInt(0, palette.length - 1)],
+      heightTier,
+      ringRole: role,
+      ridgeAngle: r2(normalizeAngle(ridge)),
+    });
+    return true;
+  };
+
+  for (let r = 0; r < nRows && out.length < cap; r += 1) {
+    for (let c = 0; c < nCols && out.length < cap; c += 1) {
+      const x0 = bb.minX + c * (cellW + lane);
+      const y0 = bb.minY + r * (cellH + lane);
+      const x1 = x0 + cellW;
+      const y1 = y0 + cellH;
+
+      // Outer density fade: occasionally skip a corner compound for a garden yard
+      if (dn > 0.76 && nCols * nRows >= 2 && rng.chance(0.28)) continue;
+
+      const dMax = dn < 0.42 ? 22 / mpu : dn < 0.72 ? 18.5 / mpu : 16 / mpu;
+      const dN = clamp(rng.range(dMax * 0.88, dMax * 1.15), 2.9, Math.min(cellH * 0.36, 5.8));
+      const dS = clamp(rng.range(dMax * 0.72, dMax * 0.96), 2.5, Math.min(cellH * 0.32, 4.8));
+      const dE = clamp(rng.range(dMax * 0.76, dMax * 1.00), 2.6, Math.min(cellW * 0.32, 4.8));
+      const dW = clamp(rng.range(dMax * 0.76, dMax * 1.00), 2.6, Math.min(cellW * 0.32, 4.8));
+
+      const kind = blk.kind;
+      const mainTier: 1 | 2 | 3 = dn < 0.38 || kind === 'core' ? 3 : 2;
+      const sideTier: 1 | 2 | 3 = dn < 0.42 ? 2 : 1;
+      const southTier: 1 | 2 | 3 = kind === 'core' && dn < 0.3 ? 2 : 1;
+
+      const wy0 = y0 + dN + SEAM;
+      const wy1 = y1 - dS - SEAM;
+      // On ~30% of siheyuan compounds, wrap the North main hall + West wing into a continuous 6-vertex L-shaped corner wing!
+      const useLCorner = wy1 - wy0 >= 2.2 && rng.chance(0.30);
+      if (useLCorner) {
+        const lPoly: Vec2[] = [
+          [x0, y0],
+          [x1, y0],
+          [x1, y0 + dN],
+          [x0 + dW, y0 + dN],
+          [x0 + dW, wy1],
+          [x0, wy1],
+        ];
+        if (commit(lPoly, kind, 0, mainTier)) {
+          if (out.length < cap) {
+            commit([[x0, y1 - dS], [x1, y1 - dS], [x1, y1], [x0, y1]], kind, 0, southTier);
+          }
+          if (out.length < cap) {
+            commit([[x1 - dE, wy0], [x1, wy0], [x1, wy1], [x1 - dE, wy1]], kind, Math.PI * 0.5, sideTier);
+          }
+          continue;
+        }
+      }
+
+      // North main hall (full width along north side)
+      const nPoly: Vec2[] = [[x0, y0], [x1, y0], [x1, y0 + dN], [x0, y0 + dN]];
+      commit(nPoly, kind, 0, mainTier);
+      // South gatehouse wing (full width along south side)
+      if (out.length < cap) {
+        const sPoly: Vec2[] = [[x0, y1 - dS], [x1, y1 - dS], [x1, y1], [x0, y1]];
+        commit(sPoly, kind, 0, southTier);
+      }
+      // West & East side wings (sandwiched tightly between N and S with tiny 0.16u seam)
+      if (wy1 - wy0 >= 2.2) {
+        if (out.length < cap) {
+          commit([[x0, wy0], [x0 + dW, wy0], [x0 + dW, wy1], [x0, wy1]], kind, Math.PI * 0.5, sideTier);
+        }
+        if (out.length < cap) {
+          commit([[x1 - dE, wy0], [x1, wy0], [x1, wy1], [x1 - dE, wy1]], kind, Math.PI * 0.5, sideTier);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Packs street-fronting abutting rowhouse chains with sharp radial density gradient:
+ *  - Core & inner (`dn < 0.40`): tight abutting rows (`0.08–0.32u` seam), deep back-to-back footprints,
+ *    corner-wrapped L-shaped compounds, rear-wall setback stagger, taller height tiers (2/3).
+ *  - Middle (`0.40–0.72`): semi-abutting rows (`0.18–0.52u`), shallower depth, private green rear yards.
+ *  - Outer (`0.72–1.0`): looser abutting pairs + detached houses (`0.45–1.15u`), generous gardens.
+ *  - Suburbs: sparse cottages transitioning into farmland.
+ *  - `imperial_grid`: true enclosed 4-sided siheyuan courtyard compounds!
  */
 function packBlockBuildings(
   blk: StreetBlockZone,
@@ -4682,15 +5300,18 @@ function packBlockBuildings(
   ctx: BuildingCtx,
   cap: number,
   idPrefix: string,
+  densityNorm = 0.5,
+  isImperial = false,
 ): StreetBuildingFootprint[] {
   if (cap <= 0 || blk.kind === 'farm' || blk.kind === 'plaza' || blk.kind === 'park') return [];
   const open = stripClosingDuplicate(blk.polygon);
   if (open.length < 3 || Math.abs(signedArea(open)) < 20) return [];
   const isMega = mpu >= 4.5;
-  const inset = isSuburb ? 2.2 : isMega ? 0.5 : 0.8;
+  const dn = isSuburb ? 1.0 : clamp(densityNorm, 0, 1);
+  const inset = isSuburb ? 2.4 : isMega ? 0.35 : 0.55;
   const F = insetPolygonByHalfPlanes(open, inset);
   if (F.length < 3) return [];
-  const Fhull = insetPolygonByHalfPlanes(open, inset - 0.08);
+  const Fhull = insetPolygonByHalfPlanes(open, Math.max(0.05, inset - 0.08));
   const Fc = buildPolyCache(Fhull.length >= 3 ? Fhull : F);
   const court = blk.courtyard && blk.courtyard.length >= 3 ? stripClosingDuplicate(blk.courtyard) : null;
   const toU = (m: number): number => m / mpu;
@@ -4698,7 +5319,11 @@ function packBlockBuildings(
   const palette = ROOF_PALETTES_BY_RING[role];
   const placed: Array<{ poly: Vec2[]; bb: BBox4 }> = [];
   const out: StreetBuildingFootprint[] = [];
-  const MIN_GAP = isMega ? 1.45 : 1.65;
+
+  // Tight abutting seam in core/inner (0.08–0.32u), relaxing smoothly in mid/outer & suburbs
+  const isCoreInner = !isSuburb && (dn < 0.40 || role === 'palace' || role === 'inner' || blk.kind === 'core');
+  const isMid = !isSuburb && !isCoreInner && dn < 0.72;
+  const MIN_GAP = isSuburb ? 2.2 : isCoreInner ? 0.08 : isMid ? 0.16 : 0.35;
 
   // Pre-filter obstacles ONCE per block so interior building checks stay O(1)!
   const blkBox = bboxOfPts(F);
@@ -4737,6 +5362,12 @@ function packBlockBuildings(
     roads: localRoads,
   };
 
+  // True enclosed 4-sided siheyuan courtyard compounds for imperial_grid!
+  if (isImperial && !isSuburb && blk.kind !== 'dock') {
+    const siheyuan = packSiheyuanBlock(blk, role, dn, mpu, rng, ctx, clearScope, Fc, F, cap, idPrefix);
+    if (siheyuan.length > 0) return siheyuan;
+  }
+
   const orient = signedArea(F) >= 0 ? 1 : -1;
   const edges: Array<{ a: Vec2; b: Vec2; len: number; tx: number; ty: number; nx: number; ny: number }> = [];
   let perim = 0;
@@ -4752,14 +5383,22 @@ function packBlockBuildings(
   }
   if (edges.length < 3) return [];
 
-  const baseGap = isMega ? 1.58 : 2.35;
-  const avgW = toU(isSuburb ? 21 : isMega ? 36 : 25);
-  const natural = perim / (avgW + baseGap);
-  const gapTarget = natural > cap * 1.15 ? Math.min(perim / Math.max(1, cap) - avgW, avgW * 3) : baseGap;
-  const gapLo = Math.max(isMega ? 1.48 : 1.85, gapTarget * 0.88);
-  const gapHi = Math.max(gapLo + 0.4, gapTarget * 1.16);
+  // Tight abutting rowhouse seam in core/inner (0.08–0.32u), progressively looser toward outer & suburb
+  const gapLo = isSuburb ? 2.4 : isCoreInner ? 0.08 : isMid ? 0.16 : 0.35;
+  const gapHi = isSuburb ? 5.6 : isCoreInner ? 0.34 : isMid ? 0.54 : 0.92;
+  // Depth scale makes core/inner houses deep & substantial, outer houses shallower & airier
+  const depthScale = isSuburb ? 0.84 : isCoreInner ? 1.18 : isMid ? 1.02 : 0.90;
 
   const commit = (poly: Vec2[], kind: StreetBlockKind, ridge: number): boolean => {
+    if (!isSimplePoly(poly)) return false;
+    // Reject ultra-thin matchstick/sliver rectangles (AR > 3.8 or tiny < 1.8u edge) on non-imperial blocks!
+    if (poly.length === 4) {
+      const ew = dist(poly[0], poly[1]);
+      const eh = dist(poly[1], poly[2]);
+      const minE = Math.min(ew, eh);
+      const maxE = Math.max(ew, eh);
+      if (minE < Math.max(1.5, Math.min(3.0, toU(8.5))) || maxE / Math.max(1e-4, minE) > 3.8) return false;
+    }
     for (const p of poly) if (!pointInPolyCache(p[0], p[1], Fc)) return false;
     if (court) {
       for (const p of poly) if (pointInOpenPolyXY(p[0], p[1], court)) return false;
@@ -4773,14 +5412,11 @@ function packBlockBuildings(
     }
     if (!buildingIsClear(poly, ctx, clearScope)) return false;
     placed.push({ poly, bb });
-    const heightTier: 1 | 2 | 3 =
-      kind === 'core'
-        ? rng.chance(0.45) ? 3 : 2
-        : kind === 'commercial' || kind === 'dock'
-          ? rng.chance(0.55) ? 2 : 1
-          : kind === 'workshop'
-            ? 1
-            : rng.chance(0.72) ? 1 : 2;
+    const heightTier: 1 | 2 | 3 = isCoreInner
+      ? kind === 'core' || rng.chance(0.32) ? 3 : rng.chance(0.76) ? 2 : 1
+      : isMid
+        ? kind === 'core' ? 2 : rng.chance(0.38) ? 2 : 1
+        : kind === 'core' && rng.chance(0.3) ? 2 : 1;
     out.push({
       id: `${idPrefix}-${blk.id}-${out.length}`,
       polygon: closeRing(poly.map(roundPt)),
@@ -4795,25 +5431,25 @@ function packBlockBuildings(
 
   const order = edges.slice().sort((x, y) => y.len - x.len);
 
-  // Corner-wrapped L-shaped merchant / manor compounds (up to 2 corners on large blocks!)
+  // Corner-wrapped L-shaped merchant / manor compounds interlocking street corners!
   const wantsL =
     !isSuburb &&
     cap >= 4 &&
-    rng.chance(blk.kind === 'residential' ? (isMega ? 0.52 : 0.2) : 0.65);
+    rng.chance(isCoreInner ? 0.85 : isMid ? 0.50 : 0.22);
   if (wantsL) {
-    const cornerTrials = isMega && order.length >= 3 ? [0, 1] : [0];
+    const cornerTrials = isCoreInner && order.length >= 3 ? [0, 1] : [0];
     for (const ci of cornerTrials) {
       if (out.length >= cap) break;
       const e1 = order[ci];
       const idx1 = edges.indexOf(e1);
       const e2 = edges[(idx1 + 1) % edges.length];
       const dot = e1.tx * e2.tx + e1.ty * e2.ty;
-      if (Math.abs(dot) >= 0.5) continue;
+      if (Math.abs(dot) >= 0.42) continue;
       const C = e1.b;
-      const L1 = Math.min(toU(rng.range(isMega ? 42 : 30, isMega ? 66 : 44)), e1.len * 0.62);
-      const L2 = Math.min(toU(rng.range(isMega ? 36 : 26, isMega ? 58 : 38)), e2.len * 0.62);
-      const d = toU(rng.range(isMega ? 22 : 15, isMega ? 30 : 21));
-      if (L1 <= d + 1.5 || L2 <= d + 1.5) continue;
+      const L1 = Math.min(toU(rng.range(isMega ? 38 : 26, isMega ? 58 : 40)), e1.len * 0.58);
+      const L2 = Math.min(toU(rng.range(isMega ? 34 : 24, isMega ? 52 : 36)), e2.len * 0.58);
+      const d = toU(clamp(rng.range(14, 21) * depthScale, 11, 22));
+      if (L1 <= d + 1.2 || L2 <= d + 1.2) continue;
       const P0: Vec2 = [C[0] - e1.tx * L1, C[1] - e1.ty * L1];
       const P5: Vec2 = [P0[0] + e1.nx * d, P0[1] + e1.ny * d];
       const P2: Vec2 = [C[0] + e2.tx * L2, C[1] + e2.ty * L2];
@@ -4824,16 +5460,21 @@ function packBlockBuildings(
       if (Math.abs(den) > 1e-6) {
         const lam = (rx0 * -e2.ty - ry0 * -e2.tx) / den;
         const Q: Vec2 = [C[0] + e1.nx * d + e1.tx * lam, C[1] + e1.ny * d + e1.ty * lam];
+        // Guard inner corner Q strictly inside both arm lengths so L-compound never twists into a bowtie
+        const qAlong1 = (C[0] - Q[0]) * e1.tx + (C[1] - Q[1]) * e1.ty;
+        const qAlong2 = (Q[0] - C[0]) * e2.tx + (Q[1] - C[1]) * e2.ty;
+        if (qAlong1 <= 0.4 || qAlong1 >= L1 - 0.6 || qAlong2 <= 0.4 || qAlong2 >= L2 - 0.6) continue;
         commit([P0, C, P2, P3, Q, P5], blk.kind === 'core' ? 'core' : 'commercial', Math.atan2(e1.ty, e1.tx));
       }
     }
   }
 
+  // Street-fronting abutting rowhouse chains with varied frontage (12–28m), depth (11–22m), and rear setback stagger!
   for (const e of order) {
     if (out.length >= cap) break;
-    let s = rng.range(0.15, 0.95);
+    let s = rng.range(0.06, isSuburb ? 1.8 : 0.45);
     let guard = 0;
-    while (s < e.len - 1 && out.length < cap && guard < 80) {
+    while (s < e.len - 0.8 && out.length < cap && guard < 90) {
       guard += 1;
       let spec = isSuburb ? COTTAGE_SPEC : pickBuildingSpec(blk.kind, isMega, rng);
       const remain = e.len - s;
@@ -4842,26 +5483,33 @@ function packBlockBuildings(
         else break;
       }
       const w = Math.min(toU(rng.range(spec.wMin, spec.wMax)), remain);
-      const dFull = toU(rng.range(spec.dMin, spec.dMax));
+      // Slight street-edge alignment + organic rear-wall setback stagger (kills waffle uniformity!)
+      const frontOff = isCoreInner ? rng.range(0, 0.25) : isMid ? rng.range(0.08, 0.55) : rng.range(0.2, 0.9);
+      const maxD = spec.kind === 'residential' || !isMega ? 22 : spec.dMax;
+      const rawD = clamp(rng.range(spec.dMin, spec.dMax) * depthScale + rng.range(-1.4, 1.4), Math.min(11, spec.dMin), maxD);
+      const dFull = toU(rawD);
       const ang = Math.atan2(e.ty, e.tx);
       let ok = false;
-      for (const dd of [dFull, (dFull + toU(spec.dMin)) * 0.5, toU(spec.dMin)]) {
-        const p0: Vec2 = [e.a[0] + e.tx * s, e.a[1] + e.ty * s];
+      for (const dd of [dFull, (dFull + toU(Math.min(11, spec.dMin))) * 0.5, toU(Math.min(11, spec.dMin))]) {
+        const p0: Vec2 = [e.a[0] + e.tx * s + e.nx * frontOff, e.a[1] + e.ty * s + e.ny * frontOff];
         const p1: Vec2 = [p0[0] + e.tx * w, p0[1] + e.ty * w];
         const p2: Vec2 = [p1[0] + e.nx * dd, p1[1] + e.ny * dd];
         const p3: Vec2 = [p0[0] + e.nx * dd, p0[1] + e.ny * dd];
-        if (commit([p0, p1, p2, p3], spec.kind, w >= dd ? ang : ang + Math.PI * 0.5)) {
+        if (commit([p0, p1, p2, p3], spec.kind, w >= dd * 0.92 ? ang : ang + Math.PI * 0.5)) {
           ok = true;
           break;
         }
       }
-      s += ok ? w + rng.range(gapLo, gapHi) : 1.4;
+      // In middle/outer rings, occasionally insert a narrow side alley gap for semi-detached rhythm
+      const extraBreak = isSuburb ? 0 : isMid && rng.chance(0.18) ? toU(rng.range(4, 9)) : isCoreInner ? 0 : rng.chance(0.28) ? toU(rng.range(5, 10)) : 0;
+      s += ok ? w + rng.range(gapLo, gapHi) + extraBreak : 0.9;
     }
   }
 
-  // Multi-row interior halls / workshops / townhouses when no courtyard garden is reserved
+  // Dense back-to-back interior rowhouses in core/inner & lighter infill in middle/outer when no courtyard garden is reserved
   if (!court && !isSuburb && out.length < cap) {
-    const inner = insetPolygonByHalfPlanes(F, toU(isMega ? 20 : 19) + MIN_GAP + 0.15);
+    const innerInset = toU(isCoreInner ? 13 : isMid ? 16 : 17) + 0.35;
+    const inner = insetPolygonByHalfPlanes(F, innerInset);
     if (inner.length >= 3) {
       const ang = longestEdgeAngle(F);
       const cs = Math.cos(ang);
@@ -4878,26 +5526,24 @@ function packBlockBuildings(
         if (v < vMin) vMin = v;
         if (v > vMax) vMax = v;
       }
-      const rowStep = toU(isMega ? 22 : 20) + MIN_GAP;
-      const colStep = toU(isMega ? 28 : 26) + MIN_GAP;
-      const nRows = Math.max(1, Math.min(4, Math.floor((vMax - vMin) / rowStep) + 1));
-      const nCols = Math.max(1, Math.min(4, Math.floor((uMax - uMin) / colStep) + 1));
+      const rowStep = toU(isCoreInner ? 17 : isMid ? 22 : 26) + (isCoreInner ? 0.38 : 0.9);
+      const colStep = toU(isCoreInner ? 21 : isMid ? 27 : 31) + (isCoreInner ? 0.22 : 0.8);
+      const nRows = Math.max(1, Math.min(5, Math.floor((vMax - vMin) / rowStep) + 1));
+      const nCols = Math.max(1, Math.min(5, Math.floor((uMax - uMin) / colStep) + 1));
       for (let ri = 0; ri < nRows && out.length < cap; ri += 1) {
         const v = vMin + ((ri + 0.5) / nRows) * (vMax - vMin);
         for (let ci = 0; ci < nCols && out.length < cap; ci += 1) {
+          if (!isCoreInner && isMid && rng.chance(0.32)) continue;
+          if (!isCoreInner && !isMid && rng.chance(0.55)) continue;
           const u = uMin + ((ci + 0.5) / nCols) * (uMax - uMin);
           const cx = u * cs - v * sn;
           const cy = u * sn + v * cs;
           if (!pointInOpenPolyXY(cx, cy, inner)) continue;
-          const spec =
-            blk.kind === 'residential'
-              ? rng.chance(isMega ? 0.72 : 0.45)
-                ? (isMega ? MEGA_HALL_SPEC : WORKSHOP_SPEC)
-                : houseSpec
-              : pickBuildingSpec(blk.kind, isMega, rng);
-          for (const sc of [1, 0.75, 0.45, 0.15]) {
+          const spec = pickBuildingSpec(blk.kind, isMega, rng);
+          for (const sc of [0.85, 0.55, 0.25, 0]) {
             const w = toU(spec.wMin + (spec.wMax - spec.wMin) * sc);
-            const d = toU(spec.dMin + (spec.dMax - spec.dMin) * sc);
+            const dCap = spec.kind === 'residential' || !isMega ? 22 : spec.dMax;
+            const d = toU(clamp((spec.dMin + (spec.dMax - spec.dMin) * sc) * depthScale, Math.min(11, spec.dMin), dCap));
             if (commit(makeRectPoly(cx, cy, w * 0.5, d * 0.5, ang), spec.kind, ang)) break;
           }
         }
@@ -4918,6 +5564,7 @@ function packBlockBuildings(
       }
     }
   }
+  void perim;
   return out;
 }
 
@@ -4925,23 +5572,34 @@ function isFillableKind(kind: StreetBlockKind): boolean {
   return kind === 'core' || kind === 'commercial' || kind === 'residential' || kind === 'workshop' || kind === 'dock';
 }
 
-/** Area-proportional per-block caps (2–16) normalised so the whole city lands near `budget`. */
-function computeBlockCaps(blocks: readonly StreetBlockZone[], mpu: number, budget: number): Map<string, number> {
+/** Area- & ring-density-proportional per-block caps (2–20) driving sharp core→outer density gradient. */
+function computeBlockCaps(
+  blocks: readonly StreetBlockZone[],
+  mpu: number,
+  budget: number,
+  coreCenter: Vec2,
+  maxRadius: number,
+): Map<string, number> {
   const isMega = mpu >= 4.5;
-  const effA = (isMega ? 32 * 24 : 24 * 17) / (mpu * mpu);
-  const kindF: Record<string, number> = { core: 0.9, commercial: 0.95, residential: 1.0, workshop: 0.9, dock: 0.85 };
+  const effA = (isMega ? 24 * 17 : 20 * 14) / (mpu * mpu);
+  const kindF: Record<string, number> = { core: 1.25, commercial: 1.15, residential: 1.0, workshop: 0.92, dock: 0.85 };
   let sum = 0;
-  const raws: Array<[StreetBlockZone, number]> = [];
+  const raws: Array<[StreetBlockZone, number, number]> = [];
   for (const b of blocks) {
     if (!isFillableKind(b.kind)) continue;
-    const raw = (Math.abs(signedArea(stripClosingDuplicate(b.polygon))) / effA) * 0.58;
+    const open = stripClosingDuplicate(b.polygon);
+    const c = polygonCentroid(open);
+    const dn = clamp(dist(c, coreCenter) / Math.max(1, maxRadius), 0, 1);
+      const densityMult = dn < 0.40 ? 1.55 : dn < 0.72 ? 1.05 : 0.78;
+    const raw = (Math.abs(signedArea(open)) / effA) * 0.56 * densityMult * (kindF[b.kind] ?? 1);
     sum += raw;
-    raws.push([b, raw]);
+    raws.push([b, raw, dn]);
   }
-  const scale = sum > 0 ? Math.min(1.15, budget / sum) : 1;
+  const scale = sum > 0 ? Math.min(1.25, budget / sum) : 1;
   const caps = new Map<string, number>();
-  for (const [b, raw] of raws) {
-    caps.set(b.id, clamp(Math.round(raw * scale * (kindF[b.kind] ?? 1)), 2, 16));
+  for (const [b, raw, dn] of raws) {
+    const hi = dn < 0.40 ? 26 : dn < 0.72 ? 16 : 12;
+    caps.set(b.id, clamp(Math.round(raw * scale), 2, hi));
   }
   return caps;
 }
@@ -5166,49 +5824,95 @@ function buildDistrictLabels(
       ? config.districts
       : DEFAULT_DISTRICTS_BY_MORPH[config.morphology];
   const bc = buildPolyCache(boundaryRing);
+  const cx0 = coreCenter[0];
+  const cy0 = coreCenter[1];
   const rx = (bc.maxX - bc.minX) * 0.34;
   const ry = (bc.maxY - bc.minY) * 0.34;
   const labels: StreetDistrictLabel[] = [];
   const placed: Vec2[] = [];
 
-  const findDryLand = (startX: number, startY: number): Vec2 => {
-    const isClean = (x: number, y: number, wMargin: number, wallMargin: number, minPeer: number): boolean => {
+  type DirRule = { north?: boolean; south?: boolean; east?: boolean; west?: boolean; center?: boolean; coast?: boolean };
+  const parseDir = (name: string, idx: number): DirRule => {
+    const hasN = /北|玄武/.test(name);
+    const hasS = /南|朱雀/.test(name);
+    const hasE = /东|青龙/.test(name);
+    const hasW = /西|白虎/.test(name);
+    const isCenter = idx === 0 || /中心|中枢|皇廷|宫城|中央/.test(name);
+    const isCoast = config.morphology === 'crescent_harbor' && /港|海|滨|船|码头/.test(name);
+    return {
+      north: hasN && !hasS,
+      south: hasS && !hasN,
+      east: hasE && !hasW,
+      west: hasW && !hasE,
+      center: isCenter && !hasN && !hasS && !hasE && !hasW,
+      coast: isCoast && !hasN,
+    };
+  };
+  const matchesDir = (x: number, y: number, dir: DirRule): boolean => {
+    if (dir.north && y >= cy0 - 12) return false;
+    if (dir.south && y <= cy0 + 12) return false;
+    if (dir.east && x <= cx0 + 12) return false;
+    if (dir.west && x >= cx0 - 12) return false;
+    return true;
+  };
+  const targetForDir = (dir: DirRule, idx: number, total: number): Vec2 => {
+    if (dir.center) return [cx0, cy0];
+    if (dir.coast) {
+      const a = Math.PI * 0.5 + (idx % 3 - 1) * 0.38;
+      return [cx0 + Math.cos(a) * rx * 0.65, cy0 + Math.sin(a) * ry * 0.65];
+    }
+    if (dir.north || dir.south || dir.east || dir.west) {
+      let dx = dir.east ? 0.65 : dir.west ? -0.65 : Math.cos(idx * 1.9) * 0.28;
+      let dy = dir.south ? 0.68 : dir.north ? -0.68 : Math.sin(idx * 1.9) * 0.28;
+      const len = Math.max(1e-6, Math.hypot(dx, dy));
+      const scale = dir.north && dir.south ? 0 : 0.72;
+      dx = (dx / len) * scale;
+      dy = (dy / len) * scale;
+      return [cx0 + dx * rx, cy0 + dy * ry];
+    }
+    const a = ((idx - 1) / Math.max(1, total - 1)) * Math.PI * 2 - Math.PI * 0.45;
+    const rad = idx % 2 === 1 ? 0.56 : 0.84;
+    return [cx0 + Math.cos(a) * rx * rad, cy0 + Math.sin(a) * ry * rad];
+  };
+
+  const findDryLand = (startX: number, startY: number, dir: DirRule): Vec2 => {
+    const hasDir = Boolean(dir.north || dir.south || dir.east || dir.west);
+    const isClean = (x: number, y: number, wMargin: number, wallMargin: number, minPeer: number, enforceDir: boolean): boolean => {
       if (!pointInPolyCache(x, y, bc)) return false;
+      if (enforceDir && !matchesDir(x, y, dir)) return false;
       if (pointInAnyWater(x, y, waterCaches, wMargin)) return false;
       if (wallMargin > 0 && pointNearWallBuffer(x, y, wallSegCaches, wallMargin)) return false;
       if (minPeer > 0 && placed.some((p) => Math.hypot(p[0] - x, p[1] - y) < minPeer)) return false;
       return true;
     };
-    if (isClean(startX, startY, 22, 6, 56)) return [startX, startY];
-    // Multi-direction 16-angle spiral search for EVERY district (including i === 0 core!)
-    for (const [wM, wlM, peer] of [
-      [22, 6, 52],
-      [14, 0, 40],
-      [6, 0, 20],
-      [1, 0, 0],
-    ] as Array<[number, number, number]>) {
-      for (const rad of [20, 42, 68, 98, 134, 176, 224]) {
-        for (let d = 0; d < 16; d += 1) {
-          const ang = (d / 16) * Math.PI * 2;
-          const cx = startX + Math.cos(ang) * rad;
-          const cy = startY + Math.sin(ang) * rad;
-          if (isClean(cx, cy, wM, wlM, peer)) return [cx, cy];
+    if (isClean(startX, startY, 22, 6, 56, hasDir)) return [startX, startY];
+    // Search strictly honoring directional half first, only relaxing non-dir constraints if tight
+    const dirPasses = hasDir ? [true, false] : [false];
+    for (const enforceDir of dirPasses) {
+      for (const [wM, wlM, peer] of [
+        [22, 6, 52],
+        [14, 0, 40],
+        [6, 0, 20],
+        [1, 0, 0],
+      ] as Array<[number, number, number]>) {
+        for (const rad of [20, 42, 68, 98, 134, 176, 224, 280]) {
+          for (let d = 0; d < 16; d += 1) {
+            const ang = (d / 16) * Math.PI * 2;
+            const cx = startX + Math.cos(ang) * rad;
+            const cy = startY + Math.sin(ang) * rad;
+            if (isClean(cx, cy, wM, wlM, peer, enforceDir)) return [cx, cy];
+          }
         }
       }
     }
     return [startX, startY];
   };
 
-  for (let i = 0; i < Math.min(names.length, 9); i += 1) {
-    let px = coreCenter[0];
-    let py = coreCenter[1];
-    if (i > 0) {
-      const a = ((i - 1) / Math.max(1, names.length - 1)) * Math.PI * 2 - Math.PI * 0.45;
-      const rad = i % 2 === 1 ? 0.56 : 0.88;
-      px = coreCenter[0] + Math.cos(a) * rx * rad;
-      py = coreCenter[1] + Math.sin(a) * ry * rad;
-    }
-    const dryPt = findDryLand(px, py);
+  const count = Math.min(names.length, 9);
+  for (let i = 0; i < count; i += 1) {
+    const dir = parseDir(names[i], i);
+    const [px, py] = targetForDir(dir, i, count);
+    const dryPt = findDryLand(px, py, dir);
     placed.push(dryPt);
     labels.push({
       name: names[i],
@@ -5891,10 +6595,13 @@ export function generateSettlementStreetMap(
         built.ringRolesByBlockId,
       );
       bindNamedStreets(normalizedBlueprint.namedStreets, built.streetLayout, lmRng);
+      buildCoreRingPlazaAndBridgeheads(built.streetLayout);
 
       doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] =
         deepClone(normalizedBlueprint) as unknown as Record<string, unknown>;
       extUsed.add(CITY_BLUEPRINT_EXTENSION_KEY);
+    } else {
+      buildCoreRingPlazaAndBridgeheads(built.streetLayout);
     }
     enforceWallRoadContract(built.streetLayout);
     finalizeStreetLayoutBuildings(built.streetLayout);
@@ -6026,6 +6733,7 @@ export function generateSettlementStreetMap(
         b.streetLayout,
         lmRng,
       );
+      buildCoreRingPlazaAndBridgeheads(b.streetLayout);
       enforceWallRoadContract(b.streetLayout);
       finalizeStreetLayoutBuildings(b.streetLayout);
     }
@@ -6169,27 +6877,47 @@ export function synthesizeFineUrbanBuildings(
       ? layout.metersPerUnit
       : getSettlementMetersPerUnit(layout.settlementKind, 'settlement', layout.cityScale);
   const isRuralOrUnderworld = layout.tierMeta?.role === 'underworld' || (layout.tierMeta?.zIndex ?? 0) < 0;
-  const budget = isRuralOrUnderworld
+  const rawCapBudget = isRuralOrUnderworld
     ? 360
     : layout.cityScale === 'megacity' || layout.prosperity === 'metropolis'
-      ? 3650
+      ? 4050
       : layout.cityScale === 'grand_city' || layout.prosperity === 'bustling'
-        ? 3000
-        : 2200;
-  const HARD_MAX = 3950;
+        ? 3400
+        : 2600;
+  const budget = rawCapBudget;
+  const HARD_MAX = 4150;
+
+  const isImperial = layout.morphology === 'imperial_grid';
+  const wallsList = layout.walls && layout.walls.length > 0 ? layout.walls : layout.wall ? [layout.wall] : [];
+  const outerWall = wallsList[0];
+  const outerPts = outerWall ? stripClosingDuplicate(outerWall.outerRing) : [];
+  const coreCenter: Vec2 = layout.coreCenter ?? (outerPts.length >= 3 ? polygonCentroid(outerPts) : [800, 500]);
+  const maxRadius = outerPts.length >= 3
+    ? Math.max(180, ...outerPts.map((p) => dist(p, coreCenter)))
+    : 480;
 
   const ctx = buildBuildingCtx(layout, mpu);
-  const caps = computeBlockCaps(blocks, mpu, budget);
+  const caps = computeBlockCaps(blocks, mpu, budget, coreCenter, maxRadius);
   const seedStr = seed ?? layout.fineBuildingSeed ?? `${layout.settlementKind}:${blocks.length}`;
   const buildings: StreetBuildingFootprint[] = [];
   const byBlock = new Map<string, StreetBuildingFootprint[]>();
 
+  // Process core/inner blocks first so density gradient never starves against HARD_MAX!
+  const fillableBlocks = blocks
+    .filter((b) => isFillableKind(b.kind))
+    .map((b) => {
+      const c = polygonCentroid(stripClosingDuplicate(b.polygon));
+      const dn = clamp(dist(c, coreCenter) / Math.max(1, maxRadius), 0, 1);
+      return { blk: b, dn };
+    })
+    .sort((a, b) => a.dn - b.dn);
+
   let urbanCount = 0;
-  for (const blk of blocks) {
-    if (!isFillableKind(blk.kind) || buildings.length >= HARD_MAX) continue;
-    const role: CityLandmarkRingHint = blk.kind === 'core' ? 'inner' : blk.kind === 'commercial' ? 'middle' : 'outer';
-    const rng = createPrng(`${seedStr}|${blk.id}`).fork('fine-urban-buildings-v13');
-    let list = packBlockBuildings(blk, role, false, mpu, rng, ctx, caps.get(blk.id) ?? 4, 'fb');
+  for (const { blk, dn } of fillableBlocks) {
+    if (buildings.length >= HARD_MAX) continue;
+    const role: CityLandmarkRingHint = dn < 0.30 || blk.kind === 'core' ? 'inner' : dn < 0.65 || blk.kind === 'commercial' ? 'middle' : 'outer';
+    const rng = createPrng(`${seedStr}|${blk.id}`).fork('fine-urban-buildings-v14');
+    let list = packBlockBuildings(blk, role, false, mpu, rng, ctx, caps.get(blk.id) ?? 4, 'fb', dn, isImperial);
     if (buildings.length + list.length > HARD_MAX) list = list.slice(0, HARD_MAX - buildings.length);
     for (const b of list) buildings.push(b);
     byBlock.set(blk.id, list);
@@ -6199,8 +6927,8 @@ export function synthesizeFineUrbanBuildings(
   let suburbCount = 0;
   for (const sz of suburbZones) {
     if (sz.kind !== 'residential' || buildings.length >= HARD_MAX) continue;
-    const rng = createPrng(`${seedStr}|${sz.id}`).fork('fine-suburb-buildings-v13');
-    let list = packBlockBuildings(sz, 'outer', true, mpu, rng, ctx, 4, 'fs');
+    const rng = createPrng(`${seedStr}|${sz.id}`).fork('fine-suburb-buildings-v14');
+    let list = packBlockBuildings(sz, 'outer', true, mpu, rng, ctx, 3, 'fs', 1.0, false);
     if (buildings.length + list.length > HARD_MAX) list = list.slice(0, HARD_MAX - buildings.length);
     for (const b of list) buildings.push(b);
     byBlock.set(sz.id, list);

@@ -131,7 +131,8 @@ function polygonsStrictlyOverlap(ringA: readonly Vec2[], ringB: readonly Vec2[])
     }
   }
 
-  // 2. Centroid containment check
+  // 2. Centroid containment check (only when the centroid actually lies inside its own polygon;
+  //    concave L-shape centroids can fall in the empty courtyard notch)
   const ca: Vec2 = [
     a.reduce((s, p) => s + p[0], 0) / a.length,
     a.reduce((s, p) => s + p[1], 0) / a.length,
@@ -140,18 +141,22 @@ function polygonsStrictlyOverlap(ringA: readonly Vec2[], ringB: readonly Vec2[])
     b.reduce((s, p) => s + p[0], 0) / b.length,
     b.reduce((s, p) => s + p[1], 0) / b.length,
   ];
-  if (pointInPolygon(ca, b) || pointInPolygon(cb, a)) {
+  if (
+    (pointInPolygon(ca, a) && pointInPolygon(ca, b)) ||
+    (pointInPolygon(cb, b) && pointInPolygon(cb, a))
+  ) {
     return true;
   }
 
-  // 3. Slightly inset vertices of A inside B or vice versa (avoids false positives on shared touching edges)
+  // 3. Slightly inset vertices that lie inside BOTH polygons (avoids false positives on shared
+  //    touching edges AND concave L-shape elbows pulled outward toward an exterior centroid)
   for (let i = 0; i < a.length; i += 1) {
     const inset: Vec2 = [a[i][0] + (ca[0] - a[i][0]) * 0.05, a[i][1] + (ca[1] - a[i][1]) * 0.05];
-    if (pointInPolygon(inset, b)) return true;
+    if (pointInPolygon(inset, a) && pointInPolygon(inset, b)) return true;
   }
   for (let i = 0; i < b.length; i += 1) {
     const inset: Vec2 = [b[i][0] + (cb[0] - b[i][0]) * 0.05, b[i][1] + (cb[1] - b[i][1]) * 0.05];
-    if (pointInPolygon(inset, a)) return true;
+    if (pointInPolygon(inset, b) && pointInPolygon(inset, a)) return true;
   }
 
   return false;

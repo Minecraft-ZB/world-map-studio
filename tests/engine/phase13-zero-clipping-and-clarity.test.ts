@@ -6,8 +6,10 @@
  *   2. 0 road cutting house polygons (ground road corridors vs synthesized + stored buildings).
  *   3. 0 landmark collision (full footprint + wings, +3u clearance) vs walls, moats, water,
  *      ground roads and residential buildings.
- *   4. 0 waffle-brick congestion: 1,200–4,200 buildings, <= 22 per ordinary block, >= 1.2u
- *      polygon-edge clearance between neighbouring buildings.
+ *   4. Phase 14A anti-waffle, zero-overlap & density gradient: 2,200–5,000 buildings,
+ *      0 self-intersecting roofs, 0 deep core overlap into neighbours (allowing 0–0.35u
+ *      abutting rowhouse seams), genuine frontage/depth variance (std-dev + IQR, NOT
+ *      uniform bricks), and core/inner block coverage strictly higher than outer ring.
  *   5. Round 2 topology & craft gates:
  *      (a) gate.angle aligns with outward wall normal (strictly 0 / +-pi/2 / +-pi on imperial_grid)
  *      (b) 0 orphan gates & >= 28u gate-to-gate / gate-to-watergate spacing
@@ -50,10 +52,9 @@ const MIN_GATE_SPACING = 28.0;
 const WALL_ROAD_MARGIN = 3.0;
 const LANDMARK_CLEARANCE = 3.0;
 const MONUMENTAL_BRIDGE_MARGIN = 2.0;
-const MIN_BUILDING_GAP = 1.2;
-const MIN_BUILDINGS = 1200;
-const MAX_BUILDINGS = 4200;
-const MAX_AVG_PER_BLOCK = 22;
+const CORE_OVERLAP_DEPTH = 0.55;
+const MIN_BUILDINGS = 2200;
+const MAX_BUILDINGS = 5000;
 const MIN_IMPERIAL_FLANK_FARMS = 3;
 const EPS = 0.01;
 const MAX_REPORTED = 6;
@@ -196,7 +197,123 @@ function polyPolylineDist(poly: readonly Vec2[], line: readonly Vec2[]): number 
   return min;
 }
 
-const fmtPt = (p: Vec2): string => `(${p[0].toFixed(1)},${p[1].toFixed(1)})`;
+function hasSelfIntersection(poly: readonly Vec2[]): boolean {
+  const n = poly.length;
+  if (n < 4) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      const c = poly[j];
+      const d = poly[(j + 1) % n];
+      if (properCrossing(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns max mutual core-penetration depth (0 if disjoint or merely abutting along seam).
+ * Handles arbitrary simple polygons including concave L-shapes and crossed '+' pairs.
+ */
+function deepCoreOverlapDepth(
+  a: readonly Vec2[],
+  aBox: BBox4,
+  b: readonly Vec2[],
+  bBox: BBox4,
+  tol: number,
+): number {
+  const ox0 = Math.max(aBox.minX, bBox.minX);
+  const oy0 = Math.max(aBox.minY, bBox.minY);
+  const ox1 = Math.min(aBox.maxX, bBox.maxX);
+  const oy1 = Math.min(aBox.maxY, bBox.maxY);
+  if (ox1 - ox0 <= tol * 2 || oy1 - oy0 <= tol * 2) return 0;
+
+  let maxDepth = 0;
+  // 1. Check vertices strictly deep inside the other polygon (catches corners & L-wings).
+  for (const p of a) {
+    if (p[0] <= ox0 + tol || p[0] >= ox1 - tol || p[1] <= oy0 + tol || p[1] >= oy1 - tol) continue;
+    if (pointInRingOpen(p, b)) {
+      const db = minDistToPolyBoundary(p, b);
+      if (db > maxDepth) maxDepth = db;
+    }
+  }
+  for (const p of b) {
+    if (p[0] <= ox0 + tol || p[0] >= ox1 - tol || p[1] <= oy0 + tol || p[1] >= oy1 - tol) continue;
+    if (pointInRingOpen(p, a)) {
+      const da = minDistToPolyBoundary(p, a);
+      if (da > maxDepth) maxDepth = da;
+    }
+  }
+  if (maxDepth > tol) return maxDepth;
+
+  // 2. Grid sample inside bbox overlap (catches crossed '+' pairs where vertices protrude).
+  const N = 8;
+  const dx = (ox1 - ox0) / N;
+  const dy = (oy1 - oy0) / N;
+  for (let ix = 1; ix < N; ix += 1) {
+    const px = ox0 + ix * dx;
+    for (let iy = 1; iy < N; iy += 1) {
+      const py = oy0 + iy * dy;
+      const pt: Vec2 = [px, py];
+      if (pointInRingOpen(pt, a) && pointInRingOpen(pt, b)) {
+        const d = Math.min(minDistToPolyBoundary(pt, a), minDistToPolyBoundary(pt, b));
+        if (d > maxDepth) maxDepth = d;
+        if (maxDepth > tol) return maxDepth;
+      }
+    }
+  }
+  return maxDepth;
+}
+
+function buildingOrientedDims(b: StreetBuildingFootprint, poly: readonly Vec2[]): { frontage: number; depth: number } {
+  let angle = b.ridgeAngle;
+  if (typeof angle !== 'number' || !Number.isFinite(angle)) {
+    let bestLen = -1;
+    angle = 0;
+    for (let i = 0; i < poly.length; i += 1) {
+      const p = poly[i];
+      const q = poly[(i + 1) % poly.length];
+      const len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (len > bestLen) {
+        bestLen = len;
+        angle = Math.atan2(q[1] - p[1], q[0] - p[0]);
+      }
+    }
+  }
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const p of poly) {
+    const u = p[0] * c + p[1] * s;
+    const v = -p[0] * s + p[1] * c;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const du = Math.max(0, maxU - minU);
+  const dv = Math.max(0, maxV - minV);
+  return { frontage: Math.max(du, dv), depth: Math.min(du, dv) };
+}
+
+function meanAndStd(vals: readonly number[]): { mean: number; std: number; iqr: number } {
+  if (vals.length === 0) return { mean: 0, std: 0, iqr: 0 };
+  const mean = vals.reduce((s, x) => s + x, 0) / vals.length;
+  const variance = vals.reduce((s, x) => s + (x - mean) ** 2, 0) / vals.length;
+  const sorted = [...vals].sort((a, b) => a - b);
+  const q1 = sorted[Math.floor(sorted.length * 0.25)];
+  const q3 = sorted[Math.floor(sorted.length * 0.75)];
+  return { mean, std: Math.sqrt(variance), iqr: q3 - q1 };
+}
+
+function fmtPt(p: Vec2): string {
+  return `(${p[0].toFixed(1)},${p[1].toFixed(1)})`;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Scene model                                                                */
@@ -928,7 +1045,7 @@ describe('Phase 13 — Zero-clipping & architectural clarity (all 5 built-in pre
       );
 
       it(
-        '④ 0 waffle-brick congestion: 1,200–4,200 buildings, <= 22 per ordinary block, >= 1.2u edge clearance',
+        '④ 0 self-intersection, 0 deep neighbor core overlap, anti-waffle variance & inner>outer density gradient',
         () => {
           const pc = getPresetCase(presetId);
           const lc = pc.main;
@@ -942,7 +1059,14 @@ describe('Phase 13 — Zero-clipping & architectural clarity (all 5 built-in pre
           expect(ordinary.length, `${presetId} ordinary blocks`).toBeGreaterThan(0);
           const entries = ordinary.map((block) => {
             const poly = openRing(block.polygon);
-            return { block, poly, box: bboxOf(poly), members: [] as StreetBuildingFootprint[] };
+            return {
+              block,
+              poly,
+              box: bboxOf(poly),
+              area: Math.abs(polygonArea(poly)),
+              centroid: poly.length >= 3 ? polygonCentroid(poly) : ([0, 0] as Vec2),
+              members: [] as StreetBuildingFootprint[],
+            };
           });
           for (const b of lc.buildings) {
             const bp = openRing(b.polygon);
@@ -955,21 +1079,35 @@ describe('Phase 13 — Zero-clipping & architectural clarity (all 5 built-in pre
               }
             }
           }
-          const assigned = entries.reduce((s, e) => s + e.members.length, 0);
-          const avg = assigned / entries.length;
-          expect(
-            avg,
-            `${presetId} avg buildings per ordinary block ${avg.toFixed(2)} (${assigned}/${entries.length}) must be <= ${MAX_AVG_PER_BLOCK}`,
-          ).toBeLessThanOrEqual(MAX_AVG_PER_BLOCK);
 
-          const failures: string[] = [];
+          // (a) Zero self-intersection + zero deep overlap into neighbor core (abutting 0–0.35u seam allowed)
+          const selfFailures: string[] = [];
+          const overlapFailures: string[] = [];
+          const frontages: number[] = [];
+          const depths: number[] = [];
+          const mpu = lc.layout.metersPerUnit ?? 1;
+
+          for (const b of lc.buildings) {
+            const poly = openRing(b.polygon);
+            if (Math.abs(polygonArea(poly)) < 0.5) {
+              selfFailures.push(`degenerate building ${b.id} area=${Math.abs(polygonArea(poly)).toFixed(3)}`);
+              continue;
+            }
+            if (hasSelfIntersection(poly)) {
+              selfFailures.push(`self-intersecting building ${b.id} @${fmtPt(polygonCentroid(poly))}`);
+            }
+          }
+
           for (const e of entries) {
             const m = e.members
               .map((b) => {
                 const poly = openRing(b.polygon);
+                const dims = buildingOrientedDims(b, poly);
+                frontages.push(dims.frontage * mpu);
+                depths.push(dims.depth * mpu);
                 return { b, poly, box: bboxOf(poly), area: Math.abs(polygonArea(poly)), c: polygonCentroid(poly) };
               })
-              .filter((x) => x.area > 1e-6);
+              .filter((x) => x.area > 0.5);
             for (let i = 0; i < m.length; i += 1) {
               for (let j = i + 1; j < m.length; j += 1) {
                 const A = m[i];
@@ -981,17 +1119,73 @@ describe('Phase 13 — Zero-clipping & architectural clarity (all 5 built-in pre
                 ) {
                   continue;
                 }
-                if (bboxGap(A.box, B.box) >= MIN_BUILDING_GAP) continue;
-                const d = polyPolyDist(A.poly, B.poly);
-                if (d < MIN_BUILDING_GAP - EPS) {
-                  failures.push(
-                    `block ${e.block.id}: ${A.b.id} <-> ${B.b.id} gap ${d.toFixed(2)} < ${MIN_BUILDING_GAP} near ${fmtPt(A.c)}`,
+                if (bboxGap(A.box, B.box) > 0) continue;
+                const depth = deepCoreOverlapDepth(A.poly, A.box, B.poly, B.box, CORE_OVERLAP_DEPTH);
+                if (depth > CORE_OVERLAP_DEPTH) {
+                  overlapFailures.push(
+                    `block ${e.block.id}: ${A.b.id} <-> ${B.b.id} deep overlap ${depth.toFixed(2)}u > ${CORE_OVERLAP_DEPTH}u near ${fmtPt(A.c)}`,
                   );
                 }
               }
             }
           }
-          report(`${presetId} building clearance`, failures);
+          report(`${presetId} building self-intersection`, selfFailures);
+          report(`${presetId} building core overlap`, overlapFailures);
+
+          // (b) Anti-waffle check: genuine frontage & depth variance (NOT uniform bricks!)
+          const fStats = meanAndStd(frontages);
+          const dStats = meanAndStd(depths);
+          const fCv = fStats.mean > 0 ? fStats.std / fStats.mean : 0;
+          const dCv = dStats.mean > 0 ? dStats.std / dStats.mean : 0;
+          expect(
+            fCv,
+            `${presetId} frontage CV ${fCv.toFixed(3)} (mean=${fStats.mean.toFixed(1)}m, std=${fStats.std.toFixed(1)}m, IQR=${fStats.iqr.toFixed(1)}m)`,
+          ).toBeGreaterThanOrEqual(0.12);
+          expect(
+            fStats.iqr,
+            `${presetId} frontage IQR ${fStats.iqr.toFixed(1)}m must show real size diversity`,
+          ).toBeGreaterThanOrEqual(2.0);
+          expect(
+            dCv,
+            `${presetId} depth CV ${dCv.toFixed(3)} (mean=${dStats.mean.toFixed(1)}m, std=${dStats.std.toFixed(1)}m, IQR=${dStats.iqr.toFixed(1)}m)`,
+          ).toBeGreaterThanOrEqual(0.1);
+          expect(
+            dStats.iqr,
+            `${presetId} depth IQR ${dStats.iqr.toFixed(1)}m must show real size diversity`,
+          ).toBeGreaterThanOrEqual(1.5);
+
+          // (c) Density gradient: inner/core ordinary block coverage higher than outer ring coverage
+          const outerWall = lc.walls[0] ? openRing(lc.walls[0].outerRing) : [];
+          const innerWall = lc.walls.length >= 2 ? openRing(lc.walls[1].outerRing) : [];
+          const center = lc.layout.coreCenter ?? (outerWall.length >= 3 ? polygonCentroid(outerWall) : [800, 500] as Vec2);
+          const maxR = outerWall.length >= 3
+            ? Math.max(...outerWall.map((p) => Math.hypot(p[0] - center[0], p[1] - center[1])))
+            : 400;
+
+          const innerCovs: number[] = [];
+          const outerCovs: number[] = [];
+          for (const e of entries) {
+            if (e.area < 40 || e.poly.length < 3) continue;
+            if (outerWall.length >= 3 && !pointInRingOpen(e.centroid, outerWall)) continue;
+            const bArea = e.members.reduce((s, b) => s + Math.abs(polygonArea(openRing(b.polygon))), 0);
+            const cov = Math.min(1, bArea / e.area);
+            if (innerWall.length >= 3) {
+              if (pointInRingOpen(e.centroid, innerWall)) innerCovs.push(cov);
+              else outerCovs.push(cov);
+            } else {
+              const r = Math.hypot(e.centroid[0] - center[0], e.centroid[1] - center[1]) / Math.max(1, maxR);
+              if (r <= 0.45) innerCovs.push(cov);
+              else if (r >= 0.6) outerCovs.push(cov);
+            }
+          }
+          if (innerCovs.length >= 5 && outerCovs.length >= 5) {
+            const innerAvg = innerCovs.reduce((s, x) => s + x, 0) / innerCovs.length;
+            const outerAvg = outerCovs.reduce((s, x) => s + x, 0) / outerCovs.length;
+            expect(
+              innerAvg,
+              `${presetId} inner block coverage (${(innerAvg * 100).toFixed(1)}%, n=${innerCovs.length}) must exceed outer (${(outerAvg * 100).toFixed(1)}%, n=${outerCovs.length})`,
+            ).toBeGreaterThan(outerAvg + 0.04);
+          }
         },
         TEST_TIMEOUT,
       );

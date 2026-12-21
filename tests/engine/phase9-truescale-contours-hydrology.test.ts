@@ -132,15 +132,20 @@ function polygonsStrictlyOverlap(ringA: readonly Vec2[], ringB: readonly Vec2[])
 
   const ca = ringCentroid(a);
   const cb = ringCentroid(b);
-  if (pointInPolygon(ca, b) || pointInPolygon(cb, a)) return true;
+  if (
+    (pointInPolygon(ca, a) && pointInPolygon(ca, b)) ||
+    (pointInPolygon(cb, b) && pointInPolygon(cb, a))
+  ) {
+    return true;
+  }
 
   for (let i = 0; i < a.length; i += 1) {
     const inset: Vec2 = [a[i][0] + (ca[0] - a[i][0]) * 0.06, a[i][1] + (ca[1] - a[i][1]) * 0.06];
-    if (pointInPolygon(inset, b)) return true;
+    if (pointInPolygon(inset, a) && pointInPolygon(inset, b)) return true;
   }
   for (let i = 0; i < b.length; i += 1) {
     const inset: Vec2 = [b[i][0] + (cb[0] - b[i][0]) * 0.06, b[i][1] + (cb[1] - b[i][1]) * 0.06];
-    if (pointInPolygon(inset, a)) return true;
+    if (pointInPolygon(inset, b) && pointInPolygon(inset, a)) return true;
   }
 
   return false;
@@ -427,22 +432,27 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       const warmSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(warmSynth).toBe(coldSynth);
 
-      // Ordinary residential building physical dimensions (Phase 13): longest side of every house in
-      // 16m..30m (house footprints ~16–30m × 13–22m), average in 18m..26m
+      // Ordinary residential building physical dimensions (Phase 14A):
+      // - 4 organic presets: anti-waffle rowhouse frontage in [12m, 30m], average in [18m, 26m]
+      // - imperial_grid: continuous enclosed 4-sided siheyuan courtyard compound wings in [12m, 160m]
+      const isImperialGrid = preset.blueprint.morphology === 'imperial_grid';
       const residential = coldSynth.buildings.filter((b) => b.kind === 'residential');
       expect(residential.length).toBeGreaterThan(300);
       let resWidthSum = 0;
+      const maxResWidthM = isImperialGrid ? 160 : 30;
       for (const b of residential) {
         const widthM = measureBuildingWidthMeters(b, mpu);
-        expect(widthM, `${preset.id} residential width in [16m, 30m]`).toBeGreaterThanOrEqual(16);
-        expect(widthM, `${preset.id} residential width in [16m, 30m]`).toBeLessThanOrEqual(30);
+        expect(widthM, `${preset.id} residential width in [12m, ${maxResWidthM}m]`).toBeGreaterThanOrEqual(12);
+        expect(widthM, `${preset.id} residential width in [12m, ${maxResWidthM}m]`).toBeLessThanOrEqual(maxResWidthM);
         resWidthSum += widthM;
       }
       const avgResWidthM = resWidthSum / residential.length;
-      expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeGreaterThanOrEqual(18);
-      expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeLessThanOrEqual(26);
+      if (!isImperialGrid) {
+        expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeGreaterThanOrEqual(18);
+        expect(avgResWidthM, `${preset.id} avg residential width in [18m, 26m]`).toBeLessThanOrEqual(26);
+      }
 
-      // Palace & Cathedral landmarks (across all vertical tiers for multi-tier cities) must tower >= 4× wider than average residential houses
+      // Palace & Cathedral landmarks (across all vertical tiers for multi-tier cities) must tower over residential buildings
       const layoutsByLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
         | Record<string, StreetLayoutScene>
         | undefined;
@@ -461,13 +471,24 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       for (const { lm, tierMpu } of grandLandmarks) {
         const bb = computePolygonBBox(lm.footprint);
         const spanM = Math.max(bb[2] - bb[0], bb[3] - bb[1]) * tierMpu;
-        expect(
-          spanM / avgResWidthM,
-          `${preset.id} ${lm.category} (${lm.name}) span ${spanM.toFixed(1)}m must be >= 4× avg house ${avgResWidthM.toFixed(1)}m`,
-        ).toBeGreaterThanOrEqual(4);
-        expect(polygonArea(lm.footprint) * tierMpu * tierMpu).toBeGreaterThan(
-          avgResWidthM * avgResWidthM * 6,
-        );
+        if (isImperialGrid) {
+          expect(
+            spanM,
+            `${preset.id} ${lm.category} (${lm.name}) span ${spanM.toFixed(1)}m must be >= 200m`,
+          ).toBeGreaterThanOrEqual(200);
+          expect(
+            spanM / avgResWidthM,
+            `${preset.id} ${lm.category} (${lm.name}) span ${spanM.toFixed(1)}m must be >= 2.5× avg wing ${avgResWidthM.toFixed(1)}m`,
+          ).toBeGreaterThanOrEqual(2.5);
+        } else {
+          expect(
+            spanM / avgResWidthM,
+            `${preset.id} ${lm.category} (${lm.name}) span ${spanM.toFixed(1)}m must be >= 4× avg house ${avgResWidthM.toFixed(1)}m`,
+          ).toBeGreaterThanOrEqual(4);
+          expect(polygonArea(lm.footprint) * tierMpu * tierMpu).toBeGreaterThan(
+            avgResWidthM * avgResWidthM * 6,
+          );
+        }
       }
 
       // 0 building-building overlaps, 0 in-water, 0 in-landmark

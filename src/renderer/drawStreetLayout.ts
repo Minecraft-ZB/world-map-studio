@@ -2905,8 +2905,8 @@ function drawGateCanvas(
   unitScale = 1,
 ): void {
   const [gx, gy] = gate.position;
-  const span = Math.max(3.6, Math.max(10.5 * unitScale, wallThickness * 1.32));
-  const towerR = Math.max(1.6, wallThickness * (wallStyle?.isInner ? 0.64 : 0.58));
+  const span = Math.max(5.2, Math.max(12.5 * unitScale, wallThickness * 1.48));
+  const towerR = Math.max(2.35, wallThickness * (wallStyle?.isInner ? 0.72 : 0.66));
   const tFill = wallStyle?.towerFill ?? palette.towerFill;
   const tStroke = wallStyle?.towerStroke ?? palette.towerStroke;
   const isPalace = Boolean(wallStyle?.isPalace);
@@ -4709,7 +4709,7 @@ export function renderStreetLayoutToContext(
           ctx.lineWidth = Math.max(0.26, 0.75 * Math.min(unitScale, scaleComp));
           ctx.stroke();
         }
-      } else if (blk.kind === 'plaza') {
+      } else if (blk.kind === 'plaza' && !blk.id.startsWith('plaza-bridgehead-') && blk.id !== 'plaza-palace-ring') {
         const [px, py] = computePolygonCentroid(blk.polygon);
         const outerR = Math.max(2.8, 7.2 * unitScale);
         const innerR = Math.max(1.2, 3.1 * unitScale);
@@ -4981,15 +4981,21 @@ export function renderStreetLayoutToContext(
       isPrimaryCorridor: boolean,
     ): void => {
       if (segs.length === 0) return;
-      const smoothedList: Array<{ pts: Vec2[]; w: number }> = [];
+      const smoothedList: Array<{ pts: Vec2[]; w: number; buttCap: boolean }> = [];
       const roadWobble = clampVal(0.28 * unitScale, 0.12, 0.36);
       for (let i = 0; i < segs.length; i += 1) {
         const s = segs[i];
         if (options.clipBounds && !isPolyNearClip(s.points, options.clipBounds, 28)) continue;
         const smoothed = smoothRoutePolyline(s.points, 3);
+        const buttCap =
+          s.id.startsWith('st-bridge-') ||
+          s.id.startsWith('st-imp-axis-') ||
+          s.id.startsWith('st-art-in-') ||
+          s.id.startsWith('st-port-fan-');
         smoothedList.push({
           pts: jitterPolyline(smoothed, `rd_${s.id}`, isPrimaryCorridor ? roadWobble : roadWobble * 0.7, 18, false),
           w: Math.max(0.75, s.width),
+          buttCap,
         });
       }
       if (smoothedList.length === 0) return;
@@ -4998,6 +5004,7 @@ export function renderStreetLayoutToContext(
       if (isUnderworld && isPrimaryCorridor) {
         ctx.strokeStyle = palette.torchGlow;
         for (let i = 0; i < smoothedList.length; i += 1) {
+          ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
           ctx.lineWidth = smoothedList[i].w + Math.max(4, 10 * unitScale);
           ctx.beginPath();
           traceLine(ctx, smoothedList[i].pts);
@@ -5007,6 +5014,7 @@ export function renderStreetLayoutToContext(
 
       ctx.strokeStyle = casingColor;
       for (let i = 0; i < smoothedList.length; i += 1) {
+        ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
         ctx.lineWidth = smoothedList[i].w + casingDelta;
         ctx.beginPath();
         traceLine(ctx, smoothedList[i].pts);
@@ -5014,11 +5022,13 @@ export function renderStreetLayoutToContext(
       }
       ctx.strokeStyle = fillColor;
       for (let i = 0; i < smoothedList.length; i += 1) {
+        ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
         ctx.lineWidth = smoothedList[i].w;
         ctx.beginPath();
         traceLine(ctx, smoothedList[i].pts);
         ctx.stroke();
       }
+      ctx.lineCap = 'round';
     };
 
     const alleyCasingW = Math.max(0.28, 1.5 * unitScale);
@@ -6481,7 +6491,7 @@ export function buildStreetLayoutSvg(
             `<circle cx="${fmt(dots[d][0])}" cy="${fmt(dots[d][1])}" r="4.2" fill="${safeColor(palette.parkTreeFill, '#92a673')}" stroke="${safeColor(palette.parkTreeStroke, '#475c3c')}" stroke-width="0.8"/>`,
           );
         }
-      } else if (blk.kind === 'plaza') {
+      } else if (blk.kind === 'plaza' && !blk.id.startsWith('plaza-bridgehead-') && blk.id !== 'plaza-palace-ring') {
         const [px, py] = computePolygonCentroid(blk.polygon);
         blockItems.push(
           `<circle cx="${fmt(px)}" cy="${fmt(py)}" r="7.2" fill="none" stroke="${safeColor(palette.blockStroke, 'rgba(112,86,54,0.3)')}" stroke-width="1"/>`,
@@ -6687,17 +6697,24 @@ export function buildStreetLayoutSvg(
           fmt,
         ),
         w: Math.max(0.75, s.width),
+        cap:
+          s.id.startsWith('st-bridge-') ||
+          s.id.startsWith('st-imp-axis-') ||
+          s.id.startsWith('st-art-in-') ||
+          s.id.startsWith('st-port-fan-')
+            ? 'butt'
+            : 'round',
       }));
       for (const item of prepared) {
         if (!item.d) continue;
         streetItems.push(
-          `<path d="${item.d}" fill="none" stroke="${safeColor(casing, '#775a3c')}" stroke-width="${fmt(item.w + casingDelta)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${item.d}" fill="none" stroke="${safeColor(casing, '#775a3c')}" stroke-width="${fmt(item.w + casingDelta)}" stroke-linecap="${item.cap}" stroke-linejoin="round"/>`,
         );
       }
       for (const item of prepared) {
         if (!item.d) continue;
         streetItems.push(
-          `<path d="${item.d}" fill="none" stroke="${safeColor(fill, '#f7efdd')}" stroke-width="${fmt(item.w)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${item.d}" fill="none" stroke="${safeColor(fill, '#f7efdd')}" stroke-width="${fmt(item.w)}" stroke-linecap="${item.cap}" stroke-linejoin="round"/>`,
         );
       }
     };
@@ -7090,8 +7107,8 @@ export function buildStreetLayoutSvg(
         }
       }
 
-      const span = Math.max(3.6, Math.max(10.5 * unitScale, thickness * 1.32));
-      const towerR = Math.max(1.6, thickness * (style.isInner ? 0.64 : 0.58));
+      const span = Math.max(5.2, Math.max(12.5 * unitScale, thickness * 1.48));
+      const towerR = Math.max(2.35, thickness * (style.isInner ? 0.72 : 0.66));
       const railGap = Math.max(0.8, 2.4 * unitScale);
       for (const gate of wall.gates) {
         const deg = (gate.angle * 180) / Math.PI;
