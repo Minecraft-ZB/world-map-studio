@@ -31,7 +31,7 @@ jobs:
         run: npm run lint
 
       - name: Run unit tests
-        run: npm test
+        run: npx vitest run --no-file-parallelism
 
       - name: Open-source hygiene check
         run: npm run hygiene

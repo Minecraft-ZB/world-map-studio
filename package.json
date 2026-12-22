@@ -1,9 +1,17 @@
 {
   "name": "world-map-studio",
-  "version": "0.1.0",
-  "description": "Open-source interactive fictional world map generator and living-world atlas studio.",
+  "version": "0.2.0",
+  "description": "Open-source interactive fictional world map generator, copperplate megacity atlas, and living-world studio.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/Minecraft-ZB/world-map-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Minecraft-ZB/world-map-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Minecraft-ZB/world-map-studio/issues"
+  },
   "keywords": [
     "worldbuilding",
     "fantasy-map",
