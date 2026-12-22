@@ -31,6 +31,7 @@ import type {
   CityUrbanZoneArchetype,
   RenderedCityLandmark,
   StreetBlockKind,
+  StreetBlockZone,
   StreetBuildingFootprint,
   StreetLayoutScene,
   StreetMarketStall,
@@ -86,6 +87,7 @@ import {
   solveStreetLayoutBoundaryAnchorPlaques,
   type DockedSailboat,
   type LabelObstacleField,
+  type MegacityLabelSolution,
   type OrchardTreeDot,
   type OrientedLabelBox,
   type PitchedRoofFacetGeometry,
@@ -144,6 +146,7 @@ export interface StreetLayoutPalette {
   stallStripeAlt: string;
   stallStroke: string;
   buildingShadow: string;
+  buildingContactShadow: string;
   buildingStroke: string;
   buildingRidge: string;
   roofByTier: Record<1 | 2 | 3, string>;
@@ -155,6 +158,8 @@ export interface StreetLayoutPalette {
   streetFill: string;
   alleyCasing: string;
   alleyFill: string;
+  passageCasing: string;
+  passageFill: string;
   dirtBed: string;
   dirtVerge: string;
   railBallast: string;
@@ -247,7 +252,7 @@ function resolveLayoutUnitScale(
 
 /**
  * Computes world-space typography/badge scaling so landmark badges, titles,
- * vertical-link pills, and street names remain crisp (~14–24 CSS px) up to 16x zoom
+ * vertical-link pills, and street names remain crisp (~14–24 CSS px) up to 24x zoom
  * without ballooning over surrounding buildings, while remaining 1.0 at <= 1.25x.
  */
 function resolveStreetLabelScaleComp(
@@ -261,15 +266,46 @@ function resolveStreetLabelScaleComp(
   ) {
     return fallbackScaleComp;
   }
-  return clampVal(1 / Math.pow(viewportScale, 0.72), 0.125, fallbackScaleComp);
+  return clampVal(1 / Math.pow(viewportScale, 0.72), 0.095, fallbackScaleComp);
+}
+
+const BUILDING_GRID_COLS = 24;
+const BUILDING_GRID_ROWS = 16;
+
+interface Path2DChunk {
+  path: Path2D;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+interface Lod1ThemeBuildingCache {
+  colorGroups: Array<{ color: string; indices: Int32Array }>;
+  colorTable: string[];
+  colorIdByBldg: Uint16Array;
+  fillPathChunks: Array<{ color: string; chunks: Path2DChunk[] }> | null;
 }
 
 interface PreparedStreetBuildings {
+  blocksLen: number;
+  firstBlockBldgLen: number;
+  fineSeed: string;
+  unitScale: number;
   buildings: StreetBuildingFootprint[];
   /** Lazily populated deterministic hand-jittered roof rings (only built for visible LOD 3 roofs!). */
   jitteredPolys: Array<Vec2[] | null>;
-  /** Flat [minX, minY, maxX, maxY, ...] bounding boxes for O(1) frustum culling of 14k+ roofs. */
+  /** Flat [minX, minY, maxX, maxY, ...] bounding boxes for O(1) frustum culling of 14k–26k roofs. */
   bboxes: Float32Array;
+  /** Overall bounding box of all buildings for fast full-viewport LOD 1 detection. */
+  allBounds: BBox;
+  /** Uniform 24x16 spatial grid buckets (populated when >= 512 buildings) for O(visible) zoomed culling. */
+  gridBuckets: Int32Array[] | null;
+  gridInvW: number;
+  gridInvH: number;
+  /** Reusable O(1) dedup stamp buffer for spatial-grid queries (zero per-frame Set allocation). */
+  visitStamp: Uint32Array;
+  stampCounter: number;
   /** Lazily populated 2.5D two-slope / four-slope pitched roof facets (skipped at LOD 1!). */
   facets: Array<PitchedRoofFacetGeometry | null>;
   /** Lazily populated doorway threshold ticks for LOD 3 street-level detail. */
@@ -277,6 +313,10 @@ interface PreparedStreetBuildings {
   roofJitterAmp: number;
   /** Inclusive-start / exclusive-end index ranges per heightTier (1, 2, 3). */
   tierRanges: readonly [readonly [number, number], readonly [number, number], readonly [number, number]];
+  /** Cached theme-resolved roof color buckets + lazy browser Path2D chunks for locked 60fps LOD 1. */
+  lod1ByTheme: Map<string, Lod1ThemeBuildingCache>;
+  /** Lazily built browser Path2D chunks for LOD 1 soft SE building cast shadows. */
+  lod1ShadowPathChunks: Path2DChunk[] | null;
 }
 
 interface PreparedWaterDetailCache {
@@ -285,10 +325,55 @@ interface PreparedWaterDetailCache {
   jitteredPolys: Vec2[][] | null;
   landShorelines: Vec2[][][] | null;
   quayDetailsById: Map<string, QuayMasonryDetails>;
+  dockedBoats: DockedSailboat[] | null;
+}
+
+interface PreparedCasedStreetTier {
+  pts: Vec2[][];
+  widths: Float32Array;
+  widthKeys: Int32Array;
+  bboxes: Float32Array;
+}
+
+interface PreparedStreetNetwork {
+  streetsLen: number;
+  unitScale: number;
+  dirtPaths: StreetSegment[];
+  passages: PreparedCasedStreetTier;
+  alleys: PreparedCasedStreetTier;
+  streets: PreparedCasedStreetTier;
+  arterials: PreparedCasedStreetTier;
+  groundAvenues: PreparedCasedStreetTier;
+  rails: StreetSegment[];
+  monumental: StreetSegment[];
+}
+
+interface PreparedStreetBlocks {
+  blocksLen: number;
+  farmBlocks: StreetBlockZone[];
+  urbanBlocks: StreetBlockZone[];
+  urbanBBoxes: Float32Array;
+}
+
+interface PreparedLabelCache {
+  key: string;
+  labelSolution: MegacityLabelSolution;
+  streetLabels: StreetLabelPlacement[];
 }
 
 const preparedBuildingsWeakCache = new WeakMap<StreetLayoutScene, PreparedStreetBuildings>();
 const preparedWaterWeakCache = new WeakMap<StreetLayoutScene, PreparedWaterDetailCache>();
+const preparedStreetsWeakCache = new WeakMap<StreetLayoutScene, PreparedStreetNetwork>();
+const preparedBlocksWeakCache = new WeakMap<StreetLayoutScene, PreparedStreetBlocks>();
+const preparedLabelWeakCache = new WeakMap<StreetLayoutScene, PreparedLabelCache>();
+
+function canUseBrowserPath2D(ctx: CanvasRenderingContext2D): boolean {
+  return (
+    typeof Path2D === 'function' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    ctx.canvas instanceof HTMLCanvasElement
+  );
+}
 
 function getPreparedWaterCache(layout: StreetLayoutScene): PreparedWaterDetailCache {
   let cached = preparedWaterWeakCache.get(layout);
@@ -299,10 +384,298 @@ function getPreparedWaterCache(layout: StreetLayoutScene): PreparedWaterDetailCa
       jitteredPolys: null,
       landShorelines: null,
       quayDetailsById: new Map(),
+      dockedBoats: null,
     };
     preparedWaterWeakCache.set(layout, cached);
   }
   return cached;
+}
+
+function buildPreparedCasedTier(
+  segs: readonly StreetSegment[],
+  wobbleAmp: number,
+  smoothSubdivisions: number,
+  minWidth: number,
+): PreparedCasedStreetTier {
+  const count = segs.length;
+  const pts: Vec2[][] = new Array(count);
+  const widths = new Float32Array(count);
+  const widthKeys = new Int32Array(count);
+  const bboxes = new Float32Array(count * 4);
+  for (let i = 0; i < count; i += 1) {
+    const s = segs[i];
+    const smoothed = smoothRoutePolyline(s.points, smoothSubdivisions);
+    const jittered = jitterPolyline(smoothed, `rd_${s.id}`, wobbleAmp, 18, false);
+    pts[i] = jittered;
+    const w = Math.max(minWidth, s.width);
+    widths[i] = w;
+    widthKeys[i] = Math.max(1, Math.round(w * 20));
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < jittered.length; k += 1) {
+      const px = jittered[k][0];
+      const py = jittered[k][1];
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    const base = i * 4;
+    bboxes[base] = minX;
+    bboxes[base + 1] = minY;
+    bboxes[base + 2] = maxX;
+    bboxes[base + 3] = maxY;
+  }
+  return { pts, widths, widthKeys, bboxes };
+}
+
+function getPreparedStreetNetwork(
+  layout: StreetLayoutScene,
+  unitScale: number,
+): PreparedStreetNetwork {
+  const streetsLen = layout.streets.length;
+  const cached = preparedStreetsWeakCache.get(layout);
+  if (
+    cached &&
+    cached.streetsLen === streetsLen &&
+    Math.abs(cached.unitScale - unitScale) < 1e-4
+  ) {
+    return cached;
+  }
+
+  const dirtPaths: StreetSegment[] = [];
+  const rawPassages: StreetSegment[] = [];
+  const rawAlleys: StreetSegment[] = [];
+  const rawStreets: StreetSegment[] = [];
+  const rawArterials: StreetSegment[] = [];
+  const rawGroundAvenues: StreetSegment[] = [];
+  const rails: StreetSegment[] = [];
+  const monumental: StreetSegment[] = [];
+
+  for (let i = 0; i < streetsLen; i += 1) {
+    const s = layout.streets[i];
+    if (s.points.length < 2) continue;
+    if (isElevatedMonumentalStreet(s)) {
+      monumental.push(s);
+      continue;
+    }
+    if (s.style === 'grand_avenue' && !s.elevated) {
+      rawGroundAvenues.push(s);
+      continue;
+    }
+    if (s.kind === 'dirt_path') dirtPaths.push(s);
+    else if (s.kind === 'passage') rawPassages.push(s);
+    else if (s.kind === 'alley') rawAlleys.push(s);
+    else if (s.kind === 'street') rawStreets.push(s);
+    else if (s.kind === 'arterial') rawArterials.push(s);
+    else if (s.kind === 'rail') rails.push(s);
+  }
+
+  const roadWobble = clampVal(0.28 * unitScale, 0.12, 0.36);
+  const next: PreparedStreetNetwork = {
+    streetsLen,
+    unitScale,
+    dirtPaths,
+    passages: buildPreparedCasedTier(rawPassages, roadWobble * 0.45, 2, 0.45),
+    alleys: buildPreparedCasedTier(rawAlleys, roadWobble * 0.7, 3, 0.75),
+    streets: buildPreparedCasedTier(rawStreets, roadWobble, 3, 0.75),
+    arterials: buildPreparedCasedTier(rawArterials, roadWobble, 3, 0.75),
+    groundAvenues: buildPreparedCasedTier(rawGroundAvenues, roadWobble, 3, 0.75),
+    rails,
+    monumental,
+  };
+  preparedStreetsWeakCache.set(layout, next);
+  return next;
+}
+
+function getPreparedStreetBlocks(layout: StreetLayoutScene): PreparedStreetBlocks {
+  const blocksLen = layout.blocks.length;
+  const cached = preparedBlocksWeakCache.get(layout);
+  if (cached && cached.blocksLen === blocksLen) return cached;
+
+  const farmBlocks: StreetBlockZone[] = [];
+  const urbanBlocks: StreetBlockZone[] = [];
+  for (let i = 0; i < blocksLen; i += 1) {
+    const blk = layout.blocks[i];
+    if (blk.polygon.length < 3) continue;
+    if (blk.kind === 'farm') farmBlocks.push(blk);
+    else urbanBlocks.push(blk);
+  }
+
+  const urbanBBoxes = new Float32Array(urbanBlocks.length * 4);
+  for (let i = 0; i < urbanBlocks.length; i += 1) {
+    const poly = urbanBlocks[i].polygon;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < poly.length; k += 1) {
+      const px = poly[k][0];
+      const py = poly[k][1];
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    const base = i * 4;
+    urbanBBoxes[base] = minX;
+    urbanBBoxes[base + 1] = minY;
+    urbanBBoxes[base + 2] = maxX;
+    urbanBBoxes[base + 3] = maxY;
+  }
+
+  const next: PreparedStreetBlocks = {
+    blocksLen,
+    farmBlocks,
+    urbanBlocks,
+    urbanBBoxes,
+  };
+  preparedBlocksWeakCache.set(layout, next);
+  return next;
+}
+
+function getLod1ThemeBuildingCache(
+  prepared: PreparedStreetBuildings,
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+): Lod1ThemeBuildingCache {
+  const key = `${theme.id}|${palette.isUnderworld ? 1 : 0}`;
+  const cached = prepared.lod1ByTheme.get(key);
+  if (cached) return cached;
+
+  const { buildings } = prepared;
+  const total = buildings.length;
+  const colorToId = new Map<string, number>();
+  const colorTable: string[] = [];
+  const colorIdByBldg = new Uint16Array(total);
+  const buckets: number[][] = [];
+
+  for (let i = 0; i < total; i += 1) {
+    const hex = resolveBuildingRoofColor(buildings[i], palette, theme);
+    let cid = colorToId.get(hex);
+    if (cid === undefined) {
+      cid = colorTable.length;
+      colorToId.set(hex, cid);
+      colorTable.push(hex);
+      buckets.push([]);
+    }
+    colorIdByBldg[i] = cid;
+    buckets[cid].push(i);
+  }
+
+  const colorGroups = buckets.map((arr, cid) => ({
+    color: colorTable[cid],
+    indices: Int32Array.from(arr),
+  }));
+
+  const entry: Lod1ThemeBuildingCache = {
+    colorGroups,
+    colorTable,
+    colorIdByBldg,
+    fillPathChunks: null,
+  };
+  prepared.lod1ByTheme.set(key, entry);
+  return entry;
+}
+
+function ensureLod1ShadowPathChunks(prepared: PreparedStreetBuildings): Path2DChunk[] {
+  if (prepared.lod1ShadowPathChunks) return prepared.lod1ShadowPathChunks;
+  const chunks: Path2DChunk[] = [];
+  let current = new Path2D();
+  let count = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const { buildings, bboxes, tierRanges, unitScale } = prepared;
+  for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+    const tierNum = (tIdx + 1) as 1 | 2 | 3;
+    const [rawOx, rawOy] = resolveBuildingShadowOffset(tierNum, unitScale);
+    const ox = rawOx * 0.72;
+    const oy = rawOy * 0.76;
+    const [start, end] = tierRanges[tIdx];
+    for (let i = start; i < end; i += 1) {
+      const ring = buildings[i].polygon;
+      if (ring.length < 3) continue;
+      current.moveTo(ring[0][0] + ox, ring[0][1] + oy);
+      for (let v = 1; v < ring.length; v += 1) {
+        current.lineTo(ring[v][0] + ox, ring[v][1] + oy);
+      }
+      current.closePath();
+      const base = i * 4;
+      const bx0 = bboxes[base] + ox;
+      const by0 = bboxes[base + 1] + oy;
+      const bx1 = bboxes[base + 2] + ox;
+      const by1 = bboxes[base + 3] + oy;
+      if (bx0 < minX) minX = bx0;
+      if (by0 < minY) minY = by0;
+      if (bx1 > maxX) maxX = bx1;
+      if (by1 > maxY) maxY = by1;
+      count += 1;
+      if (count >= CANVAS_PATH_CHUNK) {
+        chunks.push({ path: current, minX, minY, maxX, maxY });
+        current = new Path2D();
+        count = 0;
+        minX = Infinity;
+        minY = Infinity;
+        maxX = -Infinity;
+        maxY = -Infinity;
+      }
+    }
+  }
+  if (count > 0) chunks.push({ path: current, minX, minY, maxX, maxY });
+  prepared.lod1ShadowPathChunks = chunks;
+  return chunks;
+}
+
+function ensureLod1FillPathChunks(
+  prepared: PreparedStreetBuildings,
+  themeCache: Lod1ThemeBuildingCache,
+): Array<{ color: string; chunks: Path2DChunk[] }> {
+  if (themeCache.fillPathChunks) return themeCache.fillPathChunks;
+  const { buildings, bboxes } = prepared;
+  const result: Array<{ color: string; chunks: Path2DChunk[] }> = [];
+  for (let gi = 0; gi < themeCache.colorGroups.length; gi += 1) {
+    const { color, indices } = themeCache.colorGroups[gi];
+    const chunks: Path2DChunk[] = [];
+    let current = new Path2D();
+    let count = 0;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < indices.length; k += 1) {
+      const idx = indices[k];
+      const ring = buildings[idx].polygon;
+      if (ring.length < 3) continue;
+      current.moveTo(ring[0][0], ring[0][1]);
+      for (let v = 1; v < ring.length; v += 1) {
+        current.lineTo(ring[v][0], ring[v][1]);
+      }
+      current.closePath();
+      const base = idx * 4;
+      if (bboxes[base] < minX) minX = bboxes[base];
+      if (bboxes[base + 1] < minY) minY = bboxes[base + 1];
+      if (bboxes[base + 2] > maxX) maxX = bboxes[base + 2];
+      if (bboxes[base + 3] > maxY) maxY = bboxes[base + 3];
+      count += 1;
+      if (count >= CANVAS_PATH_CHUNK) {
+        chunks.push({ path: current, minX, minY, maxX, maxY });
+        current = new Path2D();
+        count = 0;
+        minX = Infinity;
+        minY = Infinity;
+        maxX = -Infinity;
+        maxY = -Infinity;
+      }
+    }
+    if (count > 0) chunks.push({ path: current, minX, minY, maxX, maxY });
+    result.push({ color, chunks });
+  }
+  themeCache.fillPathChunks = result;
+  return result;
 }
 
 function getBuildingJitteredPoly(prepared: PreparedStreetBuildings, idx: number): Vec2[] {
@@ -362,12 +735,22 @@ function collectStoredStreetBuildings(layout: StreetLayoutScene): StreetBuilding
  * keeping LOD 1 macro overview pan/zoom at 60fps across 6,000–14,000 buildings!
  */
 function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBuildings {
+  const blocksLen = layout.blocks.length;
+  const firstBlockBldgLen = layout.blocks[0]?.buildings.length ?? 0;
+  const fineSeed = typeof layout.fineBuildingSeed === 'string' ? layout.fineBuildingSeed : '';
   const cached = preparedBuildingsWeakCache.get(layout);
-  if (cached) return cached;
+  if (
+    cached &&
+    cached.blocksLen === blocksLen &&
+    cached.firstBlockBldgLen === firstBlockBldgLen &&
+    cached.fineSeed === fineSeed
+  ) {
+    return cached;
+  }
 
   let source: StreetBuildingFootprint[] = [];
-  if (typeof layout.fineBuildingSeed === 'string' && layout.fineBuildingSeed.length > 0) {
-    const synthesized = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
+  if (fineSeed.length > 0) {
+    const synthesized = synthesizeFineUrbanBuildings(layout, fineSeed);
     if (synthesized && synthesized.buildings.length > 0) {
       source = synthesized.buildings;
     }
@@ -409,6 +792,11 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
   const roofUnitScale = resolveLayoutUnitScale(layout);
   const roofJitterAmp = clampVal(0.2 * roofUnitScale, 0.06, 0.24);
 
+  let allMinX = Infinity;
+  let allMinY = Infinity;
+  let allMaxX = -Infinity;
+  let allMaxY = -Infinity;
+
   for (let i = 0; i < total; i += 1) {
     const poly = buildings[i].polygon;
     let minX = Infinity;
@@ -428,12 +816,55 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
     bboxes[base + 1] = minY;
     bboxes[base + 2] = maxX;
     bboxes[base + 3] = maxY;
+    if (minX < allMinX) allMinX = minX;
+    if (minY < allMinY) allMinY = minY;
+    if (maxX > allMaxX) allMaxX = maxX;
+    if (maxY > allMaxY) allMaxY = maxY;
+  }
+
+  const allBounds: BBox = Number.isFinite(allMinX)
+    ? [allMinX, allMinY, allMaxX, allMaxY]
+    : [0, 0, 1600, 1000];
+  const spanX = Math.max(1, allBounds[2] - allBounds[0]);
+  const spanY = Math.max(1, allBounds[3] - allBounds[1]);
+  const gridInvW = BUILDING_GRID_COLS / spanX;
+  const gridInvH = BUILDING_GRID_ROWS / spanY;
+
+  let gridBuckets: Int32Array[] | null = null;
+  if (total >= 512) {
+    const cellCount = BUILDING_GRID_COLS * BUILDING_GRID_ROWS;
+    const tempCells: number[][] = new Array(cellCount);
+    for (let c = 0; c < cellCount; c += 1) tempCells[c] = [];
+    for (let i = 0; i < total; i += 1) {
+      const base = i * 4;
+      const cx0 = clampVal(Math.floor((bboxes[base] - allBounds[0]) * gridInvW), 0, BUILDING_GRID_COLS - 1);
+      const cx1 = clampVal(Math.floor((bboxes[base + 2] - allBounds[0]) * gridInvW), 0, BUILDING_GRID_COLS - 1);
+      const cy0 = clampVal(Math.floor((bboxes[base + 1] - allBounds[1]) * gridInvH), 0, BUILDING_GRID_ROWS - 1);
+      const cy1 = clampVal(Math.floor((bboxes[base + 3] - allBounds[1]) * gridInvH), 0, BUILDING_GRID_ROWS - 1);
+      for (let gy = cy0; gy <= cy1; gy += 1) {
+        const rowOff = gy * BUILDING_GRID_COLS;
+        for (let gx = cx0; gx <= cx1; gx += 1) {
+          tempCells[rowOff + gx].push(i);
+        }
+      }
+    }
+    gridBuckets = tempCells.map((arr) => Int32Array.from(arr));
   }
 
   const prepared: PreparedStreetBuildings = {
+    blocksLen,
+    firstBlockBldgLen,
+    fineSeed,
+    unitScale: roofUnitScale,
     buildings,
     jitteredPolys,
     bboxes,
+    allBounds,
+    gridBuckets,
+    gridInvW,
+    gridInvH,
+    visitStamp: new Uint32Array(total),
+    stampCounter: 0,
     facets,
     doorways,
     roofJitterAmp,
@@ -442,6 +873,8 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
       [t2Start, t2End],
       [t3Start, t3End],
     ],
+    lod1ByTheme: new Map(),
+    lod1ShadowPathChunks: null,
   };
   preparedBuildingsWeakCache.set(layout, prepared);
   return prepared;
@@ -544,6 +977,7 @@ export function getStreetLayoutPalette(
       stallStripeAlt: '#e7decb',
       stallStroke: '#1a1423',
       buildingShadow: 'rgba(3, 2, 8, 0.68)',
+      buildingContactShadow: 'rgba(2, 1, 6, 0.42)',
       buildingStroke: '#9d8267',
       buildingRidge: 'rgba(253, 224, 171, 0.36)',
       roofByTier: {
@@ -559,6 +993,8 @@ export function getStreetLayoutPalette(
       streetFill: '#332a29',
       alleyCasing: '#6e5746',
       alleyFill: '#27222b',
+      passageCasing: '#5a483b',
+      passageFill: '#231f29',
       dirtBed: '#382d26',
       dirtVerge: 'rgba(234, 179, 108, 0.48)',
       railBallast: '#272330',
@@ -665,6 +1101,7 @@ export function getStreetLayoutPalette(
       stallStripeAlt: '#d4c6a8',
       stallStroke: '#121822',
       buildingShadow: 'rgba(4, 7, 14, 0.56)',
+      buildingContactShadow: 'rgba(3, 5, 11, 0.36)',
       buildingStroke: '#9e8962',
       buildingRidge: 'rgba(222, 198, 144, 0.36)',
       roofByTier: {
@@ -680,6 +1117,8 @@ export function getStreetLayoutPalette(
       streetFill: '#232d3d',
       alleyCasing: '#4a4742',
       alleyFill: '#1d2635',
+      passageCasing: '#3e3d3c',
+      passageFill: '#1a2330',
       dirtBed: '#383226',
       dirtVerge: 'rgba(198, 174, 128, 0.42)',
       railBallast: '#1e2634',
@@ -788,6 +1227,7 @@ export function getStreetLayoutPalette(
       stallStripeAlt: '#f8f5ee',
       stallStroke: '#645c52',
       buildingShadow: 'rgba(48, 46, 42, 0.14)',
+      buildingContactShadow: 'rgba(38, 34, 28, 0.16)',
       buildingStroke: '#64594d',
       buildingRidge: 'rgba(255, 252, 245, 0.46)',
       roofByTier: {
@@ -803,6 +1243,8 @@ export function getStreetLayoutPalette(
       streetFill: '#ffffff',
       alleyCasing: '#c6c2b9',
       alleyFill: '#f7f6f2',
+      passageCasing: '#d2cfc7',
+      passageFill: '#faf9f5',
       dirtBed: '#e2d7be',
       dirtVerge: '#968466',
       railBallast: '#d6dce3',
@@ -908,6 +1350,7 @@ export function getStreetLayoutPalette(
       stallStripeAlt: '#ffffff',
       stallStroke: '#334155',
       buildingShadow: 'rgba(15, 23, 42, 0.12)',
+      buildingContactShadow: 'rgba(15, 23, 42, 0.12)',
       buildingStroke: '#334155',
       buildingRidge: 'rgba(255, 255, 255, 0.58)',
       roofByTier: {
@@ -923,6 +1366,8 @@ export function getStreetLayoutPalette(
       streetFill: '#ffffff',
       alleyCasing: '#94a3b8',
       alleyFill: '#f8fafc',
+      passageCasing: '#cbd5e1',
+      passageFill: '#f8fafc',
       dirtBed: '#ece6d8',
       dirtVerge: '#7c6f59',
       railBallast: '#e2e8f0',
@@ -1028,6 +1473,7 @@ export function getStreetLayoutPalette(
     stallStripeAlt: '#f4ecd8',
     stallStroke: '#634c36',
     buildingShadow: 'rgba(64, 48, 34, 0.14)',
+    buildingContactShadow: 'rgba(54, 38, 24, 0.16)',
     buildingStroke: '#5c4530',
     buildingRidge: 'rgba(250, 240, 218, 0.48)',
     roofByTier: {
@@ -1042,7 +1488,9 @@ export function getStreetLayoutPalette(
     streetCasing: '#9c8364',
     streetFill: '#f1e6cc',
     alleyCasing: '#b29b7c',
-    alleyFill: '#ebe0c4',
+    alleyFill: '#efe5cc',
+    passageCasing: '#c0ac8d',
+    passageFill: '#f1e7ce',
     dirtBed: '#dcc89f',
     dirtVerge: '#8c724d',
     railBallast: '#d8ccb2',
@@ -2493,7 +2941,7 @@ export interface RenderStreetLayoutOptions {
   sceneWidth: number;
   sceneHeight: number;
   scaleComp?: number;
-  /** Current viewport zoom scale (`0.25`..`16`), used for smart building LOD & crisp vector strokes. */
+  /** Current viewport zoom scale (`0.25`..`24`), used for smart building LOD & crisp vector strokes. */
   viewportScale?: number;
   paperTile?: HTMLCanvasElement | null;
   background?: 'theme' | 'transparent' | string;
@@ -2604,9 +3052,20 @@ function drawBridgeCanvas(
   ctx.fillStyle = palette.bridgeShadow;
   ctx.fillRect(-halfLen + shX, -halfW + shY, halfLen * 2, halfW * 2);
 
-  // Crisp narrow stone bridge deck
+  // Crisp narrow stone bridge deck flaring cleanly into splayed wing-wall abutments
+  // so bank road approaches meet the masonry deck with zero visible gap or seam
   ctx.fillStyle = palette.bridgeDeck;
-  ctx.fillRect(-halfLen, -halfW, halfLen * 2, halfW * 2);
+  ctx.beginPath();
+  ctx.moveTo(-halfLen - wingOut, -halfW - wingDrop);
+  ctx.lineTo(-halfLen, -halfW);
+  ctx.lineTo(halfLen, -halfW);
+  ctx.lineTo(halfLen + wingOut, -halfW - wingDrop);
+  ctx.lineTo(halfLen + wingOut, halfW + wingDrop);
+  ctx.lineTo(halfLen, halfW);
+  ctx.lineTo(-halfLen, halfW);
+  ctx.lineTo(-halfLen - wingOut, halfW + wingDrop);
+  ctx.closePath();
+  ctx.fill('nonzero');
 
   // Subtle central stone arch rib line hinting at vaulted masonry span
   ctx.strokeStyle = palette.bridgeParapet;
@@ -5195,6 +5654,7 @@ export function renderStreetLayoutToContext(
   const p11 = resolvePhase11SurfacePalette(theme, isUnderworld);
   const lod = resolveStreetZoomLod(viewportScale);
   const waterCache = getPreparedWaterCache(layout);
+  const preparedBlocks = getPreparedStreetBlocks(layout);
 
   // 0. Subtle city micro-terrain contour lines drawn underneath farm parcels, blocks & roads
   if (layout.microContours && layout.microContours.length > 0) {
@@ -5202,7 +5662,7 @@ export function renderStreetLayoutToContext(
   }
 
   // 1. Organic watercolor patchwork agricultural farm parcels (`kind === 'farm'`) with hand-inked furrows, hedgerows & orchards
-  const farmBlocks = layout.blocks.filter((b) => b.kind === 'farm');
+  const farmBlocks = preparedBlocks.farmBlocks;
   if (farmBlocks.length > 0) {
     ctx.save();
     ctx.lineCap = 'round';
@@ -5359,109 +5819,171 @@ export function renderStreetLayoutToContext(
 
   // 2. Functional urban district blocks (`blocks` excluding `'farm'`) — drawn BEFORE moats & waterFeatures
   //    so through-rivers, moats, and split river-island canals flow continuously without opaque block clipping.
-  const urbanBlocks = layout.blocks.filter((b) => b.kind !== 'farm');
+  const { urbanBlocks, urbanBBoxes } = preparedBlocks;
   if (urbanBlocks.length > 0) {
     const blockStrokeW = lod.isMacroOverview
       ? Math.max(0.18, 0.42 * Math.min(unitScale, scaleComp))
-      : clampVal(0.65 / viewportScale, 0.08, 0.52);
-    ctx.save();
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
+      : clampVal(0.65 / viewportScale, 0.05, 0.52);
+    const blkClip = options.clipBounds;
+    const bMinX = blkClip ? blkClip[0] - 24 : -Infinity;
+    const bMinY = blkClip ? blkClip[1] - 24 : -Infinity;
+    const bMaxX = blkClip ? blkClip[2] + 24 : Infinity;
+    const bMaxY = blkClip ? blkClip[3] + 24 : Infinity;
+
+    const visibleBlocks: StreetBlockZone[] = [];
+    const fillBuckets = new Map<string, StreetBlockZone[]>();
+    const strokeBlocks: StreetBlockZone[] = [];
+    const isTracingBlock = theme.id === 'tracing-overlay';
+
     for (let i = 0; i < urbanBlocks.length; i += 1) {
+      if (blkClip) {
+        const base = i * 4;
+        if (
+          urbanBBoxes[base + 2] < bMinX ||
+          urbanBBoxes[base] > bMaxX ||
+          urbanBBoxes[base + 3] < bMinY ||
+          urbanBBoxes[base + 1] > bMaxY
+        ) {
+          continue;
+        }
+      }
       const blk = urbanBlocks[i];
-      if (blk.polygon.length < 3) continue;
-      if (options.clipBounds && !isPolyNearClip(blk.polygon, options.clipBounds, 24)) continue;
-      ctx.beginPath();
-      tracePoly(ctx, blk.polygon);
-      ctx.fillStyle = resolveZoneBlockFill(blk, palette, theme);
-      ctx.fill();
-      if (!lod.isMacroOverview || theme.id === 'tracing-overlay' || blk.kind === 'plaza' || blk.kind === 'park') {
-        ctx.strokeStyle = palette.blockStroke;
-        ctx.lineWidth = blockStrokeW;
-        ctx.stroke();
+      visibleBlocks.push(blk);
+      const fillCol = resolveZoneBlockFill(blk, palette, theme);
+      let grp = fillBuckets.get(fillCol);
+      if (!grp) {
+        grp = [];
+        fillBuckets.set(fillCol, grp);
       }
-
-      if (blk.kind === 'park' && !hasExplicitTrees) {
-        const dots = computeParkTreeDots(blk.polygon, blk.id);
-        const dotR = Math.max(1.8, 4.2 * unitScale);
-        for (let d = 0; d < dots.length; d += 1) {
-          const [tx, ty] = dots[d];
-          ctx.beginPath();
-          ctx.arc(tx, ty, dotR, 0, Math.PI * 2);
-          ctx.fillStyle = palette.parkTreeFill;
-          ctx.fill();
-        }
-      }
-
-      // Open interior courtyard / garden center carved out by perimeter-block layout
-      if (blk.courtyard && blk.courtyard.length >= 3) {
-        const isGarden = Boolean(blk.hasCourtyardGarden) || blk.zoneArchetype === 'noble_wealthy';
-        ctx.beginPath();
-        tracePoly(ctx, blk.courtyard);
-        ctx.fillStyle = isGarden ? p11.gardenFill : p11.stoneFill;
-        ctx.fill('nonzero');
-        if (!lod.isMacroOverview || isGarden) {
-          ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
-          ctx.lineWidth = lod.isStreetLevel
-            ? clampVal(0.75 / viewportScale, 0.08, 0.45)
-            : Math.max(0.22, 0.65 * Math.min(unitScale, scaleComp));
-          ctx.stroke();
-        }
-
-        // Crisp courtyard stone kerb inner hairline at LOD 3 street-level stroll
-        if (lod.isStreetLevel && blk.courtyard.length >= 3) {
-          const [ccx, ccy] = computePolygonCentroid(blk.courtyard);
-          ctx.beginPath();
-          for (let ci = 0; ci < blk.courtyard.length; ci += 1) {
-            const px = ccx + (blk.courtyard[ci][0] - ccx) * 0.88;
-            const py = ccy + (blk.courtyard[ci][1] - ccy) * 0.88;
-            if (ci === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.closePath();
-          ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
-          ctx.globalAlpha = 0.55;
-          ctx.lineWidth = clampVal(0.45 / viewportScale, 0.05, 0.25);
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-        }
-
-        if (isGarden) {
-          const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
-          const [gMinX, gMinY, gMaxX, gMaxY] = computePolygonBounds(blk.courtyard);
-          const gW = gMaxX - gMinX;
-          const gH = gMaxY - gMinY;
-          if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
-            ctx.strokeStyle = p11.gardenPath;
-            ctx.lineWidth = Math.max(0.38, 1.15 * Math.min(unitScale, scaleComp));
-            ctx.beginPath();
-            ctx.moveTo(gcx - gW * 0.28, gcy);
-            ctx.lineTo(gcx + gW * 0.28, gcy);
-            ctx.moveTo(gcx, gcy - gH * 0.28);
-            ctx.lineTo(gcx, gcy + gH * 0.28);
-            ctx.stroke();
-
-            // Organic asymmetric sage-olive garden shrub cluster (never 4-corner military grid dots!)
-            const gh = deterministicHash(blk.id);
-            const shrubCount = 2 + (gh % 3);
-            const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
-            ctx.fillStyle = p11.shrubFill;
-            ctx.beginPath();
-            for (let si = 0; si < shrubCount; si += 1) {
-              const ang = ((gh % 360) * Math.PI) / 180 + si * 2.15 + ((gh >> (si * 3)) & 7) * 0.14;
-              const dist = Math.min(gW, gH) * (0.14 + (((gh >> (si * 4 + 2)) & 7) / 7) * 0.12);
-              const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
-              const sx = gcx + Math.cos(ang) * dist;
-              const sy = gcy + Math.sin(ang) * dist;
-              ctx.moveTo(sx + sr, sy);
-              ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-            }
-            ctx.fill('nonzero');
-          }
-        }
+      grp.push(blk);
+      if (!lod.isMacroOverview || isTracingBlock || blk.kind === 'plaza' || blk.kind === 'park') {
+        strokeBlocks.push(blk);
       }
     }
-    ctx.restore();
+
+    if (visibleBlocks.length > 0) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Batched chunked block ground washes (eliminates 1,800 separate fill calls per frame!)
+      for (const [fillCol, grp] of fillBuckets.entries()) {
+        ctx.fillStyle = fillCol;
+        ctx.beginPath();
+        let fc = 0;
+        for (let k = 0; k < grp.length; k += 1) {
+          tracePoly(ctx, grp[k].polygon);
+          fc += 1;
+          if (fc >= CANVAS_PATH_CHUNK) {
+            ctx.fill('nonzero');
+            ctx.beginPath();
+            fc = 0;
+          }
+        }
+        if (fc > 0) ctx.fill('nonzero');
+      }
+
+      if (strokeBlocks.length > 0) {
+        ctx.strokeStyle = palette.blockStroke;
+        ctx.lineWidth = blockStrokeW;
+        ctx.beginPath();
+        let sc = 0;
+        for (let k = 0; k < strokeBlocks.length; k += 1) {
+          tracePoly(ctx, strokeBlocks[k].polygon);
+          sc += 1;
+          if (sc >= CANVAS_PATH_CHUNK) {
+            ctx.stroke();
+            ctx.beginPath();
+            sc = 0;
+          }
+        }
+        if (sc > 0) ctx.stroke();
+      }
+
+      for (let i = 0; i < visibleBlocks.length; i += 1) {
+        const blk = visibleBlocks[i];
+        if (blk.kind === 'park' && !hasExplicitTrees) {
+          const dots = computeParkTreeDots(blk.polygon, blk.id);
+          const dotR = Math.max(1.8, 4.2 * unitScale);
+          for (let d = 0; d < dots.length; d += 1) {
+            const [tx, ty] = dots[d];
+            ctx.beginPath();
+            ctx.arc(tx, ty, dotR, 0, Math.PI * 2);
+            ctx.fillStyle = palette.parkTreeFill;
+            ctx.fill();
+          }
+        }
+
+        // Open interior courtyard / garden center carved out by perimeter-block layout
+        if (blk.courtyard && blk.courtyard.length >= 3) {
+          const isGarden = Boolean(blk.hasCourtyardGarden) || blk.zoneArchetype === 'noble_wealthy';
+          ctx.beginPath();
+          tracePoly(ctx, blk.courtyard);
+          ctx.fillStyle = isGarden ? p11.gardenFill : p11.stoneFill;
+          ctx.fill('nonzero');
+          if (!lod.isMacroOverview || isGarden) {
+            ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
+            ctx.lineWidth = lod.isStreetLevel
+              ? clampVal(0.75 / viewportScale, 0.05, 0.45)
+              : Math.max(0.22, 0.65 * Math.min(unitScale, scaleComp));
+            ctx.stroke();
+          }
+
+          // Crisp courtyard stone kerb inner hairline at LOD 3 street-level stroll
+          if (lod.isStreetLevel && blk.courtyard.length >= 3) {
+            const [ccx, ccy] = computePolygonCentroid(blk.courtyard);
+            ctx.beginPath();
+            for (let ci = 0; ci < blk.courtyard.length; ci += 1) {
+              const px = ccx + (blk.courtyard[ci][0] - ccx) * 0.88;
+              const py = ccy + (blk.courtyard[ci][1] - ccy) * 0.88;
+              if (ci === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.closePath();
+            ctx.strokeStyle = isGarden ? p11.gardenStroke : p11.stoneStroke;
+            ctx.globalAlpha = 0.55;
+            ctx.lineWidth = clampVal(0.45 / viewportScale, 0.03, 0.25);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+
+          if (isGarden) {
+            const [gcx, gcy] = computePolygonCentroid(blk.courtyard);
+            const [gMinX, gMinY, gMaxX, gMaxY] = computePolygonBounds(blk.courtyard);
+            const gW = gMaxX - gMinX;
+            const gH = gMaxY - gMinY;
+            if (gW >= 12 * unitScale && gH >= 12 * unitScale) {
+              ctx.strokeStyle = p11.gardenPath;
+              ctx.lineWidth = Math.max(0.38, 1.15 * Math.min(unitScale, scaleComp));
+              ctx.beginPath();
+              ctx.moveTo(gcx - gW * 0.28, gcy);
+              ctx.lineTo(gcx + gW * 0.28, gcy);
+              ctx.moveTo(gcx, gcy - gH * 0.28);
+              ctx.lineTo(gcx, gcy + gH * 0.28);
+              ctx.stroke();
+
+              // Organic asymmetric sage-olive garden shrub cluster (never 4-corner military grid dots!)
+              const gh = deterministicHash(blk.id);
+              const shrubCount = 2 + (gh % 3);
+              const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
+              ctx.fillStyle = p11.shrubFill;
+              ctx.beginPath();
+              for (let si = 0; si < shrubCount; si += 1) {
+                const ang = ((gh % 360) * Math.PI) / 180 + si * 2.15 + ((gh >> (si * 3)) & 7) * 0.14;
+                const dist = Math.min(gW, gH) * (0.14 + (((gh >> (si * 4 + 2)) & 7) / 7) * 0.12);
+                const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
+                const sx = gcx + Math.cos(ang) * dist;
+                const sy = gcy + Math.sin(ang) * dist;
+                ctx.moveTo(sx + sr, sy);
+                ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+              }
+              ctx.fill('nonzero');
+            }
+          }
+        }
+      }
+      ctx.restore();
+    }
   }
 
   // 3. Fortification moats (strictly `'nonzero'` annular rings) + Water features + Piers + Sailboats
@@ -5792,22 +6314,28 @@ export function renderStreetLayoutToContext(
     }
     ctx.restore();
 
-    // Small moored sailboats alongside harbor / river / canal piers
-    const dockedBoats = computeDockedSailboats(layout.waterFeatures, layout.metersPerUnit);
-    if (dockedBoats.length > 0) {
-      drawDockedSailboatsCanvas(ctx, dockedBoats, palette, waterStrokeFactor);
+    // Small moored sailboats alongside harbor / river / canal piers (cached per layout)
+    if (!waterCache.dockedBoats) {
+      waterCache.dockedBoats = computeDockedSailboats(layout.waterFeatures, layout.metersPerUnit);
+    }
+    if (waterCache.dockedBoats.length > 0) {
+      drawDockedSailboatsCanvas(ctx, waterCache.dockedBoats, palette, waterStrokeFactor);
     }
   }
 
-  // 4. Flat ground-level street hierarchy (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
+  // 4. Flat ground-level 4-tier capillary street hierarchy (`dirt_path` -> `passage` -> `alley` -> `street` -> `arterial` -> `rail`)
+  //    - LOD 1 (`< 1.25`): L4 `passage` strokes strictly suppressed so panoramas read clean & grand;
+  //    - LOD 2 (`1.25–3.20`): L4 `passage` fades in smoothly (`lod.passageAlpha`) with delicate warm paving;
+  //    - LOD 3 (`>= 3.20` to `24.0`): Full crisp L4 `passage` walkability alongside L1–L3 avenues & alleys.
   //    Only genuinely elevated spans (`monumental_bridge` / `viaduct`) render later above water & roofs!
   if (layout.streets.length > 0) {
-    const flatStreets = layout.streets.filter((s) => !isElevatedMonumentalStreet(s));
-    const dirtPaths = flatStreets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
-    const alleys = flatStreets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
-    const streets = flatStreets.filter((s) => s.kind === 'street' && s.points.length >= 2);
-    const arterials = flatStreets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
-    const rails = flatStreets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
+    const preparedStreets = getPreparedStreetNetwork(layout, unitScale);
+    const { dirtPaths, passages, alleys, streets, arterials, groundAvenues, rails } = preparedStreets;
+    const stClip = options.clipBounds;
+    const sMinX = stClip ? stClip[0] - 28 : -Infinity;
+    const sMinY = stClip ? stClip[1] - 28 : -Infinity;
+    const sMaxX = stClip ? stClip[2] + 28 : Infinity;
+    const sMaxY = stClip ? stClip[3] + 28 : Infinity;
 
     ctx.save();
     ctx.lineCap = 'round';
@@ -5839,73 +6367,112 @@ export function renderStreetLayoutToContext(
       }
     }
 
-    const drawCasedStreetTier = (
-      segs: readonly StreetSegment[],
+    const drawPreparedCasedTier = (
+      tier: PreparedCasedStreetTier,
       casingColor: string,
       fillColor: string,
       casingDelta: number,
       isPrimaryCorridor: boolean,
+      alpha = 1,
     ): void => {
-      if (segs.length === 0) return;
-      const smoothedList: Array<{ pts: Vec2[]; w: number; buttCap: boolean }> = [];
-      const roadWobble = clampVal(0.28 * unitScale, 0.12, 0.36);
-      for (let i = 0; i < segs.length; i += 1) {
-        const s = segs[i];
-        if (options.clipBounds && !isPolyNearClip(s.points, options.clipBounds, 28)) continue;
-        const smoothed = smoothRoutePolyline(s.points, 3);
-        // Always use `'butt'` caps at street endpoints (keeping `'round'` interior joins)
-        // so T-junctions against quays/avenues NEVER protrude semicircular blisters!
-        smoothedList.push({
-          pts: jitterPolyline(smoothed, `rd_${s.id}`, isPrimaryCorridor ? roadWobble : roadWobble * 0.7, 18, false),
-          w: Math.max(0.75, s.width),
-          buttCap: true,
-        });
+      const count = tier.pts.length;
+      if (count === 0 || alpha <= 0.005) return;
+
+      // Group visible polylines by quantized width key so hundreds of alleys/passages batch
+      // cleanly into 128-segment strokes with strictly `'butt'` caps (zero protruding blisters!)
+      const byWidth = new Map<number, number[]>();
+      const widthSum = new Map<number, number>();
+      let visibleCount = 0;
+      const { bboxes, widthKeys, widths, pts } = tier;
+      for (let i = 0; i < count; i += 1) {
+        if (stClip) {
+          const base = i * 4;
+          if (
+            bboxes[base + 2] < sMinX ||
+            bboxes[base] > sMaxX ||
+            bboxes[base + 3] < sMinY ||
+            bboxes[base + 1] > sMaxY
+          ) {
+            continue;
+          }
+        }
+        const wk = widthKeys[i];
+        let arr = byWidth.get(wk);
+        if (!arr) {
+          arr = [];
+          byWidth.set(wk, arr);
+          widthSum.set(wk, 0);
+        }
+        arr.push(i);
+        widthSum.set(wk, widthSum.get(wk)! + widths[i]);
+        visibleCount += 1;
       }
-      if (smoothedList.length === 0) return;
+      if (visibleCount === 0) return;
+
+      const prevAlpha = ctx.globalAlpha;
+      if (alpha < 0.999) ctx.globalAlpha = prevAlpha * alpha;
+      ctx.lineCap = 'butt';
+      ctx.lineJoin = 'round';
+
+      const strokeWidthBuckets = (strokeCol: string, extraW: number): void => {
+        ctx.strokeStyle = strokeCol;
+        for (const [wk, indices] of byWidth.entries()) {
+          const avgW = widthSum.get(wk)! / indices.length;
+          ctx.lineWidth = avgW + extraW;
+          ctx.beginPath();
+          let chunk = 0;
+          for (let k = 0; k < indices.length; k += 1) {
+            traceLine(ctx, pts[indices[k]]);
+            chunk += 1;
+            if (chunk >= CANVAS_PATH_CHUNK) {
+              ctx.stroke();
+              ctx.beginPath();
+              chunk = 0;
+            }
+          }
+          if (chunk > 0) ctx.stroke();
+        }
+      };
 
       // Subtle warm torchlight corridor halo on underworld arterial/primary corridors
       if (isUnderworld && isPrimaryCorridor) {
-        ctx.strokeStyle = palette.torchGlow;
-        for (let i = 0; i < smoothedList.length; i += 1) {
-          ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
-          ctx.lineWidth = smoothedList[i].w + Math.max(4, 10 * unitScale);
-          ctx.beginPath();
-          traceLine(ctx, smoothedList[i].pts);
-          ctx.stroke();
-        }
+        strokeWidthBuckets(palette.torchGlow, Math.max(4, 10 * unitScale));
       }
 
-      ctx.strokeStyle = casingColor;
-      for (let i = 0; i < smoothedList.length; i += 1) {
-        ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
-        ctx.lineWidth = smoothedList[i].w + casingDelta;
-        ctx.beginPath();
-        traceLine(ctx, smoothedList[i].pts);
-        ctx.stroke();
-      }
-      ctx.strokeStyle = fillColor;
-      for (let i = 0; i < smoothedList.length; i += 1) {
-        ctx.lineCap = smoothedList[i].buttCap ? 'butt' : 'round';
-        ctx.lineWidth = smoothedList[i].w;
-        ctx.beginPath();
-        traceLine(ctx, smoothedList[i].pts);
-        ctx.stroke();
-      }
+      strokeWidthBuckets(casingColor, casingDelta);
+      strokeWidthBuckets(fillColor, 0);
+
+      if (alpha < 0.999) ctx.globalAlpha = prevAlpha;
       ctx.lineCap = 'round';
     };
 
-    const alleyCasingW = Math.max(0.28, 1.5 * unitScale);
+    const passageCasingW = lod.isStreetLevel
+      ? Math.max(0.16, 0.78 * unitScale)
+      : Math.max(0.14, 0.72 * unitScale);
+    const alleyCasingW =
+      lod.isMacroOverview && alleys.pts.length >= 120
+        ? Math.max(0.2, 1.05 * unitScale)
+        : Math.max(0.28, 1.45 * unitScale);
     const streetCasingW = Math.max(0.42, 2.1 * unitScale);
     const arterialCasingW = Math.max(0.62, 2.9 * unitScale);
-    drawCasedStreetTier(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW, false);
-    drawCasedStreetTier(streets, palette.streetCasing, palette.streetFill, streetCasingW, true);
-    drawCasedStreetTier(arterials, palette.arterialCasing, palette.arterialFill, arterialCasingW, true);
 
-    const groundAvenues = flatStreets.filter(
-      (s) => s.style === 'grand_avenue' && !s.elevated && s.points.length >= 2,
-    );
-    if (groundAvenues.length > 0) {
-      drawCasedStreetTier(
+    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`), smooth fade at LOD 2, crisp at LOD 3!
+    if (!lod.isMacroOverview && lod.passageAlpha > 0.01) {
+      drawPreparedCasedTier(
+        passages,
+        palette.passageCasing,
+        palette.passageFill,
+        passageCasingW,
+        false,
+        lod.passageAlpha,
+      );
+    }
+    drawPreparedCasedTier(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW, false);
+    drawPreparedCasedTier(streets, palette.streetCasing, palette.streetFill, streetCasingW, true);
+    drawPreparedCasedTier(arterials, palette.arterialCasing, palette.arterialFill, arterialCasingW, true);
+
+    if (groundAvenues.pts.length > 0) {
+      drawPreparedCasedTier(
         groundAvenues,
         p11.monumentalParapet,
         p11.monumentalDeck,
@@ -5935,13 +6502,13 @@ export function renderStreetLayoutToContext(
     }
   }
 
-  // 6. 3-Tier Cartographic LOD Buildings (6,000–14,000+ buildings at silky 60 FPS!)
-  //    - LOD 1 (`zoom < 1.35`): Borderless muted-solid zone-palette architectural massing + soft
+  // 6. 3-Tier Cartographic LOD Buildings (14,000–26,000+ deep-eave buildings at silky 60 FPS!)
+  //    - LOD 1 (`zoom < 1.25`): Borderless muted-solid zone-palette architectural massing + soft
   //      translucent SE cast shadow (`rgba(64, 48, 34, 0.14)`). ZERO dark waffle outlines or ridge noise!
-  //    - LOD 2 (`1.35 <= zoom < 3.0`): Smooth alpha fade-in of ultra-fine warm sepia hairlines (`0.35–0.6px`)
-  //      delineating abutting rowhouses, manor courtyards & L/U wing joints!
-  //    - LOD 3 (`zoom >= 3.0` to `20.0`): Full crisp craft — two-slope & four-slope hipped pitched roofs,
-  //      deterministic hand-drawn ink micro-jitter, tile hatching, sunlit eaves & crisp doorway thresholds!
+  //    - LOD 2 (`1.25 <= zoom < 3.20`): Smooth alpha fade-in of crisp warm sepia hairlines (`0.35–0.6px`)
+  //      delineating wide-eave rowhouses, manor courtyards & L/U wing joints!
+  //    - LOD 3 (`zoom >= 3.20` to `24.0`): Full crisp deep-eave craft — dual-slope & 4-slope hipped pitched roofs,
+  //      deeper eave-overhang cast + soft contact shadows, hand-drawn ink micro-jitter, tile hatching & doorways!
   const preparedBuildings = getPreparedStreetBuildings(layout);
   if (preparedBuildings.buildings.length > 0) {
     const clip = options.clipBounds;
@@ -5950,42 +6517,63 @@ export function renderStreetLayoutToContext(
     const cMinY = clip ? clip[1] - pad : -Infinity;
     const cMaxX = clip ? clip[2] + pad : Infinity;
     const cMaxY = clip ? clip[3] + pad : Infinity;
-    const { buildings, bboxes, tierRanges } = preparedBuildings;
+    const { buildings, bboxes, tierRanges, allBounds, gridBuckets, gridInvW, gridInvH } = preparedBuildings;
     const isTracingTheme = theme.id === 'tracing-overlay' && !isUnderworld;
+    const themeCache = getLod1ThemeBuildingCache(preparedBuildings, palette, theme);
 
     ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
-    // Collect visible indices per tier once via O(1) flat Float32Array bbox culling
-    const visibleByTier: [number[], number[], number[]] = [[], [], []];
-    let visibleTotal = 0;
-    for (let tIdx = 0; tIdx < 3; tIdx += 1) {
-      const [start, end] = tierRanges[tIdx];
-      const bucket = visibleByTier[tIdx];
-      for (let i = start; i < end; i += 1) {
-        if (clip) {
-          const base = i * 4;
-          if (
-            bboxes[base + 2] < cMinX ||
-            bboxes[base] > cMaxX ||
-            bboxes[base + 3] < cMinY ||
-            bboxes[base + 1] > cMaxY
-          ) {
+    if (lod.isMacroOverview) {
+      // ------------------------------------------------------------------
+      // LOD 1 · Macro Overview (`zoom < 1.25`): Borderless Warm Massing
+      // ------------------------------------------------------------------
+      if (canUseBrowserPath2D(ctx)) {
+        // Ultra-fast browser Path2D chunk cache with chunk-level frustum culling:
+        // zero JS->C++ moveTo/lineTo overhead & zero pan boundary spikes across 26k roofs!
+        const shadowChunks = ensureLod1ShadowPathChunks(preparedBuildings);
+        ctx.fillStyle = palette.buildingShadow;
+        for (let i = 0; i < shadowChunks.length; i += 1) {
+          const ch = shadowChunks[i];
+          if (clip && (ch.maxX < cMinX || ch.minX > cMaxX || ch.maxY < cMinY || ch.minY > cMaxY)) {
             continue;
           }
+          ctx.fill(ch.path, 'nonzero');
         }
-        bucket.push(i);
-        visibleTotal += 1;
-      }
-    }
 
-    if (visibleTotal > 0) {
-      if (lod.isMacroOverview) {
-        // ------------------------------------------------------------------
-        // LOD 1 · Macro Overview (`zoom < 1.35`): Borderless Warm Massing
-        // ------------------------------------------------------------------
-        // 1a. Chunked soft translucent SE cast shadow (`rgba(64, 48, 34, 0.14)`)
+        const fillChunks = ensureLod1FillPathChunks(preparedBuildings, themeCache);
+        for (let g = 0; g < fillChunks.length; g += 1) {
+          ctx.fillStyle = fillChunks[g].color;
+          const chunks = fillChunks[g].chunks;
+          for (let ci = 0; ci < chunks.length; ci += 1) {
+            const ch = chunks[ci];
+            if (clip && (ch.maxX < cMinX || ch.minX > cMaxX || ch.maxY < cMinY || ch.minY > cMaxY)) {
+              continue;
+            }
+            ctx.fill(ch.path, 'nonzero');
+          }
+        }
+
+        // Only `tracing-overlay` keeps a whisper-thin technical line at overview zoom
+        if (isTracingTheme) {
+          ctx.strokeStyle = palette.buildingStroke;
+          ctx.globalAlpha = 0.22;
+          ctx.lineWidth = Math.max(0.16, 0.24 * unitScale);
+          for (let g = 0; g < fillChunks.length; g += 1) {
+            const chunks = fillChunks[g].chunks;
+            for (let ci = 0; ci < chunks.length; ci += 1) {
+              const ch = chunks[ci];
+              if (clip && (ch.maxX < cMinX || ch.minX > cMaxX || ch.maxY < cMinY || ch.minY > cMaxY)) {
+                continue;
+              }
+              ctx.stroke(ch.path);
+            }
+          }
+          ctx.globalAlpha = 1;
+        }
+      } else {
+        // Direct chunked Canvas 2D path (used for Node tests & partial-clip LOD 1 views; 0 building strokes!)
         ctx.fillStyle = palette.buildingShadow;
         ctx.beginPath();
         let shCount = 0;
@@ -5994,9 +6582,20 @@ export function renderStreetLayoutToContext(
           const [rawOx, rawOy] = resolveBuildingShadowOffset(tierNum, unitScale);
           const ox = rawOx * 0.72;
           const oy = rawOy * 0.76;
-          const indices = visibleByTier[tIdx];
-          for (let k = 0; k < indices.length; k += 1) {
-            tracePolyOffset(ctx, buildings[indices[k]].polygon, ox, oy);
+          const [start, end] = tierRanges[tIdx];
+          for (let i = start; i < end; i += 1) {
+            if (clip) {
+              const base = i * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
+              }
+            }
+            tracePolyOffset(ctx, buildings[i].polygon, ox, oy);
             shCount += 1;
             if (shCount >= CANVAS_PATH_CHUNK) {
               ctx.fill('nonzero');
@@ -6007,27 +6606,25 @@ export function renderStreetLayoutToContext(
         }
         if (shCount > 0) ctx.fill('nonzero');
 
-        // 1b. Color-batched & chunked muted earth-tone solid fills (zero borders -> silky 60fps!)
-        const fillGroups = new Map<string, number[]>();
-        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
-          const indices = visibleByTier[tIdx];
-          for (let k = 0; k < indices.length; k += 1) {
-            const idx = indices[k];
-            const fillHex = resolveBuildingRoofColor(buildings[idx], palette, theme);
-            let arr = fillGroups.get(fillHex);
-            if (!arr) {
-              arr = [];
-              fillGroups.set(fillHex, arr);
-            }
-            arr.push(idx);
-          }
-        }
-        for (const [color, group] of fillGroups.entries()) {
+        for (let gi = 0; gi < themeCache.colorGroups.length; gi += 1) {
+          const { color, indices } = themeCache.colorGroups[gi];
           ctx.fillStyle = color;
           ctx.beginPath();
           let fc = 0;
-          for (let k = 0; k < group.length; k += 1) {
-            tracePoly(ctx, buildings[group[k]].polygon);
+          for (let k = 0; k < indices.length; k += 1) {
+            const idx = indices[k];
+            if (clip) {
+              const base = idx * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
+              }
+            }
+            tracePoly(ctx, buildings[idx].polygon);
             fc += 1;
             if (fc >= CANVAS_PATH_CHUNK) {
               ctx.fill('nonzero');
@@ -6045,37 +6642,130 @@ export function renderStreetLayoutToContext(
           ctx.lineWidth = Math.max(0.16, 0.24 * unitScale);
           ctx.beginPath();
           let trc = 0;
-          for (let tIdx = 0; tIdx < 3; tIdx += 1) {
-            const indices = visibleByTier[tIdx];
-            for (let k = 0; k < indices.length; k += 1) {
-              tracePoly(ctx, buildings[indices[k]].polygon);
-              trc += 1;
-              if (trc >= CANVAS_PATH_CHUNK) {
-                ctx.stroke();
-                ctx.beginPath();
-                trc = 0;
+          for (let i = 0; i < buildings.length; i += 1) {
+            if (clip) {
+              const base = i * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
               }
+            }
+            tracePoly(ctx, buildings[i].polygon);
+            trc += 1;
+            if (trc >= CANVAS_PATH_CHUNK) {
+              ctx.stroke();
+              ctx.beginPath();
+              trc = 0;
             }
           }
           if (trc > 0) ctx.stroke();
           ctx.globalAlpha = 1;
         }
+      }
+    } else {
+      // ------------------------------------------------------------------
+      // LOD 2 (`1.25 <= zoom < 3.20`) & LOD 3 (`zoom >= 3.20` to `24.0`)
+      // ------------------------------------------------------------------
+      const visibleByTier: [number[], number[], number[]] = [[], [], []];
+      let visibleTotal = 0;
+      const t1End = tierRanges[0][1];
+      const t2End = tierRanges[1][1];
+
+      if (clip && gridBuckets) {
+        const cx0 = clampVal(Math.floor((cMinX - allBounds[0]) * gridInvW), 0, BUILDING_GRID_COLS - 1);
+        const cx1 = clampVal(Math.floor((cMaxX - allBounds[0]) * gridInvW), 0, BUILDING_GRID_COLS - 1);
+        const cy0 = clampVal(Math.floor((cMinY - allBounds[1]) * gridInvH), 0, BUILDING_GRID_ROWS - 1);
+        const cy1 = clampVal(Math.floor((cMaxY - allBounds[1]) * gridInvH), 0, BUILDING_GRID_ROWS - 1);
+        const queriedCells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+        if (queriedCells < BUILDING_GRID_COLS * BUILDING_GRID_ROWS * 0.72) {
+          preparedBuildings.stampCounter += 1;
+          if (preparedBuildings.stampCounter >= 0xfffffff0) {
+            preparedBuildings.visitStamp.fill(0);
+            preparedBuildings.stampCounter = 1;
+          }
+          const stamp = preparedBuildings.stampCounter;
+          const visitStamp = preparedBuildings.visitStamp;
+          for (let gy = cy0; gy <= cy1; gy += 1) {
+            const rowOff = gy * BUILDING_GRID_COLS;
+            for (let gx = cx0; gx <= cx1; gx += 1) {
+              const cell = gridBuckets[rowOff + gx];
+              for (let k = 0; k < cell.length; k += 1) {
+                const idx = cell[k];
+                if (visitStamp[idx] === stamp) continue;
+                visitStamp[idx] = stamp;
+                const base = idx * 4;
+                if (
+                  bboxes[base + 2] < cMinX ||
+                  bboxes[base] > cMaxX ||
+                  bboxes[base + 3] < cMinY ||
+                  bboxes[base + 1] > cMaxY
+                ) {
+                  continue;
+                }
+                const tIdx = idx < t1End ? 0 : idx < t2End ? 1 : 2;
+                visibleByTier[tIdx].push(idx);
+                visibleTotal += 1;
+              }
+            }
+          }
+        } else {
+          for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+            const [start, end] = tierRanges[tIdx];
+            const bucket = visibleByTier[tIdx];
+            for (let i = start; i < end; i += 1) {
+              const base = i * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
+              }
+              bucket.push(i);
+              visibleTotal += 1;
+            }
+          }
+        }
       } else {
-        // ------------------------------------------------------------------
-        // LOD 2 (`1.35 <= zoom < 3.0`) & LOD 3 (`zoom >= 3.0` to `20.0`)
-        // ------------------------------------------------------------------
+        for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+          const [start, end] = tierRanges[tIdx];
+          const bucket = visibleByTier[tIdx];
+          for (let i = start; i < end; i += 1) {
+            if (clip) {
+              const base = i * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
+              }
+            }
+            bucket.push(i);
+            visibleTotal += 1;
+          }
+        }
+      }
+
+      if (visibleTotal > 0) {
         const useJitter = lod.isStreetLevel;
         const polyAt = (idx: number): Vec2[] =>
           useJitter ? getBuildingJitteredPoly(preparedBuildings, idx) : buildings[idx].polygon;
 
-        // Chunked soft SE cast shadows (eliminates Blink O(N^2) closePath() stall!)
+        // 1. Chunked deep-eave SE cast drop shadows (eliminates Blink O(N^2) closePath() stall!)
         ctx.fillStyle = palette.buildingShadow;
         ctx.beginPath();
         let shCount = 0;
         for (let tIdx = 0; tIdx < 3; tIdx += 1) {
           const tierNum = (tIdx + 1) as 1 | 2 | 3;
           const [ox, oy] = resolveBuildingShadowOffset(tierNum, unitScale);
-          const shScale = lod.isStreetLevel ? 0.94 : 0.78;
+          const shScale = lod.isStreetLevel ? 1.04 : 0.8;
           const indices = visibleByTier[tIdx];
           for (let k = 0; k < indices.length; k += 1) {
             tracePolyOffset(ctx, polyAt(indices[k]), ox * shScale, oy * shScale);
@@ -6089,9 +6779,34 @@ export function renderStreetLayoutToContext(
         }
         if (shCount > 0) ctx.fill('nonzero');
 
-        const ridgeW = clampVal(0.62 / viewportScale, 0.05, 0.34);
+        // 1b. LOD 3 (`zoom >= 3.20`): soft tight SE eave-underhang contact shadows grounding deep eaves
+        if (lod.isStreetLevel) {
+          ctx.fillStyle = palette.buildingContactShadow;
+          ctx.beginPath();
+          let csCount = 0;
+          for (let tIdx = 0; tIdx < 3; tIdx += 1) {
+            const tierNum = (tIdx + 1) as 1 | 2 | 3;
+            const [ox, oy] = resolveBuildingShadowOffset(tierNum, unitScale);
+            const cOx = ox * 0.36;
+            const cOy = oy * 0.4;
+            const indices = visibleByTier[tIdx];
+            for (let k = 0; k < indices.length; k += 1) {
+              tracePolyOffset(ctx, polyAt(indices[k]), cOx, cOy);
+              csCount += 1;
+              if (csCount >= CANVAS_PATH_CHUNK) {
+                ctx.fill('nonzero');
+                ctx.beginPath();
+                csCount = 0;
+              }
+            }
+          }
+          if (csCount > 0) ctx.fill('nonzero');
+        }
+
+        const ridgeW = clampVal(0.62 / viewportScale, 0.026, 0.34);
         const showShadedFacets = lod.detailAlpha > 0.04;
         const showFullStreetCraft = lod.isStreetLevel;
+        const { colorTable, colorIdByBldg } = themeCache;
 
         for (let tIdx = 0; tIdx < 3; tIdx += 1) {
           const indices = visibleByTier[tIdx];
@@ -6106,7 +6821,7 @@ export function renderStreetLayoutToContext(
           for (let k = 0; k < indices.length; k += 1) {
             const idx = indices[k];
             const b = buildings[idx];
-            const baseRoof = resolveBuildingRoofColor(b, palette, theme);
+            const baseRoof = colorTable[colorIdByBldg[idx]];
             const shades = showShadedFacets
               ? derivePitchedRoofColors(baseRoof, theme.id, isUnderworld)
               : null;
@@ -6205,13 +6920,13 @@ export function renderStreetLayoutToContext(
             ctx.globalAlpha = 1;
           }
 
-          // LOD 3 (`zoom >= 3.0`): chunked 4-slope hipped roof corner creases + delicate tile hatch
+          // LOD 3 (`zoom >= 3.20`): chunked 4-slope hipped roof corner creases + delicate tile hatch
           if (showFullStreetCraft) {
             ctx.strokeStyle =
               isUnderworld || theme.id === 'dark-tactical'
                 ? 'rgba(12, 10, 18, 0.32)'
                 : 'rgba(72, 50, 30, 0.24)';
-            ctx.lineWidth = clampVal(0.45 / viewportScale, 0.04, 0.22);
+            ctx.lineWidth = clampVal(0.45 / viewportScale, 0.02, 0.22);
             ctx.beginPath();
             const hatchMin = 3.2 * Math.max(0.5, unitScale);
             const hatchUs = Math.max(0.5, unitScale);
@@ -6306,7 +7021,7 @@ export function renderStreetLayoutToContext(
                     ? 'rgba(18, 16, 26, 0.42)'
                     : 'rgba(84, 58, 36, 0.34)';
                 ctx.globalAlpha = lod.hairlineAlpha;
-                ctx.lineWidth = Math.max(0.06, ridgeW * 0.78);
+                ctx.lineWidth = Math.max(0.03, ridgeW * 0.78);
                 ctx.beginPath();
                 seamStarted = true;
               }
@@ -6339,7 +7054,7 @@ export function renderStreetLayoutToContext(
               : tierNum === 2
                 ? 0.46
                 : 0.38;
-          const outlineW = clampVal(targetCssPx / viewportScale, 0.045, 0.38);
+          const outlineW = clampVal(targetCssPx / viewportScale, 0.028, 0.38);
           ctx.lineWidth = outlineW;
           ctx.globalAlpha = showFullStreetCraft ? 0.82 : 0.68 * lod.hairlineAlpha;
           for (const [strokeColor, group] of strokeGroups.entries()) {
@@ -6359,14 +7074,14 @@ export function renderStreetLayoutToContext(
           }
           ctx.globalAlpha = 1;
 
-          // LOD 3 (`zoom >= 3.0`): chunked sunlit NW eave highlight + crisp doorway threshold ticks!
+          // LOD 3 (`zoom >= 3.20`): chunked sunlit NW eave highlight + crisp doorway threshold ticks!
           if (showFullStreetCraft && indices.length <= 2800) {
             const rimInset = outlineW * 1.2;
             ctx.strokeStyle =
               isUnderworld || theme.id === 'dark-tactical'
                 ? 'rgba(226, 232, 240, 0.24)'
                 : 'rgba(255, 248, 228, 0.48)';
-            ctx.lineWidth = Math.max(0.04, outlineW * 0.68);
+            ctx.lineWidth = Math.max(0.022, outlineW * 0.68);
             ctx.beginPath();
             let ec = 0;
             for (let k = 0; k < indices.length; k += 1) {
@@ -6407,7 +7122,7 @@ export function renderStreetLayoutToContext(
               isUnderworld || theme.id === 'dark-tactical'
                 ? 'rgba(220, 196, 146, 0.55)'
                 : 'rgba(72, 50, 32, 0.62)';
-            ctx.lineWidth = Math.max(0.05, outlineW * 1.15);
+            ctx.lineWidth = Math.max(0.03, outlineW * 1.15);
             ctx.beginPath();
             let dc = 0;
             for (let k = 0; k < indices.length; k += 1) {
@@ -6587,13 +7302,47 @@ export function renderStreetLayoutToContext(
     drawMonumentalStreetsCanvas(ctx, layout.streets, p11, theme, labelScaleComp, unitScale);
   }
 
-  // 9. Global Zero-Overlap Typography Solver (Landmarks + Vertical Links + District Labels)
-  const labelSolution = solveMegacityLabels(layout, {
-    sceneWidth: w,
-    sceneHeight: h,
-    scaleComp: labelScaleComp,
-    nameOverrides: options.landmarkNameOverrides,
-  });
+  // 9. Global Zero-Overlap Typography Solver (Landmarks + Vertical Links + District Labels + Streets)
+  //    Cached per layout & rounded scaleComp so panning and LOD 1 zooming skip greedy solving in O(1)!
+  let overrideKey = '';
+  if (options.landmarkNameOverrides && options.landmarkNameOverrides.size > 0) {
+    const partsKey: string[] = [];
+    options.landmarkNameOverrides.forEach((val, key) => {
+      partsKey.push(`${key}=${val}`);
+    });
+    partsKey.sort();
+    overrideKey = partsKey.join(';');
+  }
+  const labelCacheKey =
+    `${Math.round(w)}|${Math.round(h)}|${Math.round(labelScaleComp * 200)}|` +
+    `${layout.streets.length}|${layout.blocks.length}|${landmarks.length}|` +
+    `${layout.districtLabels?.length ?? 0}|${layout.verticalLinks?.length ?? 0}|${overrideKey}`;
+  let cachedLabels = preparedLabelWeakCache.get(layout);
+  if (!cachedLabels || cachedLabels.key !== labelCacheKey) {
+    const solved = solveMegacityLabels(layout, {
+      sceneWidth: w,
+      sceneHeight: h,
+      scaleComp: labelScaleComp,
+      nameOverrides: options.landmarkNameOverrides,
+    });
+    const solvedStreets =
+      layout.streets.length > 0
+        ? computeStreetLabelPlacements(
+            layout.streets,
+            solved.obstacleBoxes,
+            solved.landmarkCenters,
+            labelScaleComp,
+            solved.obstacleField,
+          )
+        : [];
+    cachedLabels = {
+      key: labelCacheKey,
+      labelSolution: solved,
+      streetLabels: solvedStreets,
+    };
+    preparedLabelWeakCache.set(layout, cachedLabels);
+  }
+  const { labelSolution, streetLabels } = cachedLabels;
 
   // 9a. Subtle low-saturation Chinese district labels (below landmark badges & titles, guaranteed non-overlapping)
   if (labelSolution.districts.length > 0) {
@@ -6646,46 +7395,37 @@ export function renderStreetLayoutToContext(
   }
 
   // 11. Upright Tangent-Aligned Curved Street Names (`street.name`, `isLandmarkStreet`)
-  if (layout.streets.length > 0) {
-    const streetLabels = computeStreetLabelPlacements(
-      layout.streets,
-      labelSolution.obstacleBoxes,
-      labelSolution.landmarkCenters,
-      labelScaleComp,
-      labelSolution.obstacleField,
-    );
-    if (streetLabels.length > 0) {
+  if (streetLabels.length > 0) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    const streetFamily =
+      theme.id === 'modern-atlas'
+        ? theme.typography.sansFamily
+        : CLASSICAL_SERIF_FONT;
+
+    for (let i = 0; i < streetLabels.length; i += 1) {
+      const sl = streetLabels[i];
       ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.lineJoin = 'round';
-      ctx.lineCap = 'round';
-      const streetFamily =
-        theme.id === 'modern-atlas'
-          ? theme.typography.sansFamily
-          : CLASSICAL_SERIF_FONT;
-
-      for (let i = 0; i < streetLabels.length; i += 1) {
-        const sl = streetLabels[i];
-        ctx.save();
-        ctx.translate(sl.position[0], sl.position[1]);
-        ctx.rotate(sl.angleRad);
-        ctx.font = `${sl.isLandmarkStreet ? 'italic 600' : 'italic 500'} ${sl.fontSize}px ${streetFamily}`;
-        const baseAlpha = sl.isLandmarkStreet ? 0.96 : 0.86;
-        ctx.strokeStyle = palette.streetLabelHalo;
-        ctx.globalAlpha = 0.58;
-        ctx.lineWidth = Math.max(0.85, 4.6 * labelScaleComp);
-        ctx.strokeText(sl.name, 0, 0);
-        ctx.globalAlpha = baseAlpha;
-        ctx.lineWidth = Math.max(0.5, 3.0 * labelScaleComp);
-        ctx.strokeText(sl.name, 0, 0);
-        ctx.fillStyle = palette.streetLabelFill;
-        ctx.fillText(sl.name, 0, 0);
-        ctx.restore();
-      }
-
+      ctx.translate(sl.position[0], sl.position[1]);
+      ctx.rotate(sl.angleRad);
+      ctx.font = `${sl.isLandmarkStreet ? 'italic 600' : 'italic 500'} ${sl.fontSize}px ${streetFamily}`;
+      const baseAlpha = sl.isLandmarkStreet ? 0.96 : 0.86;
+      ctx.strokeStyle = palette.streetLabelHalo;
+      ctx.globalAlpha = 0.58;
+      ctx.lineWidth = Math.max(0.85, 4.6 * labelScaleComp);
+      ctx.strokeText(sl.name, 0, 0);
+      ctx.globalAlpha = baseAlpha;
+      ctx.lineWidth = Math.max(0.5, 3.0 * labelScaleComp);
+      ctx.strokeText(sl.name, 0, 0);
+      ctx.fillStyle = palette.streetLabelFill;
+      ctx.fillText(sl.name, 0, 0);
       ctx.restore();
     }
+
+    ctx.restore();
   }
 }
 
@@ -6862,7 +7602,7 @@ export function renderStreetLayoutOnionSkinToContext(
     for (let i = 0; i < refLayout.streets.length; i += 1) {
       const seg = refLayout.streets[i];
       if (seg.points.length < 2) continue;
-      if (seg.kind === 'alley') continue;
+      if (seg.kind === 'alley' || seg.kind === 'passage') continue;
       const smoothed = smoothRoutePolyline(seg.points, 2);
       ctx.lineWidth = Math.max(
         1.1,
@@ -7172,7 +7912,7 @@ export interface BuildStreetLayoutSvgOptions {
   landmarkNameOverrides?: ReadonlyMap<string, string>;
   sceneWidth?: number;
   sceneHeight?: number;
-  /** Optional zoom level (`1.0` default macro overview; `>= 1.35` LOD 2; `>= 3.0` LOD 3). */
+  /** Optional zoom level (`1.0` default macro overview; `>= 1.25` LOD 2; `>= 3.20` LOD 3). */
   lodZoom?: number;
 }
 
@@ -7700,15 +8440,11 @@ export function buildStreetLayoutSvg(
     }
   }
 
-  // 4. Flat ground-level streets (`dirt_path` -> `alley` -> `street` -> `arterial` -> `rail`)
+  // 4. Flat ground-level 4-tier capillary streets (`dirt_path` -> `passage` -> `alley` -> `street` -> `arterial` -> `rail`)
   if (layout.streets.length > 0) {
     const streetItems: string[] = [];
-    const flatStreets = layout.streets.filter((s) => !isElevatedMonumentalStreet(s));
-    const dirtPaths = flatStreets.filter((s) => s.kind === 'dirt_path' && s.points.length >= 2);
-    const alleys = flatStreets.filter((s) => s.kind === 'alley' && s.points.length >= 2);
-    const streets = flatStreets.filter((s) => s.kind === 'street' && s.points.length >= 2);
-    const arterials = flatStreets.filter((s) => s.kind === 'arterial' && s.points.length >= 2);
-    const rails = flatStreets.filter((s) => s.kind === 'rail' && s.points.length >= 2);
+    const preparedStreets = getPreparedStreetNetwork(layout, unitScale);
+    const { dirtPaths, passages, alleys, streets, arterials, groundAvenues, rails } = preparedStreets;
 
     for (const seg of dirtPaths) {
       const smoothed = smoothRoutePolyline(seg.points, 3);
@@ -7724,45 +8460,73 @@ export function buildStreetLayoutSvg(
       );
     }
 
-    const pushCasedTierSvg = (
-      segs: readonly StreetSegment[],
+    const pushPreparedCasedTierSvg = (
+      tier: PreparedCasedStreetTier,
       casing: string,
       fill: string,
       casingDelta: number,
+      alpha = 1,
+      kindAttr?: string,
     ): void => {
-      if (segs.length === 0) return;
-      const roadWobble = clampVal(0.28 * unitScale, 0.12, 0.36);
-      const prepared = segs.map((s) => ({
-        d: linePathSvg(
-          jitterPolyline(smoothRoutePolyline(s.points, 3), `rd_${s.id}`, roadWobble, 18, false),
-          fmt,
-        ),
-        w: Math.max(0.75, s.width),
-        cap: 'butt',
-      }));
-      for (const item of prepared) {
-        if (!item.d) continue;
+      const count = tier.pts.length;
+      if (count === 0 || alpha <= 0.005) return;
+      const byWidth = new Map<number, { d: string; wSum: number; n: number }>();
+      for (let i = 0; i < count; i += 1) {
+        const d = linePathSvg(tier.pts[i], fmt);
+        if (!d) continue;
+        const wk = tier.widthKeys[i];
+        const cur = byWidth.get(wk);
+        if (cur) {
+          cur.d += d;
+          cur.wSum += tier.widths[i];
+          cur.n += 1;
+        } else {
+          byWidth.set(wk, { d, wSum: tier.widths[i], n: 1 });
+        }
+      }
+      const safeCasing = safeColor(casing, '#775a3c');
+      const safeFill = safeColor(fill, '#f7efdd');
+      const opAttr = alpha < 0.999 ? ` stroke-opacity="${fmt(alpha)}"` : '';
+      const dataKind = kindAttr ? ` data-street-kind="${escapeXmlAttr(kindAttr)}"` : '';
+      for (const bucket of byWidth.values()) {
+        const avgW = bucket.wSum / bucket.n;
         streetItems.push(
-          `<path d="${item.d}" fill="none" stroke="${safeColor(casing, '#775a3c')}" stroke-width="${fmt(item.w + casingDelta)}" stroke-linecap="${item.cap}" stroke-linejoin="round"/>`,
+          `<path${dataKind} d="${bucket.d}" fill="none" stroke="${safeCasing}"${opAttr} stroke-width="${fmt(avgW + casingDelta)}" stroke-linecap="butt" stroke-linejoin="round"/>`,
         );
       }
-      for (const item of prepared) {
-        if (!item.d) continue;
+      for (const bucket of byWidth.values()) {
+        const avgW = bucket.wSum / bucket.n;
         streetItems.push(
-          `<path d="${item.d}" fill="none" stroke="${safeColor(fill, '#f7efdd')}" stroke-width="${fmt(item.w)}" stroke-linecap="${item.cap}" stroke-linejoin="round"/>`,
+          `<path${dataKind} d="${bucket.d}" fill="none" stroke="${safeFill}"${opAttr} stroke-width="${fmt(avgW)}" stroke-linecap="butt" stroke-linejoin="round"/>`,
         );
       }
     };
 
-    pushCasedTierSvg(alleys, palette.alleyCasing, palette.alleyFill, Math.max(0.28, 1.5 * unitScale));
-    pushCasedTierSvg(streets, palette.streetCasing, palette.streetFill, Math.max(0.42, 2.1 * unitScale));
-    pushCasedTierSvg(arterials, palette.arterialCasing, palette.arterialFill, Math.max(0.62, 2.9 * unitScale));
+    const passageCasingW = lod.isStreetLevel
+      ? Math.max(0.16, 0.78 * unitScale)
+      : Math.max(0.14, 0.72 * unitScale);
+    const alleyCasingW =
+      lod.isMacroOverview && alleys.pts.length >= 120
+        ? Math.max(0.2, 1.05 * unitScale)
+        : Math.max(0.28, 1.45 * unitScale);
 
-    const groundAvenues = flatStreets.filter(
-      (s) => s.style === 'grand_avenue' && !s.elevated && s.points.length >= 2,
-    );
-    if (groundAvenues.length > 0) {
-      pushCasedTierSvg(
+    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`), smooth fade at LOD 2, crisp at LOD 3!
+    if (!lod.isMacroOverview && lod.passageAlpha > 0.01) {
+      pushPreparedCasedTierSvg(
+        passages,
+        palette.passageCasing,
+        palette.passageFill,
+        passageCasingW,
+        lod.passageAlpha,
+        'passage',
+      );
+    }
+    pushPreparedCasedTierSvg(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW);
+    pushPreparedCasedTierSvg(streets, palette.streetCasing, palette.streetFill, Math.max(0.42, 2.1 * unitScale));
+    pushPreparedCasedTierSvg(arterials, palette.arterialCasing, palette.arterialFill, Math.max(0.62, 2.9 * unitScale));
+
+    if (groundAvenues.pts.length > 0) {
+      pushPreparedCasedTierSvg(
         groundAvenues,
         p11.monumentalParapet,
         p11.monumentalDeck,
@@ -7813,10 +8577,19 @@ export function buildStreetLayoutSvg(
       const parapetW = Math.max(0.32, Math.min(halfW * 0.34, 1.35 * unitScale));
       const deg = (br.angle * 180) / Math.PI;
       const parapetColor = safeColor(palette.bridgeParapet, '#5a4028');
+      const deckPts =
+        `${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)} ` +
+        `${fmt(-halfLen)},${fmt(-halfW)} ` +
+        `${fmt(halfLen)},${fmt(-halfW)} ` +
+        `${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)} ` +
+        `${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)} ` +
+        `${fmt(halfLen)},${fmt(halfW)} ` +
+        `${fmt(-halfLen)},${fmt(halfW)} ` +
+        `${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}`;
       bridgeItems.push(
         `<g transform="translate(${fmt(br.position[0])},${fmt(br.position[1])}) rotate(${fmt(deg)})">` +
           `<rect x="${fmt(-halfLen + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>` +
-          `<rect x="${fmt(-halfLen)}" y="${fmt(-halfW)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
+          `<polygon points="${deckPts}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
           `<line x1="0" y1="${fmt(-halfW)}" x2="0" y2="${fmt(halfW)}" stroke="${parapetColor}" stroke-opacity="0.24" stroke-width="${fmt(Math.max(0.24, parapetW * 0.65))}"/>` +
           `<path d="M${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)}L${fmt(-halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)}M${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}L${fmt(-halfLen)},${fmt(halfW)}L${fmt(halfLen)},${fmt(halfW)}L${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(parapetW)}" stroke-linecap="round" stroke-linejoin="round"/>` +
           `</g>`,
@@ -7857,7 +8630,10 @@ export function buildStreetLayoutSvg(
   const preparedBuildings = getPreparedStreetBuildings(layout);
   if (preparedBuildings.buildings.length > 0) {
     const { buildings: allBuildings } = preparedBuildings;
+    const themeCache = getLod1ThemeBuildingCache(preparedBuildings, palette, theme);
+    const { colorTable, colorIdByBldg } = themeCache;
     const shadowParts: string[] = [];
+    const contactShadowParts: string[] = [];
     const litByColor = new Map<string, string[]>();
     const shadedByColor = new Map<string, string[]>();
     const strokeByStyle = new Map<string, string[]>();
@@ -7879,12 +8655,16 @@ export function buildStreetLayoutSvg(
       const tier = b.heightTier ?? 1;
       const poly = lod.isStreetLevel ? getBuildingJitteredPoly(preparedBuildings, i) : b.polygon;
       const [rawOx, rawOy] = resolveBuildingShadowOffset(b.heightTier, unitScale);
-      const shScale = lod.isMacroOverview ? 0.72 : lod.isStreetLevel ? 0.94 : 0.78;
+      const shScale = lod.isMacroOverview ? 0.72 : lod.isStreetLevel ? 1.04 : 0.8;
       const shSeg = polyPathOffsetSvg(poly, rawOx * shScale, rawOy * shScale, fmt);
       if (shSeg) shadowParts.push(shSeg);
+      if (lod.isStreetLevel) {
+        const csSeg = polyPathOffsetSvg(poly, rawOx * 0.36, rawOy * 0.4, fmt);
+        if (csSeg) contactShadowParts.push(csSeg);
+      }
 
       const bD = polyPathSvg(poly, fmt);
-      const baseRoof = safeColor(resolveBuildingRoofColor(b, palette, theme), '#b38c6e');
+      const baseRoof = safeColor(colorTable[colorIdByBldg[i]], '#b38c6e');
 
       if (lod.isMacroOverview) {
         // LOD 1: silky borderless warm architectural massing
@@ -7953,9 +8733,9 @@ export function buildStreetLayoutSvg(
             : palette.buildingStroke,
           '#5c4530',
         );
-        const zoomRef = Math.max(1.35, options.lodZoom ?? 2);
+        const zoomRef = Math.max(1.25, options.lodZoom ?? 2);
         const sw = fmt(
-          clampVal((lod.isStreetLevel ? 0.72 : 0.45) / zoomRef, 0.06, 0.34),
+          clampVal((lod.isStreetLevel ? 0.72 : 0.45) / zoomRef, 0.04, 0.34),
         );
         const op = fmt(lod.isStreetLevel ? 0.82 : 0.68 * lod.hairlineAlpha);
         pushBucket(strokeByStyle, `${stroke}|${sw}|${op}`, bD);
@@ -7966,6 +8746,11 @@ export function buildStreetLayoutSvg(
     if (shadowParts.length > 0) {
       bldgParts.push(
         `<path d="${shadowParts.join('')}" fill="${safeColor(palette.buildingShadow, 'rgba(64,48,34,0.14)')}" fill-rule="nonzero"/>`,
+      );
+    }
+    if (contactShadowParts.length > 0) {
+      bldgParts.push(
+        `<path d="${contactShadowParts.join('')}" fill="${safeColor(palette.buildingContactShadow, 'rgba(54,38,24,0.16)')}" fill-rule="nonzero"/>`,
       );
     }
     for (const [color, paths] of litByColor.entries()) {

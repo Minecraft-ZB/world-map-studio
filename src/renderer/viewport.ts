@@ -18,7 +18,7 @@ import type {
 export const DEFAULT_MIN_SCALE = 0.25;
 export const DEFAULT_MAX_SCALE = 8;
 export const DEFAULT_BACKDROP_MAX_SCALE = 16;
-export const DEFAULT_CITY_MAX_SCALE = 20;
+export const DEFAULT_CITY_MAX_SCALE = 24;
 
 export interface BackdropZoomDescriptor {
   width?: number;
@@ -104,7 +104,7 @@ export function computeDisplayZoomPercent(
  * - For imported high-res backdrops: dynamically unlocks to at least
  *   `Math.max(16, native1to1Scale * 2.2)` so users can comfortably inspect up to
  *   and beyond `200%` native 1:1 image pixels even on 14K–32K artwork.
- * - For procedural street layouts (without backdrop): unlocks `DEFAULT_CITY_MAX_SCALE` (16×).
+ * - For procedural street layouts (without backdrop): unlocks `DEFAULT_CITY_MAX_SCALE` (24×).
  */
 export function computeDynamicMaxZoom(
   sceneWidth: number,

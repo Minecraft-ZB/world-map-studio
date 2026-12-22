@@ -390,7 +390,7 @@ export interface CityNamedStreetSpec {
   id: string;
   name: string;
   tierId: string;
-  kind?: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
+  kind?: 'arterial' | 'street' | 'alley' | 'passage' | 'rail' | 'dirt_path';
   style?: MonumentalStreetStyle;
   connectsFrom?: string;
   connectsTo?: string;
@@ -464,7 +464,7 @@ export interface StreetVerticalLink {
 
 export interface StreetSegment {
   id: string;
-  kind: 'arterial' | 'street' | 'alley' | 'rail' | 'dirt_path';
+  kind: 'arterial' | 'street' | 'alley' | 'passage' | 'rail' | 'dirt_path';
   points: Vec2[];
   width: number;
   name?: string;

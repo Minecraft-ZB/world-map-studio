@@ -169,6 +169,7 @@ const NAMED_STREET_KIND_LABELS: Record<NonNullable<CityNamedStreetSpec['kind']>,
   arterial: '主干大道',
   street: '商业街',
   alley: '暗巷',
+  passage: '里弄小径',
   rail: '铁道线',
   dirt_path: '土路',
 };

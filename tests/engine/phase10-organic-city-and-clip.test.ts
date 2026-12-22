@@ -427,7 +427,7 @@ describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
     });
     const layout = getStreetLayout(doc);
     const jsonBytes = Buffer.byteLength(serializeDocument(doc, { minified: true }), 'utf8');
-    expect(jsonBytes).toBeLessThan(800 * 1024);
+    expect(jsonBytes).toBeLessThan(1600 * 1024);
 
     // Warm up disabled by unique seed; measure fresh synthesis
     const t0 = performance.now();
@@ -437,7 +437,7 @@ describe('Phase 10 ②: Zero Hollow Blocks & True Density', () => {
     // Guarded at < 750ms under parallel 27-file Vitest CPU contention
     // (isolated single-file benchmarks run < 160ms; exact ms logged below).
     expect(synth.buildings.length).toBeGreaterThanOrEqual(1200);
-    expect(synth.buildings.length).toBeLessThanOrEqual(18000);
+    expect(synth.buildings.length).toBeLessThanOrEqual(26000);
     expect(elapsedMs).toBeLessThan(750);
 
     // Group synthesized + stored buildings by blockId or centroid containment

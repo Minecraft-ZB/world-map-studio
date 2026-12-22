@@ -147,9 +147,11 @@ export interface StreetZoomLodState {
   hairlineAlpha: number;
   /** Smooth [0..1] opacity multiplier for pitched roof facets, ridge crests & street craft. */
   detailAlpha: number;
-  /** True at LOD 1 (`zoom < 1.35`): borderless muted-solid architectural massing. */
+  /** Smooth [0..1] opacity multiplier for L4 pedestrian passages (0 at LOD 1, fades in at LOD 2, 1 at LOD 3). */
+  passageAlpha: number;
+  /** True at LOD 1 (`zoom < 1.25`): borderless muted-solid architectural massing. */
   isMacroOverview: boolean;
-  /** True at LOD 3 (`zoom >= 3.0`): full crisp pitched facets, jitter, doorways & quay craft. */
+  /** True at LOD 3 (`zoom >= 3.20`): full crisp deep-eave pitched facets, jitter, doorways & quay craft. */
   isStreetLevel: boolean;
 }
 
@@ -162,29 +164,31 @@ function smoothstepLod(edge0: number, edge1: number, x: number): number {
 
 /**
  * Resolves the 3-tier cartographic LOD state from viewport zoom scale:
- *   - LOD 1 (`zoom < 1.35`): borderless warm architectural massing (zero black waffle!)
- *   - LOD 2 (`1.35 <= zoom < 3.0`): smooth alpha fade-in of ultra-fine warm sepia hairlines
- *   - LOD 3 (`zoom >= 3.0` to `20.0`): full pitched roofs, micro-jitter, doorways & stone quays
+ *   - LOD 1 (`zoom < 1.25`): borderless warm architectural massing + suppressed L4 passage clutter (zero black waffle!)
+ *   - LOD 2 (`1.25 <= zoom < 3.20`): smooth alpha fade-in of L4 pedestrian passages & crisp sepia roof hairlines
+ *   - LOD 3 (`zoom >= 3.20` to `24.0`): full deep-eave dual-slope/hipped roofs, micro-jitter, doorways & stone quays
  */
 export function resolveStreetZoomLod(viewportScale: number | undefined): StreetZoomLodState {
   const zoom =
     typeof viewportScale === 'number' && Number.isFinite(viewportScale) && viewportScale > 0
       ? viewportScale
       : 1;
-  if (zoom < 1.35) {
+  if (zoom < 1.25) {
     return {
       tier: 1,
       hairlineAlpha: 0,
       detailAlpha: 0,
+      passageAlpha: 0,
       isMacroOverview: true,
       isStreetLevel: false,
     };
   }
-  if (zoom < 3.0) {
+  if (zoom < 3.2) {
     return {
       tier: 2,
-      hairlineAlpha: 0.25 + 0.75 * smoothstepLod(1.35, 2.45, zoom),
-      detailAlpha: smoothstepLod(2.05, 3.0, zoom),
+      hairlineAlpha: 0.24 + 0.76 * smoothstepLod(1.25, 2.55, zoom),
+      detailAlpha: smoothstepLod(2.15, 3.2, zoom),
+      passageAlpha: 0.38 + 0.62 * smoothstepLod(1.25, 2.05, zoom),
       isMacroOverview: false,
       isStreetLevel: false,
     };
@@ -193,6 +197,7 @@ export function resolveStreetZoomLod(viewportScale: number | undefined): StreetZ
     tier: 3,
     hairlineAlpha: 1,
     detailAlpha: 1,
+    passageAlpha: 1,
     isMacroOverview: false,
     isStreetLevel: true,
   };
@@ -257,14 +262,14 @@ export function derivePitchedRoofColors(
     crest = 'rgba(255, 255, 255, 0.56)';
   } else {
     // Parchment-fantasy copperplate watercolor (Braun & Hogenberg 1572):
-    // Warm sunlit NW facet + deeper sepia-umber shaded SE facet
+    // Warm sunlit NW facet + deeper sepia-umber shaded SE facet for sculptural deep eaves
     lit = rgbToHex(
-      rgb.r + (246 - rgb.r) * 0.2,
-      rgb.g + (234 - rgb.g) * 0.15,
-      rgb.b + (208 - rgb.b) * 0.08,
+      rgb.r + (248 - rgb.r) * 0.22,
+      rgb.g + (236 - rgb.g) * 0.17,
+      rgb.b + (210 - rgb.b) * 0.09,
     );
-    shaded = rgbToHex(rgb.r * 0.71, rgb.g * 0.67, rgb.b * 0.64);
-    crest = 'rgba(248, 236, 206, 0.52)';
+    shaded = rgbToHex(rgb.r * 0.69, rgb.g * 0.65, rgb.b * 0.62);
+    crest = 'rgba(250, 239, 212, 0.56)';
   }
 
   const res: PitchedRoofShadingColors = { base: baseHex, lit, shaded, crest };
@@ -681,10 +686,10 @@ function computeConvexPitchedRoofFacets(
     let ridge: [Vec2, Vec2] | null = null;
     let hipLines: Array<[Vec2, Vec2]> | undefined;
     const aspect = spanL / Math.max(0.1, spanW);
-    const isHippedQuad = n === 4 && ridgeLen >= 2.1 && spanW >= 1.45 && aspect <= 3.4;
-    if (ridgeLen >= 1.3 && spanW >= 0.95) {
+    const isHippedQuad = n === 4 && ridgeLen >= 1.9 && spanW >= 1.35 && aspect <= 3.6;
+    if (ridgeLen >= 1.25 && spanW >= 0.9) {
       // Slight gable hip inset (deeper on 4-slope hipped quads so ridge meets 4 corner hip creases)
-      const inset = isHippedQuad ? Math.min(0.26, Math.max(0.14, (spanW * 0.42) / ridgeLen)) : ridgeLen >= 14 ? 0.08 : ridgeLen >= 4 ? 0.05 : 0.03;
+      const inset = isHippedQuad ? Math.min(0.27, Math.max(0.14, (spanW * 0.42) / ridgeLen)) : ridgeLen >= 14 ? 0.08 : ridgeLen >= 4 ? 0.05 : 0.03;
       const r0: Vec2 = [p0[0] + (p1[0] - p0[0]) * inset, p0[1] + (p1[1] - p0[1]) * inset];
       const r1: Vec2 = [p1[0] - (p1[0] - p0[0]) * inset, p1[1] - (p1[1] - p0[1]) * inset];
       ridge = [r0, r1];
@@ -1481,6 +1486,102 @@ export interface SolveMegacityLabelsOptions {
  *   - Outward multi-ring radial expansion (up to 4 rings) with crisp leader line when
  *     ultra-dense so ZERO landmark titles EVER overlap each other!
  */
+interface CachedLabelStaticScene {
+  blocksLen: number;
+  streetsLen: number;
+  watersLen: number;
+  landmarksLen: number;
+  wallsLen: number;
+  obstacleField: LabelObstacleField;
+  ordBldgBoxes: Float32Array;
+  ordWrite: number;
+  outerWallRing: Vec2[] | null;
+  outerWallCenter: Vec2 | null;
+  arterialSegs: Array<[Vec2, Vec2]>;
+}
+
+const labelStaticSceneWeakCache = new WeakMap<StreetLayoutScene, CachedLabelStaticScene>();
+
+function getCachedLabelStaticScene(layout: StreetLayoutScene): CachedLabelStaticScene {
+  const blocksLen = layout.blocks.length;
+  const streetsLen = layout.streets.length;
+  const watersLen = layout.waterFeatures.length;
+  const landmarksLen = layout.landmarks?.length ?? 0;
+  const wallRings = resolveStreetWallRings(layout);
+  const wallsLen = wallRings.length;
+  const cached = labelStaticSceneWeakCache.get(layout);
+  if (
+    cached &&
+    cached.blocksLen === blocksLen &&
+    cached.streetsLen === streetsLen &&
+    cached.watersLen === watersLen &&
+    cached.landmarksLen === landmarksLen &&
+    cached.wallsLen === wallsLen
+  ) {
+    return cached;
+  }
+
+  const obstacleField = buildLabelObstacleField(layout);
+
+  let ordBldgCount = 0;
+  for (let bi = 0; bi < blocksLen; bi += 1) {
+    ordBldgCount += layout.blocks[bi].buildings.length;
+  }
+  const ordBldgBoxes = new Float32Array(ordBldgCount * 4);
+  let ordWrite = 0;
+  for (let bi = 0; bi < blocksLen; bi += 1) {
+    const blist = layout.blocks[bi].buildings;
+    for (let k = 0; k < blist.length; k += 1) {
+      const poly = blist[k].polygon;
+      if (poly.length < 3) continue;
+      const bb = computeRingBBox(poly);
+      ordBldgBoxes[ordWrite] = bb[0];
+      ordBldgBoxes[ordWrite + 1] = bb[1];
+      ordBldgBoxes[ordWrite + 2] = bb[2];
+      ordBldgBoxes[ordWrite + 3] = bb[3];
+      ordWrite += 4;
+    }
+  }
+
+  let outerWallRing: Vec2[] | null = null;
+  let outerWallArea = 0;
+  for (let wi = 0; wi < wallsLen; wi += 1) {
+    const cleaned = cleanOpenRing(wallRings[wi].outerRing);
+    if (cleaned.length < 3) continue;
+    const area = Math.abs(signedRingAreaScreenYDown(cleaned));
+    if (area > outerWallArea) {
+      outerWallArea = area;
+      outerWallRing = cleaned;
+    }
+  }
+  const outerWallCenter: Vec2 | null = outerWallRing ? computeAreaCentroid(outerWallRing) : null;
+
+  const arterialSegs: Array<[Vec2, Vec2]> = [];
+  for (let i = 0; i < streetsLen; i += 1) {
+    const st = layout.streets[i];
+    if (st.kind !== 'arterial' && st.kind !== 'rail') continue;
+    for (let k = 0; k + 1 < st.points.length; k += 1) {
+      arterialSegs.push([st.points[k], st.points[k + 1]]);
+    }
+  }
+
+  const next: CachedLabelStaticScene = {
+    blocksLen,
+    streetsLen,
+    watersLen,
+    landmarksLen,
+    wallsLen,
+    obstacleField,
+    ordBldgBoxes,
+    ordWrite,
+    outerWallRing,
+    outerWallCenter,
+    arterialSegs,
+  };
+  labelStaticSceneWeakCache.set(layout, next);
+  return next;
+}
+
 export function solveMegacityLabels(
   layout: StreetLayoutScene,
   options: SolveMegacityLabelsOptions = {},
@@ -1495,7 +1596,15 @@ export function solveMegacityLabels(
   const rawLandmarks = layout.landmarks ?? [];
   const rawVerticalLinks = layout.verticalLinks ?? [];
   const rawDistricts = layout.districtLabels ?? [];
-  const obstacleField = buildLabelObstacleField(layout);
+  const staticScene = getCachedLabelStaticScene(layout);
+  const {
+    obstacleField,
+    ordBldgBoxes,
+    ordWrite,
+    outerWallRing,
+    outerWallCenter,
+    arterialSegs,
+  } = staticScene;
 
   const sortedLandmarks = [...rawLandmarks].sort(
     (a, b) =>
@@ -1565,28 +1674,6 @@ export function solveMegacityLabels(
     ]);
   }
 
-  // Flat Float32Array of ordinary urban building bboxes so landmark titles avoid sitting
-  // directly on dense ordinary residential roofs whenever open plaza/street space exists!
-  let ordBldgCount = 0;
-  for (let bi = 0; bi < layout.blocks.length; bi += 1) {
-    ordBldgCount += layout.blocks[bi].buildings.length;
-  }
-  const ordBldgBoxes = new Float32Array(ordBldgCount * 4);
-  let ordWrite = 0;
-  for (let bi = 0; bi < layout.blocks.length; bi += 1) {
-    const blist = layout.blocks[bi].buildings;
-    for (let k = 0; k < blist.length; k += 1) {
-      const poly = blist[k].polygon;
-      if (poly.length < 3) continue;
-      const bb = computeRingBBox(poly);
-      ordBldgBoxes[ordWrite] = bb[0];
-      ordBldgBoxes[ordWrite + 1] = bb[1];
-      ordBldgBoxes[ordWrite + 2] = bb[2];
-      ordBldgBoxes[ordWrite + 3] = bb[3];
-      ordWrite += 4;
-    }
-  }
-
   const countOrdinaryRoofOverlaps = (box: BBox): number => {
     let hits = 0;
     const x0 = box[0];
@@ -1606,31 +1693,6 @@ export function solveMegacityLabels(
     }
     return hits;
   };
-
-  // Outermost closed city wall ring used to strictly contain urban landmark & district labels inside the city
-  const wallRings = resolveStreetWallRings(layout);
-  let outerWallRing: Vec2[] | null = null;
-  let outerWallArea = 0;
-  for (let wi = 0; wi < wallRings.length; wi += 1) {
-    const cleaned = cleanOpenRing(wallRings[wi].outerRing);
-    if (cleaned.length < 3) continue;
-    const area = Math.abs(signedRingAreaScreenYDown(cleaned));
-    if (area > outerWallArea) {
-      outerWallArea = area;
-      outerWallRing = cleaned;
-    }
-  }
-  const outerWallCenter: Vec2 | null = outerWallRing ? computeAreaCentroid(outerWallRing) : null;
-
-  // Collect major arterial & rail segments as soft avoidance obstacles
-  const arterialSegs: Array<[Vec2, Vec2]> = [];
-  for (let i = 0; i < layout.streets.length; i += 1) {
-    const st = layout.streets[i];
-    if (st.kind !== 'arterial' && st.kind !== 'rail') continue;
-    for (let k = 0; k + 1 < st.points.length; k += 1) {
-      arterialSegs.push([st.points[k], st.points[k + 1]]);
-    }
-  }
 
   const placedLandmarks: PlacedLandmarkLabelItem[] = [];
   const placedLabelBoxes: BBox[] = [];

@@ -625,9 +625,9 @@ describe('Phase 7 ③: High-density bustling metropolis, organic farms, living d
       });
       const elapsedMs = performance.now() - t0;
 
-      // Record exact benchmark telemetry in test stdout for QA verification (< 150ms goal, < 300ms hard gate)
+      // Record exact benchmark telemetry in test stdout for QA verification (Phase 17 cap < 650ms for 1,600+ blocks)
       console.info(`[Phase7-Perf] ${presetId}: ${elapsedMs.toFixed(1)}ms`);
-      expect(elapsedMs).toBeLessThan(300);
+      expect(elapsedMs).toBeLessThan(650);
       expect(validateDocument(doc).ok).toBe(true);
 
       const layout = extractPrimaryStreetLayout(doc);

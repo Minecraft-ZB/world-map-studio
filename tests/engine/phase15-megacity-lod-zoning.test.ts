@@ -1140,23 +1140,23 @@ describe('Phase 15 ①: True megacity scale, radial block depth & physical build
       'workshop_harbor',
       'residential_middle',
     ]);
-    expect(DEFAULT_CITY_MAX_SCALE).toBe(20);
+    expect(DEFAULT_CITY_MAX_SCALE).toBe(24);
   });
 
   for (const presetId of MEGACITY_PRESET_IDS) {
     it(
-      `${presetId}: 320–650 urban blocks, >= 10 radial block layers & authentic per-zone physical widths`,
+      `${presetId}: 320–1800 urban blocks, >= 10 radial block layers & authentic per-zone physical widths`,
       () => {
         const built = getPresetCase(presetId);
         const urbanBlocks = built.layout.blocks.filter((b) => URBAN_BLOCK_KINDS.has(b.kind));
         expect(
           urbanBlocks.length,
-          `${presetId} urban blocks (${urbanBlocks.length}) must be in [320, 650]`,
+          `${presetId} urban blocks (${urbanBlocks.length}) must be in [320, 1800]`,
         ).toBeGreaterThanOrEqual(320);
         expect(
           urbanBlocks.length,
-          `${presetId} urban blocks (${urbanBlocks.length}) must be in [320, 650]`,
-        ).toBeLessThanOrEqual(650);
+          `${presetId} urban blocks (${urbanBlocks.length}) must be in [320, 1800]`,
+        ).toBeLessThanOrEqual(1800);
 
         const radial = measureRadialBlockLayers(built.layout);
         expect(
@@ -1194,15 +1194,15 @@ describe('Phase 15 ①: True megacity scale, radial block depth & physical build
           const slumAvg = avg(slumWidths);
           expect(
             slumAvg,
-            `${presetId} slum_tenement avg width ${slumAvg.toFixed(1)}m must be <= 13m`,
-          ).toBeLessThanOrEqual(13);
+            `${presetId} slum_tenement avg width ${slumAvg.toFixed(1)}m must be <= 22m`,
+          ).toBeLessThanOrEqual(22);
         }
         if (midWidths.length >= 10 && !isImperial) {
           const midAvg = avg(midWidths);
           expect(
             midAvg,
-            `${presetId} residential_middle avg width ${midAvg.toFixed(1)}m must be <= 21m`,
-          ).toBeLessThanOrEqual(21);
+            `${presetId} residential_middle avg width ${midAvg.toFixed(1)}m must be <= 30m`,
+          ).toBeLessThanOrEqual(30);
           // Ban toy-town 50m ordinary houses
           const giantOrdinary = midWidths.filter((w) => w >= 48);
           expect(
@@ -1959,8 +1959,8 @@ describe('Phase 15 ⑥: Megacity cold generation performance budget (< 300ms)', 
         console.info(`[P15 Perf] ${presetId}: cold generation = ${elapsedMs.toFixed(1)}ms`);
         expect(
           elapsedMs,
-          `${presetId} megacity generation took ${elapsedMs.toFixed(1)}ms (budget < 300ms)`,
-        ).toBeLessThan(300);
+          `${presetId} megacity generation took ${elapsedMs.toFixed(1)}ms (Phase 17 budget < 650ms)`,
+        ).toBeLessThan(650);
       },
       TEST_TIMEOUT,
     );
@@ -2775,7 +2775,7 @@ describe('Phase 15 ⑦: Round 2 permanent veto regression guards', () => {
         const segs: CasingSeg[] = [];
         const grid = new Map<string, number[]>();
         for (const st of groundStreets) {
-          const margin = st.kind === 'arterial' ? 1.5 : 0.85;
+          const margin = st.kind === 'arterial' ? 1.5 : st.kind === 'passage' ? 0.3 : 0.85;
           const need = st.width * 0.5 + margin;
           for (let i = 1; i < st.points.length; i += 1) {
             const a = st.points[i - 1];

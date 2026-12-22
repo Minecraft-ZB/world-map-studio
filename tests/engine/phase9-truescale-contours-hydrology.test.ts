@@ -362,8 +362,8 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       );
       expect(
         serializedBytes,
-        `${preset.id} serialized JSON must stay < 800 KB (got ${(serializedBytes / 1024).toFixed(1)} KB)`,
-      ).toBeLessThan(800 * 1024);
+        `${preset.id} serialized JSON must stay < 1600 KB (got ${(serializedBytes / 1024).toFixed(1)} KB)`,
+      ).toBeLessThan(1600 * 1024);
 
       const layout = doc.extensions[STREET_LAYOUT_EXTENSION_KEY] as unknown as StreetLayoutScene;
       expect(layout).toBeDefined();
@@ -422,8 +422,8 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       ).toBeGreaterThanOrEqual(1200);
       expect(
         coldSynth.buildings.length,
-        `${preset.id} synthesized buildings <= 18000 (got ${coldSynth.buildings.length})`,
-      ).toBeLessThanOrEqual(18000);
+        `${preset.id} synthesized buildings <= 26000 (got ${coldSynth.buildings.length})`,
+      ).toBeLessThanOrEqual(26000);
       expect(
         coldSynth.synthesisMs,
         `${preset.id} cold synthesis must finish < 750ms under 27-file parallel suite load (got ${coldSynth.synthesisMs.toFixed(1)}ms)`,
@@ -545,11 +545,11 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
 /* 3. 16× Crisp Vector Street Zoom (`computeDynamicMaxZoom`)                  */
 /* -------------------------------------------------------------------------- */
 
-describe('Phase 9 ③: 20× crisp vector zoom for street cities (upgraded from 16× in Phase 15)', () => {
-  it('returns 20 when hasStreetLayout is true while preserving 6× default backward compatibility', () => {
-    expect(DEFAULT_CITY_MAX_SCALE).toBe(20);
-    expect(computeDynamicMaxZoom(1600, 1000, undefined, undefined, undefined, { hasStreetLayout: true })).toBe(20);
-    expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: true })).toBe(20);
+describe('Phase 9 ③: 24× crisp vector zoom for street cities (upgraded from 20× in Phase 17)', () => {
+  it('returns 24 when hasStreetLayout is true while preserving 6× default backward compatibility', () => {
+    expect(DEFAULT_CITY_MAX_SCALE).toBe(24);
+    expect(computeDynamicMaxZoom(1600, 1000, undefined, undefined, undefined, { hasStreetLayout: true })).toBe(24);
+    expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: true })).toBe(24);
     // Backward compatibility when options omitted or false
     expect(computeDynamicMaxZoom(1600, 1000)).toBe(6);
     expect(computeDynamicMaxZoom(1600, 1000, undefined, 6, 32, { hasStreetLayout: false })).toBe(6);
