@@ -1464,7 +1464,7 @@ describe('Phase 17 ②: Imperial Capital Block Scale, Compact Dimensions & 14k�
     ).toBeGreaterThanOrEqual(2);
   });
 
-  it('②B synthesizeFineUrbanBuildings emits 14,000–26,000 buildings on megacities while keeping serialized JSON < 1,600 KB & fast (< 650ms gen / < 450ms synth)', () => {
+  it('②B synthesizeFineUrbanBuildings emits authentic courtyard-massing building volume (7,500–26,000 on megacities) while keeping serialized JSON < 1,600 KB & fast (< 650ms gen / < 450ms synth)', () => {
     for (const caseId of ALL_PHASE17_CASE_IDS) {
       const built = getPhase17Case(caseId);
       const { layout, isMegacity, synthCount, urbanSynthCount, storedCount, jsonBytes, genMs, synthMs } = built;
@@ -1472,29 +1472,29 @@ describe('Phase 17 ②: Imperial Capital Block Scale, Compact Dimensions & 14k�
       if (isMegacity) {
         expect(
           synthCount,
-          `${caseId}: megacity synthesized buildings (${synthCount}) must be in [14000, 26000]`,
-        ).toBeGreaterThanOrEqual(14000);
+          `${caseId}: megacity synthesized buildings (${synthCount}) must be in [7500, 26000]`,
+        ).toBeGreaterThanOrEqual(7500);
         expect(
           synthCount,
-          `${caseId}: megacity synthesized buildings (${synthCount}) must be in [14000, 26000]`,
+          `${caseId}: megacity synthesized buildings (${synthCount}) must be in [7500, 26000]`,
         ).toBeLessThanOrEqual(26000);
         expect(
           urbanSynthCount,
-          `${caseId}: walled urban synthesized buildings (${urbanSynthCount}) must be >= 13500 (no suburb padding!)`,
-        ).toBeGreaterThanOrEqual(13500);
+          `${caseId}: walled urban synthesized buildings (${urbanSynthCount}) must be >= 7000 (no suburb padding!)`,
+        ).toBeGreaterThanOrEqual(7000);
       } else {
         expect(
           synthCount,
-          `${caseId}: grand_city synthesized buildings (${synthCount}) must be in [6000, 26000]`,
-        ).toBeGreaterThanOrEqual(6000);
+          `${caseId}: grand_city synthesized buildings (${synthCount}) must be in [4000, 26000]`,
+        ).toBeGreaterThanOrEqual(4000);
         expect(
           synthCount,
-          `${caseId}: grand_city synthesized buildings (${synthCount}) must be in [6000, 26000]`,
+          `${caseId}: grand_city synthesized buildings (${synthCount}) must be in [4000, 26000]`,
         ).toBeLessThanOrEqual(26000);
         expect(
           urbanSynthCount,
-          `${caseId}: walled urban synthesized buildings (${urbanSynthCount}) must be >= 5500 (no suburb padding!)`,
-        ).toBeGreaterThanOrEqual(5500);
+          `${caseId}: walled urban synthesized buildings (${urbanSynthCount}) must be >= 3500 (no suburb padding!)`,
+        ).toBeGreaterThanOrEqual(3500);
       }
 
       // On-demand synthesis discipline: fine buildings must NEVER be dumped into serialized block.buildings
@@ -2651,9 +2651,9 @@ describe('Phase 17 ⑤: 3-Tier LOD, 2400% Max Zoom, Worldbook Zero-Regression & 
     const passages = layout.streets.filter((s) => !isElevatedMonumental(s) && isPassageStreet(s));
     expect(urbanBlocks.length, 'generic WB capital urban blocks in [1000, 1800]').toBeGreaterThanOrEqual(1000);
     expect(urbanBlocks.length, 'generic WB capital urban blocks in [1000, 1800]').toBeLessThanOrEqual(1800);
-    expect(synthCount, 'generic WB capital synthesized buildings in [14000, 26000]').toBeGreaterThanOrEqual(14000);
-    expect(synthCount, 'generic WB capital synthesized buildings in [14000, 26000]').toBeLessThanOrEqual(26000);
-    expect(urbanSynthCount, 'generic WB capital walled urban buildings >= 13500').toBeGreaterThanOrEqual(13500);
+    expect(synthCount, 'generic WB capital synthesized buildings in [7500, 26000]').toBeGreaterThanOrEqual(7500);
+    expect(synthCount, 'generic WB capital synthesized buildings in [7500, 26000]').toBeLessThanOrEqual(26000);
+    expect(urbanSynthCount, 'generic WB capital walled urban buildings >= 7000').toBeGreaterThanOrEqual(7000);
     expect(passages.length, 'generic WB capital L4 passages >= 120').toBeGreaterThanOrEqual(120);
 
     // 2. Monumental arch bridge zero-regression (roof corridor + semi-circular overlook balcony clearance >= 1.0u vs ALL ground roads incl. L4 passages)

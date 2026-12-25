@@ -49,6 +49,7 @@ import {
 } from './geometry';
 import {
   cutStreetsAroundPolygons,
+  insetPolygonByHalfPlanes,
   makeRectPoly,
   polylineLength,
   samplePolylineAtT,
@@ -1046,7 +1047,7 @@ export function placeTierLandmarksAndClaimParcels(
       bestPt = nCand > 0 ? candPts[bestScoreIdx] : [outerCache.cx, outerCache.cy];
     }
 
-    const { footprint, courtyard, wings } = buildLandmarkFootprint(bestPt[0], bestPt[1], size, spec.category, angle, mpu);
+    const { footprint, courtyard: baseCourtyard, wings } = buildLandmarkFootprint(bestPt[0], bestPt[1], size, spec.category, angle, mpu);
     const fpOpen = stripClosingDuplicate(footprint);
     const fpBb = bboxOfPts(fpOpen);
     placedPolys.push({ poly: fpOpen, box: fpBb });
@@ -1055,12 +1056,147 @@ export function placeTierLandmarksAndClaimParcels(
       placedPolys.push({ poly: wingOpens[wi], box: bboxOfPts(wingOpens[wi]) });
     }
 
-    // Claim ONLY parcels genuinely dominated by the landmark (>= 36% footprint coverage or tiny < 240u² core)
-    // so neighboring blocks retain street-hugging urban fabric right up to the crisp precinct edge!
-    const fpMinX4 = fpBb.minX - 4;
-    const fpMaxX4 = fpBb.maxX + 4;
-    const fpMinY4 = fpBb.minY - 4;
-    const fpMaxY4 = fpBb.maxY + 4;
+    // Build a compact street-facing paved precinct/forecourt envelope around the landmark:
+    // street-facing front plaza 14–28m + side/rear setback 6–12m, clamped strictly clear of water/walls/moats/roads!
+    const sidePadU = clamp(8.8 / mpu, 1.4, 3.0);
+    const frontPadM = size === 'monumental' ? 24 : size === 'large' ? 20 : 16;
+    const frontPadU = clamp(frontPadM / mpu, 2.8, 5.6);
+    const pCx = bestPt[0];
+    const pCy = bestPt[1];
+    // Pick street-facing side (+v south, -v north, +u east, -u west) closest to an arterial/street
+    const sideDirs: Array<{ u: number; v: number; dx: number; dy: number }> = [
+      { u: 0, v: 1, dx: -snA, dy: csA },
+      { u: 0, v: -1, dx: snA, dy: -csA },
+      { u: 1, v: 0, dx: csA, dy: snA },
+      { u: -1, v: 0, dx: -csA, dy: -snA },
+    ];
+    let frontDirIdx = 0;
+    let bestFrontD = Infinity;
+    for (let di = 0; di < sideDirs.length; di += 1) {
+      const sd = sideDirs[di];
+      const probeR = (sd.u !== 0 ? hw : hh) + 2.5;
+      const px = pCx + sd.dx * probeR;
+      const py = pCy + sd.dy * probeR;
+      let minRd = Infinity;
+      for (let ri = 0; ri < roadSegs.length; ri += 1) {
+        const rs = roadSegs[ri];
+        if (px < rs.box.minX - 24 || px > rs.box.maxX + 24 || py < rs.box.minY - 24 || py > rs.box.maxY + 24) continue;
+        const d = Math.sqrt(pointToSegDistSq(px, py, rs.a[0], rs.a[1], rs.b[0], rs.b[1])) - rs.half;
+        if (d < minRd) minRd = d;
+      }
+      if (minRd < bestFrontD) {
+        bestFrontD = minRd;
+        frontDirIdx = di;
+      }
+    }
+    const padNegU = frontDirIdx === 3 ? frontPadU : sidePadU;
+    const padPosU = frontDirIdx === 2 ? frontPadU : sidePadU;
+    const padNegV = frontDirIdx === 1 ? frontPadU : sidePadU;
+    const padPosV = frontDirIdx === 0 ? frontPadU : sidePadU;
+    const makePrecinctPoly = (sc: number): Vec2[] => {
+      const u0 = -hw - padNegU * sc;
+      const u1 = hw + padPosU * sc;
+      const v0 = -hh - padNegV * sc;
+      const v1 = hh + padPosV * sc;
+      const toW = (u: number, v: number): Vec2 => roundPt([pCx + u * csA - v * snA, pCy + u * snA + v * csA]);
+      return closeRing(ensurePositiveWinding([toW(u0, v0), toW(u1, v0), toW(u1, v1), toW(u0, v1)]));
+    };
+    const precinctClear = (polyClosed: Vec2[]): boolean => {
+      const openP = stripClosingDuplicate(polyClosed);
+      const pBox = bboxOfPts(openP);
+      if (pBox.minX < 8 || pBox.maxX > width - 8 || pBox.minY < 8 || pBox.maxY > height - 8) return false;
+      for (let wi = 0; wi < waters.length; wi += 1) {
+        const w = waters[wi];
+        if (bboxGap4(pBox, w.box) > 1.8) continue;
+        if (polyPolyCloserThan(openP, w.open, 1.2)) return false;
+      }
+      for (let wi = 0; wi < wallLines.length; wi += 1) {
+        const wl = wallLines[wi];
+        if (bboxGap4(pBox, wl.box) > wl.half + 1.4) continue;
+        if (polyPolylineCloserThan(openP, wl.line, wl.half + 1.0)) return false;
+      }
+      for (let mi = 0; mi < moats.length; mi += 1) {
+        const mt = moats[mi];
+        if (bboxGap4(pBox, mt.box) > 1.4) continue;
+        if (polyPolylineCloserThan(openP, mt.outer, 1.0)) return false;
+      }
+      for (let ri = 0; ri < roadSegs.length; ri += 1) {
+        const rs = roadSegs[ri];
+        if (pBox.maxX + rs.half + 0.4 < rs.box.minX || pBox.minX - rs.half - 0.4 > rs.box.maxX || pBox.maxY + rs.half + 0.4 < rs.box.minY || pBox.minY - rs.half - 0.4 > rs.box.maxY) continue;
+        if (polySegCloserThan(openP, rs.a[0], rs.a[1], rs.b[0], rs.b[1], rs.half + 0.25, pBox.minX, pBox.minY, pBox.maxX, pBox.maxY)) return false;
+      }
+      return true;
+    };
+    let courtyard: Vec2[] | undefined = baseCourtyard;
+    for (const sc of [1.0, 0.72, 0.48]) {
+      const candPrecinct = makePrecinctPoly(sc);
+      if (precinctClear(candPrecinct)) {
+        courtyard = candPrecinct;
+        break;
+      }
+    }
+    let precinctOpen = courtyard ? stripClosingDuplicate(courtyard) : fpOpen;
+    let precBb = bboxOfPts(precinctOpen);
+
+    // If a landmark dominates a single compact parcel (< 300u²) that encloses its center,
+    // check if snapping lm.courtyard to the inset parcel cleanly paves the whole precinct edge-to-edge
+    // (eliminating bare untextured beige margins between precinct wall and street edge!).
+    let snappedHostId: string | null = null;
+    for (let bci = 0; bci < blkClaimCache.length; bci += 1) {
+      const bc = blkClaimCache[bci];
+      if (claimedBlockIds.has(bc.blk.id)) continue;
+      if (bc.area >= 540 || bc.area < 20) continue;
+      const blkBb = bc.bb;
+      if (bestPt[0] < blkBb.minX || bestPt[0] > blkBb.maxX || bestPt[1] < blkBb.minY || bestPt[1] > blkBb.maxY) continue;
+      if (!pointInOpenPolyXY(bestPt[0], bestPt[1], bc.open)) continue;
+      let insetParcel = insetPolygonByHalfPlanes(bc.open, 0.14);
+      if (insetParcel.length < 3) {
+        // Non-convex compact parcel fallback: gentle 0.14u radial pull toward centroid
+        insetParcel = bc.open.map((p) => {
+          const dx = p[0] - bc.c[0];
+          const dy = p[1] - bc.c[1];
+          const len = Math.hypot(dx, dy);
+          if (len <= 0.4) return p;
+          const s = (len - 0.14) / len;
+          return [bc.c[0] + dx * s, bc.c[1] + dy * s] as Vec2;
+        });
+      }
+      if (insetParcel.length >= 3 && pointInOpenPolyXY(bestPt[0], bestPt[1], insetParcel)) {
+        const closedParcel = closeRing(ensurePositiveWinding(insetParcel.map(roundPt)));
+        const openParcel = stripClosingDuplicate(closedParcel);
+        const pBox = bboxOfPts(openParcel);
+        let parcelOk = true;
+        for (let wi = 0; wi < waters.length && parcelOk; wi += 1) {
+          const w = waters[wi];
+          if (bboxGap4(pBox, w.box) > 0.3) continue;
+          if (polyPolyCloserThan(openParcel, w.open, 0.05)) parcelOk = false;
+        }
+        for (let wli = 0; wli < wallLines.length && parcelOk; wli += 1) {
+          const wl = wallLines[wli];
+          if (bboxGap4(pBox, wl.box) > wl.half + 0.15) continue;
+          if (polyPolylineCloserThan(openParcel, wl.line, wl.half + 0.05)) parcelOk = false;
+        }
+        for (let mi = 0; mi < moats.length && parcelOk; mi += 1) {
+          const mt = moats[mi];
+          if (bboxGap4(pBox, mt.box) > 0.2) continue;
+          if (polyPolylineCloserThan(openParcel, mt.outer, 0.05)) parcelOk = false;
+        }
+        if (parcelOk) {
+          courtyard = closedParcel;
+          precinctOpen = openParcel;
+          precBb = pBox;
+          snappedHostId = bc.blk.id;
+        }
+      }
+      break;
+    }
+
+    // NEVER wipe an urban block into a bare untextured 'plaza' unless landmark + wings + paved precinct
+    // genuinely cover >= 87% of the block (guaranteeing <= 13% bare void <= 15% by construction!).
+    const fpMinX4 = precBb.minX - 2;
+    const fpMaxX4 = precBb.maxX + 2;
+    const fpMinY4 = precBb.minY - 2;
+    const fpMaxY4 = precBb.maxY + 2;
     for (let bci = 0; bci < blkClaimCache.length; bci += 1) {
       const bc = blkClaimCache[bci];
       const blkBb = bc.bb;
@@ -1068,24 +1204,29 @@ export function placeTierLandmarksAndClaimParcels(
       const blk = bc.blk;
       if (claimedBlockIds.has(blk.id)) continue;
       const blkOpen = bc.open;
-      const blkArea = bc.area;
       let insideSamples = 0;
-      let hitSamples = 0;
-      const gridN = 5;
+      let precHitSamples = 0;
+      const gridN = 12;
       for (let iy = 0; iy < gridN; iy += 1) {
         const sy = blkBb.minY + ((iy + 0.5) / gridN) * (blkBb.maxY - blkBb.minY);
         for (let ix = 0; ix < gridN; ix += 1) {
           const sx = blkBb.minX + ((ix + 0.5) / gridN) * (blkBb.maxX - blkBb.minX);
           if (!pointInOpenPolyXY(sx, sy, blkOpen)) continue;
           insideSamples += 1;
-          if (pointInOpenPolyXY(sx, sy, fpOpen)) hitSamples += 1;
+          let hit = pointInOpenPolyXY(sx, sy, fpOpen) || pointInOpenPolyXY(sx, sy, precinctOpen);
+          if (!hit && wingOpens.length > 0) {
+            for (let wi = 0; wi < wingOpens.length; wi += 1) {
+              if (pointInOpenPolyXY(sx, sy, wingOpens[wi])) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (hit) precHitSamples += 1;
         }
       }
-      const coverFrac = insideSamples > 0 ? hitSamples / insideSamples : 0;
-      const c = bc.c;
-      const claimThreshold = 0.36;
-      const dominated =
-        coverFrac >= claimThreshold || (blkArea < 240 && pointInOpenPolyXY(c[0], c[1], fpOpen));
+      const precCoverFrac = insideSamples > 0 ? precHitSamples / insideSamples : 0;
+      const dominated = (snappedHostId === blk.id && precCoverFrac >= 0.91) || precCoverFrac >= 0.91;
       if (dominated) {
         claimedBlockIds.add(blk.id);
         blk.buildings = [];

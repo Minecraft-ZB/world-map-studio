@@ -53,7 +53,17 @@ export function TopBar({ studio }: TopBarProps) {
     requestRandomWorld,
     showToast,
     saveState,
+    saveErrorKind,
   } = studio;
+
+  const saveErrorTooltip =
+    saveErrorKind === 'quota'
+      ? '浏览器本地存储空间已满，请清理历史底图缓存或立即点击导出 .worldmap.zip / .worldmap.json 备份'
+      : saveErrorKind === 'transaction'
+        ? '浏览器数据库写入被中断，请稍后重试或点击导出 .worldmap.zip / .worldmap.json 备份'
+        : saveErrorKind === 'validation'
+          ? '本地自动保存数据校验未通过，请查看控制台日志或立即点击导出 .worldmap.zip / .worldmap.json 备份'
+          : '浏览器本地自动保存失败，请点击导出 .worldmap.zip / .worldmap.json 备份';
 
   const isDrilledIn = atlasBreadcrumb.length > 1;
 
@@ -382,7 +392,7 @@ export function TopBar({ studio }: TopBarProps) {
             role="alert"
             onClick={() => openImportExport('project')}
             aria-label="本地自动保存失败，立即导出本地备份"
-            title="浏览器本地自动保存失败（可能配额不足），请立即点击导出 .worldmap.zip / .worldmap.json 备份"
+            title={saveErrorTooltip}
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--wms-danger)] px-2.5 text-[12px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />

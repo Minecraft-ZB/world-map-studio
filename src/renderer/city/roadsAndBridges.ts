@@ -18,6 +18,7 @@ import {
   type StreetCanvasPassContext,
 } from './caches';
 import {
+  computeBridgeCutwaterPiers,
   computeBridgeDimensions,
   computeMonumentalBridgeGeometry,
   isElevatedMonumentalStreet,
@@ -28,7 +29,13 @@ import {
   type StreetLayoutPalette,
   type WallCourtyardThemeColors,
 } from './palette';
-import { computePolygonCentroid, normalizeUprightAngleRad, traceLine } from './sharedGeometry';
+import {
+  computePolygonCentroid,
+  normalizeUprightAngleRad,
+  traceLine,
+  tracePoly,
+  tracePolyOffset,
+} from './sharedGeometry';
 import { computeMoatCausewaySpan } from './wallsAndGates';
 
 function drawStreetRailCanvas(
@@ -118,9 +125,17 @@ function drawBridgeCanvas(
   const [x, y] = bridge.position;
   const dims = computeBridgeDimensions(bridge, unitScale);
   const { halfLen, halfW, wingOut, wingDrop } = dims;
-  const shX = Math.max(0.55, Math.min(2.0 * unitScale, halfW * 0.48));
-  const shY = Math.max(0.65, Math.min(2.3 * unitScale, halfW * 0.56));
-  const parapetW = Math.max(0.32, Math.min(halfW * 0.34, 1.35 * Math.min(unitScale, scaleComp)));
+  const cutwaters = computeBridgeCutwaterPiers(bridge, unitScale);
+  const isMainRiver = halfLen >= 8.0;
+  const effScale = Math.max(isMainRiver ? 0.72 : 0.5, unitScale);
+  const shX = Math.max(0.85, Math.min(2.8 * effScale, halfW * 0.55));
+  const shY = Math.max(1.0, Math.min(3.2 * effScale, halfW * 0.65));
+  const parapetW = Math.max(
+    isMainRiver ? 0.85 : 0.42,
+    Math.min(halfW * 0.34, (isMainRiver ? 1.85 : 1.45) * Math.min(effScale, scaleComp)),
+  );
+  const flareOut = Math.max(wingOut, Math.min(4.8 * effScale, halfW * 0.85));
+  const flareDrop = Math.max(wingDrop, Math.min(2.6 * effScale, halfW * 0.48));
 
   ctx.save();
   ctx.translate(x, y);
@@ -128,48 +143,157 @@ function drawBridgeCanvas(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Subtle drop shadow cast onto water strictly beneath the slim bridge span
+  // 1. Upstream water-dividing V-wakes around cutwater starling noses
+  if (cutwaters.length > 0) {
+    ctx.strokeStyle = palette.waterCurrent;
+    ctx.globalAlpha = 0.62;
+    ctx.lineWidth = Math.max(0.32, 0.88 * Math.min(effScale, scaleComp));
+    ctx.beginPath();
+    for (let i = 0; i < cutwaters.length; i += 1) {
+      const cw = cutwaters[i];
+      for (let wi = 0; wi < cw.wakeLines.length; wi += 1) {
+        const wl = cw.wakeLines[wi];
+        ctx.moveTo(wl[0][0], wl[0][1]);
+        ctx.lineTo(wl[1][0], wl[1][1]);
+      }
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // 2. Soft water drop shadows cast beneath bridge deck & cutwater piers
   ctx.fillStyle = palette.bridgeShadow;
   ctx.fillRect(-halfLen + shX, -halfW + shY, halfLen * 2, halfW * 2);
+  if (cutwaters.length > 0) {
+    ctx.beginPath();
+    for (let i = 0; i < cutwaters.length; i += 1) {
+      tracePolyOffset(ctx, cutwaters[i].shaftPoly, shX * 0.9, shY * 0.9);
+    }
+    ctx.fill('nonzero');
+  }
 
-  // Crisp narrow stone bridge deck flaring cleanly into splayed wing-wall abutments
-  // so bank road approaches meet the masonry deck with zero visible gap or seam
+  // 3. Prominent faceted triangular upstream/downstream Stone Cutwater Piers (`分水桥墩`) in water
+  if (cutwaters.length > 0) {
+    const prevJoin = ctx.lineJoin;
+    ctx.lineJoin = 'miter';
+    ctx.miterLimit = 3;
+    for (let i = 0; i < cutwaters.length; i += 1) {
+      const cw = cutwaters[i];
+      // Upstream pointed triangular prow with sunlit left & shaded right facets
+      ctx.beginPath();
+      tracePoly(ctx, cw.upstreamPoly);
+      ctx.fillStyle = palette.towerFill;
+      ctx.fill('nonzero');
+      if (cw.upstreamPoly.length >= 5) {
+        ctx.beginPath();
+        ctx.moveTo(cw.stationX, -halfW);
+        ctx.lineTo(cw.upstreamPoly[2][0], cw.upstreamPoly[2][1]);
+        ctx.lineTo(cw.upstreamPoly[3][0], cw.upstreamPoly[3][1]);
+        ctx.lineTo(cw.upstreamPoly[4][0], cw.upstreamPoly[4][1]);
+        ctx.closePath();
+        ctx.fillStyle = palette.wallCore;
+        ctx.globalAlpha = 0.52;
+        ctx.fill('nonzero');
+        ctx.globalAlpha = 1;
+      }
+      ctx.beginPath();
+      tracePoly(ctx, cw.upstreamPoly);
+      ctx.strokeStyle = palette.bridgeParapet;
+      ctx.lineWidth = Math.max(0.38, parapetW * 0.85);
+      ctx.stroke();
+
+      // Downstream pointed triangular starling
+      ctx.beginPath();
+      tracePoly(ctx, cw.downstreamPoly);
+      ctx.fillStyle = palette.wallCore;
+      ctx.fill('nonzero');
+      ctx.strokeStyle = palette.bridgeParapet;
+      ctx.lineWidth = Math.max(0.38, parapetW * 0.85);
+      ctx.stroke();
+    }
+    ctx.lineJoin = prevJoin;
+  }
+
+  // 4. Substantial stone arch bridge deck flaring cleanly into splayed bridgehead plazas
   ctx.fillStyle = palette.bridgeDeck;
   ctx.beginPath();
-  ctx.moveTo(-halfLen - wingOut, -halfW - wingDrop);
+  ctx.moveTo(-halfLen - flareOut, -halfW - flareDrop);
   ctx.lineTo(-halfLen, -halfW);
   ctx.lineTo(halfLen, -halfW);
-  ctx.lineTo(halfLen + wingOut, -halfW - wingDrop);
-  ctx.lineTo(halfLen + wingOut, halfW + wingDrop);
+  ctx.lineTo(halfLen + flareOut, -halfW - flareDrop);
+  ctx.lineTo(halfLen + flareOut, halfW + flareDrop);
   ctx.lineTo(halfLen, halfW);
   ctx.lineTo(-halfLen, halfW);
-  ctx.lineTo(-halfLen - wingOut, halfW + wingDrop);
+  ctx.lineTo(-halfLen - flareOut, halfW + flareDrop);
   ctx.closePath();
   ctx.fill('nonzero');
 
-  // Subtle central stone arch rib line hinting at vaulted masonry span
+  // 5. Masonry stone arch voussoir vault ribs & transverse flagstone joints across bridge deck
   ctx.strokeStyle = palette.bridgeParapet;
-  ctx.globalAlpha = 0.24;
-  ctx.lineWidth = Math.max(0.24, parapetW * 0.65);
+  ctx.globalAlpha = 0.34;
+  ctx.lineWidth = Math.max(0.28, parapetW * 0.56);
   ctx.beginPath();
-  ctx.moveTo(0, -halfW);
-  ctx.lineTo(0, halfW);
+  if (cutwaters.length > 0) {
+    for (let i = 0; i < cutwaters.length; i += 1) {
+      const sx = cutwaters[i].stationX;
+      ctx.moveTo(sx, -halfW);
+      ctx.lineTo(sx, halfW);
+    }
+  } else {
+    ctx.moveTo(0, -halfW);
+    ctx.lineTo(0, halfW);
+  }
+  ctx.moveTo(-halfLen, -halfW);
+  ctx.lineTo(-halfLen, halfW);
+  ctx.moveTo(halfLen, -halfW);
+  ctx.lineTo(halfLen, halfW);
   ctx.stroke();
   ctx.globalAlpha = 1;
 
-  // Thin stone parapets with delicate splayed wing-wall abutments
+  // 6. Bold dark-sepia stone parapets + pale inner coping edge highlight + flared wing walls
   ctx.strokeStyle = palette.bridgeParapet;
   ctx.lineWidth = parapetW;
   ctx.beginPath();
-  ctx.moveTo(-halfLen - wingOut, -halfW - wingDrop);
+  ctx.moveTo(-halfLen - flareOut, -halfW - flareDrop);
   ctx.lineTo(-halfLen, -halfW);
   ctx.lineTo(halfLen, -halfW);
-  ctx.lineTo(halfLen + wingOut, -halfW - wingDrop);
-  ctx.moveTo(-halfLen - wingOut, halfW + wingDrop);
+  ctx.lineTo(halfLen + flareOut, -halfW - flareDrop);
+  ctx.moveTo(-halfLen - flareOut, halfW + flareDrop);
   ctx.lineTo(-halfLen, halfW);
   ctx.lineTo(halfLen, halfW);
-  ctx.lineTo(halfLen + wingOut, halfW + wingDrop);
+  ctx.lineTo(halfLen + flareOut, halfW + flareDrop);
   ctx.stroke();
+
+  if (isMainRiver) {
+    const innerEdge = Math.max(0.4, halfW - parapetW * 0.52);
+    ctx.strokeStyle = palette.wallCrest;
+    ctx.globalAlpha = 0.72;
+    ctx.lineWidth = Math.max(0.24, parapetW * 0.36);
+    ctx.beginPath();
+    ctx.moveTo(-halfLen, -innerEdge);
+    ctx.lineTo(halfLen, -innerEdge);
+    ctx.moveTo(-halfLen, innerEdge);
+    ctx.lineTo(halfLen, innerEdge);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // Four square stone bridgehead terminal bollards framing both bank plazas
+  const bolR = Math.max(0.65, Math.min(1.8 * effScale, parapetW * 0.92));
+  ctx.fillStyle = palette.towerFill;
+  ctx.strokeStyle = palette.bridgeParapet;
+  ctx.lineWidth = Math.max(0.26, parapetW * 0.55);
+  const corners: Array<[number, number]> = [
+    [-halfLen - flareOut, -halfW - flareDrop],
+    [halfLen + flareOut, -halfW - flareDrop],
+    [halfLen + flareOut, halfW + flareDrop],
+    [-halfLen - flareOut, halfW + flareDrop],
+  ];
+  for (let ci = 0; ci < corners.length; ci += 1) {
+    const [cxB, cyB] = corners[ci];
+    ctx.fillRect(cxB - bolR, cyB - bolR, bolR * 2, bolR * 2);
+    ctx.strokeRect(cxB - bolR, cyB - bolR, bolR * 2, bolR * 2);
+  }
 
   ctx.restore();
 }

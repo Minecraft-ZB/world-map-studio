@@ -11,15 +11,23 @@ import type {
   RenderedCityLandmark,
   StreetDistrictLabel,
   StreetLayoutScene,
+  StreetSegment,
   StreetVerticalLink,
   Vec2,
 } from '../../../schema';
+import { smoothRoutePolyline } from '../../drawRoutes';
 import { estimateTextWidth } from '../../labels';
+import {
+  normalizeUprightAngleRad,
+  type StreetLabelPlacement,
+} from '../sharedGeometry';
 import { computeMonumentalBridgeGeometry, isElevatedMonumentalStreet } from './featureGeometry';
 import {
   boxesOverlapBBox,
   boxOverlapAreaBBox,
   buildLabelObstacleField,
+  CityLabelOccupancyGrid,
+  EMPTY_LABEL_OBSTACLE_FIELD,
   inflateBox,
   orientedLabelHitsBridge,
   orientedLabelHitsWall,
@@ -77,11 +85,269 @@ export interface MegacityLabelSolution {
   landmarks: PlacedLandmarkLabelItem[];
   verticalLinks: PlacedVerticalLinkPillItem[];
   districts: PlacedDistrictLabelItem[];
-  /** Accumulated hard obstacle boxes (landmark badges, landmark labels, vertical link icons & pills). */
+  /** Unified zero-overlap street placements solved in strict priority order (`Landmarks > Districts > Streets > Vertical Links`). */
+  streets?: StreetLabelPlacement[];
+  /** Accumulated hard obstacle boxes (landmark badges, landmark labels, districts, HUD safe zone, vertical links) excluding streets themselves so standalone `computeStreetLabelPlacements` reproduces exact 1:1 SVG parity. */
   obstacleBoxes: BBox[];
   landmarkCenters: Vec2[];
   /** Shared wall-stroke + landmark-roof registry consumed by street-name placement. */
   obstacleField: LabelObstacleField;
+}
+
+const OUTER_DISTRICT_BRACKET_RE =
+  /^(?:\[\s*([\s\S]*?)\s*\]|【\s*([\s\S]*?)\s*】|［\s*([\s\S]*?)\s*］|「\s*([\s\S]*?)\s*」|『\s*([\s\S]*?)\s*』)$/;
+
+/**
+ * Strips decorative outer ASCII/CJK brackets (e.g. `[ 金谷新区 ]`, `[金谷新区]`, `【金谷新区】`)
+ * from city district names so ward titles render cleanly in spacious classical serif typography.
+ */
+export function stripDistrictLabelBrackets(raw: string): string {
+  let text = (raw ?? '').trim();
+  while (text.length >= 2) {
+    const m = OUTER_DISTRICT_BRACKET_RE.exec(text);
+    if (!m) break;
+    const inner = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+    if (!inner) break;
+    text = inner;
+  }
+  return text;
+}
+
+/**
+ * Returns default world-space bottom-left compass rose & scalebar exclusion box for city maps
+ * so district titles, street names, and vertical-link pills never overlap screen-corner HUD chrome.
+ */
+export function computeCityHudExclusionBoxes(
+  sceneWidth: number,
+  sceneHeight: number,
+): BBox[] {
+  const hudW = Math.min(270, sceneWidth * 0.175);
+  const hudH = Math.min(120, sceneHeight * 0.12);
+  if (hudW <= 16 || hudH <= 16) return [];
+  return [[0, Math.max(0, sceneHeight - hudH), hudW, sceneHeight]];
+}
+
+const WATERFRONT_QUAY_RE =
+  /(?:码头|渡口|河畔|水岸|港湾|运河|渠畔|栈桥|堤岸|quay|dock|wharf|pier)/i;
+
+function streetLabelPriorityTier(seg: StreetSegment): number {
+  if (seg.isLandmarkStreet) return 4;
+  if (seg.kind === 'arterial') return 3;
+  const clean = (seg.name ?? '').trim();
+  if (WATERFRONT_QUAY_RE.test(clean)) return 0;
+  if (seg.kind === 'street') return 2;
+  if (seg.kind === 'alley') return 1;
+  return 0;
+}
+
+function sampleStreetPolylineAtDistance(
+  pts: readonly Vec2[],
+  cumLen: readonly number[],
+  targetDist: number,
+): Vec2 {
+  const n = pts.length;
+  if (n === 0) return [0, 0];
+  if (n === 1 || targetDist <= 0) return [pts[0][0], pts[0][1]];
+  const total = cumLen[n - 1];
+  if (targetDist >= total) return [pts[n - 1][0], pts[n - 1][1]];
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cumLen[mid] <= targetDist) lo = mid;
+    else hi = mid;
+  }
+  const segLen = Math.max(1e-6, cumLen[hi] - cumLen[lo]);
+  const t = (targetDist - cumLen[lo]) / segLen;
+  return [
+    pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t,
+    pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t,
+  ];
+}
+
+function computeRotatedStreetBox(
+  center: Vec2,
+  w: number,
+  h: number,
+  angleRad: number,
+  scaleComp = 1,
+): BBox {
+  const cos = Math.abs(Math.cos(angleRad));
+  const sin = Math.abs(Math.sin(angleRad));
+  const halfW = (w * cos + h * sin) * 0.5 + 3 * scaleComp;
+  const halfH = (w * sin + h * cos) * 0.5 + 2.5 * scaleComp;
+  return [center[0] - halfW, center[1] - halfH, center[0] + halfW, center[1] + halfH];
+}
+
+/**
+ * Places upright tangent-aligned street names directly into the shared `CityLabelOccupancyGrid`
+ * in strict priority order (`Arterial/Landmark > Secondary Street > Alley > Water/Quay/Dock`),
+ * enforcing STRICT `overlap === 0` with ZERO overlapping fallbacks!
+ */
+export function solveStreetLabelsOnGrid(
+  streets: readonly StreetSegment[],
+  grid: CityLabelOccupancyGrid,
+  landmarkCenters: readonly Vec2[] = [],
+  scaleComp = 1,
+  obstacleField: LabelObstacleField = EMPTY_LABEL_OBSTACLE_FIELD,
+): StreetLabelPlacement[] {
+  const named = streets.filter(
+    (s) =>
+      typeof s.name === 'string' &&
+      s.name.trim().length > 0 &&
+      s.points.length >= 2 &&
+      !isElevatedMonumentalStreet(s),
+  );
+  if (named.length === 0) return [];
+
+  const sorted = [...named].sort((a, b) => {
+    const ta = streetLabelPriorityTier(a);
+    const tb = streetLabelPriorityTier(b);
+    if (tb !== ta) return tb - ta;
+    if (b.width !== a.width) return b.width - a.width;
+    return a.id.localeCompare(b.id);
+  });
+
+  const seenNames = new Set<string>();
+  const placements: StreetLabelPlacement[] = [];
+  const ratios = [
+    0.5, 0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.17, 0.83, 0.46, 0.54, 0.3, 0.7, 0.12, 0.88,
+  ];
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const seg = sorted[i];
+    const cleanName = seg.name!.trim();
+    const isLandmark = Boolean(seg.isLandmarkStreet);
+
+    const nameKey = cleanName.toLowerCase();
+    if (seenNames.has(nameKey)) continue;
+
+    const smoothed = smoothRoutePolyline(seg.points, 3);
+    if (smoothed.length < 2) continue;
+
+    const cumLen: number[] = new Array(smoothed.length);
+    cumLen[0] = 0;
+    for (let k = 1; k < smoothed.length; k += 1) {
+      cumLen[k] =
+        cumLen[k - 1] +
+        Math.hypot(
+          smoothed[k][0] - smoothed[k - 1][0],
+          smoothed[k][1] - smoothed[k - 1][1],
+        );
+    }
+    const totalLen = cumLen[cumLen.length - 1];
+    if (totalLen < 28) continue;
+
+    const fontSize = Math.max(1.4, (isLandmark ? 10.6 : 9.4) * scaleComp);
+    const estW = estimateTextWidth(cleanName, fontSize, false, 0.35 * scaleComp);
+    const estH = fontSize * 1.22;
+    if (!isLandmark && estW > totalLen * 1.1) continue;
+    const tangentHalfWindow = Math.min(18, Math.max(6, totalLen * 0.14));
+
+    let chosen: StreetLabelPlacement | null = null;
+    // Landmark-avenue fallback ONLY permitted when STRICTLY zero-overlap with ALL occupancy boxes,
+    // walls, bridges, and water (e.g., may graze a roof eave margin, NEVER another label!).
+    let zeroOverlapLandmarkFallback: { placement: StreetLabelPlacement; score: number } | null = null;
+
+    for (let r = 0; r < ratios.length; r += 1) {
+      const s = totalLen * ratios[r];
+      const pos = sampleStreetPolylineAtDistance(smoothed, cumLen, s);
+      const p0 = sampleStreetPolylineAtDistance(
+        smoothed,
+        cumLen,
+        Math.max(0, s - tangentHalfWindow),
+      );
+      const p1 = sampleStreetPolylineAtDistance(
+        smoothed,
+        cumLen,
+        Math.min(totalLen, s + tangentHalfWindow),
+      );
+      const dx = p1[0] - p0[0];
+      const dy = p1[1] - p0[1];
+      if (Math.hypot(dx, dy) < 1e-3) continue;
+
+      const angleRad = normalizeUprightAngleRad(Math.atan2(dy, dx));
+      const angleDeg = (angleRad * 180) / Math.PI;
+      const nx = -Math.sin(angleRad);
+      const ny = Math.cos(angleRad);
+      const nudgeDist = Math.max(8.5 * scaleComp, seg.width * 0.5 + fontSize * 0.55);
+
+      const offsets = [0, -nudgeDist, nudgeDist, -nudgeDist * 1.65, nudgeDist * 1.65];
+      for (let oi = 0; oi < offsets.length; oi += 1) {
+        const off = offsets[oi];
+        const candPos: Vec2 = [pos[0] + nx * off, pos[1] + ny * off];
+        const box = computeRotatedStreetBox(candPos, estW, estH, angleRad, scaleComp);
+
+        // STRICT ZERO-OVERLAP GATE against unified occupancy grid (Landmarks + Districts + HUD + Streets)
+        if (grid.hasOverlap(box, 0)) {
+          continue;
+        }
+
+        const oriented: OrientedLabelBox = {
+          center: candPos,
+          halfW: estW * 0.5 + 2.5 * scaleComp,
+          halfH: estH * 0.5 + 1.8 * scaleComp,
+          angle: angleRad,
+        };
+
+        if (
+          orientedLabelHitsWall(obstacleField, oriented, 2.4 * scaleComp) ||
+          orientedLabelHitsBridge(obstacleField, oriented, 2.8 * scaleComp) ||
+          orientedLabelHitsWater(obstacleField, oriented, 2.0 * scaleComp)
+        ) {
+          continue;
+        }
+
+        let penalty = Math.abs(off) * 0.4;
+        const roofHits = orientedLabelRoofHits(obstacleField, oriented, 1.4 * scaleComp);
+        if (roofHits > 0) {
+          penalty += 120 * roofHits;
+        }
+        let softCollided = false;
+        const lmClearance = 22 * scaleComp;
+        for (let lc = 0; lc < landmarkCenters.length; lc += 1) {
+          const d = Math.hypot(
+            candPos[0] - landmarkCenters[lc][0],
+            candPos[1] - landmarkCenters[lc][1],
+          );
+          if (d < lmClearance) {
+            softCollided = true;
+            penalty += (lmClearance - d) * 18;
+          }
+        }
+
+        const candidate: StreetLabelPlacement = {
+          streetId: seg.id,
+          name: cleanName,
+          isLandmarkStreet: isLandmark,
+          position: candPos,
+          angleRad,
+          angleDeg,
+          fontSize,
+          box,
+        };
+
+        if (roofHits === 0 && !softCollided) {
+          chosen = candidate;
+          break;
+        }
+        if (isLandmark && (!zeroOverlapLandmarkFallback || penalty < zeroOverlapLandmarkFallback.score)) {
+          zeroOverlapLandmarkFallback = { placement: candidate, score: penalty };
+        }
+      }
+      if (chosen) break;
+    }
+
+    const finalPlacement = chosen ?? zeroOverlapLandmarkFallback?.placement ?? null;
+    if (finalPlacement) {
+      grid.register(finalPlacement.box, 1.4 * scaleComp);
+      seenNames.add(nameKey);
+      placements.push(finalPlacement);
+    }
+  }
+
+  return placements;
 }
 
 function landmarkPriorityRank(size: CityLandmarkSize): number {
@@ -172,6 +438,8 @@ export interface SolveMegacityLabelsOptions {
   sceneHeight?: number;
   scaleComp?: number;
   nameOverrides?: ReadonlyMap<string, string>;
+  /** Optional extra world-space screen/HUD exclusion boxes (e.g. custom overlays). */
+  exclusionBoxes?: readonly BBox[];
 }
 
 /**
@@ -313,8 +581,13 @@ export function solveMegacityLabels(
       a.id.localeCompare(b.id),
   );
 
-  // Hard obstacles: every landmark badge + every vertical-link icon + placed labels
-  const hardBoxes: BBox[] = [];
+  // Unified occupancy grid: fixed non-text cores first, then strict priority order:
+  // 1. Landmarks > 2. Districts > 3. Arterial/Landmark Streets > 4. Secondary Streets/Alleys > 5. Water/Quay/Dock/Vertical Links
+  const occupancyGrid = new CityLabelOccupancyGrid(64);
+  const hudExclusionBoxes: BBox[] = [
+    ...computeCityHudExclusionBoxes(sceneW, sceneH),
+    ...(options.exclusionBoxes ?? []),
+  ];
   const landmarkCenters: Vec2[] = [];
   const footprintObstacles: Array<{ id: string; box: BBox }> = [];
 
@@ -323,7 +596,7 @@ export function solveMegacityLabels(
     const center = resolveLandmarkAnchorPoint(lm);
     const badgeR = resolveLandmarkBadgeRadius(lm.size, scaleComp);
     landmarkCenters.push(center);
-    hardBoxes.push([
+    occupancyGrid.register([
       center[0] - badgeR - 3 * scaleComp,
       center[1] - badgeR - 3 * scaleComp,
       center[0] + badgeR + 3 * scaleComp,
@@ -337,7 +610,7 @@ export function solveMegacityLabels(
   for (let i = 0; i < rawVerticalLinks.length; i += 1) {
     const [vx, vy] = rawVerticalLinks[i].position;
     const vr = 9.2 * scaleComp;
-    hardBoxes.push([
+    occupancyGrid.register([
       vx - vr - 2.5 * scaleComp,
       vy - vr - 2.5 * scaleComp,
       vx + vr + 2.5 * scaleComp,
@@ -345,7 +618,7 @@ export function solveMegacityLabels(
     ]);
   }
 
-  // Reserve elevated monumental bridge deck label boxes in `hardBoxes` so neither landmark/district
+  // Reserve elevated monumental bridge deck label boxes in `occupancyGrid` so neither landmark/district
   // titles nor adjacent minor street names collide with monumental bridge titles!
   const mpu = layout.metersPerUnit;
   const unitScale =
@@ -367,7 +640,7 @@ export function solveMegacityLabels(
     const sin = Math.abs(Math.sin(geom.angleRad));
     const hw = (tw * cos + th * sin) * 0.5;
     const hh = (tw * sin + th * cos) * 0.5;
-    hardBoxes.push([
+    occupancyGrid.register([
       geom.midpoint[0] - hw,
       geom.midpoint[1] - hh,
       geom.midpoint[0] + hw,
@@ -488,9 +761,7 @@ export function solveMegacityLabels(
       for (let b = 0; b < placedLabelBoxes.length; b += 1) {
         hardOverlap += boxOverlapAreaBBox(gutterBox, placedLabelBoxes[b]);
       }
-      for (let b = 0; b < hardBoxes.length; b += 1) {
-        hardOverlap += boxOverlapAreaBBox(box, hardBoxes[b]);
-      }
+      hardOverlap += occupancyGrid.overlapArea(box, 0);
       // Brick wall strokes & elevated monumental bridges are hard obstacles for landmark titles
       const lbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
       if (
@@ -525,7 +796,7 @@ export function solveMegacityLabels(
         softPenalty += ordRoofHits * 34;
       }
 
-      // Stay cleanly inside canvas & below top floating bar / north signposts
+      // Stay cleanly inside canvas & below top floating bar / north signposts & clear of bottom-left compass/scalebar HUD
       if (box[1] < northSafeY) {
         softPenalty += (northSafeY - box[1]) * 16 + 120;
       }
@@ -533,6 +804,11 @@ export function solveMegacityLabels(
       if (box[2] > sceneW - marginX) softPenalty += (box[2] - (sceneW - marginX)) * 20 + 200;
       if (box[3] > sceneH - marginBottom) {
         softPenalty += (box[3] - (sceneH - marginBottom)) * 20 + 200;
+      }
+      for (let hIdx = 0; hIdx < hudExclusionBoxes.length; hIdx += 1) {
+        if (boxesOverlapBBox(box, hudExclusionBoxes[hIdx])) {
+          softPenalty += boxOverlapAreaBBox(box, hudExclusionBoxes[hIdx]) * 4 + 600;
+        }
       }
 
       // Softly avoid obscuring other landmark footprints
@@ -706,10 +982,10 @@ export function solveMegacityLabels(
       let rescuePenalty = Infinity;
       let rescuePos: Vec2 | null = null;
       let rescueBox: BBox | null = null;
-      for (const rad of [24, 38, 54, 72, 92, 116, 144, 178, 220]) {
-        for (let s = 0; s < 24; s += 1) {
+      for (const rad of [18, 28, 38, 50, 64, 80, 98, 118, 142, 170, 200, 236]) {
+        for (let s = 0; s < 32; s += 1) {
           const offsetIdx = s % 2 === 0 ? s * 0.5 : -(s + 1) * 0.5;
-          const ang = inAng + (offsetIdx / 24) * Math.PI * 2;
+          const ang = inAng + (offsetIdx / 32) * Math.PI * 2;
           const pos: Vec2 = [center[0] + Math.cos(ang) * rad, center[1] + Math.sin(ang) * rad];
           const box: BBox = [pos[0] - halfW, pos[1] - halfH, pos[0] + halfW, pos[1] + halfH];
           if (!isLmBoxInsideOuterWall(pos, box)) continue;
@@ -738,7 +1014,7 @@ export function solveMegacityLabels(
       : null;
 
     placedLabelBoxes.push(chosenBox);
-    hardBoxes.push(chosenBox);
+    occupancyGrid.register(chosenBox, 1.4 * scaleComp);
     placedLandmarks.push({
       landmark: lm,
       displayName,
@@ -752,93 +1028,24 @@ export function solveMegacityLabels(
     });
   }
 
-  // Place vertical link caption pills avoiding all landmark labels & icons (8 compass slots)
-  const placedVerticalLinks: PlacedVerticalLinkPillItem[] = [];
-  for (let i = 0; i < rawVerticalLinks.length; i += 1) {
-    const link = rawVerticalLinks[i];
-    const [x, y] = link.position;
-    const r = 9.2 * scaleComp;
-    const caption = formatVerticalLinkLabel(link);
-    const fs = Math.max(1.4, 9.2 * scaleComp);
-    const pillW = estimateTextWidth(caption, fs) + 10 * scaleComp;
-    const pillH = fs + 5 * scaleComp;
-    const halfW = pillW * 0.5;
-    const halfH = pillH * 0.5;
+  // Register bottom-left compass/scalebar HUD exclusion boxes into the unified occupancy grid
+  // BEFORE placing Tier 2 (Districts), Tier 3-4 (Streets), and Tier 5 (Vertical Links).
+  occupancyGrid.registerAll(hudExclusionBoxes);
 
-    const dy = r + halfH + 3.5 * scaleComp;
-    const dx = r + halfW + 4.5 * scaleComp;
-    const pillCandidates: Vec2[] = [
-      [x, y + dy],
-      [x, y - dy],
-      [x + dx, y],
-      [x - dx, y],
-      [x + dx * 0.78, y + dy * 0.88],
-      [x - dx * 0.78, y + dy * 0.88],
-      [x + dx * 0.78, y - dy * 0.88],
-      [x - dx * 0.78, y - dy * 0.88],
-    ];
-
-    let bestCenter = pillCandidates[0];
-    let bestBox: BBox = [
-      bestCenter[0] - halfW,
-      bestCenter[1] - halfH,
-      bestCenter[0] + halfW,
-      bestCenter[1] + halfH,
-    ];
-    let bestOverlap = Infinity;
-
-    for (let c = 0; c < pillCandidates.length; c += 1) {
-      const cand = pillCandidates[c];
-      const box: BBox = [
-        cand[0] - halfW,
-        cand[1] - halfH,
-        cand[0] + halfW,
-        cand[1] + halfH,
-      ];
-      let overlap = 0;
-      for (let b = 0; b < hardBoxes.length; b += 1) {
-        overlap += boxOverlapAreaBBox(box, hardBoxes[b]);
-      }
-      if (overlap <= 0.001) {
-        bestCenter = cand;
-        bestBox = box;
-        bestOverlap = 0;
-        break;
-      }
-      if (overlap < bestOverlap) {
-        bestOverlap = overlap;
-        bestCenter = cand;
-        bestBox = box;
-      }
-    }
-
-    hardBoxes.push(bestBox);
-    placedVerticalLinks.push({
-      link,
-      caption,
-      iconRadius: r,
-      pillCenter: bestCenter,
-      pillWidth: pillW,
-      pillHeight: pillH,
-      box: bestBox,
-    });
-  }
-
-  // Place subtle district ward labels avoiding landmark badges, landmark titles & vertical links
+  // TIER 2: Place classical serif district ward labels (brackets stripped, restrained scale, strict overlap === 0)
   const placedDistricts: PlacedDistrictLabelItem[] = [];
-  const districtBoxes: BBox[] = [];
   const seenDistrictNames = new Set<string>();
 
   for (let i = 0; i < rawDistricts.length; i += 1) {
     const dl = rawDistricts[i];
-    const clean = (dl.name ?? '').trim();
+    const clean = stripDistrictLabelBrackets(dl.name ?? '');
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seenDistrictNames.has(key)) continue;
 
     const fs = Math.max(
       1.6,
-      (dl.ringRole === 'palace' ? 11.8 : dl.ringRole === 'inner' ? 11.0 : 10.4) * scaleComp,
+      (dl.ringRole === 'palace' ? 11.4 : dl.ringRole === 'inner' ? 10.6 : 10.0) * scaleComp,
     );
     const tracking = resolveDistrictLabelTracking(clean, scaleComp);
     const tw = estimateTextWidth(clean, fs, false, tracking);
@@ -879,8 +1086,6 @@ export function solveMegacityLabels(
       [dx0, dy0 + 36 * scaleComp],
       [dx0, dy0 - 36 * scaleComp],
     ];
-    // Wider deterministic probe rings (floored in world units so 300% zoom can still escape
-    // wide rivers/canals and monumental bridges cleanly onto dry district blocks inside the city).
     const probeScale = Math.max(0.85, scaleComp);
     for (const radius of [46, 68, 96, 132]) {
       const dirs = radius >= 96 ? 12 : 8;
@@ -913,39 +1118,24 @@ export function solveMegacityLabels(
       if (!isInsideOuterWall(cand, box)) {
         continue;
       }
-      // Keep district labels on the same side of rivers/canals as their anchor when possible
       if (
         obstacleField.waters.length > 0 &&
         segmentCrossesWater(obstacleField, [dx0, dy0], cand)
       ) {
         continue;
       }
-      let hardCollided = false;
-      for (let b = 0; b < hardBoxes.length; b += 1) {
-        if (boxesOverlapBBox(inflateBox(box, 1.2 * scaleComp), hardBoxes[b])) {
-          hardCollided = true;
-          break;
-        }
-      }
-      if (!hardCollided) {
-        for (let b = 0; b < districtBoxes.length; b += 1) {
-          if (boxesOverlapBBox(box, districtBoxes[b])) {
-            hardCollided = true;
-            break;
-          }
-        }
+      // Strict zero-overlap check against unified occupancy grid (Landmarks + HUD + Districts + Fixed)
+      if (occupancyGrid.hasOverlap(box, 1.2 * scaleComp)) {
+        continue;
       }
       const dbox: OrientedLabelBox = { center: cand, halfW, halfH, angle: 0 };
-      if (!hardCollided) {
-        if (
-          orientedLabelHitsWall(obstacleField, dbox, 2.2 * scaleComp) ||
-          orientedLabelHitsBridge(obstacleField, dbox, 3.0 * scaleComp) ||
-          orientedLabelHitsWater(obstacleField, dbox, 2.5 * scaleComp)
-        ) {
-          hardCollided = true;
-        }
+      if (
+        orientedLabelHitsWall(obstacleField, dbox, 2.2 * scaleComp) ||
+        orientedLabelHitsBridge(obstacleField, dbox, 3.0 * scaleComp) ||
+        orientedLabelHitsWater(obstacleField, dbox, 2.5 * scaleComp)
+      ) {
+        continue;
       }
-      if (hardCollided) continue;
 
       const lmRoofHits = orientedLabelRoofHits(obstacleField, dbox, 1.5 * scaleComp);
       if (lmRoofHits === 0) {
@@ -968,12 +1158,101 @@ export function solveMegacityLabels(
 
     if (chosenPos && chosenBox) {
       seenDistrictNames.add(key);
-      districtBoxes.push(chosenBox);
-      hardBoxes.push(chosenBox);
+      occupancyGrid.register(chosenBox, 1.2 * scaleComp);
       placedDistricts.push({
-        label: dl,
+        label: clean === dl.name ? dl : { ...dl, name: clean },
         position: chosenPos,
         fontSize: fs,
+        box: chosenBox,
+      });
+    }
+  }
+
+  // Snapshot pre-street occupancy boxes (Landmarks + Districts + Fixed + HUD) before solving streets
+  const preStreetObstacleBoxes = occupancyGrid.snapshotBoxes();
+
+  // TIER 3 & 4 (& 5a): Solve arterial/landmark streets -> secondary streets/alleys -> quay/dock walks
+  // into the SAME unified occupancy grid with strict `overlap === 0`.
+  const placedStreets =
+    layout.streets.length > 0
+      ? solveStreetLabelsOnGrid(
+          layout.streets,
+          occupancyGrid,
+          landmarkCenters,
+          scaleComp,
+          obstacleField,
+        )
+      : [];
+
+  // TIER 5b: Place vertical link caption pills AFTER Landmarks, Districts, and Streets
+  // with STRICT `overlap === 0` (cleanly suppressed if all compass + nudge ring slots collide!).
+  const placedVerticalLinks: PlacedVerticalLinkPillItem[] = [];
+  for (let i = 0; i < rawVerticalLinks.length; i += 1) {
+    const link = rawVerticalLinks[i];
+    const [x, y] = link.position;
+    const r = 9.2 * scaleComp;
+    const caption = formatVerticalLinkLabel(link);
+    const fs = Math.max(1.4, 9.2 * scaleComp);
+    const pillW = estimateTextWidth(caption, fs) + 10 * scaleComp;
+    const pillH = fs + 5 * scaleComp;
+    const halfW = pillW * 0.5;
+    const halfH = pillH * 0.5;
+
+    const dy = r + halfH + 3.5 * scaleComp;
+    const dx = r + halfW + 4.5 * scaleComp;
+    const pillCandidates: Vec2[] = [
+      [x, y + dy],
+      [x, y - dy],
+      [x + dx, y],
+      [x - dx, y],
+      [x + dx * 0.78, y + dy * 0.88],
+      [x - dx * 0.78, y + dy * 0.88],
+      [x + dx * 0.78, y - dy * 0.88],
+      [x - dx * 0.78, y - dy * 0.88],
+    ];
+    for (const mult of [1.55, 2.05]) {
+      for (let a = 0; a < 12; a += 1) {
+        const ang = Math.PI * 0.5 + (a / 12) * Math.PI * 2;
+        pillCandidates.push([
+          x + Math.cos(ang) * dx * mult,
+          y + Math.sin(ang) * dy * mult,
+        ]);
+      }
+    }
+
+    let chosenCenter: Vec2 | null = null;
+    let chosenBox: BBox | null = null;
+
+    for (let c = 0; c < pillCandidates.length; c += 1) {
+      const cand = pillCandidates[c];
+      const box: BBox = [
+        cand[0] - halfW,
+        cand[1] - halfH,
+        cand[0] + halfW,
+        cand[1] + halfH,
+      ];
+      if (box[1] < northSafeY || box[0] < marginX || box[2] > sceneW - marginX || box[3] > sceneH - marginBottom) {
+        continue;
+      }
+      if (!occupancyGrid.hasOverlap(box, 1.0 * scaleComp)) {
+        chosenCenter = cand;
+        chosenBox = box;
+        break;
+      }
+    }
+
+    if (chosenCenter && chosenBox) {
+      occupancyGrid.register(chosenBox, 1.0 * scaleComp);
+      // Also record in preStreetObstacleBoxes (disjoint from placedStreets by construction)
+      // so standalone SVG `computeStreetLabelPlacements` respects vertical links & gets identical streets!
+      preStreetObstacleBoxes.push(inflateBox(chosenBox, 1.0 * scaleComp));
+      placedVerticalLinks.push({
+        link,
+        caption,
+        iconRadius: r,
+        pillCenter: chosenCenter,
+        pillWidth: pillW,
+        pillHeight: pillH,
         box: chosenBox,
       });
     }
@@ -983,15 +1262,16 @@ export function solveMegacityLabels(
     landmarks: placedLandmarks,
     verticalLinks: placedVerticalLinks,
     districts: placedDistricts,
-    obstacleBoxes: hardBoxes,
+    streets: placedStreets,
+    obstacleBoxes: preStreetObstacleBoxes,
     landmarkCenters,
     obstacleField,
   };
 }
 
 export function resolveDistrictLabelTracking(name: string, scaleComp: number): number {
-  const len = name.trim().length;
-  const base = len >= 7 ? 0.9 : len >= 5 ? 1.35 : 2.0;
+  const len = stripDistrictLabelBrackets(name).length;
+  const base = len >= 7 ? 1.15 : len >= 5 ? 1.65 : 2.35;
   return base * scaleComp;
 }
 

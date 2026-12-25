@@ -224,55 +224,93 @@ export function packNobleEstateBlock(st: PackBlockState, F: readonly Vec2[]): vo
 
 function packCornerLCompound(st: PackBlockState, outerEdges: readonly RingEdge[], order: readonly RingEdge[]): void {
   if (st.out.length >= st.effCap || st.coveredArea / st.blockArea >= st.targetCov) return;
-  const e1 = order[0];
-  const idx1 = outerEdges.indexOf(e1);
-  const e2 = outerEdges[(idx1 + 1) % outerEdges.length];
-  const dot = e1.tx * e2.tx + e1.ty * e2.ty;
-  if (Math.abs(dot) >= 0.42) return;
-  const C = e1.b;
   const zone = st.zone;
   const prof = st.prof;
   const rng = st.rng;
   const invMpu = st.invMpu;
   const armLo =
     zone === 'workshop_harbor'
-      ? 28
+      ? 24
       : zone === 'commercial_bustling' || zone === 'royal_civic'
-        ? 26
-        : 21;
+        ? 23
+        : zone === 'slum_tenement'
+          ? 16
+          : 20;
   const armHi =
     zone === 'workshop_harbor'
-      ? 42
+      ? 36
       : zone === 'commercial_bustling' || zone === 'royal_civic'
-        ? 38
-        : 30;
+        ? 35
+        : zone === 'slum_tenement'
+          ? 24
+          : 31;
   const minNotchU = Math.max(0.62, 2.85 * invMpu);
-  const L1 = Math.min(rng.range(armLo, armHi) * invMpu, e1.len * 0.62, 48 * invMpu);
-  const L2 = Math.min(rng.range(armLo * 0.9, armHi * 0.9) * invMpu, e2.len * 0.62, 48 * invMpu);
-  const d = clamp(rng.range(prof.spec.dMin, prof.spec.dMax) * st.depthScale, prof.spec.dMin * 0.92, prof.spec.dMax * 1.05) * invMpu;
-  if (L1 <= d + minNotchU || L2 <= d + minNotchU) return;
-  const P0: Vec2 = [C[0] - e1.tx * L1, C[1] - e1.ty * L1];
-  const P5: Vec2 = [P0[0] + e1.nx * d, P0[1] + e1.ny * d];
-  const P2: Vec2 = [C[0] + e2.tx * L2, C[1] + e2.ty * L2];
-  const P3: Vec2 = [P2[0] + e2.nx * d, P2[1] + e2.ny * d];
-  const rx0 = (e2.nx - e1.nx) * d;
-  const ry0 = (e2.ny - e1.ny) * d;
-  const den = e1.tx * -e2.ty - e1.ty * -e2.tx;
-  if (Math.abs(den) <= 1e-6) return;
-  const lam = (rx0 * -e2.ty - ry0 * -e2.tx) / den;
-  const Q: Vec2 = [C[0] + e1.nx * d + e1.tx * lam, C[1] + e1.ny * d + e1.ty * lam];
-  const qAlong1 = (C[0] - Q[0]) * e1.tx + (C[1] - Q[1]) * e1.ty;
-  const qAlong2 = (Q[0] - C[0]) * e2.tx + (Q[1] - C[1]) * e2.ty;
-  if (qAlong1 <= minNotchU || qAlong1 >= L1 - minNotchU || qAlong2 <= minNotchU || qAlong2 >= L2 - minNotchU) return;
   const kind = zone === 'royal_civic' ? 'core' : zone === 'commercial_bustling' ? 'commercial' : st.blkKind;
-  const lPoly: Vec2[] = [P0, C, P2, P3, Q, P5];
-  if (
-    (kind === 'residential' || kind === 'commercial' || kind === 'workshop') &&
-    Math.abs(signedArea(lPoly)) * st.mpu * st.mpu > 920
-  ) {
-    return;
+  const maxCorners = zone === 'slum_tenement' ? 1 : 2;
+  let placedL = 0;
+
+  for (let oi = 0; oi < order.length && placedL < maxCorners; oi += 1) {
+    if (st.out.length >= st.effCap || st.coveredArea / st.blockArea >= st.targetCov) break;
+    const e1 = order[oi];
+    const idx1 = outerEdges.indexOf(e1);
+    const e2 = outerEdges[(idx1 + 1) % outerEdges.length];
+    const dot = e1.tx * e2.tx + e1.ty * e2.ty;
+    if (Math.abs(dot) >= 0.48) continue;
+    const C = e1.b;
+    const L1 = Math.min(rng.range(armLo, armHi) * invMpu, e1.len * 0.56, 44 * invMpu);
+    const L2 = Math.min(rng.range(armLo * 0.85, armHi * 0.92) * invMpu, e2.len * 0.56, 44 * invMpu);
+    const dBase = rng.range(prof.narrowSpec.dMin, prof.spec.dMax * 0.92) * st.depthScale;
+    const d = clamp(dBase, prof.narrowSpec.dMin * 0.88, prof.spec.dMax * 0.96) * invMpu;
+    if (L1 <= d + minNotchU || L2 <= d + minNotchU) continue;
+    const P0: Vec2 = [C[0] - e1.tx * L1, C[1] - e1.ty * L1];
+    const P5: Vec2 = [P0[0] + e1.nx * d, P0[1] + e1.ny * d];
+    const P2: Vec2 = [C[0] + e2.tx * L2, C[1] + e2.ty * L2];
+    const P3: Vec2 = [P2[0] + e2.nx * d, P2[1] + e2.ny * d];
+    const rx0 = (e2.nx - e1.nx) * d;
+    const ry0 = (e2.ny - e1.ny) * d;
+    const den = e1.tx * -e2.ty - e1.ty * -e2.tx;
+    if (Math.abs(den) <= 1e-6) continue;
+    const lam = (rx0 * -e2.ty - ry0 * -e2.tx) / den;
+    const Q: Vec2 = [C[0] + e1.nx * d + e1.tx * lam, C[1] + e1.ny * d + e1.ty * lam];
+    const qAlong1 = (C[0] - Q[0]) * e1.tx + (C[1] - Q[1]) * e1.ty;
+    const qAlong2 = (Q[0] - C[0]) * e2.tx + (Q[1] - C[1]) * e2.ty;
+    if (qAlong1 <= minNotchU || qAlong1 >= L1 - minNotchU || qAlong2 <= minNotchU || qAlong2 >= L2 - minNotchU) continue;
+    const lPoly: Vec2[] = [P0, C, P2, P3, Q, P5];
+    if (
+      (kind === 'residential' || kind === 'commercial' || kind === 'workshop') &&
+      Math.abs(signedArea(lPoly)) * st.mpu * st.mpu > 900
+    ) {
+      continue;
+    }
+    if (packGeneralCommit(st, lPoly, kind, Math.atan2(e1.ty, e1.tx), false)) {
+      placedL += 1;
+    }
   }
-  packGeneralCommit(st, lPoly, kind, Math.atan2(e1.ty, e1.tx), false);
+
+  // Occasional U-shaped merchant guildhall / civic courtyard frontage along a wide street edge
+  if (
+    (zone === 'commercial_bustling' || zone === 'royal_civic' || zone === 'residential_middle') &&
+    order.length > 0 &&
+    st.out.length < st.effCap &&
+    st.coveredArea / st.blockArea < st.targetCov &&
+    rng.chance(zone === 'residential_middle' ? 0.16 : 0.30)
+  ) {
+    const eMain = order[0];
+    if (eMain.len >= 34 * invMpu) {
+      const uW = Math.min(eMain.len * 0.44, rng.range(24, 33) * invMpu);
+      const uD = clamp(rng.range(18, 25) * st.depthScale, 15, 25) * invMpu;
+      const wingW = Math.max(6.2 * invMpu, uW * 0.31);
+      const wingD = Math.max(6.2 * invMpu, uD * 0.42);
+      const sMid = eMain.len * rng.range(0.42, 0.58);
+      const cx = eMain.a[0] + eMain.tx * sMid + eMain.nx * (prof.frontOffLo + uD * 0.5);
+      const cy = eMain.a[1] + eMain.ty * sMid + eMain.ny * (prof.frontOffLo + uD * 0.5);
+      const ang = Math.atan2(eMain.ty, eMain.tx);
+      const uPoly = makeUShapePoly(cx, cy, uW, uD, wingW, wingD, ang);
+      if (Math.abs(signedArea(uPoly)) * st.mpu * st.mpu <= 900) {
+        packGeneralCommit(st, uPoly, kind, ang, true);
+      }
+    }
+  }
 }
 
 /**
@@ -346,7 +384,8 @@ function packAcuteCornerWedges(st: PackBlockState, outerEdges: readonly RingEdge
         if (arm < minArmBase) continue;
         const t1 = t0 + arm;
         const backWidthM = 2 * t1 * sinHalf * mpu;
-        if (backWidthM < 5.2 || backWidthM > 42) continue;
+        const maxBackM = kind === 'residential' ? 34.5 : 42;
+        if (backWidthM < 5.2 || backWidthM > maxBackM) continue;
         const areaM2 = 0.5 * (t1 * t1 - t0 * t0) * sinFull * mpu * mpu;
         if (areaM2 > 900 || areaM2 < 45) continue;
 
@@ -490,7 +529,7 @@ function packInteriorInfill(st: PackBlockState, F: readonly Vec2[], order: reado
   const blockArea = st.blockArea;
   const isOuterRes = st.isOuterRes;
   const stripInsetU =
-    prof.spec.dMin * (zone === 'slum_tenement' ? 0.80 : 0.96) * depthScale * invMpu +
+    (zone === 'slum_tenement' ? prof.narrowSpec.dMin * 0.80 : prof.spec.dMin * 0.96) * depthScale * invMpu +
     st.minGap +
     (zone === 'slum_tenement' ? 0.02 : 0.08);
   const minRowDU =
@@ -710,7 +749,7 @@ function packInteriorInfill(st: PackBlockState, F: readonly Vec2[], order: reado
         u += prof.spec.wMin * invMpu * rng.range(0.75, 1.05) + colGapU;
         continue;
       }
-      const spec = rng.chance(0.72) ? prof.spec : prof.altSpec;
+      const spec = zone === 'slum_tenement' ? (rng.chance(0.45) ? prof.narrowSpec : prof.spec) : rng.chance(0.72) ? prof.spec : prof.altSpec;
       const remain = uEnd - u;
       const minWU = spec.wMin * invMpu;
       if (remain < minWU * 0.72) break;
@@ -911,12 +950,13 @@ function packBlockCollectObstacles(
           visitL[li] = wallStp;
           const lm = ctx.landmarks[li];
           const lb = lm.box;
+          const clPad = lm.clear + 0.2;
           if (
-            blkBox.maxX + 3.7 >= lb.minX &&
-            blkBox.minX - 3.7 <= lb.maxX &&
-            blkBox.maxY + 3.7 >= lb.minY &&
-            blkBox.minY - 3.7 <= lb.maxY &&
-            bboxGap4(blkBox, lb) < 3.7
+            blkBox.maxX + clPad >= lb.minX &&
+            blkBox.minX - clPad <= lb.maxX &&
+            blkBox.maxY + clPad >= lb.minY &&
+            blkBox.minY - clPad <= lb.maxY &&
+            bboxGap4(blkBox, lb) < clPad
           ) {
             packLocalLandmarks.push(lm);
           }
@@ -1199,9 +1239,7 @@ export function packBlockBuildings(
     ? 2.0
     : zone === 'noble_wealthy'
       ? Math.max(0.85, Math.min(1.8, 4.5 * invMpu))
-      : isOuterRes
-        ? 0.12
-        : prof.minGap;
+      : prof.minGap;
 
   // Pre-filter obstacles ONCE per block into reused monomorphic arrays (0 per-block array allocs!)
   const scopeHasObstacles = packBlockCollectObstacles(
@@ -1234,44 +1272,39 @@ export function packBlockBuildings(
     if (siheyuan.length > 0) return siheyuan;
   }
 
-  const gapLo = isSuburb ? 2.2 : isOuterRes ? 0.14 : dn < 0.48 ? 0.06 : prof.gapLo;
-  const gapHi = isSuburb ? 5.2 : isOuterRes ? 0.30 : dn < 0.48 ? 0.12 : prof.gapHi;
+  // Hairline abutting party-wall gaps (0.025–0.10u, strictly <= 0.18u) across all urban zones;
+  // inner>outer urban density gradient is expressed through building depth, alley cadence, & courtyard openness!
+  const gapLo = isSuburb ? 2.2 : isOuterRes ? 0.03 : dn < 0.48 ? 0.025 : prof.gapLo;
+  const gapHi = isSuburb ? 5.2 : isOuterRes ? 0.10 : dn < 0.48 ? 0.07 : prof.gapHi;
   const depthScale = isSuburb
     ? 0.88
     : isOuterRes
-      ? clamp(0.99 - (dn - 0.52) * 0.08, 0.94, 0.99)
+      ? clamp(0.86 - (dn - 0.56) * 0.14, 0.78, 0.86)
       : dn < 0.48
-        ? 1.04
+        ? 1.12
         : zone === 'commercial_bustling' && dn >= 0.58
-          ? 0.96
-          : 1.0;
-  const isGrandRes = mpu < 4.5 && zone === 'residential_middle';
+          ? 0.92
+          : 0.98;
   const targetCov = isSuburb
     ? 0.26
     : isOuterRes
-      ? mpu < 4.5
-        ? clamp(0.50 - (dn - 0.52) * 0.12, 0.43, 0.50)
-        : clamp(0.53 - (dn - 0.52) * 0.11, 0.45, 0.53)
+      ? clamp(0.53 - (dn - 0.56) * 0.14, 0.43, 0.53)
       : zone === 'commercial_bustling'
         ? dn < 0.48
-          ? 0.94
-          : 0.86
+          ? 0.93
+          : 0.82
         : zone === 'workshop_harbor'
           ? dn < 0.48
-            ? 0.76
-            : 0.64
+            ? 0.92
+            : 0.78
           : zone === 'royal_civic'
-            ? mpu >= 4.5
-              ? 0.62
-              : 0.92
+            ? dn < 0.48
+              ? 0.91
+              : 0.76
             : zone === 'residential_middle'
               ? dn < 0.50
-                ? isGrandRes
-                  ? 0.68
-                  : 0.65
-                : isGrandRes
-                  ? 0.62
-                  : 0.56
+                ? 0.68
+                : 0.55
               : prof.targetCoverage;
 
   const fcOpen = Fc.open;
@@ -1370,8 +1403,9 @@ export function packBlockBuildings(
   // 2. Outer street-fronting perimeter ring (with curved-street fan trapezoids on oblique organic edges!)
   packPerimeterRing(st, order);
 
-  // 3. Organic staggered chord-clipped interior infill
-  if (!isSuburb && !hasCourt && out.length < effCap && st.coveredArea / blockArea < targetCov) {
+  // 3. Organic staggered chord-clipped interior infill (ONLY when zone profile allows inner rings, e.g. dense slums —
+  //    normal residential/commercial/civic blocks keep real 20%–40% enclosed courtyards instead of mahjong interior rows!)
+  if (!isSuburb && !hasCourt && prof.maxInnerRings > 0 && out.length < effCap && st.coveredArea / blockArea < targetCov) {
     packInteriorInfill(st, F, order);
   }
 

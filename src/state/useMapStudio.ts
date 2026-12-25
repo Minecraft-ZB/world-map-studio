@@ -60,10 +60,12 @@ import type {
   PendingBackdropReplaceState,
   PendingRegenerateState,
   PendingSnapshotSwitchState,
+  PersistenceErrorKind,
   RouteDraftState,
   SaveIndicatorState,
   StudioRuntimeConfig,
   StudioToast,
+  StudioToastAction,
   StudioTool,
   ToolSettings,
   TwoPointCalibrationState,
@@ -71,6 +73,7 @@ import type {
 import type { StudioCore, UseMapStudioReturn } from './hooks/studioContext';
 import {
   buildCityBlueprintFromWorldbookQuery,
+  collectInMemoryProtectedBlobHashes,
   collectOtherOverworldSettlementNames,
   computeSceneFitViewport,
   createInitialStudioBundle,
@@ -83,6 +86,11 @@ import {
   resolveActiveZLayer,
   resolveParentSettlementNameForNode,
   resolveSmartOnionSkinTargetId,
+  sanitizeAtlasManifestForPersistence,
+  sanitizeBoundaryAnchor,
+  sanitizeBoundedText,
+  sanitizeDocumentForPersistence,
+  sanitizeNonEmptyLabel,
 } from './hooks/studioHelpers';
 import { useAtlasNavigation } from './hooks/useAtlasNavigation';
 import { useBackdropAndAi, useBackdropStreaming } from './hooks/useBackdropAndAi';
@@ -90,8 +98,16 @@ import { useBrushAndSelection } from './hooks/useBrushAndSelection';
 import { useEntityMutations } from './hooks/useEntityMutations';
 import { useHostBridge } from './hooks/useHostBridge';
 import {
+  classifyPersistenceError,
+  executePersistenceSaveWithRecovery,
+  logPersistenceDiagnostic,
   useDraftsAndHydration,
   usePersistenceAndUndo,
+  type ClassifiedPersistenceError,
+  type PersistWithRecoveryAdapter,
+  type PersistWithRecoveryInput,
+  type PersistWithRecoveryResult,
+  type PersistenceValidationIssueSummary,
 } from './hooks/usePersistenceAndUndo';
 import { useTimelineAndExport } from './hooks/useTimelineAndExport';
 import { useZLayers } from './hooks/useZLayers';
@@ -99,11 +115,27 @@ import { useZLayers } from './hooks/useZLayers';
 export {
   REALM_COLOR_PALETTE,
   buildCityBlueprintFromWorldbookQuery,
+  classifyPersistenceError,
+  collectInMemoryProtectedBlobHashes,
   collectOtherOverworldSettlementNames,
+  executePersistenceSaveWithRecovery,
   generateRandomSeed,
   hasDocumentManualEdits,
+  logPersistenceDiagnostic,
+  sanitizeAtlasManifestForPersistence,
+  sanitizeBoundaryAnchor,
+  sanitizeBoundedText,
+  sanitizeDocumentForPersistence,
+  sanitizeNonEmptyLabel,
 };
-export type { UseMapStudioReturn };
+export type {
+  ClassifiedPersistenceError,
+  PersistWithRecoveryAdapter,
+  PersistWithRecoveryInput,
+  PersistWithRecoveryResult,
+  PersistenceValidationIssueSummary,
+  UseMapStudioReturn,
+};
 
 export function useMapStudio(): UseMapStudioReturn {
   const initialBundle = useMemo(() => createInitialStudioBundle(), []);
@@ -193,6 +225,7 @@ export function useMapStudio(): UseMapStudioReturn {
   const [importExportOpen, setImportExportOpen] = useState<boolean>(false);
   const [importExportTab, setImportExportTab] = useState<ImportExportTab>('project');
   const [saveState, setSaveState] = useState<SaveIndicatorState>('idle');
+  const [saveErrorKind, setSaveErrorKind] = useState<PersistenceErrorKind | null>(null);
   const [savedDrafts, setSavedDrafts] = useState<MapSummary[]>([]);
 
   const [viewport, setViewport] = useState<ViewportTransform>(() =>
@@ -257,6 +290,10 @@ export function useMapStudio(): UseMapStudioReturn {
     new Map(),
   );
   const lastSaveErrorToastRef = useRef<number>(0);
+  const lastSaveErrorKindRef = useRef<PersistenceErrorKind | null>(null);
+  const autoSaveSeqRef = useRef<number>(0);
+  const activeBackdropIngestCountRef = useRef<number>(0);
+  const orphanBlobGcCancelRef = useRef<(() => void) | null>(null);
   const hasManualEditsRef = useRef<boolean>(false);
   const hasUnsavedSnapshotChangesRef = useRef<boolean>(false);
   const sceneRef = useRef<RenderScene>(initialBundle.scene);
@@ -344,14 +381,30 @@ export function useMapStudio(): UseMapStudioReturn {
   }, []);
 
   const showToast = useCallback(
-    (message: string, tone: StudioToast['tone'] = 'info') => {
+    (
+      message: string,
+      tone: StudioToast['tone'] = 'info',
+      options?: { action?: StudioToastAction; durationMs?: number },
+    ) => {
       toastCounterRef.current += 1;
       const id = toastCounterRef.current;
-      setToast({ id, message, tone });
+      setToast({
+        id,
+        message,
+        tone,
+        ...(options?.action ? { action: options.action } : {}),
+      });
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current);
       }
-      const durationMs = tone === 'error' ? 7500 : tone === 'warning' ? 4800 : 3400;
+      const defaultDurationMs = options?.action
+        ? 12_000
+        : tone === 'error'
+          ? 7500
+          : tone === 'warning'
+            ? 4800
+            : 3400;
+      const durationMs = options?.durationMs ?? defaultDurationMs;
       toastTimerRef.current = setTimeout(() => {
         setToast((prev) => (prev && prev.id === id ? null : prev));
       }, durationMs);
@@ -365,6 +418,178 @@ export function useMapStudio(): UseMapStudioReturn {
       toastTimerRef.current = null;
     }
     setToast(null);
+  }, []);
+
+  const getProtectedBlobHashes = useCallback(
+    (extraHashes?: Iterable<string>): Set<string> =>
+      collectInMemoryProtectedBlobHashes(
+        nodesByIdRef.current,
+        docRef.current,
+        liveBackdropHashRef.current,
+        extraHashes,
+      ),
+    [],
+  );
+
+  const scheduleOrphanBlobGc = useCallback(
+    (options?: {
+      delayMs?: number;
+      useIdleCallback?: boolean;
+      extraProtectedHashes?: Iterable<string>;
+    }): (() => void) => {
+      if (modeRef.current !== 'editor' || configRef.current.mode === 'embed') {
+        return () => {};
+      }
+      orphanBlobGcCancelRef.current?.();
+      orphanBlobGcCancelRef.current = null;
+
+      let cancelled = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      let idleId: number | null = null;
+      const snapshotExtra = options?.extraProtectedHashes
+        ? Array.from(options.extraProtectedHashes)
+        : undefined;
+
+      const cancel = () => {
+        cancelled = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (
+          idleId !== null &&
+          typeof window !== 'undefined' &&
+          typeof window.cancelIdleCallback === 'function'
+        ) {
+          window.cancelIdleCallback(idleId);
+          idleId = null;
+        }
+      };
+
+      const executeGc = () => {
+        if (cancelled) return;
+        // Never race with an in-flight backdrop ingest / 512px tile write
+        if (activeBackdropIngestCountRef.current > 0) {
+          timerId = setTimeout(scheduleExecution, 1500);
+          return;
+        }
+        const protectedHashes = getProtectedBlobHashes(snapshotExtra);
+        void getIdbAdapter()
+          .garbageCollectOrphanBlobs(protectedHashes)
+          .catch(() => {
+            // Non-blocking background maintenance
+          });
+      };
+
+      const scheduleExecution = () => {
+        if (cancelled) return;
+        if (
+          options?.useIdleCallback &&
+          typeof window !== 'undefined' &&
+          typeof window.requestIdleCallback === 'function'
+        ) {
+          idleId = window.requestIdleCallback(
+            () => {
+              idleId = null;
+              executeGc();
+            },
+            { timeout: 2000 },
+          );
+        } else {
+          executeGc();
+        }
+      };
+
+      const delayMs = options?.delayMs ?? 1200;
+      if (delayMs > 0) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          scheduleExecution();
+        }, delayMs);
+      } else {
+        scheduleExecution();
+      }
+
+      orphanBlobGcCancelRef.current = cancel;
+      return cancel;
+    },
+    [getIdbAdapter, getProtectedBlobHashes],
+  );
+
+  const cleanOrphanBackdropCache = useCallback(async (): Promise<{
+    freedCount: number;
+    saved: boolean;
+  }> => {
+    const adapter = getIdbAdapter();
+    const protectedHashes = getProtectedBlobHashes();
+    let freedCount = 0;
+
+    try {
+      const deleted = await adapter.garbageCollectOrphanBlobs(protectedHashes);
+      freedCount = deleted.length;
+    } catch (gcErr) {
+      console.error(
+        '[WorldMapStudio:Persistence] Manual orphan backdrop cache cleanup failed:',
+        gcErr,
+      );
+    }
+
+    const activeId = activeNodeIdRef.current;
+    const currentDoc = docRef.current;
+    const allNodes = {
+      ...nodesByIdRef.current,
+      [activeId]: currentDoc,
+    };
+
+    setSaveState('saving');
+    const saveSeq = ++autoSaveSeqRef.current;
+    const outcome = await executePersistenceSaveWithRecovery({
+      adapter,
+      docToSave: currentDoc,
+      manifest: atlasManifestRef.current,
+      allNodes,
+      activeNodeId: activeId,
+      protectedHashes: getProtectedBlobHashes(),
+      skipQuotaAutoGc: true,
+    });
+
+    if (saveSeq !== autoSaveSeqRef.current) {
+      return { freedCount, saved: outcome.ok };
+    }
+
+    if (outcome.ok) {
+      setSaveState('saved');
+      setSaveErrorKind(null);
+      lastSaveErrorKindRef.current = null;
+      lastSaveErrorToastRef.current = 0;
+      showToast(
+        freedCount > 0
+          ? `已清理 ${freedCount} 项历史底图缓存，并重新保存当前地图`
+          : '未发现可释放的历史底图缓存，当前地图已成功保存',
+        'success',
+      );
+      return { freedCount, saved: true };
+    }
+
+    setSaveState('error');
+    setSaveErrorKind(outcome.classified.kind);
+    lastSaveErrorKindRef.current = outcome.classified.kind;
+    lastSaveErrorToastRef.current = Date.now();
+    showToast(
+      freedCount > 0
+        ? `已清理 ${freedCount} 项历史底图缓存，但自动保存仍失败，请点击右上角「保存失败 · 立即备份」导出工程文件`
+        : '未发现可清理的历史底图缓存，存储空间仍不足，请删除旧草稿或点击右上角立即导出备份',
+      'error',
+    );
+    return { freedCount, saved: false };
+  }, [getIdbAdapter, getProtectedBlobHashes, showToast]);
+
+  // Cancel any scheduled background orphan-blob GC on unmount
+  useEffect(() => {
+    return () => {
+      orphanBlobGcCancelRef.current?.();
+      orphanBlobGcCancelRef.current = null;
+    };
   }, []);
 
   const syncUndoFlags = useCallback(() => {
@@ -581,6 +806,7 @@ export function useMapStudio(): UseMapStudioReturn {
       setImportExportOpen,
       setImportExportTab,
       setSaveState,
+      setSaveErrorKind,
       setSavedDrafts,
       setViewport,
       setActiveToolState,
@@ -600,6 +826,9 @@ export function useMapStudio(): UseMapStudioReturn {
       docGenerationRef,
       savedViewportsByNodeRef,
       lastSaveErrorToastRef,
+      lastSaveErrorKindRef,
+      autoSaveSeqRef,
+      activeBackdropIngestCountRef,
       sceneRef,
       revisionRef,
       viewportRef,
@@ -645,6 +874,9 @@ export function useMapStudio(): UseMapStudioReturn {
       brushStrokeSummaryRef,
       getIdbAdapter,
       getLocalFileAdapter,
+      getProtectedBlobHashes,
+      scheduleOrphanBlobGc,
+      cleanOrphanBackdropCache,
       showToast,
       dismissToast,
       syncUndoFlags,
@@ -656,10 +888,13 @@ export function useMapStudio(): UseMapStudioReturn {
     [
       animateViewportTo,
       cancelViewportAnimation,
+      cleanOrphanBackdropCache,
       commitViewport,
       dismissToast,
       getIdbAdapter,
       getLocalFileAdapter,
+      getProtectedBlobHashes,
+      scheduleOrphanBlobGc,
       showToast,
       syncRealmBrushDefault,
       syncUndoFlags,
@@ -1209,6 +1444,8 @@ export function useMapStudio(): UseMapStudioReturn {
     openImportExport: timelineAndExport.openImportExport,
     closeImportExport: timelineAndExport.closeImportExport,
     saveState,
+    saveErrorKind,
+    cleanOrphanBackdropCache,
     savedDrafts,
     refreshSavedDrafts: drafts.refreshSavedDrafts,
     loadSavedDraft: drafts.loadSavedDraft,

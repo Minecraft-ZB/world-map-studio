@@ -108,7 +108,7 @@ export function packSiheyuanBlock(
   const out: StreetBuildingFootprint[] = [];
   let placedLen = 0;
   let hasNonAabb = false;
-  const SEAM = 0.11;
+  const SEAM = 0.07;
   const scopeEmpty =
     scope.skipWater &&
     scope.walls.length === 0 &&
@@ -223,11 +223,11 @@ export function packSiheyuanBlock(
     const cy = (minY + maxY) * 0.5;
     for (let i = 0; i < placedLen; i += 1) {
       const dx = minX > plMaxX[i] ? minX - plMaxX[i] : plMinX[i] > maxX ? plMinX[i] - maxX : 0;
-      if (dx >= 0.08) continue;
+      if (dx >= 0.06) continue;
       const dy = minY > plMaxY[i] ? minY - plMaxY[i] : plMinY[i] > maxY ? plMinY[i] - maxY : 0;
-      if (dy >= 0.08) continue;
+      if (dy >= 0.06) continue;
       if (isAabb && plHw[i] > 0) {
-        if (dx * dx + dy * dy < 0.0064) return false;
+        if (dx * dx + dy * dy < 0.0036) return false;
       } else {
         const qPoly =
           plHw[i] > 0
@@ -238,7 +238,7 @@ export function packSiheyuanBlock(
                 [plMinX[i], plMaxY[i]] as Vec2,
               ]
             : plPoly[i];
-        if (polyPolyCloserThan(poly, qPoly, 0.08)) return false;
+        if (polyPolyCloserThan(poly, qPoly, 0.06)) return false;
       }
     }
     if (requireFronted && hasUrbanRoads) {
@@ -328,7 +328,51 @@ export function packSiheyuanBlock(
   const SIHEYUAN_MAX_AREA_M2 = 900;
   const SIHEYUAN_MAX_DIM_M = 47.5;
 
-  // Helper: split siheyuan hall/wing into authentic multi-bay pavilions (`正房/耳房/东厢/西厢/倒座`)
+  // Helper: partition a span into varied architectural bays (narrow ear rooms 8–11m, townhouses 13–19m, wide main hall 21–33m)
+  // achieving rich Watabou/classical street rhythm (width CV >= 0.34) with flush party-wall seams!
+  const partitionVariedBays = (span: number, depth: number, maxBayU: number): number[] => {
+    const minBayU = Math.max(7.6 / mpu, depth * 0.30);
+    const hardMaxU = Math.max(minBayU + 0.2, Math.min(maxBayU * 0.96, 33.5 / mpu));
+    if (span <= minBayU * 1.95) return [Math.min(span, hardMaxU)];
+    const widths: number[] = [];
+    let rem = span;
+    let guard = 0;
+    while (rem > minBayU * 0.95 && guard < 12) {
+      guard += 1;
+      const roll = rng.next();
+      // Mix narrow shopfronts/ear-rooms (~42%), mid pavilions (~28%), wide main halls (~30%)
+      let wantM =
+        roll < 0.42
+          ? rng.range(7.8, 10.8)
+          : roll < 0.70
+            ? rng.range(13.0, 18.8)
+            : rng.range(21.5, 32.5);
+      if (isNoble) wantM = Math.max(wantM, rng.range(15.0, 34.0));
+      let bw = clamp(wantM / mpu, minBayU, hardMaxU);
+      const after = rem - bw - SEAM;
+      if (after < minBayU) {
+        if (rem <= hardMaxU) {
+          bw = rem;
+        } else {
+          // Split remainder asymmetrically (~34% / ~66%) rather than equal halves
+          const splitA = clamp(rem * rng.range(0.30, 0.38) - SEAM * 0.5, minBayU, hardMaxU);
+          const splitB = rem - splitA - SEAM;
+          if (splitB >= minBayU && splitB <= hardMaxU) {
+            widths.push(splitA, splitB);
+            rem = 0;
+            break;
+          }
+          bw = Math.min(hardMaxU, rem * 0.5);
+        }
+      }
+      widths.push(bw);
+      rem -= bw + SEAM;
+    }
+    return widths;
+  };
+
+  // Helper: split siheyuan hall/wing into authentic asymmetrical multi-bay pavilions (`正房/耳房/东厢/西厢/倒座`)
+  // with stepped courtyard-facing rear eaves while keeping outer streetwall crisp!
   const commitHStrip = (
     ax0: number,
     ax1: number,
@@ -337,36 +381,27 @@ export function packSiheyuanBlock(
     kind: StreetBlockKind,
     tier: 1 | 2 | 3,
     limit: number,
+    courtyardSide: 1 | -1 = 1,
   ): void => {
     const span = ax1 - ax0;
     const depth = ay1 - ay0;
     const depthM = Math.max(8, depth * mpu);
     const maxBayM = Math.min(SIHEYUAN_MAX_DIM_M, SIHEYUAN_MAX_AREA_M2 / depthM);
     const maxBayU = Math.max(2.0, maxBayM / mpu);
-    const minReqSegs = Math.max(1, Math.ceil((span + SEAM) / (maxBayU + SEAM)));
-    const maxSegs = Math.max(isNoble ? 4 : 5, minReqSegs);
-    const minBay = Math.max(2.2, Math.min(targetBayU * 0.88, maxBayU * 0.96));
-    const segs = Math.max(minReqSegs, Math.min(maxSegs, Math.round(span / Math.max(2.2, targetBayU))));
-    if (segs <= 2 || span < depth * 2.2) {
-      const bayW = (span - SEAM * (segs - 1)) / segs;
-      for (let k = 0; k < segs && out.length < limit; k += 1) {
-        const bx0 = ax0 + k * (bayW + SEAM);
-        commitAabb(bx0, bx0 + bayW, ay0, ay1, kind, 0, tier);
-      }
-      return;
+    const widths = partitionVariedBays(span, depth, maxBayU);
+    let cur = ax0;
+    for (let k = 0; k < widths.length && out.length < limit; k += 1) {
+      const bw = widths[k];
+      // Step narrow ear-rooms back by 1.8–3.2m on the courtyard side so roof masses articulate naturally
+      const minStepFloorU = (zone === 'residential_middle' ? 16.4 : zone === 'commercial_bustling' ? 18.2 : 12.0) / mpu;
+      const isNarrow = bw * mpu < 11.8;
+      const stepU = isNarrow && depth > minStepFloorU + 0.8 / mpu ? rng.range(1.5, 2.8) / mpu : (k % 2 === 1 && depth > minStepFloorU + 1.4 / mpu ? rng.range(0.7, 1.6) / mpu : 0);
+      const yA = courtyardSide === -1 ? Math.min(ay1 - minStepFloorU, ay0 + stepU) : ay0;
+      const yB = courtyardSide === 1 ? Math.max(ay0 + minStepFloorU, ay1 - stepU) : ay1;
+      const bayTier: 1 | 2 | 3 = bw * mpu >= 21.0 ? tier : (Math.max(1, tier - 1) as 1 | 2 | 3);
+      commitAabb(cur, Math.min(ax1, cur + bw), yA, yB, kind, 0, bayTier);
+      cur += bw + SEAM;
     }
-    const cornerW = Math.min(maxBayU * 0.96, clamp(depth * 0.94, minBay, span * 0.34));
-    const midSpan = span - cornerW * 2 - SEAM * 2;
-    const midMinSegs = Math.max(1, Math.ceil((midSpan + SEAM) / (maxBayU + SEAM)));
-    const midSegs = Math.max(midMinSegs, Math.min(Math.max(4, midMinSegs), Math.round(midSpan / Math.max(2.0, targetBayU))));
-    const midBayW = (midSpan - SEAM * (midSegs - 1)) / midSegs;
-    if (out.length < limit) commitAabb(ax0, ax0 + cornerW, ay0, ay1, kind, 0, tier);
-    let cur = ax0 + cornerW + SEAM;
-    for (let k = 0; k < midSegs && out.length < limit; k += 1) {
-      commitAabb(cur, cur + midBayW, ay0, ay1, kind, 0, tier);
-      cur += midBayW + SEAM;
-    }
-    if (out.length < limit) commitAabb(ax1 - cornerW, ax1, ay0, ay1, kind, 0, tier);
   };
   const commitVStrip = (
     ax0: number,
@@ -376,19 +411,25 @@ export function packSiheyuanBlock(
     kind: StreetBlockKind,
     tier: 1 | 2 | 3,
     limit: number,
+    courtyardSide: 1 | -1 = 1,
   ): void => {
     const span = ay1 - ay0;
     const depth = ax1 - ax0;
     const depthM = Math.max(8, depth * mpu);
     const maxBayM = Math.min(SIHEYUAN_MAX_DIM_M, SIHEYUAN_MAX_AREA_M2 / depthM);
     const maxBayU = Math.max(2.0, maxBayM / mpu);
-    const minReqSegs = Math.max(1, Math.ceil((span + SEAM) / (maxBayU + SEAM)));
-    const maxSegs = Math.max(isNoble ? 4 : 5, minReqSegs);
-    const segs = Math.max(minReqSegs, Math.min(maxSegs, Math.round(span / Math.max(2.2, targetBayU))));
-    const bayH = (span - SEAM * (segs - 1)) / segs;
-    for (let k = 0; k < segs && out.length < limit; k += 1) {
-      const by0 = ay0 + k * (bayH + SEAM);
-      commitAabb(ax0, ax1, by0, by0 + bayH, kind, Math.PI * 0.5, tier);
+    const heights = partitionVariedBays(span, depth, maxBayU);
+    let cur = ay0;
+    for (let k = 0; k < heights.length && out.length < limit; k += 1) {
+      const bh = heights[k];
+      const minStepFloorU = (zone === 'residential_middle' ? 16.4 : zone === 'commercial_bustling' ? 18.2 : 12.0) / mpu;
+      const isNarrow = bh * mpu < 11.8;
+      const stepU = isNarrow && depth > minStepFloorU + 0.8 / mpu ? rng.range(1.5, 2.8) / mpu : (k % 2 === 1 && depth > minStepFloorU + 1.4 / mpu ? rng.range(0.7, 1.6) / mpu : 0);
+      const xA = courtyardSide === -1 ? Math.min(ax1 - minStepFloorU, ax0 + stepU) : ax0;
+      const xB = courtyardSide === 1 ? Math.max(ax0 + minStepFloorU, ax1 - stepU) : ax1;
+      const bayTier: 1 | 2 | 3 = bh * mpu >= 21.0 ? tier : (Math.max(1, tier - 1) as 1 | 2 | 3);
+      commitAabb(xA, xB, cur, Math.min(ay1, cur + bh), kind, Math.PI * 0.5, bayTier);
+      cur += bh + SEAM;
     }
   };
 
@@ -644,21 +685,21 @@ export function packSiheyuanBlock(
           ? 25.0 / mpu
           : zone === 'commercial_bustling'
             ? (isInnerSiheyuan ? 26.2 : isOuterSiheyuan ? 24.0 : 25.0) / mpu
-            : (isInnerSiheyuan ? 19.6 : isOuterSiheyuan ? 18.2 : 18.4) / mpu;
+            : (isInnerSiheyuan ? 21.0 : isOuterSiheyuan ? 19.6 : 20.0) / mpu;
       const dMaxRatio = isNoble
         ? 0.38
         : zone === 'residential_middle'
           ? isInnerSiheyuan
-            ? 0.32
+            ? 0.34
             : isOuterSiheyuan
-              ? 0.258
-              : 0.268
+              ? 0.295
+              : 0.305
           : isInnerSiheyuan
             ? 0.44
             : isOuterSiheyuan
               ? 0.37
               : 0.42;
-      const minDepth = Math.max(1.4, (isNoble ? 24.5 : zone === 'commercial_bustling' ? 17.5 : 15.2) / mpu);
+      const minDepth = Math.max(1.4, (isNoble ? 24.5 : zone === 'commercial_bustling' ? 18.2 : 16.8) / mpu);
       const dMaxCap = isNoble ? Math.min(8.2, 33.0 / mpu) : Math.min(8.0, 32.0 / mpu);
       const dN = clamp(rng.range(dBase * 0.94, dBase * 1.12), minDepth, Math.min(cellH * dMaxRatio, dMaxCap));
       const dS = clamp(rng.range(dBase * 0.88, dBase * 1.04), minDepth, Math.min(cellH * dMaxRatio, Math.min(7.6, 31.0 / mpu)));
@@ -704,22 +745,22 @@ export function packSiheyuanBlock(
           if (out.length < cellLimit && wy1 - (y0 + lArmY + SEAM) >= Math.max(1.4, 9.0 / mpu)) {
             commitVStrip(x0, x0 + dW, y0 + lArmY + SEAM, wy1, kind, sideTier, cellLimit);
           }
-          if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit);
-          if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit);
+          if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit, -1);
+          if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit, -1);
         } else {
-          commitHStrip(x0, x1, y0, y0 + dN, kind, mainTier, cellLimit);
-          if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit);
+          commitHStrip(x0, x1, y0, y0 + dN, kind, mainTier, cellLimit, 1);
+          if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit, -1);
           if (wy1 - wy0 >= Math.max(1.6, 10.5 / mpu)) {
-            if (out.length < cellLimit) commitVStrip(x0, x0 + dW, wy0, wy1, kind, sideTier, cellLimit);
-            if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit);
+            if (out.length < cellLimit) commitVStrip(x0, x0 + dW, wy0, wy1, kind, sideTier, cellLimit, 1);
+            if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit, -1);
           }
         }
       } else {
-        commitHStrip(x0, x1, y0, y0 + dN, kind, mainTier, cellLimit);
-        if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit);
+        commitHStrip(x0, x1, y0, y0 + dN, kind, mainTier, cellLimit, 1);
+        if (includeSouthWing && out.length < cellLimit) commitHStrip(x0, x1, y1 - dS, y1, kind, southTier, cellLimit, -1);
         if (wy1 - wy0 >= Math.max(1.6, 10.5 / mpu)) {
-          if (out.length < cellLimit) commitVStrip(x0, x0 + dW, wy0, wy1, kind, sideTier, cellLimit);
-          if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit);
+          if (out.length < cellLimit) commitVStrip(x0, x0 + dW, wy0, wy1, kind, sideTier, cellLimit, 1);
+          if (out.length < cellLimit) commitVStrip(x1 - dE, x1, wy0, wy1, kind, sideTier, cellLimit, -1);
         }
       }
     }

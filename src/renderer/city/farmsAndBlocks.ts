@@ -10,7 +10,11 @@ import {
   computeFarmFurrowControl,
   computeFarmHedgerowDots,
   computeFarmOrchardTrees,
+  computeFarmsteadBuildings,
+  computeTreeCanopySilhouette,
 } from './geometry/featureGeometry';
+import { buildLandmarkPrecinctDetails } from './geometry/landmarkPlans';
+import { computePitchedRoofFacets } from './geometry/roofGeometry';
 import { blendHexColors, CLASSICAL_SERIF_FONT } from './geometry/lod';
 import { jitterClosedRing, pointInRing } from './geometry/ringMath';
 import {
@@ -18,6 +22,7 @@ import {
   clampVal,
   deterministicHash,
   resolveCitadelPlinthStyle,
+  resolveLandmarkColors,
   resolveZoneBlockFill,
   type StreetLayoutPalette,
 } from './palette';
@@ -154,6 +159,7 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
     p11,
     lod,
     preparedBlocks,
+    landmarks,
   } = pass;
   // 1. Organic watercolor patchwork agricultural farm parcels (`kind === 'farm'`) with hand-inked furrows, hedgerows & orchards
   const farmBlocks = preparedBlocks.farmBlocks;
@@ -204,10 +210,10 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
       ctx.stroke();
       ctx.restore();
 
-      const furrows = computeFarmFurrows(blk.polygon, Math.max(6.2, 8.8 * Math.max(0.7, unitScale)));
+      const furrows = computeFarmFurrows(blk.polygon, Math.max(5.0, 7.2 * Math.max(0.7, unitScale)));
       if (furrows.length > 0) {
         ctx.strokeStyle = palette.farmFurrow;
-        ctx.lineWidth = Math.max(0.38, 0.62 * Math.min(unitScale, scaleComp));
+        ctx.lineWidth = Math.max(0.28, 0.48 * Math.min(unitScale, scaleComp));
         ctx.beginPath();
         for (let f = 0; f < furrows.length; f += 1) {
           const [p0, p1] = furrows[f];
@@ -218,59 +224,102 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
         ctx.stroke();
       }
 
-      // Organic watercolor sage-olive woodland copses inside ~1/3 of outer transition fields
+      // Occasional thatched farmsteads (warm straw-ochre cottage + companion timber barn strictly inside parcel)
+      const farmsteads = computeFarmsteadBuildings(blk.polygon, blk.id, unitScale);
+      if (farmsteads.length > 0) {
+        const fsShX = 1.4 * unitScale;
+        const fsShY = 1.7 * unitScale;
+        const thatchLit = theme.isDark ? '#706046' : '#c9ad78';
+        const thatchShade = theme.isDark ? '#544734' : '#a88c5c';
+        const barnLit = theme.isDark ? '#5e4f3c' : '#b28e64';
+        const barnShade = theme.isDark ? '#463a2c' : '#94734d';
+        for (let fi = 0; fi < farmsteads.length; fi += 1) {
+          const fs = farmsteads[fi];
+          const facets = computePitchedRoofFacets(fs.polygon, fs.ridgeAngle);
+          ctx.beginPath();
+          tracePolyOffset(ctx, fs.polygon, fsShX, fsShY);
+          ctx.fillStyle = palette.buildingShadow;
+          ctx.fill('nonzero');
+
+          ctx.beginPath();
+          tracePoly(ctx, fs.polygon);
+          ctx.fillStyle = fs.isMainHouse ? thatchLit : barnLit;
+          ctx.fill('nonzero');
+
+          if (facets.shadedPoly && facets.shadedPoly.length >= 3) {
+            ctx.beginPath();
+            tracePoly(ctx, facets.shadedPoly);
+            ctx.fillStyle = fs.isMainHouse ? thatchShade : barnShade;
+            ctx.fill('nonzero');
+          }
+          if (facets.ridge) {
+            ctx.strokeStyle = theme.isDark ? 'rgba(220,200,156,0.45)' : 'rgba(250,240,214,0.65)';
+            ctx.lineWidth = Math.max(0.24, 0.55 * Math.min(unitScale, scaleComp));
+            ctx.beginPath();
+            ctx.moveTo(facets.ridge[0][0], facets.ridge[0][1]);
+            ctx.lineTo(facets.ridge[1][0], facets.ridge[1][1]);
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          tracePoly(ctx, fs.polygon);
+          ctx.strokeStyle = palette.buildingStroke;
+          ctx.lineWidth = Math.max(0.25, 0.62 * Math.min(unitScale, scaleComp));
+          ctx.stroke();
+        }
+      }
+
+      // Hand-drawn multi-lobe scalloped woodland copses inside outer fields (ZERO single-circle green peas!)
       const orchardTrees = computeFarmOrchardTrees(blk.polygon, blk.id, unitScale);
       if (orchardTrees.length > 0) {
+        const canopies = orchardTrees.map((ot, oi) => ({
+          ot,
+          poly: computeTreeCanopySilhouette(ot.pos[0], ot.pos[1], ot.r * 1.08, `${blk.id}_ot_${oi}`),
+        }));
         ctx.fillStyle = palette.treeShadow;
         ctx.beginPath();
-        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
-          const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] + ot.r * 0.34 + ot.r * 0.92, ot.pos[1] + ot.r * 0.38);
-          ctx.arc(ot.pos[0] + ot.r * 0.34, ot.pos[1] + ot.r * 0.38, ot.r * 0.92, 0, Math.PI * 2);
+        for (let oi = 0; oi < canopies.length; oi += 1) {
+          const { ot, poly } = canopies[oi];
+          tracePolyOffset(ctx, poly, ot.r * 0.34, ot.r * 0.38);
         }
         ctx.fill('nonzero');
 
+        // Fused outer moss ink contour (drawn BEFORE fill so overlapping canopies merge seamlessly!)
+        ctx.strokeStyle = palette.treeStroke;
+        ctx.globalAlpha = 0.42;
+        ctx.lineWidth = Math.max(0.45, 0.95 * Math.min(unitScale, scaleComp));
+        ctx.beginPath();
+        for (let oi = 0; oi < canopies.length; oi += 1) {
+          tracePoly(ctx, canopies[oi].poly);
+        }
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
         ctx.fillStyle = palette.treeCanopyMid;
         ctx.beginPath();
-        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
-          const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] + ot.r * 1.06, ot.pos[1]);
-          ctx.arc(ot.pos[0], ot.pos[1], ot.r * 1.06, 0, Math.PI * 2);
+        for (let oi = 0; oi < canopies.length; oi += 1) {
+          tracePoly(ctx, canopies[oi].poly);
         }
         ctx.fill('nonzero');
 
         ctx.fillStyle = palette.treeCanopyLight;
         ctx.beginPath();
-        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
-          const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] - ot.r * 0.24 + ot.r * 0.5, ot.pos[1] - ot.r * 0.24);
-          ctx.arc(ot.pos[0] - ot.r * 0.24, ot.pos[1] - ot.r * 0.24, ot.r * 0.5, 0, Math.PI * 2);
+        for (let oi = 0; oi < canopies.length; oi += 1) {
+          const { ot } = canopies[oi];
+          const hlPoly = computeTreeCanopySilhouette(ot.pos[0] - ot.r * 0.22, ot.pos[1] - ot.r * 0.22, ot.r * 0.56, `${blk.id}_ohl_${oi}`);
+          tracePoly(ctx, hlPoly);
         }
         ctx.fill('nonzero');
-
-        ctx.strokeStyle = palette.treeStroke;
-        ctx.globalAlpha = 0.28;
-        ctx.lineWidth = Math.max(0.18, 0.38 * Math.min(unitScale, scaleComp));
-        ctx.beginPath();
-        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
-          const ot = orchardTrees[oi];
-          ctx.moveTo(ot.pos[0] + ot.r, ot.pos[1]);
-          ctx.arc(ot.pos[0], ot.pos[1], ot.r, 0, Math.PI * 2);
-        }
-        ctx.stroke();
-        ctx.globalAlpha = 1;
       }
 
-      // Delicate organic hedgerow clumps hugging farm boundaries
+      // Organic scalloped multi-lobe shrubby hedgerows hugging farm boundaries
       const hedges = computeFarmHedgerowDots(blk.polygon, blk.id, unitScale);
       if (hedges.length > 0) {
         ctx.fillStyle = palette.treeCanopyDark;
-        ctx.globalAlpha = 0.44;
+        ctx.globalAlpha = 0.46;
         ctx.beginPath();
         for (let hi = 0; hi < hedges.length; hi += 1) {
           const hd = hedges[hi];
-          ctx.moveTo(hd.pos[0] + hd.r, hd.pos[1]);
-          ctx.arc(hd.pos[0], hd.pos[1], hd.r, 0, Math.PI * 2);
+          tracePoly(ctx, computeTreeCanopySilhouette(hd.pos[0], hd.pos[1], hd.r * 1.12, `${blk.id}_hd_${hi}`));
         }
         ctx.fill('nonzero');
         ctx.globalAlpha = 1;
@@ -440,13 +489,20 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
         if (blk.kind === 'park' && !hasExplicitTrees) {
           const dots = computeParkTreeDots(blk.polygon, blk.id);
           const dotR = Math.max(1.8, 4.2 * unitScale);
+          ctx.fillStyle = palette.treeShadow;
+          ctx.beginPath();
           for (let d = 0; d < dots.length; d += 1) {
             const [tx, ty] = dots[d];
-            ctx.beginPath();
-            ctx.arc(tx, ty, dotR, 0, Math.PI * 2);
-            ctx.fillStyle = palette.parkTreeFill;
-            ctx.fill();
+            tracePolyOffset(ctx, computeTreeCanopySilhouette(tx, ty, dotR, `${blk.id}_pk_${d}`), dotR * 0.3, dotR * 0.34);
           }
+          ctx.fill('nonzero');
+          ctx.fillStyle = palette.parkTreeFill;
+          ctx.beginPath();
+          for (let d = 0; d < dots.length; d += 1) {
+            const [tx, ty] = dots[d];
+            tracePoly(ctx, computeTreeCanopySilhouette(tx, ty, dotR, `${blk.id}_pk_${d}`));
+          }
+          ctx.fill('nonzero');
         }
 
         // Open interior courtyard / garden center carved out by perimeter-block layout
@@ -497,7 +553,7 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
               ctx.lineTo(gcx, gcy + gH * 0.28);
               ctx.stroke();
 
-              // Organic asymmetric sage-olive garden shrub cluster (never 4-corner military grid dots!)
+              // Organic scalloped multi-lobe garden shrub cluster (ZERO green-pea circles!)
               const gh = deterministicHash(blk.id);
               const shrubCount = 2 + (gh % 3);
               const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
@@ -509,8 +565,7 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
                 const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
                 const sx = gcx + Math.cos(ang) * dist;
                 const sy = gcy + Math.sin(ang) * dist;
-                ctx.moveTo(sx + sr, sy);
-                ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+                tracePoly(ctx, computeTreeCanopySilhouette(sx, sy, sr * 1.08, `${blk.id}_sh_${si}`));
               }
               ctx.fill('nonzero');
 
@@ -605,6 +660,84 @@ export function renderCityFarmsAndBlocksPass(pass: StreetCanvasPassContext): voi
       }
       ctx.restore();
     }
+  }
+
+  // 2b. Ground stone precinct terrace aprons around EVERY landmark (drawn strictly BENEATH water, streets, walls & roofs!)
+  // Eliminates bare beige paper halos around landmarks without ever overlapping adjacent roads or neighboring eaves.
+  if (landmarks.length > 0) {
+    const lmStrokeScale =
+      viewportScale >= 1.5
+        ? clampVal(1 / Math.pow(viewportScale, 0.58), 0.2, 1)
+        : Math.min(1, Math.max(0.58, unitScale) * scaleComp);
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (let li = 0; li < landmarks.length; li += 1) {
+      const lm = landmarks[li];
+      const precinct = buildLandmarkPrecinctDetails(lm, unitScale);
+      if (!precinct || precinct.terracePoly.length < 3) continue;
+      if (options.clipBounds && !isPolyNearClip(precinct.terracePoly, options.clipBounds, 18)) continue;
+      const colors = resolveLandmarkColors(lm, palette, theme);
+      const wallCol =
+        lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
+          ? colors.accent
+          : palette.landmarkCourtyardStroke;
+
+      // Warm limestone terrace fill
+      ctx.beginPath();
+      tracePoly(ctx, precinct.terracePoly);
+      ctx.fillStyle = colors.courtyard;
+      ctx.fill('nonzero');
+
+      // Delicate ashlar / radial stone terrace paving lines
+      if (precinct.terracePavingLines.length > 0) {
+        ctx.strokeStyle = palette.landmarkCourtyardStroke;
+        ctx.globalAlpha = 0.28;
+        ctx.lineWidth = Math.max(0.18, 0.48 * lmStrokeScale);
+        ctx.beginPath();
+        for (let pi = 0; pi < precinct.terracePavingLines.length; pi += 1) {
+          const seg = precinct.terracePavingLines[pi];
+          ctx.moveTo(seg[0][0], seg[0][1]);
+          ctx.lineTo(seg[1][0], seg[1][1]);
+        }
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      // Low stone precinct terrace curb / enclosure wall with open front gateway
+      if (precinct.terraceWallSegments.length > 0) {
+        if (lm.category === 'black_market') {
+          ctx.setLineDash([4 * lmStrokeScale, 3 * lmStrokeScale]);
+        }
+        ctx.strokeStyle = wallCol;
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = Math.max(0.28, (lm.size === 'monumental' ? 1.55 : 1.1) * lmStrokeScale);
+        ctx.beginPath();
+        for (let wi = 0; wi < precinct.terraceWallSegments.length; wi += 1) {
+          const seg = precinct.terraceWallSegments[wi];
+          if (seg.length < 2) continue;
+          ctx.moveTo(seg[0][0], seg[0][1]);
+          for (let k = 1; k < seg.length; k += 1) ctx.lineTo(seg[k][0], seg[k][1]);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
+
+      // Twin square stone gate piers flanking the terrace gateway
+      if (precinct.terraceGatePiers.length > 0) {
+        ctx.fillStyle = palette.towerFill;
+        ctx.strokeStyle = wallCol;
+        ctx.lineWidth = Math.max(0.22, 0.68 * lmStrokeScale);
+        for (let gi = 0; gi < precinct.terraceGatePiers.length; gi += 1) {
+          ctx.beginPath();
+          tracePoly(ctx, precinct.terraceGatePiers[gi]);
+          ctx.fill('nonzero');
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
   }
 
 }

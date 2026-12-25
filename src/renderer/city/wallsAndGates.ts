@@ -557,8 +557,18 @@ function drawGateCanvas(
     }
   }
 
+  // Overhead twin-towered gatehouse gallery lintel (`双阙城门楼` bridge arch spanning the gate opening)
+  ctx.fillStyle = tFill;
+  ctx.globalAlpha = 0.92;
+  const lintelHalfW = Math.max(0.75, towerR * 0.42);
+  ctx.fillRect(-lintelHalfW, -span + towerR * 0.4, lintelHalfW * 2, (span - towerR * 0.4) * 2);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = tStroke;
+  ctx.lineWidth = Math.max(0.28, 0.95 * strokeFactor);
+  ctx.strokeRect(-lintelHalfW, -span + towerR * 0.4, lintelHalfW * 2, (span - towerR * 0.4) * 2);
+
   ctx.strokeStyle = accent;
-  ctx.lineWidth = Math.max(0.55, 2.0 * strokeFactor);
+  ctx.lineWidth = Math.max(0.55, 1.85 * strokeFactor);
   ctx.beginPath();
   ctx.moveTo(-towerR * 0.55, -span + towerR * 0.5);
   ctx.quadraticCurveTo(towerR * 0.48, 0, -towerR * 0.55, span - towerR * 0.5);
@@ -668,8 +678,8 @@ export function drawWallRingCanvas(
     ctx.globalAlpha = 1;
   }
 
-  // 5. Protruding corner bastions & watchtowers
-  const bastionR = Math.max(1.5, thickness * (style.isInner ? 0.68 : 0.62));
+  // 5. Protruding corner bastions & watchtowers (crisp 1.36–1.48x wall thickness — goodbye giant round balls!)
+  const bastionR = Math.max(1.4, thickness * (style.isInner ? 0.72 : 0.68));
   const bShX = 1.9 * unitScale;
   const bShY = 2.1 * unitScale;
   for (let i = 0; i < bastions.length; i += 1) {
@@ -714,47 +724,120 @@ export function drawWallRingCanvas(
     }
   }
 
-  // 5b. Distinctive twin watergate towers at riverbank wall terminations (Paris 1572 style!)
-  if (Array.isArray(wall.watergateTowers) && wall.watergateTowers.length > 0) {
-    const wtR = Math.max(2.2, thickness * 0.95);
-    for (let i = 0; i < wall.watergateTowers.length; i += 1) {
-      const [wx, wy] = wall.watergateTowers[i];
-      // Ground shadow
+  // 5b. Projecting square / horse-face riverbank Watergate Bastions (`方形/马面形临江水门敌台` — zero blunt open ends!)
+  // Auto-collect explicit `wall.watergateTowers` PLUS any unjoined open segment endpoint not capped by a gate!
+  const watergateList: Vec2[] = Array.isArray(wall.watergateTowers) ? wall.watergateTowers.slice() : [];
+  if (Array.isArray(wall.segments) && wall.segments.length > 0) {
+    const openEnds: Vec2[] = [];
+    for (let si = 0; si < wall.segments.length; si += 1) {
+      const seg = wall.segments[si];
+      if (!Array.isArray(seg) || seg.length < 2) continue;
+      openEnds.push(seg[0], seg[seg.length - 1]);
+    }
+    const gateSkipR = Math.max(8.5, thickness * 2.2);
+    for (let i = 0; i < openEnds.length; i += 1) {
+      const ep = openEnds[i];
+      let joined = false;
+      for (let j = 0; j < openEnds.length; j += 1) {
+        if (i !== j && Math.hypot(ep[0] - openEnds[j][0], ep[1] - openEnds[j][1]) <= 3.5) {
+          joined = true;
+          break;
+        }
+      }
+      if (joined) continue;
+      if (wall.gates.some((g) => Math.hypot(ep[0] - g.position[0], ep[1] - g.position[1]) <= gateSkipR)) continue;
+      if (watergateList.some((t) => Math.hypot(ep[0] - t[0], ep[1] - t[1]) <= 4.5)) continue;
+      watergateList.push(ep);
+    }
+  }
+
+  if (watergateList.length > 0) {
+    const halfL = Math.max(2.9, thickness * 1.18);
+    const halfW = Math.max(2.6, thickness * 1.12);
+    const nose = Math.max(1.4, halfL * 0.46);
+    for (let i = 0; i < watergateList.length; i += 1) {
+      const [wx, wy] = watergateList[i];
+      // Orient bastion cleanly along the terminating wall segment tangent pointing toward the river/quay!
+      let orientAng = 0;
+      let bestEndD = Infinity;
+      const sourceSegs =
+        Array.isArray(wall.segments) && wall.segments.length > 0 ? wall.segments : rawSegments;
+      for (let si = 0; si < sourceSegs.length; si += 1) {
+        const seg = sourceSegs[si];
+        if (seg.length < 2) continue;
+        const dStart = Math.hypot(seg[0][0] - wx, seg[0][1] - wy);
+        if (dStart < bestEndD) {
+          bestEndD = dStart;
+          orientAng = Math.atan2(seg[0][1] - seg[1][1], seg[0][0] - seg[1][0]);
+        }
+        const last = seg.length - 1;
+        const dEnd = Math.hypot(seg[last][0] - wx, seg[last][1] - wy);
+        if (dEnd < bestEndD) {
+          bestEndD = dEnd;
+          orientAng = Math.atan2(seg[last][1] - seg[last - 1][1], seg[last][0] - seg[last - 1][0]);
+        }
+      }
+
+      ctx.save();
+      ctx.translate(wx, wy);
+      ctx.rotate(orientAng);
+      ctx.lineJoin = 'miter';
+      ctx.miterLimit = 3;
+
+      // Crisp mitered horse-face pentagonal masonry bastion silhouette (90° square rear shoulders + projecting prow)
+      const traceBastionShape = (ox: number, oy: number): void => {
+        ctx.beginPath();
+        ctx.moveTo(-halfL * 0.72 + ox, -halfW + oy);
+        ctx.lineTo(halfL * 0.55 + ox, -halfW + oy);
+        ctx.lineTo(halfL + nose + ox, -halfW * 0.44 + oy);
+        ctx.lineTo(halfL + nose + ox, halfW * 0.44 + oy);
+        ctx.lineTo(halfL * 0.55 + ox, halfW + oy);
+        ctx.lineTo(-halfL * 0.72 + ox, halfW + oy);
+        ctx.closePath();
+      };
+
+      // SE cast shadow (rotated into local frame)
+      const cosO = Math.cos(-orientAng);
+      const sinO = Math.sin(-orientAng);
+      const lShX = bShX * cosO - bShY * sinO;
+      const lShY = bShX * sinO + bShY * cosO;
+      traceBastionShape(lShX, lShY);
       ctx.fillStyle = palette.wallShadow;
-      ctx.beginPath();
-      ctx.arc(wx + bShX * 1.15, wy + bShY * 1.15, wtR * 1.06, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fill('nonzero');
 
-      // Outer stone turret plinth & crenellated rim
+      // Dressed stone outer masonry plinth
+      traceBastionShape(0, 0);
       ctx.fillStyle = style.towerFill;
+      ctx.fill('nonzero');
       ctx.strokeStyle = style.towerStroke;
-      ctx.lineWidth = Math.max(0.42, 1.45 * strokeFactor);
-      ctx.beginPath();
-      ctx.arc(wx, wy, wtR, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.lineWidth = Math.max(0.5, 1.5 * strokeFactor);
       ctx.stroke();
 
-      // Weathered stone turret crown cap (muted copperplate harmony, zero bright neon rings)
+      // Inner stepped square watchtower platform + 2.5D pitched roof shade
+      const inL = halfL * 0.52;
+      const inW = halfW * 0.58;
       ctx.fillStyle = style.crest;
-      ctx.globalAlpha = 0.72;
-      ctx.beginPath();
-      ctx.arc(wx, wy, wtR * 0.54, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = 0.85;
+      ctx.fillRect(-inL * 0.85, -inW, inL * 2.05, inW * 2);
+      ctx.fillStyle = style.core;
+      ctx.globalAlpha = 0.36;
+      ctx.fillRect(-inL * 0.85, 0, inL * 2.05, inW);
       ctx.globalAlpha = 1;
-
       ctx.strokeStyle = style.towerStroke;
-      ctx.globalAlpha = 0.65;
-      ctx.lineWidth = Math.max(0.24, 0.75 * strokeFactor);
-      ctx.beginPath();
-      ctx.arc(wx, wy, wtR * 0.54, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.globalAlpha = 0.78;
+      ctx.lineWidth = Math.max(0.28, 0.85 * strokeFactor);
+      ctx.strokeRect(-inL * 0.85, -inW, inL * 2.05, inW * 2);
       ctx.globalAlpha = 1;
 
-      // Subtle sunlit stone finial dot
-      ctx.fillStyle = '#e8dec5';
+      // Crisp pitched bastion watchtower roof ridge crest highlight
+      ctx.strokeStyle = '#efe5ce';
+      ctx.lineWidth = Math.max(0.32, 0.85 * strokeFactor);
       ctx.beginPath();
-      ctx.arc(wx - wtR * 0.14, wy - wtR * 0.14, Math.max(0.45, wtR * 0.18), 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(-inL * 0.62, 0);
+      ctx.lineTo(inL * 0.95, 0);
+      ctx.stroke();
+
+      ctx.restore();
     }
   }
 

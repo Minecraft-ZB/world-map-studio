@@ -789,12 +789,43 @@ export function buildThroughRiverWater(
       });
     }
 
+    // Connected riverbank timber dock piers anchored flush against outerQuayN / outerQuayS (clear of bridges!)
+    const northPiers: Vec2[][] = [];
+    for (const frac of [0.35, 0.50, 0.65]) {
+      const sN = samplePolylineAtT(northCl, frac);
+      if (northBridges.some((br) => dist(br.position, sN.point) < 30)) continue;
+      const idxN = clamp(Math.round(frac * (northHW.length - 1)), 0, northHW.length - 1);
+      const hwN = northHW[idxN] ?? branchHalfW;
+      const bankX = sN.point[0] + sN.normal[0] * (hwN + 2.2);
+      const bankY = sN.point[1] + sN.normal[1] * (hwN + 2.2);
+      const inX = -sN.normal[0];
+      const inY = -sN.normal[1];
+      const tx = sN.tangent[0];
+      const ty = sN.tangent[1];
+      const pLen = Math.min(13.5, hwN * 0.78);
+      const pHW = 2.6;
+      for (const fOff of [-5.2, 5.2]) {
+        const bx = bankX + tx * fOff;
+        const by = bankY + ty * fOff;
+        northPiers.push(
+          closeRing(
+            roundRing([
+              [bx - tx * pHW, by - ty * pHW],
+              [bx + tx * pHW, by + ty * pHW],
+              [bx + inX * pLen + tx * pHW, by + inY * pLen + ty * pHW],
+              [bx + inX * pLen - tx * pHW, by + inY * pLen - ty * pHW],
+            ]),
+          ),
+        );
+      }
+    }
     const wfNorth: StreetWaterFeature = {
       id: 'wf-main-river',
       kind: 'river',
       polygon: northPoly,
       centerline: northCl,
       bridges: northBridges,
+      piers: northPiers,
       riverWidths: northHW.map((hw) => r2(hw * 2)),
     };
     const wfSouth: StreetWaterFeature = {
@@ -874,18 +905,47 @@ export function buildThroughRiverWater(
     halfWidths.map((hw) => -(hw + quayGap)),
   ).filter((_, i) => i % 2 === 0 || i === centerline.length - 1);
 
-  // Non-uniform organic river crossings favoring natural narrows INSIDE the urban core (NOT stranded out in farmland!)
+  // Compute true urban river reach strictly inside the walled core footprint (rx * 0.84, ry * 0.84)
+  // so river bridges & waterfront piers NEVER spawn stranded out in western/eastern farmland!
+  const urbRx = Math.max(120, width * config.rxRatio * 0.84);
+  const urbRy = Math.max(95, height * config.ryRatio * 0.84);
+  let tUrbanLo = 1;
+  let tUrbanHi = 0;
+  for (let i = 0; i <= samples; i += 1) {
+    const pt = centerline[i];
+    const nxU = (pt[0] - coreCenter[0]) / urbRx;
+    const nyU = (pt[1] - coreCenter[1]) / urbRy;
+    if (nxU * nxU + nyU * nyU <= 1.0) {
+      const ft = i / samples;
+      if (ft < tUrbanLo) tUrbanLo = ft;
+      if (ft > tUrbanHi) tUrbanHi = ft;
+    }
+  }
+  if (tUrbanHi - tUrbanLo < 0.22) {
+    tUrbanLo = 0.28;
+    tUrbanHi = 0.72;
+  } else {
+    tUrbanLo = clamp(tUrbanLo + 0.02, 0.16, 0.65);
+    tUrbanHi = clamp(tUrbanHi - 0.02, Math.min(0.84, tUrbanLo + 0.22), 0.84);
+  }
+  const uSpan = tUrbanHi - tUrbanLo;
+  const winFromFrac = (f0: number, f1: number): [number, number] => [
+    clamp(tUrbanLo + uSpan * f0, 0.14, 0.86),
+    clamp(tUrbanLo + uSpan * f1, 0.14, 0.86),
+  ];
+
+  // Non-uniform organic river crossings favoring natural narrows strictly INSIDE the urban reach!
   const bridgeWindows: ReadonlyArray<[number, number]> = rng.chance(0.55)
     ? [
-        [0.28, 0.34],
-        [0.41, 0.47],
-        [0.54, 0.60],
-        [0.67, 0.73],
+        winFromFrac(0.06, 0.20),
+        winFromFrac(0.32, 0.46),
+        winFromFrac(0.56, 0.70),
+        winFromFrac(0.80, 0.94),
       ]
     : [
-        [0.29, 0.36],
-        [0.46, 0.54],
-        [0.65, 0.72],
+        winFromFrac(0.10, 0.24),
+        winFromFrac(0.43, 0.57),
+        winFromFrac(0.76, 0.90),
       ];
   const minSpacingU = Math.max(125 / Math.max(0.5, mpu), 102);
   const bridges: StreetBridgeSpec[] = [];
@@ -942,33 +1002,46 @@ export function buildThroughRiverWater(
     rng,
   );
 
-  // Crisp piers anchored flush onto riverbank quay curb extending into open river (clear of bridges)
+  // Connected multi-finger timber piers anchored flush onto urban riverbank quay curbs (strictly inside urban reach & clear of bridges)
   const piers: Vec2[][] = [];
-  for (const frac of [0.27, 0.49, 0.67, 0.77]) {
-    if (piers.length >= 3) break;
+  let dockGroups = 0;
+  const pierFracs = [
+    tUrbanLo + uSpan * 0.20,
+    tUrbanLo + uSpan * 0.44,
+    tUrbanLo + uSpan * 0.68,
+    tUrbanLo + uSpan * 0.84,
+  ];
+  for (const frac of pierFracs) {
+    if (dockGroups >= 3) break;
     const s = samplePolylineAtT(centerline, frac);
-    if (bridges.some((br) => dist(br.position, s.point) < 34)) continue;
+    if (bridges.some((br) => dist(br.position, s.point) < 36)) continue;
     const idx = clamp(Math.round(frac * (halfWidths.length - 1)), 0, halfWidths.length - 1);
     const hw = halfWidths[idx] ?? baseHalfW;
-    const side = piers.length % 2 === 0 ? 1 : -1;
-    const bankX = s.point[0] + s.normal[0] * side * (hw + 2.4);
-    const bankY = s.point[1] + s.normal[1] * side * (hw + 2.4);
+    const side = dockGroups % 2 === 0 ? 1 : -1;
+    const bankX = s.point[0] + s.normal[0] * side * (hw + quayGap * 0.55);
+    const bankY = s.point[1] + s.normal[1] * side * (hw + quayGap * 0.55);
     const inX = -s.normal[0] * side;
     const inY = -s.normal[1] * side;
     const tx = s.tangent[0];
     const ty = s.tangent[1];
-    const pLen = 14.5;
-    const pHW = 3.2;
-    piers.push(
-      closeRing(
-        roundRing([
-          [bankX - tx * pHW, bankY - ty * pHW],
-          [bankX + tx * pHW, bankY + ty * pHW],
-          [bankX + inX * pLen + tx * pHW, bankY + inY * pLen + ty * pHW],
-          [bankX + inX * pLen - tx * pHW, bankY + inY * pLen - ty * pHW],
-        ]),
-      ),
-    );
+    const pLen = Math.min(15.5, hw * 0.72 + quayGap * 0.55);
+    const pHW = 2.6;
+    // Emit twin parallel timber finger piers rooted flush against the commercial waterfront quay road
+    for (const fOff of [-5.8, 5.8]) {
+      const bx = bankX + tx * fOff;
+      const by = bankY + ty * fOff;
+      piers.push(
+        closeRing(
+          roundRing([
+            [bx - tx * pHW, by - ty * pHW],
+            [bx + tx * pHW, by + ty * pHW],
+            [bx + inX * pLen + tx * pHW, by + inY * pLen + ty * pHW],
+            [bx + inX * pLen - tx * pHW, by + inY * pLen - ty * pHW],
+          ]),
+        ),
+      );
+    }
+    dockGroups += 1;
   }
 
   const wf: StreetWaterFeature = {

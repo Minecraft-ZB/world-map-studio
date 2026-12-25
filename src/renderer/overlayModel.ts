@@ -35,7 +35,12 @@ import {
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
 } from './drawSymbols';
-import { getLabelLetterSpacing, layoutVisibleLabels } from './labels';
+import {
+  computeHudExclusionBoxes,
+  getLabelLetterSpacing,
+  layoutVisibleLabels,
+  resolveOverworldLabelHaloWidth,
+} from './labels';
 import { CLASSICAL_SERIF_FONT, pointInRing } from './streetLayoutGeometry';
 import {
   computeScaleBarMetrics,
@@ -824,8 +829,8 @@ export function buildInteractiveOverlayModel(
     }
   }
 
-  // 4. Realm / Region focus rings if selected or highlighted by host (surface layer only)
-  if (isSurface && remainingBudget > 0) {
+  // 4. Realm / Region focus rings if selected or highlighted by host (overworld surface layer only)
+  if (isSurface && !isStreetOrFloor && remainingBudget > 0) {
     if (visibility.realms) {
       for (const realm of scene.realms) {
         if (remainingBudget <= 0) break;
@@ -929,6 +934,26 @@ export function buildInteractiveOverlayModel(
         ];
 
     const filteredSourceLabels = sourceLabels.filter((lbl) => {
+      // Strict City / Overworld Label Isolation:
+      // On street-layout cities OR interior floor submaps, macro overworld polygon/water labels
+      // (`realms`, `provinces`, `regions`, and `water`) MUST be completely suppressed (0 macro labels).
+      // On street-layout cities, settlement labels are also drawn natively inside `drawStreetLayout`.
+      if (isStreetOrFloor) {
+        if (
+          lbl.layer === 'realms' ||
+          lbl.layer === 'provinces' ||
+          lbl.layer === 'regions' ||
+          lbl.style === 'realm' ||
+          lbl.style === 'province' ||
+          lbl.style === 'region' ||
+          lbl.style === 'water'
+        ) {
+          return false;
+        }
+        if (hasStreetLayout && lbl.layer === 'settlements') {
+          return false;
+        }
+      }
       if (lbl.layer === 'realms' && !visibility.realms) return false;
       if (lbl.layer === 'provinces') {
         if (visibility.provinces === false) return false;
@@ -936,8 +961,6 @@ export function buildInteractiveOverlayModel(
       }
       if (lbl.layer === 'settlements') {
         if (!visibility.settlements) return false;
-        // On street-layout cities, ALL landmark titles are drawn directly in classical serif
-        // by `drawStreetLayout`; suppress redundant parent/neighbor settlement labels entirely!
         if (hasStreetLayout) return false;
         if (effectiveSettlements.length > 0 && !projectedSettlementIds.has(lbl.entityId)) {
           return false;
@@ -952,6 +975,14 @@ export function buildInteractiveOverlayModel(
       return true;
     });
 
+    const hudExclusionBoxes =
+      visibility.decorations && !isStreetOrFloor
+        ? computeHudExclusionBoxes({
+            viewport,
+            scaleBarPixelWidth: scaleBar.pixelWidth,
+          })
+        : undefined;
+
     const laidOut = layoutVisibleLabels(
       filteredSourceLabels,
       viewport.scale,
@@ -961,6 +992,7 @@ export function buildInteractiveOverlayModel(
         boostedEntityIds: boostedIds,
         disableZoomFiltering: isStreetOrFloor,
         themeId: theme.id,
+        exclusionBoxes: hudExclusionBoxes,
       },
     );
 
@@ -994,19 +1026,23 @@ export function buildInteractiveOverlayModel(
         letterSpacing: getLabelLetterSpacing(lbl, theme.id),
         fill: resolveLabelColor(lbl, theme),
         haloColor: theme.typography.haloColor,
-        haloWidth: theme.typography.haloWidth,
+        haloWidth: resolveOverworldLabelHaloWidth(lbl.style, theme.typography.haloWidth),
         italic: Boolean(lbl.italic || lbl.style === 'water'),
         uppercase: Boolean(lbl.uppercase),
         opacity:
           lbl.style === 'realm'
             ? theme.isDark
               ? 0.96
-              : 0.88
+              : 0.93
             : lbl.style === 'province'
               ? theme.isDark
-                ? 0.9
-                : 0.84
-              : 0.96,
+                ? 0.92
+                : 0.89
+              : lbl.style === 'region'
+                ? theme.isDark
+                  ? 0.94
+                  : 0.92
+                : 0.97,
         selected,
         highlighted,
       });

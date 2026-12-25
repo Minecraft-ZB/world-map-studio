@@ -32,11 +32,13 @@ import {
 } from '../../renderer';
 import {
   CUSTOM_GEOGRAPHY_EXTENSION_KEY,
+  MAX_META_DESCRIPTION_LENGTH,
   createDefaultBuildingZLayers,
   createDefaultWorldZLayers,
   type AtlasManifest,
   type BBox,
   type BackdropImageConfig,
+  type BoundaryAnchor,
   type CityBlueprintSpec,
   type CityLandmarkCategory,
   type CityLandmarkSpec,
@@ -46,19 +48,23 @@ import {
   type CustomGeographyExtension,
   type EraPresetId,
   type MapDocumentV1,
+  type MapLayers,
   type MapScaleConfig,
   type OptionalLayerId,
   type ProvinceEntity,
   type RenderScene,
   type RenderedCityLandmark,
   type RoadDensityTier,
+  type RouteEntity,
   type SettlementEntity,
   type SettlementKind,
+  type SingleWorldMutation,
   type StreetLayoutScene,
   type ThemeId,
   type TransientOverlayPin,
   type Vec2,
   type ViewportTransform,
+  type WorldMutation,
   type ZLayer,
 } from '../../schema';
 import { DEFAULT_THEME_ID } from '../../themes';
@@ -69,6 +75,669 @@ export { queryWorldbookForCity };
 export const DEFAULT_STUDIO_SEED = 'emerald-crown-108';
 export const TOUCH_BRUSH_HINT_KEY = 'wms_touch_brush_hint_dismissed_v1';
 export const TIMELINE_PLAYBACK_INTERVAL_MS = 1800;
+
+export const MAX_PERSISTED_META_DESCRIPTION_LENGTH = MAX_META_DESCRIPTION_LENGTH;
+export const MAX_PERSISTED_TITLE_LENGTH = 200;
+export const MAX_PERSISTED_LABEL_LENGTH = 200;
+export const MAX_PERSISTED_ZLAYER_LABEL_LENGTH = 120;
+
+const VALID_HEX_COLOR_REGEX = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+/**
+ * Truncates any text to `maxLength` characters cleanly (handling non-strings safely).
+ */
+export function sanitizeBoundedText(value: unknown, maxLength: number): string {
+  if (typeof value !== 'string') return '';
+  if (maxLength <= 0) return '';
+  return value.length <= maxLength ? value : value.slice(0, maxLength);
+}
+
+/**
+ * Produces a non-empty, trimmed, single-line bounded label for titles, entity names,
+ * region names, and boundary anchors so worldbook-derived or user-edited fields never fail
+ * Zod `min(1)` / `max(...)` constraints.
+ */
+export function sanitizeNonEmptyLabel(
+  value: unknown,
+  fallback: string,
+  maxLength = MAX_PERSISTED_LABEL_LENGTH,
+): string {
+  const raw = typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim() : '';
+  const safeFallback =
+    typeof fallback === 'string' && fallback.trim().length > 0 ? fallback.trim() : '未命名';
+  const chosen = raw.length > 0 ? raw : safeFallback;
+  return chosen.length <= maxLength ? chosen : chosen.slice(0, maxLength).trim() || safeFallback.slice(0, maxLength);
+}
+
+export function sanitizeBoundaryAnchor(
+  anchor: BoundaryAnchor,
+  index = 0,
+): BoundaryAnchor {
+  const safeId = sanitizeNonEmptyLabel(anchor.id, `anchor_${index + 1}`, 128);
+  const safeLabel = sanitizeNonEmptyLabel(anchor.label, `外部通道 ${index + 1}`, MAX_PERSISTED_LABEL_LENGTH);
+  const next: BoundaryAnchor = {
+    ...anchor,
+    id: safeId,
+    label: safeLabel,
+    edgeOffset: Number.isFinite(anchor.edgeOffset)
+      ? Math.max(0, Math.min(1, anchor.edgeOffset))
+      : 0.5,
+    angleRad: Number.isFinite(anchor.angleRad) ? anchor.angleRad : 0,
+  };
+  if (anchor.targetName !== undefined) {
+    next.targetName = sanitizeBoundedText(anchor.targetName, MAX_PERSISTED_LABEL_LENGTH);
+  }
+  if (anchor.parentRouteId !== undefined && !anchor.parentRouteId.trim()) {
+    delete next.parentRouteId;
+  }
+  if (anchor.parentEntityId !== undefined && !anchor.parentEntityId.trim()) {
+    delete next.parentEntityId;
+  }
+  return next;
+}
+
+function sanitizeBackdropConfigForPersistence(
+  backdrop: BackdropImageConfig | null | undefined,
+): BackdropImageConfig | null | undefined {
+  if (!backdrop) return backdrop;
+  const next: BackdropImageConfig = {
+    ...backdrop,
+    assetId: sanitizeNonEmptyLabel(backdrop.assetId, 'ast_backdrop', 128),
+    hash: sanitizeNonEmptyLabel(backdrop.hash, 'hash_unknown', 128),
+    mimeType: sanitizeNonEmptyLabel(backdrop.mimeType, 'image/png', 128),
+    width: Number.isFinite(backdrop.width) && backdrop.width >= 1 ? Math.round(backdrop.width) : 1,
+    height: Number.isFinite(backdrop.height) && backdrop.height >= 1 ? Math.round(backdrop.height) : 1,
+    byteSize:
+      Number.isFinite(backdrop.byteSize) && backdrop.byteSize >= 0
+        ? Math.round(backdrop.byteSize)
+        : 0,
+    opacity: Number.isFinite(backdrop.opacity)
+      ? Math.max(0, Math.min(1, backdrop.opacity))
+      : 1,
+    brightness: Number.isFinite(backdrop.brightness)
+      ? Math.max(0, Math.min(3, backdrop.brightness))
+      : 1,
+  };
+  if (next.previewUrl !== undefined && !next.previewUrl.trim()) {
+    delete next.previewUrl;
+  }
+  if (
+    next.calibratedUnitsPerLogicalUnit !== undefined &&
+    (!Number.isFinite(next.calibratedUnitsPerLogicalUnit) ||
+      next.calibratedUnitsPerLogicalUnit <= 0)
+  ) {
+    delete next.calibratedUnitsPerLogicalUnit;
+  }
+  return next;
+}
+
+function sanitizeSettlementListForPersistence(
+  settlements: SettlementEntity[] | undefined,
+): SettlementEntity[] {
+  if (!Array.isArray(settlements)) return [];
+  return settlements.map((s, idx) => {
+    const next: SettlementEntity = {
+      ...s,
+      id: sanitizeNonEmptyLabel(s.id, `stl_${idx + 1}`, 128),
+      name: sanitizeNonEmptyLabel(s.name, `聚落 ${idx + 1}`, MAX_PERSISTED_LABEL_LENGTH),
+      importance: Number.isFinite(s.importance)
+        ? Math.max(1, Math.min(5, s.importance))
+        : 2,
+    };
+    if (next.population !== undefined) {
+      next.population =
+        Number.isFinite(next.population) && next.population >= 0
+          ? Math.round(next.population)
+          : 0;
+    }
+    return next;
+  });
+}
+
+function sanitizeRouteListForPersistence(routes: RouteEntity[] | undefined): RouteEntity[] {
+  if (!Array.isArray(routes)) return [];
+  const sanitized: RouteEntity[] = [];
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    if (!r) continue;
+    let waypoints = Array.isArray(r.waypoints) ? r.waypoints : [];
+    if (waypoints.length === 1) {
+      waypoints = [waypoints[0], [waypoints[0][0], waypoints[0][1]]];
+    }
+    if (waypoints.length < 2) {
+      continue;
+    }
+    const next: RouteEntity = {
+      ...r,
+      id: sanitizeNonEmptyLabel(r.id, `rte_${i + 1}`, 128),
+      name: sanitizeNonEmptyLabel(r.name, `路线 ${i + 1}`, MAX_PERSISTED_LABEL_LENGTH),
+      waypoints,
+    };
+    if (next.progress !== undefined) {
+      next.progress = Number.isFinite(next.progress)
+        ? Math.max(0, Math.min(1, next.progress))
+        : 0;
+    }
+    sanitized.push(next);
+  }
+  return sanitized;
+}
+
+function sanitizeLayersForPersistence(layers: MapLayers): MapLayers {
+  const safeRegions = (Array.isArray(layers.regions) ? layers.regions : []).map((reg, idx) => ({
+    ...reg,
+    id: sanitizeNonEmptyLabel(reg.id, `reg_${idx + 1}`, 128),
+    name: sanitizeNonEmptyLabel(reg.name, `区域 ${idx + 1}`, MAX_PERSISTED_LABEL_LENGTH),
+  }));
+
+  const safeRealms = (Array.isArray(layers.realms) ? layers.realms : []).map((rlm, idx) => {
+    const next = {
+      ...rlm,
+      id: sanitizeNonEmptyLabel(rlm.id, `rlm_${idx + 1}`, 128),
+      name: sanitizeNonEmptyLabel(rlm.name, `势力 ${idx + 1}`, MAX_PERSISTED_LABEL_LENGTH),
+      color: VALID_HEX_COLOR_REGEX.test(rlm.color ?? '') ? rlm.color : '#4f6d7a',
+    };
+    if (next.borderColor !== undefined && !VALID_HEX_COLOR_REGEX.test(next.borderColor)) {
+      delete next.borderColor;
+    }
+    return next;
+  });
+
+  const safeProvinces = Array.isArray(layers.provinces)
+    ? layers.provinces.map((prov, idx) => {
+        const next = {
+          ...prov,
+          id: sanitizeNonEmptyLabel(prov.id, `prov_${idx + 1}`, 128),
+          name: sanitizeNonEmptyLabel(prov.name, `行省 ${idx + 1}`, MAX_PERSISTED_LABEL_LENGTH),
+        };
+        if (next.color !== undefined && !VALID_HEX_COLOR_REGEX.test(next.color)) {
+          delete next.color;
+        }
+        return next;
+      })
+    : undefined;
+
+  const safeAnnotations = (Array.isArray(layers.annotations) ? layers.annotations : []).map(
+    (ann, idx) => {
+      const next = {
+        ...ann,
+        id: sanitizeNonEmptyLabel(ann.id, `ann_${idx + 1}`, 128),
+        text: typeof ann.text === 'string' ? ann.text : '',
+      };
+      if (next.targetRef && !next.targetRef.entityId?.trim()) {
+        next.targetRef = null;
+      }
+      if (next.style) {
+        const style = { ...next.style };
+        if (style.icon !== undefined) style.icon = sanitizeBoundedText(style.icon, 64);
+        if (style.badge !== undefined) style.badge = sanitizeBoundedText(style.badge, 64);
+        if (style.fontSize !== undefined) {
+          style.fontSize =
+            Number.isFinite(style.fontSize) && style.fontSize > 0
+              ? Math.min(128, style.fontSize)
+              : 14;
+        }
+        next.style = style;
+      }
+      return next;
+    },
+  );
+
+  return {
+    regions: safeRegions,
+    realms: safeRealms,
+    ...(safeProvinces !== undefined ? { provinces: safeProvinces } : {}),
+    settlements: sanitizeSettlementListForPersistence(layers.settlements),
+    routes: sanitizeRouteListForPersistence(layers.routes),
+    annotations: safeAnnotations,
+  };
+}
+
+function sanitizeSingleMutationForPersistence(mut: SingleWorldMutation): SingleWorldMutation {
+  switch (mut.type) {
+    case 'meta:update': {
+      const nextPatch = { ...mut.patch };
+      if (nextPatch.title !== undefined) {
+        nextPatch.title = sanitizeNonEmptyLabel(
+          nextPatch.title,
+          '未命名地图',
+          MAX_PERSISTED_TITLE_LENGTH,
+        );
+      }
+      if (nextPatch.description !== undefined) {
+        nextPatch.description = sanitizeBoundedText(
+          nextPatch.description,
+          MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+        );
+      }
+      if (nextPatch.author !== undefined) {
+        nextPatch.author = sanitizeBoundedText(nextPatch.author, 200);
+      }
+      if (nextPatch.license !== undefined) {
+        nextPatch.license = sanitizeBoundedText(nextPatch.license, 128);
+      }
+      if (Array.isArray(nextPatch.tags)) {
+        nextPatch.tags = nextPatch.tags
+          .filter((t): t is string => typeof t === 'string')
+          .slice(0, 64)
+          .map((t) => sanitizeBoundedText(t, 64));
+      }
+      return { ...mut, patch: nextPatch };
+    }
+    case 'settlement:create':
+      return {
+        ...mut,
+        settlement: {
+          ...mut.settlement,
+          name: sanitizeNonEmptyLabel(mut.settlement.name, '未命名聚落', MAX_PERSISTED_LABEL_LENGTH),
+        },
+      };
+    case 'realm:create':
+      return {
+        ...mut,
+        realm: {
+          ...mut.realm,
+          name: sanitizeNonEmptyLabel(mut.realm.name, '未命名势力', MAX_PERSISTED_LABEL_LENGTH),
+          color: VALID_HEX_COLOR_REGEX.test(mut.realm.color ?? '') ? mut.realm.color : '#4f6d7a',
+        },
+      };
+    case 'route:create':
+      return {
+        ...mut,
+        route: {
+          ...mut.route,
+          name: sanitizeNonEmptyLabel(mut.route.name, '未命名路线', MAX_PERSISTED_LABEL_LENGTH),
+        },
+      };
+    case 'province:create':
+      return {
+        ...mut,
+        province: {
+          ...mut.province,
+          name: sanitizeNonEmptyLabel(mut.province.name, '未命名行省', MAX_PERSISTED_LABEL_LENGTH),
+        },
+      };
+    case 'region:upsert':
+      return {
+        ...mut,
+        region: {
+          ...mut.region,
+          name: sanitizeNonEmptyLabel(mut.region.name, '未命名区域', MAX_PERSISTED_LABEL_LENGTH),
+        },
+      };
+    case 'geography:add_river':
+      return {
+        ...mut,
+        river: {
+          ...mut.river,
+          ...(mut.river.name !== undefined
+            ? { name: sanitizeBoundedText(mut.river.name, MAX_PERSISTED_LABEL_LENGTH) }
+            : {}),
+        },
+      };
+    case 'geography:add_lake':
+      return {
+        ...mut,
+        lake: {
+          ...mut.lake,
+          ...(mut.lake.name !== undefined
+            ? { name: sanitizeBoundedText(mut.lake.name, MAX_PERSISTED_LABEL_LENGTH) }
+            : {}),
+        },
+      };
+    default:
+      return mut;
+  }
+}
+
+function sanitizeEventMutationForPersistence(mutation: WorldMutation): WorldMutation {
+  if (mutation.type === 'world:batch') {
+    const rawList = Array.isArray(mutation.mutations) ? mutation.mutations : [];
+    if (rawList.length === 0) {
+      return { type: 'meta:update', patch: {} };
+    }
+    return {
+      ...mutation,
+      mutations: rawList.slice(0, 200).map(sanitizeSingleMutationForPersistence),
+    };
+  }
+  return sanitizeSingleMutationForPersistence(mutation);
+}
+
+/**
+ * Defensively clones and sanitizes non-fatal schema-sensitive fields on a `MapDocumentV1`
+ * (truncates overlong `meta.description` / `meta.title` / entity names / boundary anchor labels,
+ * fills empty required names with safe defaults, and repairs empty/overlong `world:batch` logs)
+ * so valid user edits and 300+ entry worldbook rebuilds are never dropped during autosave.
+ */
+export function sanitizeDocumentForPersistence(doc: MapDocumentV1): MapDocumentV1 {
+  const copy = deepClone(doc);
+  const nowIso = new Date().toISOString();
+
+  copy.meta = {
+    ...copy.meta,
+    id: sanitizeNonEmptyLabel(copy.meta?.id, 'map_recovered', 128),
+    title: sanitizeNonEmptyLabel(copy.meta?.title, '未命名地图', MAX_PERSISTED_TITLE_LENGTH),
+    description: sanitizeBoundedText(
+      copy.meta?.description,
+      MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+    ),
+    author: sanitizeBoundedText(copy.meta?.author, 200),
+    tags: Array.isArray(copy.meta?.tags)
+      ? copy.meta.tags
+          .filter((t): t is string => typeof t === 'string')
+          .slice(0, 64)
+          .map((t) => sanitizeBoundedText(t, 64))
+      : [],
+    license: sanitizeBoundedText(copy.meta?.license ?? 'CC-BY-4.0', 128) || 'CC-BY-4.0',
+    createdAt: sanitizeNonEmptyLabel(copy.meta?.createdAt, nowIso, 64),
+    updatedAt: sanitizeNonEmptyLabel(copy.meta?.updatedAt, nowIso, 64),
+    appVersion: sanitizeNonEmptyLabel(copy.meta?.appVersion, '0.1.0', 64),
+  };
+
+  if (copy.generator) {
+    copy.generator = {
+      ...copy.generator,
+      engineVersion: sanitizeNonEmptyLabel(copy.generator.engineVersion, '1.0.0', 64),
+      seed: sanitizeNonEmptyLabel(copy.generator.seed, DEFAULT_STUDIO_SEED, 256),
+      params: {
+        ...copy.generator.params,
+        cellCount: Number.isFinite(copy.generator.params?.cellCount)
+          ? Math.max(16, Math.min(50_000, Math.round(copy.generator.params.cellCount)))
+          : 4500,
+        seaLevel: Number.isFinite(copy.generator.params?.seaLevel)
+          ? Math.max(0, Math.min(1, copy.generator.params.seaLevel))
+          : 0.45,
+        roughness: Number.isFinite(copy.generator.params?.roughness)
+          ? Math.max(0, Math.min(1, copy.generator.params.roughness))
+          : 0.5,
+        moisture: Number.isFinite(copy.generator.params?.moisture)
+          ? Math.max(0, Math.min(1, copy.generator.params.moisture))
+          : 0.55,
+        realmCount: Number.isFinite(copy.generator.params?.realmCount)
+          ? Math.max(0, Math.min(32, Math.round(copy.generator.params.realmCount)))
+          : 0,
+        settlementDensity: Number.isFinite(copy.generator.params?.settlementDensity)
+          ? Math.max(0, Math.min(1, copy.generator.params.settlementDensity))
+          : 0.5,
+      },
+    };
+  }
+
+  if (copy.view) {
+    const rawZoom = copy.view.viewport?.zoom;
+    const safeZoom =
+      Number.isFinite(rawZoom) && rawZoom > 0 ? Math.min(64, Math.max(0.01, rawZoom)) : 1;
+    copy.view = {
+      ...copy.view,
+      viewport: {
+        center: copy.view.viewport?.center ?? [
+          (copy.coordinateSystem?.width ?? 1600) * 0.5,
+          (copy.coordinateSystem?.height ?? 1000) * 0.5,
+        ],
+        zoom: safeZoom,
+      },
+      backdrop: sanitizeBackdropConfigForPersistence(copy.view.backdrop),
+    };
+    if (copy.view.activeZLayerId !== undefined && !copy.view.activeZLayerId.trim()) {
+      delete copy.view.activeZLayerId;
+    }
+    if (copy.view.onionSkin) {
+      copy.view.onionSkin = {
+        ...copy.view.onionSkin,
+        opacity: Number.isFinite(copy.view.onionSkin.opacity)
+          ? Math.max(0, Math.min(1, copy.view.onionSkin.opacity))
+          : 0.25,
+      };
+      if (
+        copy.view.onionSkin.targetZLayerId !== undefined &&
+        !copy.view.onionSkin.targetZLayerId.trim()
+      ) {
+        delete copy.view.onionSkin.targetZLayerId;
+      }
+    }
+  }
+
+  copy.layers = sanitizeLayersForPersistence(copy.layers);
+
+  if (copy.assets && typeof copy.assets === 'object') {
+    for (const [assetKey, asset] of Object.entries(copy.assets)) {
+      if (!asset || typeof asset !== 'object') continue;
+      if (!asset.id?.trim()) {
+        asset.id = sanitizeNonEmptyLabel(assetKey, 'ast_recovered', 128);
+      }
+      if (!asset.mimeType?.trim()) {
+        asset.mimeType = 'application/octet-stream';
+      }
+      if (asset.dataUrl !== undefined && !asset.dataUrl.trim()) {
+        delete asset.dataUrl;
+      }
+    }
+  }
+
+  if (Array.isArray(copy.zLayers)) {
+    copy.zLayers = copy.zLayers.map((layer, idx) => {
+      const next: ZLayer = {
+        ...layer,
+        id: sanitizeNonEmptyLabel(layer.id, `zlayer_${idx + 1}`, 128),
+        label: sanitizeNonEmptyLabel(
+          layer.label,
+          layer.id || `图层 ${idx + 1}`,
+          MAX_PERSISTED_ZLAYER_LABEL_LENGTH,
+        ),
+      };
+      if (next.settlements) {
+        next.settlements = sanitizeSettlementListForPersistence(next.settlements);
+      }
+      if (next.routes) {
+        next.routes = sanitizeRouteListForPersistence(next.routes);
+      }
+      if (next.annotations) {
+        next.annotations = next.annotations.map((ann, annIdx) => ({
+          ...ann,
+          id: sanitizeNonEmptyLabel(ann.id, `zann_${annIdx + 1}`, 128),
+          text: typeof ann.text === 'string' ? ann.text : '',
+        }));
+      }
+      if (next.backdrop) {
+        next.backdrop =
+          sanitizeBackdropConfigForPersistence(next.backdrop) ?? undefined;
+      }
+      return next;
+    });
+  }
+
+  if (Array.isArray(copy.verticalPortals)) {
+    copy.verticalPortals = copy.verticalPortals.map((portal, idx) => ({
+      ...portal,
+      id: sanitizeNonEmptyLabel(portal.id, `portal_${idx + 1}`, 128),
+      label: sanitizeNonEmptyLabel(
+        portal.label,
+        `通道 ${idx + 1}`,
+        MAX_PERSISTED_ZLAYER_LABEL_LENGTH,
+      ),
+      fromZLayerId: sanitizeNonEmptyLabel(portal.fromZLayerId, 'surface', 128),
+      toZLayerId: sanitizeNonEmptyLabel(portal.toZLayerId, 'surface', 128),
+    }));
+  }
+
+  if (copy.extensions && typeof copy.extensions === 'object') {
+    const atlasExt = copy.extensions['wms.atlas'] as
+      | { boundaryAnchors?: BoundaryAnchor[] }
+      | undefined;
+    if (atlasExt && Array.isArray(atlasExt.boundaryAnchors)) {
+      atlasExt.boundaryAnchors = atlasExt.boundaryAnchors.map((a, idx) =>
+        sanitizeBoundaryAnchor(a, idx),
+      );
+    }
+    const geoExt = copy.extensions[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+      | CustomGeographyExtension
+      | undefined;
+    if (geoExt && typeof geoExt === 'object') {
+      if (Array.isArray(geoExt.rivers)) {
+        geoExt.rivers = geoExt.rivers.map((r, idx) => ({
+          ...r,
+          id: sanitizeNonEmptyLabel(r.id, `river_${idx + 1}`, 128),
+          ...(r.name !== undefined
+            ? { name: sanitizeBoundedText(r.name, MAX_PERSISTED_LABEL_LENGTH) }
+            : {}),
+        }));
+      }
+      if (Array.isArray(geoExt.lakes)) {
+        geoExt.lakes = geoExt.lakes.map((l, idx) => ({
+          ...l,
+          id: sanitizeNonEmptyLabel(l.id, `lake_${idx + 1}`, 128),
+          ...(l.name !== undefined
+            ? { name: sanitizeBoundedText(l.name, MAX_PERSISTED_LABEL_LENGTH) }
+            : {}),
+        }));
+      }
+    }
+  }
+
+  if (copy.timeline) {
+    const sanitizeSnap = (
+      snap: MapDocumentV1['timeline']['base'],
+      fallbackId: string,
+      fallbackLabel: string,
+    ): MapDocumentV1['timeline']['base'] => ({
+      ...snap,
+      id: sanitizeNonEmptyLabel(snap.id, fallbackId, 128),
+      label: sanitizeNonEmptyLabel(snap.label, fallbackLabel, MAX_PERSISTED_LABEL_LENGTH),
+      createdAt: sanitizeNonEmptyLabel(snap.createdAt, nowIso, 64),
+      state: {
+        ...snap.state,
+        layers: sanitizeLayersForPersistence(snap.state.layers),
+      },
+    });
+
+    copy.timeline = {
+      ...copy.timeline,
+      base: sanitizeSnap(copy.timeline.base, 'base', '初版世界'),
+      snapshots: Array.isArray(copy.timeline.snapshots)
+        ? copy.timeline.snapshots.map((s, idx) =>
+            sanitizeSnap(s, `snap_${idx + 1}`, `第 ${idx + 1} 章`),
+          )
+        : [],
+      activeSnapshotId: sanitizeNonEmptyLabel(copy.timeline.activeSnapshotId, 'base', 128),
+      eventLog: Array.isArray(copy.timeline.eventLog)
+        ? copy.timeline.eventLog.map((entry, idx) => ({
+            ...entry,
+            id: sanitizeNonEmptyLabel(entry.id, `evt_${idx + 1}`, 128),
+            timestamp: sanitizeNonEmptyLabel(entry.timestamp, nowIso, 64),
+            summary: typeof entry.summary === 'string' ? entry.summary : '',
+            mutation: sanitizeEventMutationForPersistence(entry.mutation),
+          }))
+        : [],
+    };
+  }
+
+  return copy;
+}
+
+/**
+ * Defensively clones and sanitizes an `AtlasManifest` before persistence so overlong
+ * titles, seeds, or boundary anchor labels never fail `validateAtlasManifest`.
+ */
+export function sanitizeAtlasManifestForPersistence(
+  manifest: AtlasManifest,
+): AtlasManifest {
+  const copy = deepClone(manifest);
+  const nowIso = new Date().toISOString();
+  copy.title = sanitizeNonEmptyLabel(copy.title, '未命名图谱', MAX_PERSISTED_TITLE_LENGTH);
+  copy.createdAt = sanitizeNonEmptyLabel(copy.createdAt, nowIso, 64);
+  copy.updatedAt = sanitizeNonEmptyLabel(copy.updatedAt, nowIso, 64);
+  if (copy.nodes && typeof copy.nodes === 'object') {
+    for (const [nodeId, stub] of Object.entries(copy.nodes)) {
+      if (!stub) continue;
+      stub.nodeId = sanitizeNonEmptyLabel(stub.nodeId, nodeId, 128);
+      stub.worldKey = sanitizeNonEmptyLabel(stub.worldKey, 'main', 128);
+      stub.title = sanitizeNonEmptyLabel(stub.title, '未命名地图', MAX_PERSISTED_TITLE_LENGTH);
+      stub.seed = sanitizeNonEmptyLabel(stub.seed, DEFAULT_STUDIO_SEED, 256);
+      stub.generatorId = sanitizeNonEmptyLabel(stub.generatorId, 'procedural-world', 128);
+      if (Array.isArray(stub.boundaryAnchors)) {
+        stub.boundaryAnchors = stub.boundaryAnchors.map((a, idx) =>
+          sanitizeBoundaryAnchor(a, idx),
+        );
+      }
+    }
+  }
+  return copy;
+}
+
+function collectDocHashesIntoSet(
+  doc: MapDocumentV1 | null | undefined,
+  target: Set<string>,
+): void {
+  if (!doc || typeof doc !== 'object') return;
+  if (doc.assets && typeof doc.assets === 'object') {
+    for (const record of Object.values(doc.assets)) {
+      if (!record) continue;
+      if (record.hash) target.add(record.hash);
+      if (record.tilePyramid?.overviewHash) {
+        target.add(record.tilePyramid.overviewHash);
+      }
+      if (Array.isArray(record.tilePyramid?.levels)) {
+        for (const lvl of record.tilePyramid.levels) {
+          if (!lvl?.tiles) continue;
+          for (const tileHash of Object.values(lvl.tiles)) {
+            if (tileHash) target.add(tileHash);
+          }
+        }
+      }
+    }
+  }
+  const backdrops = [
+    doc.view?.backdrop ?? null,
+    ...(Array.isArray(doc.zLayers) ? doc.zLayers.map((z) => z.backdrop ?? null) : []),
+  ];
+  for (const bp of backdrops) {
+    if (!bp) continue;
+    if (bp.hash) target.add(bp.hash);
+    if (bp.tilePyramid?.overviewHash) {
+      target.add(bp.tilePyramid.overviewHash);
+    }
+    if (Array.isArray(bp.tilePyramid?.levels)) {
+      for (const lvl of bp.tilePyramid.levels) {
+        if (!lvl?.tiles) continue;
+        for (const tileHash of Object.values(lvl.tiles)) {
+          if (tileHash) target.add(tileHash);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Collects every binary blob hash referenced by current in-memory studio state
+ * (`nodesById`, active `doc`, `liveBackdropHash`, plus optional `extraHashes`) so
+ * background orphan-blob GC NEVER deletes unsaved or newly swapped backdrop assets.
+ */
+export function collectInMemoryProtectedBlobHashes(
+  nodesById?: Record<string, MapDocumentV1> | null,
+  activeDoc?: MapDocumentV1 | null,
+  liveBackdropHash?: string | null,
+  extraHashes?: Iterable<string>,
+): Set<string> {
+  const protectedSet = new Set<string>();
+  if (nodesById && typeof nodesById === 'object') {
+    for (const nodeDoc of Object.values(nodesById)) {
+      collectDocHashesIntoSet(nodeDoc, protectedSet);
+    }
+  }
+  collectDocHashesIntoSet(activeDoc, protectedSet);
+  if (liveBackdropHash && liveBackdropHash.trim().length > 0) {
+    protectedSet.add(liveBackdropHash);
+  }
+  if (extraHashes) {
+    for (const h of extraHashes) {
+      if (h && h.trim().length > 0) {
+        protectedSet.add(h);
+      }
+    }
+  }
+  return protectedSet;
+}
 
 export function readTouchBrushHintDismissed(): boolean {
   if (typeof window === 'undefined') return false;
@@ -879,12 +1548,22 @@ export function buildCityBlueprintFromWorldbookQuery(
     preferredStackMode?: CityStackMode;
   },
 ): CityBlueprintSpec {
-  const cleanTitle =
+  const cleanTitle = sanitizeNonEmptyLabel(
     stripCityMapSuffixes(options.cityTitle) ||
-    options.cityTitle.trim() ||
-    queryRes.cityName;
-  const displayTitle = options.cityTitle.trim() || cleanTitle;
-  const nextPrompt = queryRes.promptForBlueprint || queryRes.aggregatedText;
+      options.cityTitle.trim() ||
+      queryRes.cityName,
+    '未命名城池',
+    MAX_PERSISTED_TITLE_LENGTH,
+  );
+  const displayTitle = sanitizeNonEmptyLabel(
+    options.cityTitle.trim() || cleanTitle,
+    cleanTitle,
+    MAX_PERSISTED_TITLE_LENGTH,
+  );
+  const nextPrompt = sanitizeBoundedText(
+    queryRes.promptForBlueprint || queryRes.aggregatedText,
+    MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+  );
   const parsed = parseCityBlueprintPrompt(nextPrompt, {
     title: cleanTitle,
     settlementKind: options.settlementKind,
@@ -896,11 +1575,16 @@ export function buildCityBlueprintFromWorldbookQuery(
   let lmSeq = 1;
 
   for (const lm of queryRes.landmarks) {
-    const cleanName = lm.name.trim();
+    const rawCleanName = lm.name.replace(/[\r\n\t]+/g, ' ').trim();
+    const cleanName = sanitizeBoundedText(rawCleanName, 120).trim();
     const key = cleanName.toLowerCase();
     if (!cleanName || seenLmKeys.has(key)) continue;
     seenLmKeys.add(key);
     const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
+    const safeSummary =
+      lm.summary !== undefined
+        ? sanitizeBoundedText(lm.summary, 600)
+        : meta?.defaultSummary;
     realLandmarks.push({
       id: `wb_lm_${lmSeq++}`,
       name: cleanName,
@@ -910,20 +1594,24 @@ export function buildCityBlueprintFromWorldbookQuery(
       districtHint: meta?.defaultDistrict,
       ...(lm.ringHint ? { ringHint: lm.ringHint } : {}),
       ...(lm.compassHint ? { compassHint: lm.compassHint } : {}),
-      summary: lm.summary ?? meta?.defaultSummary,
+      summary: safeSummary,
     });
   }
 
   if (realLandmarks.length === 0 && nextPrompt) {
     const promptLower = nextPrompt.toLowerCase();
     for (const plm of parsed.landmarks) {
-      const cleanName = plm.name.trim();
+      const cleanName = sanitizeBoundedText(
+        plm.name.replace(/[\r\n\t]+/g, ' ').trim(),
+        120,
+      ).trim();
       const key = cleanName.toLowerCase();
       if (!cleanName || seenLmKeys.has(key) || !promptLower.includes(key)) continue;
       seenLmKeys.add(key);
       realLandmarks.push({
         ...plm,
         id: `wb_lm_${lmSeq++}`,
+        name: cleanName,
       });
     }
   }
@@ -936,7 +1624,10 @@ export function buildCityBlueprintFromWorldbookQuery(
 
   if (queryRes.namedStreetHints && queryRes.namedStreetHints.length > 0) {
     for (const stHint of queryRes.namedStreetHints) {
-      const clean = stHint.name.trim();
+      const clean = sanitizeBoundedText(
+        stHint.name.replace(/[\r\n\t]+/g, ' ').trim(),
+        120,
+      ).trim();
       const key = clean.toLowerCase();
       if (!clean || seenStreetKeys.has(key)) continue;
       seenStreetKeys.add(key);
@@ -947,15 +1638,22 @@ export function buildCityBlueprintFromWorldbookQuery(
         tierId: groundTierId,
         kind: stHint.kind ?? (realStreets.length === 0 || stStyle ? 'arterial' : 'street'),
         ...(stStyle ? { style: stStyle } : {}),
-        ...(stHint.connectsFrom ? { connectsFrom: stHint.connectsFrom } : {}),
-        ...(stHint.connectsTo ? { connectsTo: stHint.connectsTo } : {}),
+        ...(stHint.connectsFrom
+          ? { connectsFrom: sanitizeBoundedText(stHint.connectsFrom.trim(), 120) }
+          : {}),
+        ...(stHint.connectsTo
+          ? { connectsTo: sanitizeBoundedText(stHint.connectsTo.trim(), 120) }
+          : {}),
         ...(stHint.widthMeters !== undefined ? { widthMeters: stHint.widthMeters } : {}),
-        ...(stHint.summary ? { summary: stHint.summary } : {}),
+        ...(stHint.summary ? { summary: sanitizeBoundedText(stHint.summary, 400) } : {}),
       });
     }
   } else {
     for (const stName of queryRes.streets) {
-      const clean = stName.trim();
+      const clean = sanitizeBoundedText(
+        stName.replace(/[\r\n\t]+/g, ' ').trim(),
+        120,
+      ).trim();
       const key = clean.toLowerCase();
       if (!clean || seenStreetKeys.has(key)) continue;
       seenStreetKeys.add(key);

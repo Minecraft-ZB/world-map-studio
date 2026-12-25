@@ -41,6 +41,7 @@ interface BuildingTypeSpec {
 }
 
 interface ZoneBuildingProfile {
+  narrowSpec: BuildingTypeSpec;
   spec: BuildingTypeSpec;
   altSpec: BuildingTypeSpec;
   blockInset: number;
@@ -73,6 +74,7 @@ export const COTTAGE_SPEC: BuildingTypeSpec = makeBuildingSpec('residential', 11
 
 function makeZoneProfile(p: ZoneBuildingProfile): ZoneBuildingProfile {
   return {
+    narrowSpec: makeBuildingSpec(p.narrowSpec.kind, p.narrowSpec.wMin, p.narrowSpec.wMax, p.narrowSpec.dMin, p.narrowSpec.dMax),
     spec: makeBuildingSpec(p.spec.kind, p.spec.wMin, p.spec.wMax, p.spec.dMin, p.spec.dMax),
     altSpec: makeBuildingSpec(p.altSpec.kind, p.altSpec.wMin, p.altSpec.wMax, p.altSpec.dMin, p.altSpec.dMax),
     blockInset: p.blockInset,
@@ -91,6 +93,7 @@ function makeZoneProfile(p: ZoneBuildingProfile): ZoneBuildingProfile {
 }
 
 makeZoneProfile({
+  narrowSpec: COTTAGE_SPEC,
   spec: COTTAGE_SPEC,
   altSpec: COTTAGE_SPEC,
   blockInset: 0.5,
@@ -109,22 +112,24 @@ makeZoneProfile({
 
 export const ZONE_PROFILES: Record<CityUrbanZoneArchetype, ZoneBuildingProfile> = {
   slum_tenement: makeZoneProfile({
-    spec: { kind: 'residential', wMin: 9.5, wMax: 10.3, dMin: 15.0, dMax: 17.8 },
-    altSpec: { kind: 'residential', wMin: 9.4, wMax: 10.1, dMin: 13.6, dMax: 16.4 },
+    narrowSpec: { kind: 'residential', wMin: 7.4, wMax: 9.8, dMin: 11.4, dMax: 15.4 },
+    spec: { kind: 'residential', wMin: 10.2, wMax: 13.8, dMin: 12.8, dMax: 17.6 },
+    altSpec: { kind: 'residential', wMin: 14.6, wMax: 20.2, dMin: 13.8, dMax: 19.0 },
     blockInset: 0.04,
-    minGap: 0.03,
+    minGap: 0.02,
     gapLo: 0.02,
     gapHi: 0.05,
     frontOffLo: 0.0,
-    frontOffHi: 0.02,
+    frontOffHi: 0.03,
     maxInnerRings: 1,
-    targetCoverage: 0.96,
-    allowCornerL: 0.0,
+    targetCoverage: 0.94,
+    allowCornerL: 0.24,
     skewJitter: 0.025,
     tier3Prob: 0.0,
-    tier2Prob: 0.14,
+    tier2Prob: 0.16,
   }),
   noble_wealthy: makeZoneProfile({
+    narrowSpec: { kind: 'residential', wMin: 22.0, wMax: 30.0, dMin: 19.0, dMax: 26.0 },
     spec: { kind: 'core', wMin: 34.0, wMax: 48.0, dMin: 26.5, dMax: 36.5 },
     altSpec: { kind: 'residential', wMin: 28.0, wMax: 40.0, dMin: 24.5, dMax: 33.5 },
     blockInset: 0.65,
@@ -141,68 +146,72 @@ export const ZONE_PROFILES: Record<CityUrbanZoneArchetype, ZoneBuildingProfile> 
     tier2Prob: 0.95,
   }),
   commercial_bustling: makeZoneProfile({
-    spec: { kind: 'commercial', wMin: 13.4, wMax: 14.2, dMin: 22.0, dMax: 27.6 },
-    altSpec: { kind: 'commercial', wMin: 13.2, wMax: 14.0, dMin: 20.8, dMax: 25.5 },
-    blockInset: 0.08,
-    minGap: 0.04,
-    gapLo: 0.03,
+    narrowSpec: { kind: 'commercial', wMin: 8.6, wMax: 11.6, dMin: 20.2, dMax: 25.0 },
+    spec: { kind: 'commercial', wMin: 13.8, wMax: 19.2, dMin: 21.8, dMax: 27.4 },
+    altSpec: { kind: 'commercial', wMin: 20.8, wMax: 30.8, dMin: 23.0, dMax: 28.6 },
+    blockInset: 0.06,
+    minGap: 0.02,
+    gapLo: 0.02,
     gapHi: 0.07,
     frontOffLo: 0.0,
     frontOffHi: 0.03,
-    maxInnerRings: 1,
-    targetCoverage: 0.90,
-    allowCornerL: 0.14,
+    maxInnerRings: 0,
+    targetCoverage: 0.87,
+    allowCornerL: 0.68,
     skewJitter: 0.0,
-    tier3Prob: 0.26,
-    tier2Prob: 0.84,
+    tier3Prob: 0.30,
+    tier2Prob: 0.86,
   }),
   royal_civic: makeZoneProfile({
-    spec: { kind: 'core', wMin: 11.4, wMax: 13.6, dMin: 21.0, dMax: 27.0 },
-    altSpec: { kind: 'core', wMin: 11.0, wMax: 13.0, dMin: 19.0, dMax: 24.0 },
-    blockInset: 0.08,
-    minGap: 0.04,
-    gapLo: 0.03,
+    narrowSpec: { kind: 'core', wMin: 8.6, wMax: 11.4, dMin: 17.5, dMax: 23.0 },
+    spec: { kind: 'core', wMin: 13.4, wMax: 19.6, dMin: 19.5, dMax: 26.0 },
+    altSpec: { kind: 'core', wMin: 21.5, wMax: 33.0, dMin: 21.0, dMax: 27.5 },
+    blockInset: 0.07,
+    minGap: 0.02,
+    gapLo: 0.02,
     gapHi: 0.07,
     frontOffLo: 0.01,
     frontOffHi: 0.03,
-    maxInnerRings: 1,
-    targetCoverage: 0.92,
-    allowCornerL: 0.16,
+    maxInnerRings: 0,
+    targetCoverage: 0.80,
+    allowCornerL: 0.64,
     skewJitter: 0.0,
     tier3Prob: 0.58,
     tier2Prob: 0.95,
   }),
   workshop_harbor: makeZoneProfile({
-    spec: { kind: 'workshop', wMin: 14.5, wMax: 15.5, dMin: 24.8, dMax: 31.8 },
-    altSpec: { kind: 'dock', wMin: 14.2, wMax: 15.1, dMin: 23.4, dMax: 29.4 },
-    blockInset: 0.10,
-    minGap: 0.06,
-    gapLo: 0.05,
-    gapHi: 0.14,
+    narrowSpec: { kind: 'workshop', wMin: 9.2, wMax: 12.0, dMin: 22.8, dMax: 28.2 },
+    spec: { kind: 'workshop', wMin: 14.4, wMax: 19.6, dMin: 24.6, dMax: 30.2 },
+    altSpec: { kind: 'dock', wMin: 21.0, wMax: 29.8, dMin: 25.6, dMax: 31.2 },
+    blockInset: 0.08,
+    minGap: 0.025,
+    gapLo: 0.03,
+    gapHi: 0.09,
     frontOffLo: 0.01,
     frontOffHi: 0.05,
-    maxInnerRings: 1,
-    targetCoverage: 0.70,
-    allowCornerL: 0.12,
+    maxInnerRings: 0,
+    targetCoverage: 0.80,
+    allowCornerL: 0.52,
     skewJitter: 0.0,
-    tier3Prob: 0.06,
-    tier2Prob: 0.45,
+    tier3Prob: 0.08,
+    tier2Prob: 0.48,
   }),
   residential_middle: makeZoneProfile({
-    spec: { kind: 'residential', wMin: 11.4, wMax: 12.0, dMin: 18.0, dMax: 21.8 },
-    altSpec: { kind: 'residential', wMin: 11.2, wMax: 11.8, dMin: 16.8, dMax: 20.4 },
-    blockInset: 0.09,
-    minGap: 0.04,
-    gapLo: 0.04,
-    gapHi: 0.10,
+    narrowSpec: { kind: 'residential', wMin: 8.2, wMax: 11.0, dMin: 14.0, dMax: 19.8 },
+    spec: { kind: 'residential', wMin: 12.6, wMax: 18.6, dMin: 16.5, dMax: 23.6 },
+    altSpec: { kind: 'residential', wMin: 20.2, wMax: 30.0, dMin: 18.2, dMax: 25.2 },
+    blockInset: 0.07,
+    minGap: 0.02,
+    gapLo: 0.02,
+    gapHi: 0.08,
     frontOffLo: 0.01,
-    frontOffHi: 0.05,
-    maxInnerRings: 1,
-    targetCoverage: 0.76,
-    allowCornerL: 0.10,
+    frontOffHi: 0.04,
+    maxInnerRings: 0,
+    targetCoverage: 0.83,
+    allowCornerL: 0.62,
     skewJitter: 0.0,
-    tier3Prob: 0.12,
-    tier2Prob: 0.56,
+    tier3Prob: 0.14,
+    tier2Prob: 0.58,
   }),
 };
 
@@ -316,7 +325,7 @@ export interface BuildingCtx {
     box: BBox4;
   }>;
   wallGrid: FlatSpatialGrid<number>;
-  landmarks: Array<{ open: Vec2[]; box: BBox4 }>;
+  landmarks: Array<{ open: Vec2[]; box: BBox4; clear: number }>;
   lmGrid: FlatSpatialGrid<number>;
   visitL: Int32Array;
   lmMinX: number;
@@ -631,11 +640,105 @@ export function buildBuildingCtx(layout: StreetLayoutScene, mpu: number, needUrb
       }
     }
   }
+  // Reserve dead-end free-tip clearance (`rawHalf + 1.38u`) on non-arterial streets/passages so
+  // synthesized roofs never crowd a cul-de-sac street tip (Shift-Left zero roof-piercing stub invariant).
+  {
+    const baseRoadCount = roads.length;
+    const roadOwnerStreet = new Int32Array(baseRoadCount);
+    let rCursor = 0;
+    for (let si = 0; si < layout.streets.length; si += 1) {
+      const segCount = Math.max(0, layout.streets[si].points.length - 1);
+      for (let k = 0; k < segCount && rCursor < baseRoadCount; k += 1) {
+        roadOwnerStreet[rCursor++] = si;
+      }
+    }
+    const tipCheckVisit = new Int32Array(baseRoadCount);
+    let tipStamp = 0;
+    for (let si = 0; si < layout.streets.length; si += 1) {
+      const st = layout.streets[si];
+      if (st.points.length < 2 || st.elevated || st.kind === 'arterial' || st.kind === 'rail') {
+        continue;
+      }
+      const rawHalfW = st.width * 0.5;
+      const tipHalf = rawHalfW + 1.38;
+      for (let ei = 0; ei < 2; ei += 1) {
+        const ep = ei === 0 ? st.points[0] : st.points[st.points.length - 1];
+        const ex = ep[0];
+        const ey = ep[1];
+        let connected = false;
+        tipStamp += 1;
+        const tCells = roadGrid.cells;
+        const tInv = roadGrid.invCell;
+        const tCols = roadGrid.cols;
+        const tMaxC = tCols - 1;
+        const tMaxR = roadGrid.rows - 1;
+        const pad = 7.2;
+        const c0 = Math.max(0, Math.min(tMaxC, ((ex - pad) * tInv) | 0));
+        const c1 = Math.max(0, Math.min(tMaxC, ((ex + pad) * tInv) | 0));
+        const r0 = Math.max(0, Math.min(tMaxR, ((ey - pad) * tInv) | 0));
+        const r1 = Math.max(0, Math.min(tMaxR, ((ey + pad) * tInv) | 0));
+        for (let gr = r0; gr <= r1 && !connected; gr += 1) {
+          const rowOff = gr * tCols;
+          for (let gc = c0; gc <= c1 && !connected; gc += 1) {
+            const bucket = tCells[rowOff + gc];
+            if (!bucket) continue;
+            for (let bi = 0; bi < bucket.length; bi += 1) {
+              const ri = bucket[bi];
+              if (ri >= baseRoadCount || tipCheckVisit[ri] === tipStamp) continue;
+              tipCheckVisit[ri] = tipStamp;
+              if (roadOwnerStreet[ri] === si) continue;
+              const r = roads[ri];
+              const qx = ex - r.ax;
+              const qy = ey - r.ay;
+              const u = r.l2 > 1e-12 ? Math.max(0, Math.min(1, (qx * r.dx + qy * r.dy) / r.l2)) : 0;
+              const px = r.ax + r.dx * u - ex;
+              const py = r.ay + r.dy * u - ey;
+              const connTol = Math.max(5.0, rawHalfW + r.rawHalf + 1.5);
+              if (px * px + py * py <= connTol * connTol) {
+                connected = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!connected) {
+          const pA: Vec2 = [ex - 0.02, ey];
+          const pB: Vec2 = [ex + 0.02, ey];
+          const box: BBox4 = { minX: ex - 0.02, minY: ey, maxX: ex + 0.02, maxY: ey };
+          roads.push({
+            a: pA,
+            b: pB,
+            ax: pA[0],
+            ay: pA[1],
+            bx: pB[0],
+            by: pB[1],
+            dx: 0.04,
+            dy: 0,
+            nx: 0,
+            ny: 1,
+            l2: 0.0016,
+            half: tipHalf,
+            rawHalf: rawHalfW,
+            minX: box.minX,
+            minY: box.minY,
+            maxX: box.maxX,
+            maxY: box.maxY,
+            box,
+          });
+          roadGrid.insert(ex - tipHalf - 1, ey - tipHalf - 1, ex + tipHalf + 1, ey + tipHalf + 1, roads.length - 1);
+        }
+      }
+    }
+  }
   const landmarks: BuildingCtx['landmarks'] = [];
   for (const lm of layout.landmarks ?? []) {
     for (const part of [lm.footprint, ...(lm.wings ?? [])]) {
       const open = stripClosingDuplicate(part);
-      if (open.length >= 3) landmarks.push({ open, box: bboxOfPts(open) });
+      if (open.length >= 3) landmarks.push({ open, box: bboxOfPts(open), clear: 3.5 });
+    }
+    if (lm.courtyard && lm.courtyard.length >= 3) {
+      const cOpen = stripClosingDuplicate(lm.courtyard);
+      if (cOpen.length >= 3) landmarks.push({ open: cOpen, box: bboxOfPts(cOpen), clear: 0.55 });
     }
   }
   // Include monumental bridge semicircular overlook balconies so roofs never clip under protruding balconies
@@ -649,7 +752,7 @@ export function buildBuildingCtx(layout: StreetLayoutScene, mpu: number, needUrb
         const a = (oi / 8) * Math.PI * 2;
         oct.push([dk.center[0] + Math.cos(a) * r, dk.center[1] + Math.sin(a) * r]);
       }
-      landmarks.push({ open: oct, box: bboxOfPts(oct) });
+      landmarks.push({ open: oct, box: bboxOfPts(oct), clear: 3.5 });
     }
   }
   // Reserve clear landing plazas around EVERY vertical link (stairs/ramps/lifts) so ZERO ordinary buildings ever bury a vertical link!
@@ -660,7 +763,7 @@ export function buildBuildingCtx(layout: StreetLayoutScene, mpu: number, needUrb
       const a = (oi / 8) * Math.PI * 2;
       oct.push([vl.position[0] + Math.cos(a) * r, vl.position[1] + Math.sin(a) * r]);
     }
-    landmarks.push({ open: oct, box: bboxOfPts(oct) });
+    landmarks.push({ open: oct, box: bboxOfPts(oct), clear: 3.5 });
   }
   const moats: BuildingCtx['moats'] = [];
   for (const w of wallsList) {
@@ -796,8 +899,9 @@ export function buildingIsClear(
   }
   for (let i = 0; i < scope.landmarks.length; i += 1) {
     const lm = scope.landmarks[i];
-    if (bboxGap4(bb, lm.box) >= 3.6) continue;
-    if (polyPolyCloserThan(poly, lm.open, 3.5)) return false;
+    const cl = lm.clear;
+    if (bboxGap4(bb, lm.box) >= cl + 0.1) continue;
+    if (polyPolyCloserThan(poly, lm.open, cl)) return false;
   }
   if (!scope.skipMoat) {
     for (const m of ctx.moats) {

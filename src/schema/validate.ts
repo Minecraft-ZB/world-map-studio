@@ -249,11 +249,13 @@ const hexColorSchema = z
   .string()
   .regex(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/, '颜色必须为合法十六进制色值');
 
+export const MAX_META_DESCRIPTION_LENGTH = 32_000;
+
 const mapMetaSchema = z
   .object({
     id: z.string().min(1),
     title: z.string().min(1).max(200),
-    description: z.string().max(4000).default(''),
+    description: z.string().max(MAX_META_DESCRIPTION_LENGTH).default(''),
     author: z.string().max(200).default(''),
     tags: z.array(z.string().max(64)).max(64).default([]),
     license: z.string().max(128).default('CC-BY-4.0'),

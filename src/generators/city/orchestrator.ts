@@ -84,6 +84,57 @@ import {
 /* -------------------------------------------------------------------------- */
 /* 12. Plugin Entry Point (`generateSettlementStreetMap`)                     */
 /* -------------------------------------------------------------------------- */
+function clipStreetsOutsidePlinth(
+  streets: readonly StreetSegment[],
+  plinthCache: ReturnType<typeof buildPolyCache>,
+): StreetSegment[] {
+  const out: StreetSegment[] = [];
+  for (const st of streets) {
+    if (st.elevated || st.points.length < 2) {
+      out.push(st);
+      continue;
+    }
+    let segPieces: Vec2[][] = [];
+    let cur: Vec2[] = [];
+    for (let pi = 1; pi < st.points.length; pi += 1) {
+      const a = st.points[pi - 1];
+      const b = st.points[pi];
+      const dLen = dist(a, b);
+      const steps = Math.max(2, Math.ceil(dLen / 6));
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const px = a[0] + (b[0] - a[0]) * t;
+        const py = a[1] + (b[1] - a[1]) * t;
+        const insidePlinth = pointInPolyCache(px, py, plinthCache);
+        if (!insidePlinth) {
+          if (cur.length === 0 || dist(cur[cur.length - 1], [px, py]) > 0.8) {
+            cur.push(roundPt([px, py]));
+          }
+        } else if (cur.length >= 2) {
+          if (polylineLength(cur) >= 8) segPieces.push(cur);
+          cur = [];
+        } else {
+          cur = [];
+        }
+      }
+    }
+    if (cur.length >= 2 && polylineLength(cur) >= 8) segPieces.push(cur);
+    segPieces = segPieces.map((pts) => (pts.length > 4 ? simplifyRdp(pts, 0.35).map(roundPt) : pts));
+    if (segPieces.length === 1) {
+      out.push({ ...st, points: segPieces[0] });
+    } else {
+      for (let k = 0; k < segPieces.length; k += 1) {
+        out.push({
+          ...st,
+          id: `${st.id}-p${k}`,
+          points: segPieces[k],
+        });
+      }
+    }
+  }
+  return out;
+}
+
 export function generateSettlementStreetMap(
   ctx: MapGeneratorContext,
 ): MapDocumentV1 {
@@ -443,51 +494,10 @@ export function generateSettlementStreetMap(
 
       // Clip ALL non-elevated 1F streets cleanly outside 2F's solid stone terrace plinth so ZERO ghost streets cross the stone pedestal!
       const plinthOpen = stripClosingDuplicate(plinthRing2F);
-      const clipped1FStreets: StreetSegment[] = [];
-      for (const st of groundBuilt.streetLayout.streets) {
-        if (st.elevated || st.points.length < 2) {
-          clipped1FStreets.push(st);
-          continue;
-        }
-        let segPieces: Vec2[][] = [];
-        let cur: Vec2[] = [];
-        for (let pi = 1; pi < st.points.length; pi += 1) {
-          const a = st.points[pi - 1];
-          const b = st.points[pi];
-          const dLen = dist(a, b);
-          const steps = Math.max(2, Math.ceil(dLen / 6));
-          for (let s = 0; s <= steps; s += 1) {
-            const t = s / steps;
-            const px = a[0] + (b[0] - a[0]) * t;
-            const py = a[1] + (b[1] - a[1]) * t;
-            const insidePlinth =
-              pointInPolyCache(px, py, plinthCache) && !polyCacheWithinDist(px, py, plinthCache, 1.5);
-            if (!insidePlinth) {
-              if (cur.length === 0 || dist(cur[cur.length - 1], [px, py]) > 0.8) {
-                cur.push(roundPt([px, py]));
-              }
-            } else if (cur.length >= 2) {
-              if (polylineLength(cur) >= 8) segPieces.push(cur);
-              cur = [];
-            } else {
-              cur = [];
-            }
-          }
-        }
-        if (cur.length >= 2 && polylineLength(cur) >= 8) segPieces.push(cur);
-        segPieces = segPieces.map((pts) => (pts.length > 4 ? simplifyRdp(pts, 0.35).map(roundPt) : pts));
-        if (segPieces.length === 1) {
-          clipped1FStreets.push({ ...st, points: segPieces[0] });
-        } else {
-          for (let k = 0; k < segPieces.length; k += 1) {
-            clipped1FStreets.push({
-              ...st,
-              id: `${st.id}-p${k}`,
-              points: segPieces[k],
-            });
-          }
-        }
-      }
+      const clipped1FStreets: StreetSegment[] = clipStreetsOutsidePlinth(
+        groundBuilt.streetLayout.streets,
+        plinthCache,
+      );
       // Add a crisp perimeter plinth-ring avenue outside 2F's stone base (clipped dry & clear of ALL 1F walls) so outer approaches tie seamlessly!
       const walls1F =
         groundBuilt.streetLayout.walls && groundBuilt.streetLayout.walls.length > 0
@@ -714,6 +724,13 @@ export function generateSettlementStreetMap(
       );
       buildForecourtPlazasAndBridgeheads(b.streetLayout);
       enforceWallRoadContract(b.streetLayout);
+      // [RG-P1-8] Re-clip any st-br-tie-* / st-quay-* streets added during enforceWallRoadContract against 2F plinth!
+      if (b.tier.id === mainTier.id && plinthRing2F && plinthRing2F.length >= 4) {
+        b.streetLayout.streets = clipStreetsOutsidePlinth(
+          b.streetLayout.streets,
+          buildPolyCache(plinthRing2F),
+        );
+      }
       finalizeStreetLayoutBuildings(
         b.streetLayout,
         width,

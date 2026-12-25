@@ -13,7 +13,8 @@ import {
   getPreparedStreetBuildings,
   type StreetSvgPassContext,
 } from './caches';
-import { computeTreeCanopyLobes } from './geometry/featureGeometry';
+import { computeTreeCanopySilhouette } from './geometry/featureGeometry';
+import { buildLandmarkPrecinctDetails } from './geometry/landmarkPlans';
 import { resolveDistrictLabelTracking, solveMegacityLabels } from './geometry/labelPlacement';
 import { CLASSICAL_SERIF_FONT, resolveStreetZoomLod } from './geometry/lod';
 import {
@@ -111,8 +112,23 @@ export function appendCityBuildingsAndPropsSvg(svg: StreetSvgPassContext): void 
       const baseRoof = safeColor(colorTable[colorIdByBldg[i]], '#b38c6e');
 
       if (lod.isMacroOverview) {
-        // LOD 1: silky borderless warm architectural massing on surface, crisp basalt stone walls on B1
+        // LOD 1: silky borderless warm architectural massing on surface (+ fill-only SE pitched-roof slope wash on <= 4500-building cities;
+        // megacities >= 4500 buildings skip 16k extra LOD 1 SVG facets to keep overview SVG crisp & fast while LOD 2/3 draw full 2.5D roofs!)
         pushBucket(litByColor, baseRoof, bD);
+        if (!palette.isUnderworld && !isTracingTheme && allBuildings.length <= 4500) {
+          const facets = getBuildingFacets(preparedBuildings, i, false);
+          const shadeKey = theme.isDark ? 'rgba(8,10,18,0.22)' : 'rgba(58,38,22,0.14)';
+          if (facets.shadedPoly && facets.shadedPoly.length >= 3) {
+            pushBucket(shadedByColor, shadeKey, polyPathSvg(facets.shadedPoly, fmt));
+          }
+          if (facets.extraParts) {
+            for (const part of facets.extraParts) {
+              if (part.shadedPoly && part.shadedPoly.length >= 3) {
+                pushBucket(shadedByColor, shadeKey, polyPathSvg(part.shadedPoly, fmt));
+              }
+            }
+          }
+        }
         if (palette.isUnderworld) {
           pushBucket(
             strokeByStyle,
@@ -275,7 +291,7 @@ export function appendCityBuildingsAndPropsSvg(svg: StreetSvgPassContext): void 
       bldgParts.push(`<path d="${paths.join('')}" fill="${color}" fill-rule="nonzero"/>`);
     }
     if (shadedByColor.size > 0) {
-      const shOpacity = lod.isStreetLevel ? '' : ` fill-opacity="${fmt(lod.detailAlpha * 0.85)}"`;
+      const shOpacity = lod.isStreetLevel || lod.isMacroOverview ? '' : ` fill-opacity="${fmt(lod.detailAlpha * 0.85)}"`;
       for (const [color, paths] of shadedByColor.entries()) {
         bldgParts.push(`<path d="${paths.join('')}" fill="${color}"${shOpacity} fill-rule="nonzero"/>`);
       }
@@ -363,7 +379,7 @@ export function appendCityBuildingsAndPropsSvg(svg: StreetSvgPassContext): void 
     parts.push(`<g id="street-market-stalls">${stallItems.join('')}</g>`);
   }
 
-  // 6c. Organic watercolor sage-olive clustered canopy trees (`trees`: `park` / `avenue` / `grove`)
+  // 6c. Hand-drawn multi-lobe fused scalloped canopy tree clusters (`trees`: `park` / `avenue` / `grove`)
   if (hasExplicitTrees && layout.trees) {
     const tShadow = safeColor(palette.treeShadow, 'rgba(64,50,34,0.16)');
     const tDark = safeColor(palette.treeCanopyDark, 'rgba(110,128,92,0.56)');
@@ -371,54 +387,43 @@ export function appendCityBuildingsAndPropsSvg(svg: StreetSvgPassContext): void 
     const tLight = safeColor(palette.treeCanopyLight, 'rgba(166,180,142,0.62)');
     const tAve = safeColor(palette.treeAvenueFill, 'rgba(128,146,108,0.70)');
     const tStroke = safeColor(palette.treeStroke, 'rgba(78,94,64,0.40)');
-    const baseTreeSw = fmt(Math.max(0.14, 0.34 * unitScale));
+    const baseTreeSw = fmt(Math.max(0.55, 1.15 * unitScale));
 
-    const shadowItems: string[] = [];
-    const midItems: string[] = [];
-    const aveItems: string[] = [];
-    const darkItems: string[] = [];
-    const lightItems: string[] = [];
-    const outlineItems: string[] = [];
+    let shadowD = '';
+    let outlineD = '';
+    let midD = '';
+    let aveD = '';
+    let darkD = '';
+    let lightD = '';
 
     for (let i = 0; i < layout.trees.length; i += 1) {
       const t = layout.trees[i];
       const [tx, ty] = t.position;
-      const geom = computeTreeCanopyLobes(tx, ty, t.radius, i, t.kind);
-      const sx = tx + geom.shadowDx;
-      const sy = ty + geom.shadowDy;
-      for (let li = 0; li < geom.lobes.length; li += 1) {
-        const lobe = geom.lobes[li];
-        shadowItems.push(`<circle cx="${fmt(sx + lobe.dx)}" cy="${fmt(sy + lobe.dy)}" r="${fmt(lobe.r)}"/>`);
-        if (t.kind === 'avenue') {
-          aveItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 1.02)}"/>`);
-        } else {
-          midItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 1.04)}"/>`);
-        }
-        if (lobe.tone === 'dark') {
-          darkItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 0.88)}"/>`);
-        } else if (lobe.tone === 'light') {
-          lightItems.push(`<circle cx="${fmt(tx + lobe.dx)}" cy="${fmt(ty + lobe.dy)}" r="${fmt(lobe.r * 0.82)}"/>`);
-        }
-      }
-      lightItems.push(
-        `<circle cx="${fmt(tx + geom.highlightDx)}" cy="${fmt(ty + geom.highlightDy)}" r="${fmt(geom.highlightR)}"/>`,
-      );
-      outlineItems.push(
-        `<circle cx="${fmt(tx)}" cy="${fmt(ty)}" r="${fmt(Math.max(0.55, t.radius * 0.98))}"/>`,
-      );
+      const r = Math.max(0.55, Number.isFinite(t.radius) ? t.radius : 3);
+      const poly = computeTreeCanopySilhouette(tx, ty, r * 1.12, i * 17 + 3);
+      const shadePoly = computeTreeCanopySilhouette(tx + r * 0.22, ty + r * 0.24, r * 0.78, i * 17 + 7);
+      const lightPoly = computeTreeCanopySilhouette(tx - r * 0.24, ty - r * 0.24, r * 0.62, i * 17 + 11);
+      const pD = polyPathSvg(poly, fmt);
+      shadowD += polyPathOffsetSvg(poly, r * 0.34, r * 0.40, fmt);
+      outlineD += pD;
+      if (t.kind === 'avenue') aveD += pD;
+      else midD += pD;
+      darkD += polyPathSvg(shadePoly, fmt);
+      lightD += polyPathSvg(lightPoly, fmt);
     }
 
     const treeGroups: string[] = [];
-    if (shadowItems.length > 0) treeGroups.push(`<g fill="${tShadow}">${shadowItems.join('')}</g>`);
-    if (midItems.length > 0) treeGroups.push(`<g fill="${tMid}">${midItems.join('')}</g>`);
-    if (aveItems.length > 0) treeGroups.push(`<g fill="${tAve}">${aveItems.join('')}</g>`);
-    if (darkItems.length > 0) treeGroups.push(`<g fill="${tDark}">${darkItems.join('')}</g>`);
-    if (lightItems.length > 0) treeGroups.push(`<g fill="${tLight}">${lightItems.join('')}</g>`);
-    if (outlineItems.length > 0) {
+    if (shadowD) treeGroups.push(`<path d="${shadowD}" fill="${tShadow}" fill-rule="nonzero"/>`);
+    // Fused outer dark-moss contour stroke BEFORE fills so overlapping canopies merge into unified cloud clusters!
+    if (outlineD) {
       treeGroups.push(
-        `<g fill="none" stroke="${tStroke}" stroke-opacity="0.28" stroke-width="${baseTreeSw}">${outlineItems.join('')}</g>`,
+        `<path d="${outlineD}" fill="none" stroke="${tStroke}" stroke-opacity="0.46" stroke-width="${baseTreeSw}" stroke-linejoin="round"/>`,
       );
     }
+    if (midD) treeGroups.push(`<path d="${midD}" fill="${tMid}" fill-rule="nonzero"/>`);
+    if (aveD) treeGroups.push(`<path d="${aveD}" fill="${tAve}" fill-rule="nonzero"/>`);
+    if (darkD) treeGroups.push(`<path d="${darkD}" fill="${tDark}" fill-opacity="0.55" fill-rule="nonzero"/>`);
+    if (lightD) treeGroups.push(`<path d="${lightD}" fill="${tLight}" fill-rule="nonzero"/>`);
     if (treeGroups.length > 0) {
       parts.push(`<g id="street-trees">${treeGroups.join('')}</g>`);
     }
@@ -462,7 +467,7 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
           .join('');
         if (shadowD) {
           ringItems.push(
-            `<path d="${shadowD}" fill="none" stroke="${safeColor(palette.wallShadow, 'rgba(54,40,26,0.24)')}" stroke-width="${fmt(thickness + Math.max(0.8, 2.6 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${shadowD}" fill="none" stroke="${safeColor(palette.wallShadow, 'rgba(54,40,26,0.24)')}" stroke-width="${fmt(thickness + Math.max(0.8, 2.6 * unitScale))}" stroke-linecap="butt" stroke-linejoin="round"/>`,
           );
         }
         if (wallD) {
@@ -470,14 +475,14 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
             ? `${fmt(Math.max(1.5, 5.4 * unitScale))} ${fmt(Math.max(1.2, 3.0 * unitScale))}`
             : `${fmt(Math.max(1.3, 3.8 * unitScale))} ${fmt(Math.max(1.3, 3.8 * unitScale))}`;
           ringItems.push(
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.outer, '#4e3d2e')}" stroke-width="${fmt(thickness + Math.max(0.55, 1.45 * unitScale))}" stroke-linejoin="round"/>`,
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.core, '#8f775e')}" stroke-width="${fmt(Math.max(0.95, thickness - Math.max(0.28, 0.55 * unitScale)))}" stroke-linejoin="round"/>`,
-            `<path d="${wallD}" fill="none" stroke="${safeColor(style.crest, '#c4b296')}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.32, thickness * (style.isPalace ? 0.24 : 0.18)))}" stroke-dasharray="${dashStr}" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.outer, '#4e3d2e')}" stroke-width="${fmt(thickness + Math.max(0.55, 1.45 * unitScale))}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.core, '#8f775e')}" stroke-width="${fmt(Math.max(0.95, thickness - Math.max(0.28, 0.55 * unitScale)))}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+            `<path d="${wallD}" fill="none" stroke="${safeColor(style.crest, '#c4b296')}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.32, thickness * (style.isPalace ? 0.24 : 0.18)))}" stroke-dasharray="${dashStr}" stroke-linecap="butt" stroke-linejoin="round"/>`,
           );
         }
       }
 
-      const bastionR = Math.max(1.5, thickness * (style.isInner ? 0.68 : 0.62));
+      const bastionR = Math.max(1.4, thickness * (style.isInner ? 0.72 : 0.68));
       const bShX = 1.9 * unitScale;
       const bShY = 2.1 * unitScale;
       const tFill = safeColor(style.towerFill, '#baa688');
@@ -534,24 +539,78 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
           : `<circle cx="0" cy="${fmt(-span)}" r="${fmt(towerR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${tSw}"/>` +
             `<circle cx="0" cy="${fmt(span)}" r="${fmt(towerR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${tSw}"/>`;
         const jambHalfY = Math.max(1.5, span - towerR * 0.72);
+        const lintelHalfW = Math.max(0.75, towerR * 0.42);
         ringItems.push(
           `<g id="street-gate-${sanitizeSvgId(gate.id)}" data-gate-kind="${escapeXmlAttr(gate.kind)}" transform="translate(${fmt(gate.position[0])},${fmt(gate.position[1])}) rotate(${fmt(deg)})">` +
             `<path d="M${fmt(-towerR * 0.65)},${fmt(-jambHalfY)}L${fmt(towerR * 0.65)},${fmt(-jambHalfY)}M${fmt(-towerR * 0.65)},${fmt(jambHalfY)}L${fmt(towerR * 0.65)},${fmt(jambHalfY)}" fill="none" stroke="${safeColor(style.outer, '#4e3d2e')}" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}"/>` +
+            `<rect x="${fmt(-lintelHalfW)}" y="${fmt(-span + towerR * 0.4)}" width="${fmt(lintelHalfW * 2)}" height="${fmt((span - towerR * 0.4) * 2)}" fill="${tFill}" fill-opacity="0.92" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.28, 0.95 * unitScale))}"/>` +
             `${towerShapes}` +
-            `<path d="M${fmt(-towerR * 0.55)},${fmt(-span + towerR * 0.5)}Q${fmt(towerR * 0.48)},0 ${fmt(-towerR * 0.55)},${fmt(span - towerR * 0.5)}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.55, 2.0 * unitScale))}" stroke-linecap="round"/>` +
+            `<path d="M${fmt(-towerR * 0.55)},${fmt(-span + towerR * 0.5)}Q${fmt(towerR * 0.48)},0 ${fmt(-towerR * 0.55)},${fmt(span - towerR * 0.5)}" fill="none" stroke="${accent}" stroke-width="${fmt(Math.max(0.55, 1.85 * unitScale))}" stroke-linecap="round"/>` +
             `${extraMark}</g>`,
         );
       }
 
-      if (Array.isArray(wall.watergateTowers) && wall.watergateTowers.length > 0) {
-        const wtR = Math.max(2.2, thickness * 0.95);
-        for (const [wx, wy] of wall.watergateTowers) {
+      const watergateList: Vec2[] = Array.isArray(wall.watergateTowers) ? wall.watergateTowers.slice() : [];
+      if (Array.isArray(wall.segments) && wall.segments.length > 0) {
+        const openEnds: Vec2[] = [];
+        for (const seg of wall.segments) {
+          if (!Array.isArray(seg) || seg.length < 2) continue;
+          openEnds.push(seg[0], seg[seg.length - 1]);
+        }
+        const gateSkipR = Math.max(8.5, thickness * 2.2);
+        for (let ei = 0; ei < openEnds.length; ei += 1) {
+          const ep = openEnds[ei];
+          const joined = openEnds.some((other, ej) => ej !== ei && Math.hypot(ep[0] - other[0], ep[1] - other[1]) <= 3.5);
+          if (joined) continue;
+          if (wall.gates.some((g) => Math.hypot(ep[0] - g.position[0], ep[1] - g.position[1]) <= gateSkipR)) continue;
+          if (watergateList.some((t) => Math.hypot(ep[0] - t[0], ep[1] - t[1]) <= 4.5)) continue;
+          watergateList.push(ep);
+        }
+      }
+
+      if (watergateList.length > 0) {
+        const halfL = Math.max(2.9, thickness * 1.18);
+        const halfW = Math.max(2.6, thickness * 1.12);
+        const nose = Math.max(1.4, halfL * 0.46);
+        const inL = halfL * 0.52;
+        const inW = halfW * 0.58;
+        const bastionPts =
+          `${fmt(-halfL * 0.72)},${fmt(-halfW)} ` +
+          `${fmt(halfL * 0.55)},${fmt(-halfW)} ` +
+          `${fmt(halfL + nose)},${fmt(-halfW * 0.44)} ` +
+          `${fmt(halfL + nose)},${fmt(halfW * 0.44)} ` +
+          `${fmt(halfL * 0.55)},${fmt(halfW)} ` +
+          `${fmt(-halfL * 0.72)},${fmt(halfW)}`;
+        const sourceSegs = Array.isArray(wall.segments) && wall.segments.length > 0 ? wall.segments : rawSegments;
+        for (const [wx, wy] of watergateList) {
+          let orientAng = 0;
+          let bestEndD = Infinity;
+          for (const seg of sourceSegs) {
+            if (seg.length < 2) continue;
+            const dStart = Math.hypot(seg[0][0] - wx, seg[0][1] - wy);
+            if (dStart < bestEndD) {
+              bestEndD = dStart;
+              orientAng = Math.atan2(seg[0][1] - seg[1][1], seg[0][0] - seg[1][0]);
+            }
+            const last = seg.length - 1;
+            const dEnd = Math.hypot(seg[last][0] - wx, seg[last][1] - wy);
+            if (dEnd < bestEndD) {
+              bestEndD = dEnd;
+              orientAng = Math.atan2(seg[last][1] - seg[last - 1][1], seg[last][0] - seg[last - 1][0]);
+            }
+          }
+          const degO = (orientAng * 180) / Math.PI;
+          const cosO = Math.cos(-orientAng);
+          const sinO = Math.sin(-orientAng);
+          const lShX = bShX * cosO - bShY * sinO;
+          const lShY = bShX * sinO + bShY * cosO;
           ringItems.push(
-            `<g data-watergate-tower="true">` +
-              `<circle cx="${fmt(wx + bShX * 1.15)}" cy="${fmt(wy + bShY * 1.15)}" r="${fmt(wtR * 1.06)}" fill="${wShadow}"/>` +
-              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR)}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.42, 1.35 * unitScale))}"/>` +
-              `<circle cx="${fmt(wx)}" cy="${fmt(wy)}" r="${fmt(wtR * 0.54)}" fill="${crestColor}" fill-opacity="0.72" stroke="${tStroke}" stroke-opacity="0.65" stroke-width="${fmt(Math.max(0.24, 0.75 * unitScale))}"/>` +
-              `<circle cx="${fmt(wx - wtR * 0.14)}" cy="${fmt(wy - wtR * 0.14)}" r="${fmt(Math.max(0.45, wtR * 0.18))}" fill="#e8dec5"/>` +
+            `<g data-watergate-tower="true" transform="translate(${fmt(wx)},${fmt(wy)}) rotate(${fmt(degO)})">` +
+              `<polygon points="${bastionPts}" transform="translate(${fmt(lShX)},${fmt(lShY)})" fill="${wShadow}"/>` +
+              `<polygon points="${bastionPts}" fill="${tFill}" stroke="${tStroke}" stroke-width="${fmt(Math.max(0.5, 1.5 * unitScale))}" stroke-linejoin="miter"/>` +
+              `<rect x="${fmt(-inL * 0.85)}" y="${fmt(-inW)}" width="${fmt(inL * 2.05)}" height="${fmt(inW * 2)}" fill="${crestColor}" fill-opacity="0.85" stroke="${tStroke}" stroke-opacity="0.78" stroke-width="${fmt(Math.max(0.28, 0.85 * unitScale))}"/>` +
+              `<rect x="${fmt(-inL * 0.85)}" y="0" width="${fmt(inL * 2.05)}" height="${fmt(inW)}" fill="${safeColor(style.core, '#8f775e')}" fill-opacity="0.36"/>` +
+              `<line x1="${fmt(-inL * 0.62)}" y1="0" x2="${fmt(inL * 0.95)}" y2="0" stroke="#efe5ce" stroke-width="${fmt(Math.max(0.32, 0.85 * unitScale))}" stroke-linecap="round"/>` +
               `</g>`,
           );
         }
@@ -623,17 +682,107 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
       const mainShades = deriveLandmarkPitchedShades(colors.roof, theme.id, palette.isUnderworld);
       const pieces: string[] = [];
 
+      const precinct = buildLandmarkPrecinctDetails(lm, unitScale);
+      const dash = lm.category === 'black_market' ? ' stroke-dasharray="4 3"' : '';
+      const cStroke = safeColor(
+        lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
+          ? colors.accent
+          : palette.landmarkCourtyardStroke,
+        '#735638',
+      );
+      const cFill = safeColor(colors.courtyard, '#e4d7b8');
+
       if (lm.courtyard && lm.courtyard.length >= 3) {
-        const dash = lm.category === 'black_market' ? ' stroke-dasharray="4 3"' : '';
-        const cStroke = safeColor(
-          lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
-            ? colors.accent
-            : palette.landmarkCourtyardStroke,
-          '#735638',
-        );
-        pieces.push(
-          `<polygon data-landmark-part="courtyard" points="${polyPointsSvg(lm.courtyard, fmt)}" fill="${safeColor(colors.courtyard, '#e4d7b8')}" stroke="${cStroke}" stroke-width="${lm.size === 'monumental' ? '1.85' : '1.35'}" stroke-linejoin="round"${dash}/>`,
-        );
+        if (precinct) {
+          pieces.push(
+            `<polygon data-landmark-part="courtyard" points="${polyPointsSvg(lm.courtyard, fmt)}" fill="${cFill}" stroke="none"/>`,
+          );
+          if (precinct.pavingLines.length > 0) {
+            const pvD = precinct.pavingLines
+              .map((sg) => `M${fmt(sg[0][0])},${fmt(sg[0][1])}L${fmt(sg[1][0])},${fmt(sg[1][1])}`)
+              .join('');
+            pieces.push(
+              `<path data-landmark-precinct="paving" d="${pvD}" fill="none" stroke="${safeColor(palette.landmarkCourtyardStroke, '#735638')}" stroke-opacity="0.32" stroke-width="${fmt(Math.max(0.18, 0.5 * unitScale))}" stroke-linecap="round"/>`,
+            );
+          }
+          if (precinct.wallSegments.length > 0) {
+            const wD = precinct.wallSegments.map((sg) => linePathSvg(sg, fmt)).filter(Boolean).join('');
+            if (wD) {
+              pieces.push(
+                `<path data-landmark-precinct="wall" d="${wD}" fill="none" stroke="${cStroke}" stroke-width="${lm.size === 'monumental' ? '1.8' : '1.3'}" stroke-linecap="round" stroke-linejoin="round"${dash}/>`,
+              );
+            }
+          }
+          if (precinct.gatePiers.length > 0) {
+            const pierFill =
+              palette.isUnderworld || theme.isDark
+                ? safeColor(palette.towerFill, '#6a788a')
+                : '#c2ae90';
+            for (const gp of precinct.gatePiers) {
+              pieces.push(
+                `<polygon data-landmark-precinct="gate-pier" points="${polyPointsSvg(gp, fmt)}" fill="${pierFill}" stroke="${cStroke}" stroke-width="${fmt(Math.max(0.24, 0.72 * unitScale))}" stroke-linejoin="round"/>`,
+              );
+            }
+          }
+        } else {
+          pieces.push(
+            `<polygon data-landmark-part="courtyard" points="${polyPointsSvg(lm.courtyard, fmt)}" fill="${cFill}" stroke="${cStroke}" stroke-width="${lm.size === 'monumental' ? '1.85' : '1.35'}" stroke-linejoin="round"${dash}/>`,
+          );
+        }
+      }
+
+      if (precinct) {
+        if (precinct.stairLines.length > 0) {
+          const stD = precinct.stairLines
+            .map((sg) => `M${fmt(sg[0][0])},${fmt(sg[0][1])}L${fmt(sg[1][0])},${fmt(sg[1][1])}`)
+            .join('');
+          pieces.push(
+            `<path data-landmark-precinct="stairs" d="${stD}" fill="none" stroke="${cStroke}" stroke-opacity="0.76" stroke-width="${fmt(Math.max(0.24, 0.65 * unitScale))}" stroke-linecap="round"/>`,
+          );
+        }
+        if (precinct.fountain) {
+          const ft = precinct.fountain;
+          const ftFill = ft.isWater
+            ? safeColor(palette.waterFill, '#8ea8b5')
+            : palette.isUnderworld || theme.isDark
+              ? safeColor(palette.towerFill, '#6a788a')
+              : '#c2ae90';
+          pieces.push(
+            `<circle data-landmark-precinct="fountain" cx="${fmt(ft.pos[0])}" cy="${fmt(ft.pos[1])}" r="${fmt(ft.r)}" fill="${ftFill}" stroke="${cStroke}" stroke-width="${fmt(Math.max(0.24, 0.75 * unitScale))}"/>` +
+              `<circle cx="${fmt(ft.pos[0])}" cy="${fmt(ft.pos[1])}" r="${fmt(Math.max(0.32, ft.r * 0.42))}" fill="${cFill}"/>`,
+          );
+        }
+        if (precinct.stalls.length > 0) {
+          const stallColors = ['#c48e6c', '#b57f61', '#c2a57c', '#b89b7e'];
+          const bStroke = safeColor(palette.buildingStroke, '#4a321e');
+          for (const st of precinct.stalls) {
+            pieces.push(
+              `<polygon data-landmark-precinct="stall" points="${polyPointsSvg(st.poly, fmt)}" fill="${stallColors[st.colorIdx % stallColors.length]}" stroke="${bStroke}" stroke-width="${fmt(Math.max(0.18, 0.45 * unitScale))}" stroke-linejoin="round"/>`,
+            );
+          }
+        }
+        if (!palette.isUnderworld && layout.settlementKind !== 'fortress' && precinct.trees.length > 0) {
+          const tSh = safeColor(palette.treeShadow, 'rgba(64,50,34,0.16)');
+          const tMid = safeColor(palette.treeCanopyMid, 'rgba(134,152,114,0.72)');
+          const tLight = safeColor(palette.treeCanopyLight, 'rgba(166,180,142,0.62)');
+          const tStr = safeColor(palette.treeStroke, 'rgba(78,94,64,0.4)');
+          let shD = '';
+          let midD = '';
+          let hlD = '';
+          for (let ti = 0; ti < precinct.trees.length; ti += 1) {
+            const tr = precinct.trees[ti];
+            const cPoly = computeTreeCanopySilhouette(tr.pos[0], tr.pos[1], tr.r, `${lm.id}_tr_${ti}`);
+            const hlPoly = computeTreeCanopySilhouette(tr.pos[0] - tr.r * 0.22, tr.pos[1] - tr.r * 0.22, tr.r * 0.54, `${lm.id}_th_${ti}`);
+            shD += polyPathOffsetSvg(cPoly, tr.r * 0.34, tr.r * 0.38, fmt);
+            midD += polyPathSvg(cPoly, fmt);
+            hlD += polyPathSvg(hlPoly, fmt);
+          }
+          pieces.push(
+            `<path d="${shD}" fill="${tSh}" fill-rule="nonzero"/>` +
+              `<path d="${midD}" fill="${tMid}" stroke="${tStr}" stroke-opacity="0.46" stroke-width="${fmt(Math.max(0.22, 0.55 * unitScale))}" stroke-linejoin="round" fill-rule="nonzero"/>` +
+              `<path d="${hlD}" fill="${tLight}" fill-rule="nonzero"/>`,
+          );
+        }
       }
 
       if (lm.wings && lm.wings.length > 0) {

@@ -529,21 +529,21 @@ function computeConvexPitchedRoofFacets(
  * macro overview without heavy borders or neon saturation.
  */
 export const PARCHMENT_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
-  slum_tenement: ['#9a8774', '#8b7a68', '#938170', '#867564', '#9e8b78'],
-  noble_wealthy: ['#a5a7a4', '#b8afa0', '#aeb1ad', '#bfb6a6', '#a0a4a1'],
-  commercial_bustling: ['#b57f61', '#c48e6c', '#ac7659', '#bd8665', '#c89472'],
-  royal_civic: ['#c2a57c', '#b58d67', '#cab088', '#ba9670', '#c6aa82'],
-  workshop_harbor: ['#8f7561', '#856c59', '#967c67', '#7f6857', '#927864'],
-  residential_middle: ['#b38c6e', '#a67e61', '#ba9374', '#ac8467', '#b68f71'],
+  slum_tenement: ['#9a8774', '#8b7a68', '#938170', '#867564', '#9e8b78', '#908275', '#a3917e', '#887b6d'],
+  noble_wealthy: ['#a5a7a4', '#b8afa0', '#aeb1ad', '#bfb6a6', '#a0a4a1', '#9da5a8', '#c3baa9', '#a9ada8'],
+  commercial_bustling: ['#b57f61', '#c48e6c', '#ac7659', '#bd8665', '#c89472', '#b98867', '#cc9b77', '#a8785e'],
+  royal_civic: ['#c2a57c', '#b58d67', '#cab088', '#ba9670', '#c6aa82', '#ae9579', '#ccb58e', '#b99c78'],
+  workshop_harbor: ['#8f7561', '#856c59', '#967c67', '#7f6857', '#927864', '#8b7c70', '#9b836d', '#867465'],
+  residential_middle: ['#b38c6e', '#a67e61', '#ba9374', '#ac8467', '#b68f71', '#c09a7a', '#9e7f68', '#c49d7b'],
 };
 
 const MODERN_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
-  slum_tenement: ['#a59889', '#988b7d', '#9f9283', '#928578'],
-  noble_wealthy: ['#b4bbb8', '#c4bdb0', '#bcc2be', '#c9c2b6'],
-  commercial_bustling: ['#c48c6d', '#d09b79', '#bc8465', '#cb9474'],
-  royal_civic: ['#ceb48d', '#c39e7a', '#d4bc96', '#c7a682'],
-  workshop_harbor: ['#998879', '#8f847a', '#a19081', '#8c867f'],
-  residential_middle: ['#c19b7e', '#b58e71', '#c7a285', '#ba9477'],
+  slum_tenement: ['#a59889', '#988b7d', '#9f9283', '#928578', '#aba091', '#9c9186'],
+  noble_wealthy: ['#b4bbb8', '#c4bdb0', '#bcc2be', '#c9c2b6', '#adb6ba', '#c0c5c1'],
+  commercial_bustling: ['#c48c6d', '#d09b79', '#bc8465', '#cb9474', '#c99674', '#b9866a'],
+  royal_civic: ['#ceb48d', '#c39e7a', '#d4bc96', '#c7a682', '#bfa88a', '#d1b993'],
+  workshop_harbor: ['#998879', '#8f847a', '#a19081', '#8c867f', '#95897f', '#a69687'],
+  residential_middle: ['#c19b7e', '#b58e71', '#c7a285', '#ba9477', '#cca789', '#ae8c74'],
 };
 
 const DARK_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {

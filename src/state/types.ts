@@ -97,13 +97,25 @@ export interface PendingSnapshotSwitchState {
   resumePlayback?: boolean;
 }
 
+export interface StudioToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
 export interface StudioToast {
   id: number;
   message: string;
   tone: 'info' | 'success' | 'warning' | 'error';
+  action?: StudioToastAction;
 }
 
 export type SaveIndicatorState = 'idle' | 'saving' | 'saved' | 'error';
+
+export type PersistenceErrorKind =
+  | 'quota'
+  | 'transaction'
+  | 'validation'
+  | 'unknown';
 
 export type ImportExportTab = 'project' | 'png' | 'svg' | 'geojson' | 'embed';
 

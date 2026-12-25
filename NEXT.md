@@ -3,10 +3,29 @@
 > 唯一进度账本 · 最后更新：2026-12-26
 
 ## 当前阶段
-- **状态**：**`v0.3.0` Wave 3（Phase 20 · 严格两阶段串行蜂群：Stage A 地形水文/等高线/精确局部矢量布尔/AI 分块缝合/梯形临街房与高程分区/离线运行时同源瘦身 `< 250 KB` → Stage B 八大巨型单文件零回归模块化拆分）** 已全面完工并通过终审，全维度审计清单 `docs/AUDIT-v0.2.0.md` 全部 72 项缺陷条目已清零闭环！`npm run check` 全绿（**36 套件 / 394 项单测 `394/394` 全绿**，含 `phase17/18/19/20` 全部 4 份冻结契约 `51/51` 全绿、`eslint --max-warnings=0`、`hygiene` `246` 文件 `0` 违规、`0 evenodd`、`0 React` in 9 核心层），`dist/world-map-runtime.mjs` 瘦身至 **`236,877 B`（`231.33 KB < 250 KB`，gzip `70.12 KB`）**，纯 Node.js `import('./src/sdk.ts')` EXIT `0`，Stage B 拆分后 `91` 个模块全部 `<= 1,652 <= 1,800` 行且与 Stage A 金标准基线 **`100 / 100` 逐字节完全一致**，Stage A 4 席初审 + Final Gate 2 4 席终审 + Chrome CDP 三站点 5 图实测全票 **`[PASS]`**，待用户亲手试用确认（`driver-accepted`）
+- **状态**：**`v0.3.1` 制图美学重塑与存储可靠性大翻新（Phase 21 · Wave A 存储事务/孤儿切片回收根治 + Wave B Watabou MFCG / Mike Schley 手绘城市美学重塑 + Wave C 城图/大世界标签彻底隔离与铜版画山峰火山降噪 + Wave D 反作弊回归与 1920×1080 真机多模态实拍两轮严审）** 已全面完工并通过全量门禁与两轮 Chrome `1920×1080` 五图实机肉眼验收！`npm run check` 全绿（**37 套件 / 409 项单测 `409/409` 全绿**，含新增 `phase21-v031-aesthetics-and-persistence.test.ts` `15/15`、`tsc --noEmit` `0` 错、`eslint` `0` 错、`hygiene` `247` 文件 `0` 违规、`0 evenodd`、`0 React` in 核心纯 TS 层），`src/bridge/` 与 `package.json` 严格 `0 B` 改动，`dist/world-map-runtime.mjs` 保持 **`238.36 KB`（`< 250 KB`）**；已通过本地大型 303 条 SillyTavern 地图专项世界书端到端雕刻、主城重建、IndexedDB 落盘零报错与 `1920×1080` 真机多模态实拍检验，待用户亲手试用确认（`driver-accepted`）。
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
 
-## 两阶段严格左移执行回执（`v0.3.0` Wave 3 / Phase 20）
+## `v0.3.1` 制图美学与存储可靠性翻新回执（Phase 21 · Waves A–D）
+1. **Wave A · 自动保存弹窗根治、IndexedDB 事务零中断与全生命周期孤儿切片回收**：
+   - `src/adapters/indexedDbStorage.ts`：彻底消除 `'readwrite'` 事务内的重计算（Schema 校验、摘要构建）与跨 `await` 跳跃，`save()`/`saveAtlas()`/`delete()`/`garbageCollectOrphanBlobs()` 均在事务开启前完成校验与摘要预构建，并在原生 `onsuccess` 回调内同步链式提交，保留原生 `DOMException`（`QuotaExceededError`/`TransactionInactiveError`/`AbortError`）原因链。
+   - `src/state/hooks/usePersistenceAndUndo.ts`、`src/ui/ToastBanner.tsx`、`src/ui/TopBar.tsx`：导出 `classifyPersistenceError` / `executePersistenceSaveWithRecovery` 按真实错误分级自愈——真 `QuotaExceededError` 先自动回收孤儿 Blob 并重试 1 次，仍满时给出带「清理历史底图缓存」一键按钮的提示；`TransactionInactiveError`/`AbortError` 自动 150ms 退避重试且绝不谎报配额满；`INVALID_DOCUMENT` 打印精确 Zod 路径并经 `sanitizeDocumentForPersistence` 安全裁剪后重试。
+   - 全生命周期孤儿切片回收：在 `delete(id)` 基础上补齐启动水合后（`requestIdleCallback` / 2s 延迟）、底图替换/移除后与图集重置后的异步回收，并通过 `protectedHashes` + `activeBackdropIngestCountRef` 彻底杜绝回收与防抖自动保存竞态误删新底图切片。
+   - `src/schema/validate.ts` 与 `schemas/map-document.v1.schema.json`：将 `meta.description` 上限从 `4000` 放宽至 `32000` 字符，并对超长文本/空名称与 `>200` 条世界书批量变更做分块与兜底清洗。
+2. **Wave B · Watabou MFCG / Mike Schley 手绘城市美学重塑（两轮真机肉眼打磨）**：
+   - **街坊组团重塑**：彻底废除 `buildingContext.ts` 零方差窄条火柴棍，启用 3 档开间多样性（窄铺 `8–11m`、联排 `12–19m`、大宅/行会 `20–34m` + L/U 转角楼，住宅/商业宽幅变异系数实测 `CV = 0.363–0.453 >= 0.28`）、3–8 栋沿街共墙连排组团（共墙毗邻率 `80.2%–93.9% >= 50%`）与 `2.5–4.5m` 穿堂窄巷、自然退进后墙与 `34.5%–48.9%` 围合内院（集镇 `town` 同步升级 3 档开间多样性，要塞 `fortress` 保持 `0` 住宅花园）；并在 `buildingContext.ts` 为所有非干道尽头路端增加免费端净空防错机制（`rawHalf + 1.38u`）。
+   - **地标石砌院落与多轮廓建筑**：不再因地标占地清空整块街坊，所有地标均生成铺装石板院落/台基、矮院墙与门垛、前庭台阶、喷泉/摊棚与多瓣院树（裸露无纹理空地占比 `2.2%–3.5% <= 15%`），并按类别/语义分化出钟楼尖塔、12 边回廊穹顶、U 型政务厅、十字拱廊银行/交易所、双跨锻造工坊等多元屋脊轮廓（Canvas + SVG 1:1 对齐）。
+   - **闭合城防、临江水门敌台、分水桥墩石拱桥与接驳码头**：全部开放城墙断口改为平口（`butt`）配方形/马面形 2.5D 临江水门敌台（零圆球断头、零干地水门、零跨河无门干道），常规敌台收至墙厚 `1.36–1.44×`，主干道穿墙绘双阙城门楼；主河道桥梁加宽并配备清晰可见的 2.5D 三角形分水桥墩（`computeBridgeCutwaterPiers` 100% 覆盖）、河面水纹与喇叭口桥头广场，同步裁剪城外农田孤桥与无路孤码头；修复 4 层台地城 `1F` 鬼街扎入 `2F` 基座问题（`0` 穿模）。
+   - **城外有机条田与多瓣树冠**：农田按河岸与出城大道细分为错落条田并绘极淡弯曲犁沟、田埂与零星草舍；树木全面改用 `computeTreeCanopySilhouette` 多瓣融合手绘树冠 + 柔和落影。
+3. **Wave C · 城图/大世界标签彻底隔离与大世界铜版画降噪**：
+   - `src/renderer/overlayModel.ts` 与 `src/renderer/world/entitiesAndLabels.ts` / `cacheAndPipeline.ts`：处于街道子图或室内楼层时，外层 SVG 与 Canvas 同步屏蔽 `regions`/`realms`/`provinces`/`settlements`/`water` 全部宏观标签（实测泄露 `0` 条，彻底消除 48px 巨型黑字穿透顶栏）。
+   - `src/renderer/city/geometry/labelPlacement.ts`、`labelObstacles.ts`、`labelsAndAnchors.ts`：剥离辖区名外围 `[ ... ]` / `【 ... 】` 方括号，建立全局单一屏幕空间碰撞网格按 `地标 > 辖区 > 主干道 > 次支路 > 水系/垂直连结` 严格排序落位，移除重叠兜底实现 `0` 叠字并避让左下角罗盘与比例尺。
+   - `src/renderer/reliefStamps.ts` 与 `src/renderer/labels.ts`：降低山峰与火山墨色密度（透明度 `0.62–0.76`、火山烟缕柔化 `0.34`、拉宽同簇山脊间距）、以真实绘制半宽彻底清零图章底座溢海，并为大世界汉字地名加强羊皮纸退晕光晕且在文字核心区对重墨地形图章自动柔化退让（`0.28×`）。
+4. **Wave D · 反作弊自动化回归与 `1920×1080` 真机两轮多模态视觉门禁**：
+   - 新增 `tests/engine/phase21-v031-aesthetics-and-persistence.test.ts`（15/15 绿灯，含 100% 通用虚构 303 条大世界书、严格 W3C 自动提交模拟 IDB 并发压测与美学/标签反作弊断言），并按美学优先原则更新 `phase17` 过时的凑数栋数底线与 `phase9/10` 高并发墙钟余量。
+   - 在 `http://127.0.0.1:4173/` 上以真实 Chrome `1920×1080` 完成两轮实机实拍与逐张肉眼检查（大世界全景、大世界 250% 山脉文字特写、本地 303 条大世界书重建主城 100% 鸟瞰与 320% 核心街区/地标/跨河大桥特写、港口与要塞子图），首轮揪出并返工清零了地标周边裸纸边/轮廓同质、内城墙滨河钝圆断头及城外孤桥/偏窄桥墩 3 项真视觉瑕疵，二轮复拍 0 控制台报错、0 自动保存警告、全部达标。
+
+## 两阶段严格左移执行回执（`v0.3.0` Wave 3 / Phase 20 · 历史里程碑）
 
 ### 阶段 A：深水区几何进化与 WorldLoom 离线运行时同源瘦身
 1. **Gate 0 · 编码前真红灯契约冻结（基线 `f6178f1`，`git diff HEAD -- src/ = 0 B`）**

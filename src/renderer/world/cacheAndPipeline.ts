@@ -32,7 +32,11 @@ import {
   drawSettlementIcon,
   resolveAnnotationBadgeKind,
 } from '../drawSymbols';
-import { layoutVisibleLabels } from '../labels';
+import {
+  computeHudExclusionBoxes,
+  layoutVisibleLabels,
+  type PositionedLabel,
+} from '../labels';
 import { filterStreetLayoutBoundaryAnchors, filterStreetLayoutRoutes } from '../overlayModel';
 import {
   buildReliefStampLayout,
@@ -52,6 +56,7 @@ import {
 } from './contoursAndWater';
 import {
   buildLandmarkNameOverrideMap,
+  buildOverworldLabelCoreWorldBoxes,
   buildStreetCacheSignature,
   computeNorthSafeTopWorld,
   computeSouthSafeBottomWorld,
@@ -513,6 +518,53 @@ export class MapCanvasRenderer {
     const isBackdropTracing =
       activeZKind === 'surface' && theme.id === 'tracing-overlay' && hasBackdrop;
 
+    // Precompute screen-space bottom-left compass/scalebar HUD exclusion boxes & visible overworld
+    // label core boxes ONCE per frame so both relief stamp label-clearance fading and canvas label
+    // rendering share the exact same collision-avoided overworld label set!
+    const boostedEntitySet = new Set<string>(options.highlightedEntityIds ?? []);
+    if (options.selectedEntityId) boostedEntitySet.add(options.selectedEntityId);
+    const scaleCfg = options.scaleConfig ?? DEFAULT_SCALE_CONFIG;
+    const hudSafeLeft = Math.max(0, options.safeInsets?.left ?? 0);
+    const hudSafeRight = Math.max(0, options.safeInsets?.right ?? 0);
+    const hudAvailWidth = Math.max(160, vw - hudSafeLeft - hudSafeRight);
+    const scaleMetrics = computeScaleBarMetrics(
+      options.viewport.scale,
+      scaleCfg.unitsPerLogicalUnit,
+      scaleCfg.units,
+      Math.min(148, hudAvailWidth * 0.24),
+    );
+    const hudExclusionBoxes =
+      visibility.decorations && options.drawScreenDecorations !== false && !scene.streetLayout
+        ? computeHudExclusionBoxes({
+            viewport: options.viewport,
+            safeInsets: options.safeInsets,
+            decorationLayout: options.decorationLayout,
+            scaleBarPixelWidth: scaleMetrics.pixelWidth,
+          })
+        : undefined;
+    const precomputedOverworldLabels: PositionedLabel[] =
+      activeZKind === 'surface' &&
+      visibility.labels &&
+      !scene.streetLayout &&
+      scene.labels.length > 0
+        ? layoutVisibleLabels(
+            filterLabelsByVisibility(scene.labels, visibility, false),
+            options.viewport.scale,
+            160,
+            {
+              visibleWorldBounds: visibleBounds,
+              boostedEntityIds: boostedEntitySet,
+              disableZoomFiltering: options.disableLodFiltering,
+              themeId: theme.id,
+              exclusionBoxes: hudExclusionBoxes,
+            },
+          )
+        : [];
+    const overworldLabelCoreBoxes =
+      precomputedOverworldLabels.length > 0
+        ? buildOverworldLabelCoreWorldBoxes(precomputedOverworldLabels, options.viewport.scale)
+        : undefined;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, vw, vh);
 
@@ -966,6 +1018,7 @@ export class MapCanvasRenderer {
           lodTier: options.disableLodFiltering ? undefined : lodTier,
           visibleWorldBounds: visibleBounds,
           includeVegetation: visibility.vegetation !== false,
+          labelExclusionBoxes: overworldLabelCoreBoxes,
         });
       }
 
@@ -993,7 +1046,7 @@ export class MapCanvasRenderer {
         );
       }
 
-      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+      if (!scene.streetLayout && visibility.water && visibility.labels && scene.rivers.length > 0) {
         drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
           ignoreZoomLod: options.disableLodFiltering,
           visibleWorldBounds: visibleBounds,
@@ -1049,8 +1102,7 @@ export class MapCanvasRenderer {
       }
 
       if (options.renderInteractiveOnCanvas) {
-        const boostedSet = new Set<string>(options.highlightedEntityIds ?? []);
-        if (options.selectedEntityId) boostedSet.add(options.selectedEntityId);
+        const boostedSet = boostedEntitySet;
 
         if (visibility.settlements) {
           for (const s of scene.settlements) {
@@ -1087,17 +1139,19 @@ export class MapCanvasRenderer {
         }
 
         if (visibility.labels && scene.labels.length > 0) {
-          const positioned = layoutVisibleLabels(
-            filterLabelsByVisibility(scene.labels, visibility),
-            options.viewport.scale,
-            160,
-            {
-              visibleWorldBounds: visibleBounds,
-              boostedEntityIds: boostedSet,
-              disableZoomFiltering: options.disableLodFiltering,
-              themeId: theme.id,
-            },
-          );
+          const positioned = scene.streetLayout
+            ? layoutVisibleLabels(
+                filterLabelsByVisibility(scene.labels, visibility, true),
+                options.viewport.scale,
+                160,
+                {
+                  visibleWorldBounds: visibleBounds,
+                  boostedEntityIds: boostedSet,
+                  disableZoomFiltering: options.disableLodFiltering,
+                  themeId: theme.id,
+                },
+              )
+            : precomputedOverworldLabels;
           drawLabelsOnCanvas(ctx, positioned, theme, options.viewport.scale);
         }
       }
@@ -1327,6 +1381,7 @@ export class MapCanvasRenderer {
           lodTier: options.disableLodFiltering ? undefined : lodTier,
           visibleWorldBounds: visibleBounds,
           includeVegetation: visibility.vegetation !== false,
+          labelExclusionBoxes: overworldLabelCoreBoxes,
         });
       }
 
@@ -1354,7 +1409,7 @@ export class MapCanvasRenderer {
         );
       }
 
-      if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+      if (!scene.streetLayout && visibility.water && visibility.labels && scene.rivers.length > 0) {
         drawRiverLabels(ctx, scene.rivers, theme, options.viewport.scale, {
           ignoreZoomLod: options.disableLodFiltering,
           visibleWorldBounds: visibleBounds,
@@ -1441,8 +1496,7 @@ export class MapCanvasRenderer {
 
       // Optional canvas-side rendering of interactive layers (used for PNG export / pure canvas mode)
       if (options.renderInteractiveOnCanvas) {
-        const boostedSet = new Set<string>(options.highlightedEntityIds ?? []);
-        if (options.selectedEntityId) boostedSet.add(options.selectedEntityId);
+        const boostedSet = boostedEntitySet;
 
         if (visibility.settlements && !scene.streetLayout) {
           for (const s of scene.settlements) {
@@ -1479,20 +1533,19 @@ export class MapCanvasRenderer {
         }
 
         if (visibility.labels && scene.labels.length > 0) {
-          const baseLabels = filterLabelsByVisibility(scene.labels, visibility).filter(
-            (lbl) => !(scene.streetLayout && lbl.layer === 'settlements'),
-          );
-          const positioned = layoutVisibleLabels(
-            baseLabels,
-            options.viewport.scale,
-            160,
-            {
-              visibleWorldBounds: visibleBounds,
-              boostedEntityIds: boostedSet,
-              disableZoomFiltering: options.disableLodFiltering,
-              themeId: theme.id,
-            },
-          );
+          const positioned = scene.streetLayout
+            ? layoutVisibleLabels(
+                filterLabelsByVisibility(scene.labels, visibility, true),
+                options.viewport.scale,
+                160,
+                {
+                  visibleWorldBounds: visibleBounds,
+                  boostedEntityIds: boostedSet,
+                  disableZoomFiltering: options.disableLodFiltering,
+                  themeId: theme.id,
+                },
+              )
+            : precomputedOverworldLabels;
           drawLabelsOnCanvas(ctx, positioned, theme, options.viewport.scale);
         }
       }
@@ -1507,18 +1560,10 @@ export class MapCanvasRenderer {
         frame: options.showFrame ?? false,
       });
 
-      const safeLeft = Math.max(0, options.safeInsets?.left ?? 0);
-      const safeRight = Math.max(0, options.safeInsets?.right ?? 0);
+      const safeLeft = hudSafeLeft;
+      const safeRight = hudSafeRight;
       const safeBottom = Math.max(0, options.safeInsets?.bottom ?? 0);
-
-      const scaleCfg = options.scaleConfig ?? DEFAULT_SCALE_CONFIG;
-      const availWidth = Math.max(160, vw - safeLeft - safeRight);
-      const metrics = computeScaleBarMetrics(
-        options.viewport.scale,
-        scaleCfg.unitsPerLogicalUnit,
-        scaleCfg.units,
-        Math.min(148, availWidth * 0.24),
-      );
+      const metrics = scaleMetrics;
 
       const layout = options.decorationLayout ?? 'bottom-left';
       if (layout === 'corners') {

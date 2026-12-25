@@ -869,7 +869,7 @@ export function renderCityMoatsAndWaterPass(pass: StreetCanvasPassContext): void
           ctx.lineWidth = Math.max(0.36, 1.05 * waterStrokeFactor);
           ctx.stroke();
 
-          const planks = computeFarmFurrows(wf.piers[p], Math.max(2.2, 5.2 * unitScale));
+          const planks = computeFarmFurrows(wf.piers[p], Math.max(2.0, 4.4 * unitScale));
           if (planks.length > 0) {
             ctx.strokeStyle = palette.pierPlank;
             ctx.lineWidth = Math.max(0.24, 0.72 * waterStrokeFactor);
@@ -880,6 +880,18 @@ export function renderCityMoatsAndWaterPass(pass: StreetCanvasPassContext): void
             }
             ctx.stroke();
           }
+
+          // Corner timber mooring bollards along the jetty deck
+          const rawPier = wf.piers[p];
+          const bolR = Math.max(0.36, 0.78 * unitScale);
+          ctx.fillStyle = palette.pierStroke;
+          ctx.beginPath();
+          for (let vi = 0; vi < Math.min(4, rawPier.length); vi += 1) {
+            const vp = rawPier[vi];
+            ctx.moveTo(vp[0] + bolR, vp[1]);
+            ctx.arc(vp[0], vp[1], bolR, 0, Math.PI * 2);
+          }
+          ctx.fill('nonzero');
         }
       }
     }

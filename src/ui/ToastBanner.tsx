@@ -34,6 +34,8 @@ export function ToastBanner({
         ? 'text-[var(--wms-warning)]'
         : 'text-[var(--wms-accent)]';
 
+  const hasAction = Boolean(toast.action);
+
   return (
     <div
       role="status"
@@ -42,9 +44,24 @@ export function ToastBanner({
       data-offset-quickbar={offsetForQuickBar ? 'true' : 'false'}
       className="wms-toast pointer-events-none flex justify-center"
     >
-      <div className="wms-glass-elevated pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:max-w-md sm:rounded-full sm:pl-3.5">
+      <div
+        className={`wms-glass-elevated pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:flex-nowrap sm:pl-3.5 ${
+          hasAction ? 'sm:max-w-xl' : 'sm:max-w-md sm:rounded-full'
+        }`}
+      >
         <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />
         <span className="min-w-0 flex-1 break-words leading-snug">{toast.message}</span>
+        {toast.action && (
+          <button
+            type="button"
+            onClick={() => {
+              void toast.action?.onClick();
+            }}
+            className="shrink-0 rounded-full bg-[var(--wms-accent)] px-2.5 py-1 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+          >
+            {toast.action.label}
+          </button>
+        )}
         <button
           type="button"
           onClick={onDismiss}

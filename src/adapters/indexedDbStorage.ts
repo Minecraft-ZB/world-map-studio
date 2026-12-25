@@ -449,13 +449,54 @@ function detectIndexedDb(explicit?: IDBFactory | null): IDBFactory | null {
   return null;
 }
 
+function extractNativeErrorName(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const name = (err as { name?: unknown }).name;
+  return typeof name === 'string' && name.length > 0 ? name : undefined;
+}
+
+function createAbortErrorCause(message = 'IndexedDB transaction aborted'): Error {
+  if (typeof DOMException === 'function') {
+    try {
+      return new DOMException(message, 'AbortError');
+    } catch {
+      // Fallback below
+    }
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function createIdbStorageError(
+  message: string,
+  nativeError?: unknown,
+): StorageAdapterError {
+  const nativeName = extractNativeErrorName(nativeError);
+  const details =
+    nativeError !== undefined && nativeError !== null ? nativeError : undefined;
+  const formattedMessage =
+    nativeName && !message.includes(nativeName)
+      ? `${message} (${nativeName})`
+      : message;
+  const err = new StorageAdapterError('IO_ERROR', formattedMessage, details);
+  if (details !== undefined) {
+    Object.defineProperty(err, 'cause', {
+      value: details,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return err;
+}
+
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () =>
       reject(
-        new StorageAdapterError(
-          'IO_ERROR',
+        createIdbStorageError(
           `IndexedDB 请求失败：${request.error?.message ?? '未知错误'}`,
           request.error,
         ),
@@ -463,25 +504,35 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function transactionComplete(tx: IDBTransaction): Promise<void> {
+function transactionComplete(
+  tx: IDBTransaction,
+  getLastRequestError?: () => unknown,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () =>
+    tx.onerror = () => {
+      const nativeErr = tx.error ?? getLastRequestError?.();
       reject(
-        new StorageAdapterError(
-          'IO_ERROR',
-          `IndexedDB 事务失败：${tx.error?.message ?? '未知错误'}`,
-          tx.error,
+        createIdbStorageError(
+          `IndexedDB 事务失败：${
+            (nativeErr as { message?: string } | null | undefined)?.message ?? '未知错误'
+          }`,
+          nativeErr,
         ),
       );
-    tx.onabort = () =>
+    };
+    tx.onabort = () => {
+      const nativeErr =
+        tx.error ?? getLastRequestError?.() ?? createAbortErrorCause('IndexedDB 事务已中止');
       reject(
-        new StorageAdapterError(
-          'IO_ERROR',
-          `IndexedDB 事务已中止：${tx.error?.message ?? '事务中止'}`,
-          tx.error,
+        createIdbStorageError(
+          `IndexedDB 事务已中止：${
+            (nativeErr as { message?: string } | null | undefined)?.message ?? '事务中止'
+          }`,
+          nativeErr,
         ),
       );
+    };
   });
 }
 
@@ -716,8 +767,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
           openReq.onsuccess = () => resolve(openReq.result);
           openReq.onerror = () =>
             reject(
-              new StorageAdapterError(
-                'IO_ERROR',
+              createIdbStorageError(
                 `无法打开 IndexedDB 数据库 "${this.dbName}"：${openReq.error?.message ?? '未知错误'}`,
                 openReq.error,
               ),
@@ -809,10 +859,99 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
 
     const tx = db.transaction(NODES_STORE_NAME, 'readonly');
     const store = tx.objectStore(NODES_STORE_NAME);
-    const directRecord = (await requestToPromise(store.get(id))) as StoredNodeRecord | undefined;
+    const loadedRaw = await new Promise<
+      | { kind: 'document'; record: StoredDocumentNodeRecord }
+      | { kind: 'atlas-node'; atlasRecord: StoredAtlasManifestRecord; nodeRecord: StoredAtlasNodeRecord }
+      | null
+    >((resolve, reject) => {
+      let settled = false;
+      const done = (
+        val:
+          | { kind: 'document'; record: StoredDocumentNodeRecord }
+          | { kind: 'atlas-node'; atlasRecord: StoredAtlasManifestRecord; nodeRecord: StoredAtlasNodeRecord }
+          | null,
+      ) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
 
-    if (directRecord && directRecord.recordType === 'document') {
-      const checked = validateDocument(directRecord.document);
+      const req = store.get(id);
+      req.onerror = () =>
+        fail(
+          createIdbStorageError(
+            `IndexedDB 读取失败：${req.error?.message ?? '未知错误'}`,
+            req.error,
+          ),
+        );
+      req.onsuccess = () => {
+        const directRecord = req.result as StoredNodeRecord | undefined;
+        if (directRecord && directRecord.recordType === 'document') {
+          done({ kind: 'document', record: directRecord });
+          return;
+        }
+        const atlasReq = store.get(atlasManifestKey(id));
+        atlasReq.onerror = () =>
+          fail(
+            createIdbStorageError(
+              `IndexedDB 读取图谱清单失败：${atlasReq.error?.message ?? '未知错误'}`,
+              atlasReq.error,
+            ),
+          );
+        atlasReq.onsuccess = () => {
+          const atlasRecord = atlasReq.result as StoredAtlasManifestRecord | undefined;
+          if (!atlasRecord || atlasRecord.recordType !== 'atlas-manifest') {
+            done(null);
+            return;
+          }
+          const preferredNodeId =
+            atlasRecord.manifest.activeNodeId || atlasRecord.manifest.rootNodeId;
+          const nodeReq = store.get(atlasNodeKey(id, preferredNodeId));
+          nodeReq.onerror = () =>
+            fail(
+              createIdbStorageError(
+                `IndexedDB 读取图谱节点失败：${nodeReq.error?.message ?? '未知错误'}`,
+                nodeReq.error,
+              ),
+            );
+          nodeReq.onsuccess = () => {
+            const nodeRecord = nodeReq.result as StoredAtlasNodeRecord | undefined;
+            if (nodeRecord && nodeRecord.recordType === 'atlas-node') {
+              done({ kind: 'atlas-node', atlasRecord, nodeRecord });
+              return;
+            }
+            if (preferredNodeId !== atlasRecord.manifest.rootNodeId) {
+              const rootReq = store.get(atlasNodeKey(id, atlasRecord.manifest.rootNodeId));
+              rootReq.onerror = () =>
+                fail(
+                  createIdbStorageError(
+                    `IndexedDB 读取图谱根节点失败：${rootReq.error?.message ?? '未知错误'}`,
+                    rootReq.error,
+                  ),
+                );
+              rootReq.onsuccess = () => {
+                const rootRec = rootReq.result as StoredAtlasNodeRecord | undefined;
+                if (rootRec && rootRec.recordType === 'atlas-node') {
+                  done({ kind: 'atlas-node', atlasRecord, nodeRecord: rootRec });
+                } else {
+                  done(null);
+                }
+              };
+              return;
+            }
+            done(null);
+          };
+        };
+      };
+    });
+
+    if (loadedRaw?.kind === 'document') {
+      const checked = validateDocument(loadedRaw.record.document);
       if (!checked.ok) {
         throw new StorageAdapterError(
           'INVALID_DOCUMENT',
@@ -822,38 +961,23 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       }
       return {
         document: cloneDocument(checked.document),
-        revision: directRecord.revision,
+        revision: loadedRaw.record.revision,
       };
     }
 
-    // Fallback: if `id` refers to a saved Atlas, load its active (or root) node document
-    const atlasRecord = (await requestToPromise(
-      store.get(atlasManifestKey(id)),
-    )) as StoredAtlasManifestRecord | undefined;
-    if (atlasRecord && atlasRecord.recordType === 'atlas-manifest') {
-      const preferredNodeId = atlasRecord.manifest.activeNodeId || atlasRecord.manifest.rootNodeId;
-      let nodeRecord = (await requestToPromise(
-        store.get(atlasNodeKey(id, preferredNodeId)),
-      )) as StoredAtlasNodeRecord | undefined;
-      if (!nodeRecord && preferredNodeId !== atlasRecord.manifest.rootNodeId) {
-        nodeRecord = (await requestToPromise(
-          store.get(atlasNodeKey(id, atlasRecord.manifest.rootNodeId)),
-        )) as StoredAtlasNodeRecord | undefined;
+    if (loadedRaw?.kind === 'atlas-node') {
+      const checked = validateDocument(loadedRaw.nodeRecord.document);
+      if (!checked.ok) {
+        throw new StorageAdapterError(
+          'INVALID_DOCUMENT',
+          `图谱 "${id}" 节点文档数据损坏，未能通过 Schema 校验。`,
+          checked.errors,
+        );
       }
-      if (nodeRecord && nodeRecord.recordType === 'atlas-node') {
-        const checked = validateDocument(nodeRecord.document);
-        if (!checked.ok) {
-          throw new StorageAdapterError(
-            'INVALID_DOCUMENT',
-            `图谱 "${id}" 节点文档数据损坏，未能通过 Schema 校验。`,
-            checked.errors,
-          );
-        }
-        return {
-          document: cloneDocument(checked.document),
-          revision: atlasRecord.revision,
-        };
-      }
+      return {
+        document: cloneDocument(checked.document),
+        revision: loadedRaw.atlasRecord.revision,
+      };
     }
 
     throw new StorageAdapterError('NOT_FOUND', `未找到 ID 为 "${id}" 的本地草稿。`);
@@ -863,6 +987,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     document: MapDocumentV1,
     options?: { expectedRevision?: string },
   ): Promise<{ id: string; revision: string; updatedAt: string }> {
+    // Perform ALL heavy validation & summary preparation strictly BEFORE opening any `readwrite` tx.
     const checked = validateDocument(document);
     if (!checked.ok) {
       throw new StorageAdapterError(
@@ -880,64 +1005,170 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     // `validateDocument` already produced a freshly sanitized/parsed document — avoid double deep-cloning.
     const cleanDoc = checked.document;
     const id = cleanDoc.meta.id;
+    const updatedAt = cleanDoc.meta.updatedAt;
+    const prebuiltSummaryBase = buildMapSummary(cleanDoc, '');
+    const expectedRevision = options?.expectedRevision;
 
+    // Chain `getReq.onsuccess` -> synchronous `put` directly inside the IDB callback with ZERO `await`
+    // inside the `'readwrite'` transaction so Chrome/Safari/Firefox never auto-commit mid-save.
     const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
     const nodesStore = tx.objectStore(NODES_STORE_NAME);
     const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
-    const existingRaw = (await requestToPromise(nodesStore.get(id))) as StoredNodeRecord | undefined;
-    const existing =
-      existingRaw && existingRaw.recordType === 'document' ? existingRaw : undefined;
 
-    if (
-      options?.expectedRevision !== undefined &&
-      existing &&
-      existing.revision !== options.expectedRevision
-    ) {
-      tx.abort();
-      throw new StorageAdapterError(
-        'REVISION_CONFLICT',
-        `本地草稿 "${id}" 版本冲突：期望 ${options.expectedRevision}，实际为 ${existing.revision}。`,
-        { expectedRevision: options.expectedRevision, actualRevision: existing.revision },
-      );
-    }
+    return await new Promise<{ id: string; revision: string; updatedAt: string }>(
+      (resolve, reject) => {
+        let settled = false;
+        let resultPayload: { id: string; revision: string; updatedAt: string } | null = null;
+        let conflictError: StorageAdapterError | null = null;
+        let lastRequestError: unknown = null;
 
-    if (options?.expectedRevision !== undefined && !existing) {
-      tx.abort();
-      throw new StorageAdapterError(
-        'REVISION_CONFLICT',
-        `本地草稿 "${id}" 不存在，无法匹配期望版本 ${options.expectedRevision}。`,
-        { expectedRevision: options.expectedRevision, actualRevision: null },
-      );
-    }
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
 
-    const nextVersion = existing ? existing.version + 1 : 1;
-    const revision = `rev_${nextVersion}`;
-    const nodeRecord: StoredDocumentNodeRecord = {
-      id,
-      recordType: 'document',
-      document: cleanDoc,
-      revision,
-      version: nextVersion,
-      updatedAt: cleanDoc.meta.updatedAt,
-    };
-    const summaryRecord: StoredSummaryRecord = {
-      id,
-      recordType: 'document',
-      summary: buildMapSummary(cleanDoc, revision),
-      revision,
-      version: nextVersion,
-      updatedAt: cleanDoc.meta.updatedAt,
-    };
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          if (resultPayload) {
+            resolve(resultPayload);
+          } else {
+            reject(
+              createIdbStorageError(
+                'IndexedDB 事务在写入完成前提前结束',
+                tx.error ?? lastRequestError,
+              ),
+            );
+          }
+        };
+        tx.onerror = () => {
+          const nativeErr = tx.error ?? lastRequestError;
+          fail(
+            conflictError ??
+              createIdbStorageError(
+                `IndexedDB 事务失败：${
+                  (nativeErr as { message?: string } | null | undefined)?.message ?? '未知错误'
+                }`,
+                nativeErr,
+              ),
+          );
+        };
+        tx.onabort = () => {
+          const nativeErr =
+            tx.error ?? lastRequestError ?? createAbortErrorCause('IndexedDB 事务已中止');
+          fail(
+            conflictError ??
+              createIdbStorageError(
+                `IndexedDB 事务已中止：${
+                  (nativeErr as { message?: string } | null | undefined)?.message ?? '事务中止'
+                }`,
+                nativeErr,
+              ),
+          );
+        };
 
-    nodesStore.put(nodeRecord);
-    summariesStore.put(summaryRecord);
-    await transactionComplete(tx);
+        const getReq = nodesStore.get(id);
+        getReq.onerror = () => {
+          lastRequestError = getReq.error;
+          fail(
+            createIdbStorageError(
+              `IndexedDB 读取失败：${getReq.error?.message ?? '未知错误'}`,
+              getReq.error,
+            ),
+          );
+        };
+        getReq.onsuccess = () => {
+          if (settled) return;
+          try {
+            const existingRaw = getReq.result as StoredNodeRecord | undefined;
+            const existing =
+              existingRaw && existingRaw.recordType === 'document' ? existingRaw : undefined;
 
-    return {
-      id,
-      revision,
-      updatedAt: cleanDoc.meta.updatedAt,
-    };
+            if (
+              expectedRevision !== undefined &&
+              existing &&
+              existing.revision !== expectedRevision
+            ) {
+              conflictError = new StorageAdapterError(
+                'REVISION_CONFLICT',
+                `本地草稿 "${id}" 版本冲突：期望 ${expectedRevision}，实际为 ${existing.revision}。`,
+                { expectedRevision, actualRevision: existing.revision },
+              );
+              try {
+                tx.abort();
+              } catch {
+                // Ignore abort errors if transaction already finished
+              }
+              fail(conflictError);
+              return;
+            }
+
+            if (expectedRevision !== undefined && !existing) {
+              conflictError = new StorageAdapterError(
+                'REVISION_CONFLICT',
+                `本地草稿 "${id}" 不存在，无法匹配期望版本 ${expectedRevision}。`,
+                { expectedRevision, actualRevision: null },
+              );
+              try {
+                tx.abort();
+              } catch {
+                // Ignore abort errors if transaction already finished
+              }
+              fail(conflictError);
+              return;
+            }
+
+            const nextVersion = existing ? existing.version + 1 : 1;
+            const revision = `rev_${nextVersion}`;
+            const nodeRecord: StoredDocumentNodeRecord = {
+              id,
+              recordType: 'document',
+              document: cleanDoc,
+              revision,
+              version: nextVersion,
+              updatedAt,
+            };
+            const summaryRecord: StoredSummaryRecord = {
+              id,
+              recordType: 'document',
+              summary: { ...prebuiltSummaryBase, revision },
+              revision,
+              version: nextVersion,
+              updatedAt,
+            };
+
+            resultPayload = { id, revision, updatedAt };
+            const nodePutReq = nodesStore.put(nodeRecord);
+            if (nodePutReq) {
+              nodePutReq.onerror = () => {
+                if (nodePutReq.error) lastRequestError = nodePutReq.error;
+              };
+            }
+            const summaryPutReq = summariesStore.put(summaryRecord);
+            if (summaryPutReq) {
+              summaryPutReq.onerror = () => {
+                if (summaryPutReq.error) lastRequestError = summaryPutReq.error;
+              };
+            }
+          } catch (syncErr) {
+            try {
+              tx.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            fail(
+              syncErr instanceof StorageAdapterError
+                ? syncErr
+                : createIdbStorageError(
+                    `IndexedDB 写入失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                    syncErr,
+                  ),
+            );
+          }
+        };
+      },
+    );
   }
 
   async delete(id: string): Promise<void> {
@@ -951,6 +1182,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       return;
     }
 
+    // Zero cross-`await` hops inside `'readwrite'` tx: chain every IDB callback synchronously.
     const tx = db.transaction(
       [NODES_STORE_NAME, SUMMARIES_STORE_NAME, BLOBS_STORE_NAME],
       'readwrite',
@@ -959,44 +1191,148 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
     const blobsStore = tx.objectStore(BLOBS_STORE_NAME);
 
-    nodesStore.delete(id);
-    summariesStore.delete(id);
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let lastRequestError: unknown = null;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
 
-    const atlasRec = (await requestToPromise(
-      nodesStore.get(atlasManifestKey(id)),
-    )) as StoredAtlasManifestRecord | undefined;
-    if (atlasRec && atlasRec.recordType === 'atlas-manifest') {
-      nodesStore.delete(atlasManifestKey(id));
-      for (const nodeId of atlasRec.nodeIds) {
-        nodesStore.delete(atlasNodeKey(id, nodeId));
-      }
-    }
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => {
+        const nativeErr = tx.error ?? lastRequestError;
+        fail(
+          createIdbStorageError(
+            `IndexedDB 删除事务失败：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '未知错误'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
+      tx.onabort = () => {
+        const nativeErr =
+          tx.error ?? lastRequestError ?? createAbortErrorCause('IndexedDB 删除事务已中止');
+        fail(
+          createIdbStorageError(
+            `IndexedDB 删除事务已中止：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '事务中止'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
 
-    // Compute referenced blob hashes across all remaining projects and reclaim unreferenced orphan blobs.
-    const remainingNodes = (await requestToPromise(nodesStore.getAll())) as StoredNodeRecord[];
-    const referencedHashes = new Set<string>();
-    for (let i = 0; i < remainingNodes.length; i += 1) {
-      const rec = remainingNodes[i];
-      if (!rec) continue;
-      if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
-        collectDocumentBlobHashes(rec.document, referencedHashes);
-      }
-    }
+      nodesStore.delete(id);
+      summariesStore.delete(id);
 
-    const allBlobKeys = await requestToPromise(blobsStore.getAllKeys());
-    for (let i = 0; i < allBlobKeys.length; i += 1) {
-      const hashKey = String(allBlobKeys[i]);
-      if (!referencedHashes.has(hashKey)) {
-        blobsStore.delete(allBlobKeys[i]);
-      }
-    }
+      const atlasGetReq = nodesStore.get(atlasManifestKey(id));
+      atlasGetReq.onerror = () => {
+        lastRequestError = atlasGetReq.error;
+      };
+      atlasGetReq.onsuccess = () => {
+        if (settled) return;
+        try {
+          const atlasRec = atlasGetReq.result as StoredAtlasManifestRecord | undefined;
+          if (atlasRec && atlasRec.recordType === 'atlas-manifest') {
+            nodesStore.delete(atlasManifestKey(id));
+            for (const nodeId of atlasRec.nodeIds) {
+              nodesStore.delete(atlasNodeKey(id, nodeId));
+            }
+          }
 
-    await transactionComplete(tx);
+          const remainingReq = nodesStore.getAll();
+          remainingReq.onerror = () => {
+            lastRequestError = remainingReq.error;
+          };
+          remainingReq.onsuccess = () => {
+            if (settled) return;
+            try {
+              const remainingNodes = (remainingReq.result ?? []) as StoredNodeRecord[];
+              const referencedHashes = new Set<string>();
+              for (let i = 0; i < remainingNodes.length; i += 1) {
+                const rec = remainingNodes[i];
+                if (!rec) continue;
+                if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
+                  collectDocumentBlobHashes(rec.document, referencedHashes);
+                }
+              }
+
+              const keysReq = blobsStore.getAllKeys();
+              keysReq.onerror = () => {
+                lastRequestError = keysReq.error;
+              };
+              keysReq.onsuccess = () => {
+                if (settled) return;
+                try {
+                  const allBlobKeys = keysReq.result ?? [];
+                  for (let i = 0; i < allBlobKeys.length; i += 1) {
+                    const hashKey = String(allBlobKeys[i]);
+                    if (!referencedHashes.has(hashKey)) {
+                      blobsStore.delete(allBlobKeys[i]);
+                    }
+                  }
+                } catch (syncErr) {
+                  try {
+                    tx.abort();
+                  } catch {
+                    // Ignore abort errors
+                  }
+                  fail(
+                    createIdbStorageError(
+                      `清理孤儿资产失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                      syncErr,
+                    ),
+                  );
+                }
+              };
+            } catch (syncErr) {
+              try {
+                tx.abort();
+              } catch {
+                // Ignore abort errors
+              }
+              fail(
+                createIdbStorageError(
+                  `扫描引用资产失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                  syncErr,
+                ),
+              );
+            }
+          };
+        } catch (syncErr) {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          fail(
+            createIdbStorageError(
+              `删除图谱记录失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+              syncErr,
+            ),
+          );
+        }
+      };
+    });
   }
 
-  private async garbageCollectOrphanBlobsFallback(): Promise<string[]> {
+  private async garbageCollectOrphanBlobsFallback(
+    protectedHashes?: ReadonlySet<string>,
+  ): Promise<string[]> {
     if (!this.fallbackBlobStore) return [];
     const referencedHashes = new Set<string>();
+    if (protectedHashes) {
+      for (const h of protectedHashes) {
+        if (h) referencedHashes.add(h);
+      }
+    }
     if (this.fallbackAdapter) {
       const { items } = await this.fallbackAdapter.list({ limit: 10_000 });
       for (const item of items) {
@@ -1029,39 +1365,128 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   /**
    * Explicitly scans all persisted documents and atlas nodes and deletes any unreferenced
    * orphan blobs from the `blobs` object store. Returns the deleted blob hashes.
+   *
+   * Optional `protectedHashes` preserves in-memory / unsaved backdrop & tile hashes so
+   * background GC never races with debounced autosave or live backdrop swaps.
    */
-  async garbageCollectOrphanBlobs(): Promise<string[]> {
+  async garbageCollectOrphanBlobs(
+    protectedHashes?: ReadonlySet<string>,
+  ): Promise<string[]> {
     const db = await this.openDb();
     if (!db) {
-      return this.garbageCollectOrphanBlobsFallback();
+      return this.garbageCollectOrphanBlobsFallback(protectedHashes);
     }
 
     const tx = db.transaction([NODES_STORE_NAME, BLOBS_STORE_NAME], 'readwrite');
     const nodesStore = tx.objectStore(NODES_STORE_NAME);
     const blobsStore = tx.objectStore(BLOBS_STORE_NAME);
 
-    const remainingNodes = (await requestToPromise(nodesStore.getAll())) as StoredNodeRecord[];
-    const referencedHashes = new Set<string>();
-    for (let i = 0; i < remainingNodes.length; i += 1) {
-      const rec = remainingNodes[i];
-      if (!rec) continue;
-      if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
-        collectDocumentBlobHashes(rec.document, referencedHashes);
-      }
-    }
+    return await new Promise<string[]>((resolve, reject) => {
+      let settled = false;
+      let lastRequestError: unknown = null;
+      const deleted: string[] = [];
 
-    const deleted: string[] = [];
-    const allBlobKeys = await requestToPromise(blobsStore.getAllKeys());
-    for (let i = 0; i < allBlobKeys.length; i += 1) {
-      const hashKey = String(allBlobKeys[i]);
-      if (!referencedHashes.has(hashKey)) {
-        blobsStore.delete(allBlobKeys[i]);
-        deleted.push(hashKey);
-      }
-    }
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
 
-    await transactionComplete(tx);
-    return deleted;
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve(deleted);
+      };
+      tx.onerror = () => {
+        const nativeErr = tx.error ?? lastRequestError;
+        fail(
+          createIdbStorageError(
+            `IndexedDB 孤儿资产清理事务失败：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '未知错误'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
+      tx.onabort = () => {
+        const nativeErr =
+          tx.error ?? lastRequestError ?? createAbortErrorCause('IndexedDB 孤儿资产清理事务已中止');
+        fail(
+          createIdbStorageError(
+            `IndexedDB 孤儿资产清理事务已中止：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '事务中止'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
+
+      const nodesReq = nodesStore.getAll();
+      nodesReq.onerror = () => {
+        lastRequestError = nodesReq.error;
+      };
+      nodesReq.onsuccess = () => {
+        if (settled) return;
+        try {
+          const remainingNodes = (nodesReq.result ?? []) as StoredNodeRecord[];
+          const referencedHashes = new Set<string>();
+          if (protectedHashes) {
+            for (const h of protectedHashes) {
+              if (h) referencedHashes.add(h);
+            }
+          }
+          for (let i = 0; i < remainingNodes.length; i += 1) {
+            const rec = remainingNodes[i];
+            if (!rec) continue;
+            if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
+              collectDocumentBlobHashes(rec.document, referencedHashes);
+            }
+          }
+
+          const keysReq = blobsStore.getAllKeys();
+          keysReq.onerror = () => {
+            lastRequestError = keysReq.error;
+          };
+          keysReq.onsuccess = () => {
+            if (settled) return;
+            try {
+              const allBlobKeys = keysReq.result ?? [];
+              for (let i = 0; i < allBlobKeys.length; i += 1) {
+                const hashKey = String(allBlobKeys[i]);
+                if (!referencedHashes.has(hashKey)) {
+                  blobsStore.delete(allBlobKeys[i]);
+                  deleted.push(hashKey);
+                }
+              }
+            } catch (syncErr) {
+              try {
+                tx.abort();
+              } catch {
+                // Ignore abort errors
+              }
+              fail(
+                createIdbStorageError(
+                  `删除孤儿资产失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                  syncErr,
+                ),
+              );
+            }
+          };
+        } catch (syncErr) {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          fail(
+            createIdbStorageError(
+              `扫描孤儿资产引用失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+              syncErr,
+            ),
+          );
+        }
+      };
+    });
   }
 
   /* ---- Atlas Multi-Node Persistence API ---- */
@@ -1070,6 +1495,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     manifest: AtlasManifest,
     docsByNodeId: Record<string, MapDocumentV1>,
   ): Promise<{ atlasId: string; nodeCount: number; updatedAt: string }> {
+    // Perform ALL validation & summary pre-computation strictly BEFORE opening any `readwrite` tx.
     const manifestChecked = validateAtlasManifest(manifest);
     if (!manifestChecked.ok) {
       throw new StorageAdapterError(
@@ -1162,7 +1588,8 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       };
     }
 
-    // Verify all skipped nodes are still persisted in IndexedDB; if any were externally removed, validate them now.
+    // Verify all skipped nodes are still persisted in IndexedDB; if any were externally removed, validate them now
+    // BEFORE opening the `'readwrite'` transaction.
     let needFullWrite = false;
     if (skippedUnchangedNodeIds.length > 0) {
       const checkTx = db.transaction(NODES_STORE_NAME, 'readonly');
@@ -1189,48 +1616,14 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       }
     }
 
-    const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
-    const nodesStore = tx.objectStore(NODES_STORE_NAME);
-    const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
-
-    const existingAtlas = (await requestToPromise(
-      nodesStore.get(atlasManifestKey(atlasId)),
-    )) as StoredAtlasManifestRecord | undefined;
-
-    // Remove stale node shells that were dropped since the last save
-    if (existingAtlas && existingAtlas.recordType === 'atlas-manifest') {
-      const nextNodeIdSet = new Set(nodeIds);
-      for (const prevNodeId of existingAtlas.nodeIds) {
-        if (!nextNodeIdSet.has(prevNodeId)) {
-          nodesStore.delete(atlasNodeKey(atlasId, prevNodeId));
-        }
-      }
-    }
-
-    const nextVersion =
-      existingAtlas && existingAtlas.recordType === 'atlas-manifest'
-        ? existingAtlas.version + 1
-        : 1;
-    const revision = `rev_${nextVersion}`;
-
-    const manifestRecord: StoredAtlasManifestRecord = {
-      id: atlasManifestKey(atlasId),
-      recordType: 'atlas-manifest',
-      atlasId,
-      manifest: cleanManifest,
-      nodeIds,
-      revision,
-      version: nextVersion,
-      updatedAt: cleanManifest.updatedAt,
-    };
-    nodesStore.put(manifestRecord);
-
-    // Write ONLY dirty / newly added nodes (skip unchanged heavy nodes to avoid main-thread stalls)
+    // Pre-build all records & summary metadata BEFORE opening `'readwrite'` tx.
+    const nextNodeIdSet = new Set(nodeIds);
     const dirtyIds = Object.keys(dirtyValidatedDocs);
+    const dirtyNodeRecords: StoredAtlasNodeRecord[] = new Array(dirtyIds.length);
     for (let i = 0; i < dirtyIds.length; i += 1) {
       const nodeId = dirtyIds[i];
       const doc = dirtyValidatedDocs[nodeId];
-      const nodeRecord: StoredAtlasNodeRecord = {
+      dirtyNodeRecords[i] = {
         id: atlasNodeKey(atlasId, nodeId),
         recordType: 'atlas-node',
         atlasId,
@@ -1238,26 +1631,147 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
         document: doc,
         updatedAt: doc.meta.updatedAt,
       };
-      nodesStore.put(nodeRecord);
     }
 
     const summaryDocsLookup: Record<string, MapDocumentV1> = needFullWrite
       ? dirtyValidatedDocs
       : { ...docsByNodeId, ...dirtyValidatedDocs };
+    const prebuiltSummaryBase = buildAtlasSummary(cleanManifest, summaryDocsLookup, '');
 
-    const summaryRecord: StoredSummaryRecord = {
-      id: atlasId,
-      recordType: 'atlas',
-      summary: buildAtlasSummary(cleanManifest, summaryDocsLookup, revision),
-      revision,
-      version: nextVersion,
-      updatedAt: cleanManifest.updatedAt,
-      atlasId,
-      nodeCount: nodeIds.length,
-    };
-    summariesStore.put(summaryRecord);
+    const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
+    const nodesStore = tx.objectStore(NODES_STORE_NAME);
+    const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
 
-    await transactionComplete(tx);
+    // Zero cross-`await` hops inside `'readwrite'` tx: chain `getReq.onsuccess` -> synchronous `put`/`delete`.
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let lastRequestError: unknown = null;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => {
+        const nativeErr = tx.error ?? lastRequestError;
+        fail(
+          createIdbStorageError(
+            `IndexedDB 图谱保存事务失败：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '未知错误'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
+      tx.onabort = () => {
+        const nativeErr =
+          tx.error ?? lastRequestError ?? createAbortErrorCause('IndexedDB 图谱保存事务已中止');
+        fail(
+          createIdbStorageError(
+            `IndexedDB 图谱保存事务已中止：${
+              (nativeErr as { message?: string } | null | undefined)?.message ?? '事务中止'
+            }`,
+            nativeErr,
+          ),
+        );
+      };
+
+      const manifestKey = atlasManifestKey(atlasId);
+      const getReq = nodesStore.get(manifestKey);
+      getReq.onerror = () => {
+        lastRequestError = getReq.error;
+        fail(
+          createIdbStorageError(
+            `IndexedDB 读取图谱清单失败：${getReq.error?.message ?? '未知错误'}`,
+            getReq.error,
+          ),
+        );
+      };
+      getReq.onsuccess = () => {
+        if (settled) return;
+        try {
+          const existingAtlas = getReq.result as StoredAtlasManifestRecord | undefined;
+
+          // Remove stale node shells that were dropped since the last save
+          if (existingAtlas && existingAtlas.recordType === 'atlas-manifest') {
+            for (const prevNodeId of existingAtlas.nodeIds) {
+              if (!nextNodeIdSet.has(prevNodeId)) {
+                nodesStore.delete(atlasNodeKey(atlasId, prevNodeId));
+              }
+            }
+          }
+
+          const nextVersion =
+            existingAtlas && existingAtlas.recordType === 'atlas-manifest'
+              ? existingAtlas.version + 1
+              : 1;
+          const revision = `rev_${nextVersion}`;
+
+          const manifestRecord: StoredAtlasManifestRecord = {
+            id: manifestKey,
+            recordType: 'atlas-manifest',
+            atlasId,
+            manifest: cleanManifest,
+            nodeIds,
+            revision,
+            version: nextVersion,
+            updatedAt: cleanManifest.updatedAt,
+          };
+          const manifestPutReq = nodesStore.put(manifestRecord);
+          if (manifestPutReq) {
+            manifestPutReq.onerror = () => {
+              if (manifestPutReq.error) lastRequestError = manifestPutReq.error;
+            };
+          }
+
+          // Write ONLY dirty / newly added nodes (skip unchanged heavy nodes to avoid main-thread stalls)
+          for (let i = 0; i < dirtyNodeRecords.length; i += 1) {
+            const nodePutReq = nodesStore.put(dirtyNodeRecords[i]);
+            if (nodePutReq) {
+              nodePutReq.onerror = () => {
+                if (nodePutReq.error) lastRequestError = nodePutReq.error;
+              };
+            }
+          }
+
+          const summaryRecord: StoredSummaryRecord = {
+            id: atlasId,
+            recordType: 'atlas',
+            summary: { ...prebuiltSummaryBase, revision },
+            revision,
+            version: nextVersion,
+            updatedAt: cleanManifest.updatedAt,
+            atlasId,
+            nodeCount: nodeIds.length,
+          };
+          const summaryPutReq = summariesStore.put(summaryRecord);
+          if (summaryPutReq) {
+            summaryPutReq.onerror = () => {
+              if (summaryPutReq.error) lastRequestError = summaryPutReq.error;
+            };
+          }
+        } catch (syncErr) {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          fail(
+            syncErr instanceof StorageAdapterError
+              ? syncErr
+              : createIdbStorageError(
+                  `IndexedDB 图谱写入失败：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                  syncErr,
+                ),
+          );
+        }
+      };
+    });
 
     const nextCache = new Map<
       string,
@@ -1291,17 +1805,78 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       };
     }
 
+    // Read manifest + all child nodes inside one `'readonly'` tx with zero validation mid-tx.
     const tx = db.transaction(NODES_STORE_NAME, 'readonly');
     const nodesStore = tx.objectStore(NODES_STORE_NAME);
+    const rawAtlas = await new Promise<{
+      manifestRecord: StoredAtlasManifestRecord;
+      rawNodeRecords: Array<{ nodeId: string; record: StoredAtlasNodeRecord | undefined }>;
+    } | null>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
 
-    const manifestRecord = (await requestToPromise(
-      nodesStore.get(atlasManifestKey(atlasId)),
-    )) as StoredAtlasManifestRecord | undefined;
-    if (!manifestRecord || manifestRecord.recordType !== 'atlas-manifest') {
+      const manifestReq = nodesStore.get(atlasManifestKey(atlasId));
+      manifestReq.onerror = () =>
+        fail(
+          createIdbStorageError(
+            `IndexedDB 读取图谱清单失败：${manifestReq.error?.message ?? '未知错误'}`,
+            manifestReq.error,
+          ),
+        );
+      manifestReq.onsuccess = () => {
+        const manifestRecord = manifestReq.result as StoredAtlasManifestRecord | undefined;
+        if (!manifestRecord || manifestRecord.recordType !== 'atlas-manifest') {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+          return;
+        }
+        const ids = manifestRecord.nodeIds ?? [];
+        if (ids.length === 0) {
+          if (!settled) {
+            settled = true;
+            resolve({ manifestRecord, rawNodeRecords: [] });
+          }
+          return;
+        }
+        const rawNodeRecords: Array<{ nodeId: string; record: StoredAtlasNodeRecord | undefined }> =
+          new Array(ids.length);
+        let remaining = ids.length;
+        for (let i = 0; i < ids.length; i += 1) {
+          const nodeId = ids[i];
+          const nodeReq = nodesStore.get(atlasNodeKey(atlasId, nodeId));
+          nodeReq.onerror = () =>
+            fail(
+              createIdbStorageError(
+                `IndexedDB 读取图谱节点失败：${nodeReq.error?.message ?? '未知错误'}`,
+                nodeReq.error,
+              ),
+            );
+          nodeReq.onsuccess = () => {
+            rawNodeRecords[i] = {
+              nodeId,
+              record: nodeReq.result as StoredAtlasNodeRecord | undefined,
+            };
+            remaining -= 1;
+            if (remaining === 0 && !settled) {
+              settled = true;
+              resolve({ manifestRecord, rawNodeRecords });
+            }
+          };
+        }
+      };
+    });
+
+    if (!rawAtlas) {
       return null;
     }
 
-    const manifestChecked = validateAtlasManifest(manifestRecord.manifest);
+    const manifestChecked = validateAtlasManifest(rawAtlas.manifestRecord.manifest);
     if (!manifestChecked.ok) {
       throw new StorageAdapterError(
         'INVALID_DOCUMENT',
@@ -1311,10 +1886,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     }
 
     const nodes: Record<string, MapDocumentV1> = {};
-    for (const nodeId of manifestRecord.nodeIds) {
-      const nodeRec = (await requestToPromise(
-        nodesStore.get(atlasNodeKey(atlasId, nodeId)),
-      )) as StoredAtlasNodeRecord | undefined;
+    for (const { nodeId, record: nodeRec } of rawAtlas.rawNodeRecords) {
       if (!nodeRec || nodeRec.recordType !== 'atlas-node') {
         continue;
       }
@@ -1400,8 +1972,14 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       updatedAt: now,
     };
 
-    store.put(record);
-    await transactionComplete(tx);
+    let lastRequestError: unknown = null;
+    const putReq = store.put(record);
+    if (putReq) {
+      putReq.onerror = () => {
+        if (putReq.error) lastRequestError = putReq.error;
+      };
+    }
+    await transactionComplete(tx, () => lastRequestError);
   }
 
   async putBlobsBatch(entries: readonly BinaryBlobBatchEntry[]): Promise<void> {
@@ -1431,6 +2009,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     // Single `readwrite` transaction for the entire batch (cuts 600+ tile transactions down to ~10-15)
     const tx = db.transaction(BLOBS_STORE_NAME, 'readwrite');
     const store = tx.objectStore(BLOBS_STORE_NAME);
+    let lastRequestError: unknown = null;
 
     for (const { hash, blob, meta } of deduped.values()) {
       const record: StoredBlobEntry = {
@@ -1445,10 +2024,15 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
         createdAt: now,
         updatedAt: now,
       };
-      store.put(record);
+      const putReq = store.put(record);
+      if (putReq) {
+        putReq.onerror = () => {
+          if (putReq.error) lastRequestError = putReq.error;
+        };
+      }
     }
 
-    await transactionComplete(tx);
+    await transactionComplete(tx, () => lastRequestError);
   }
 
   async getBlob(hash: string): Promise<Blob | null> {

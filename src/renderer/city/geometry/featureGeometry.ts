@@ -187,7 +187,6 @@ export function computeBridgeDimensions(
 ): BridgeDrawDimensions {
   const safeScale = Number.isFinite(unitScale) && unitScale > 0 ? unitScale : 1;
   const bw = Math.max(1.2, Number.isFinite(bridge.width) ? bridge.width : 4 * safeScale);
-  const halfW = bw * 0.54;
   const explicitLen =
     typeof bridge.length === 'number' && Number.isFinite(bridge.length) && bridge.length > 0
       ? bridge.length
@@ -197,12 +196,234 @@ export function computeBridgeDimensions(
       ? explicitLen * 0.5
       : Math.max(9.5 * safeScale, Math.min(24 * safeScale, bw * 1.15));
   const halfLen = Math.max(Math.max(4.5 * safeScale, bw * 0.72), rawHalfLen);
+  const isMainRiver = halfLen >= 8.0;
+  // Main-river bridges read as substantial stone-arch spans (~1.3x wider deck + flared bridgehead plazas)
+  const halfW = isMainRiver ? Math.max(bw * 0.72, 2.95) : bw * 0.56;
   return {
     halfLen,
     halfW,
-    wingOut: Math.max(0.55, Math.min(2.2 * safeScale, bw * 0.24)),
-    wingDrop: Math.max(0.32, Math.min(1.0 * safeScale, bw * 0.12)),
+    wingOut: isMainRiver
+      ? Math.max(1.8, Math.min(4.6 * Math.max(0.68, safeScale), halfW * 0.9))
+      : Math.max(0.65, Math.min(2.4 * safeScale, bw * 0.26)),
+    wingDrop: isMainRiver
+      ? Math.max(0.95, Math.min(2.5 * Math.max(0.68, safeScale), halfW * 0.48))
+      : Math.max(0.36, Math.min(1.1 * safeScale, bw * 0.14)),
   };
+}
+
+export interface BridgeCutwaterPier {
+  /** Local station along bridge span (`x` in `[-halfLen, halfLen]`). */
+  stationX: number;
+  /** Upstream triangular cutwater starling polygon in bridge-local coordinates. */
+  upstreamPoly: Vec2[];
+  /** Downstream triangular cutwater starling polygon in bridge-local coordinates. */
+  downstreamPoly: Vec2[];
+  /** Pier masonry shaft polygon spanning beneath the deck in bridge-local coordinates. */
+  shaftPoly: Vec2[];
+  /** Upstream water-dividing V-wake line segments in bridge-local coordinates. */
+  wakeLines: Array<[Vec2, Vec2]>;
+  /** World-space center of this cutwater pier. */
+  worldCenter: Vec2;
+}
+
+/**
+ * Deterministic Stone Arch Cutwater Pier solver (`分水桥墩`) shared 1:1 between Canvas 2D,
+ * True-Vector SVG, and verification suites. Produces prominent upstream/downstream pointed triangular
+ * starling piers + water V-wakes for every river/canal bridge spanning open water.
+ */
+export function computeBridgeCutwaterPiers(
+  bridge: NonNullable<StreetWaterFeature['bridges']>[number],
+  unitScale = 1,
+): BridgeCutwaterPier[] {
+  const safeScale = Number.isFinite(unitScale) && unitScale > 0 ? unitScale : 1;
+  const dims = computeBridgeDimensions(bridge, safeScale);
+  const fullSpan = dims.halfLen * 2;
+  // Every bridge spanning a river/canal (`>= 7u` / `>= 18m`) receives >= 1 masonry cutwater pier
+  if (fullSpan < 7.0) return [];
+
+  const isMainRiver = fullSpan >= 16.0;
+  const pierCount =
+    fullSpan >= 68 ? 4 : fullSpan >= 40 ? 3 : fullSpan >= 18 ? 2 : 1;
+  const usableHalf = dims.halfLen * 0.72;
+  const effScale = Math.max(isMainRiver ? 0.76 : 0.55, safeScale);
+  const pierHalfT = Math.max(
+    isMainRiver ? 1.25 : 0.78,
+    Math.min(3.5 * effScale, fullSpan * 0.078, dims.halfW * 0.78),
+  );
+  const cutNose = Math.max(
+    isMainRiver ? 3.1 : 1.75,
+    Math.min(dims.halfW * 1.55, 6.0 * effScale),
+  );
+  const shoulderY = dims.halfW + Math.max(0.35, cutNose * 0.25);
+  const tipY = dims.halfW + cutNose;
+  const wakeLen = Math.max(2.6, cutNose * 1.28);
+  const wakeSpread = pierHalfT * 1.68;
+
+  const [bx, by] = bridge.position;
+  const cosA = Math.cos(bridge.angle);
+  const sinA = Math.sin(bridge.angle);
+  const out: BridgeCutwaterPier[] = [];
+
+  for (let i = 0; i < pierCount; i += 1) {
+    const frac = pierCount === 1 ? 0 : -1 + (2 * (i + 1)) / (pierCount + 1);
+    const sx = frac * usableHalf;
+    const upstreamPoly: Vec2[] = [
+      [sx - pierHalfT, -dims.halfW],
+      [sx - pierHalfT, -shoulderY],
+      [sx, -tipY],
+      [sx + pierHalfT, -shoulderY],
+      [sx + pierHalfT, -dims.halfW],
+    ];
+    const downstreamPoly: Vec2[] = [
+      [sx - pierHalfT, dims.halfW],
+      [sx - pierHalfT, shoulderY],
+      [sx, tipY],
+      [sx + pierHalfT, shoulderY],
+      [sx + pierHalfT, dims.halfW],
+    ];
+    const shaftPoly: Vec2[] = [
+      [sx - pierHalfT, -shoulderY],
+      [sx, -tipY],
+      [sx + pierHalfT, -shoulderY],
+      [sx + pierHalfT, shoulderY],
+      [sx, tipY],
+      [sx - pierHalfT, shoulderY],
+    ];
+    const wakeLines: Array<[Vec2, Vec2]> = [
+      [[sx, -tipY - 0.35], [sx - wakeSpread, -tipY - wakeLen]],
+      [[sx, -tipY - 0.35], [sx + wakeSpread, -tipY - wakeLen]],
+    ];
+    out.push({
+      stationX: sx,
+      upstreamPoly,
+      downstreamPoly,
+      shaftPoly,
+      wakeLines,
+      worldCenter: [bx + cosA * sx, by + sinA * sx],
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Generates a deterministic Mike Schley / Watabou hand-drawn multi-lobe scalloped tree canopy
+ * silhouette polygon (5–7 organic billowing foliage lobes with pinched inward cusps — ZERO rigid
+ * triangles and ZERO uniform green-pea circles!). Shared 1:1 between Canvas 2D and SVG.
+ */
+export function computeTreeCanopySilhouette(
+  cx: number,
+  cy: number,
+  radius: number,
+  seed: string | number,
+): Vec2[] {
+  const r = Math.max(0.55, Number.isFinite(radius) ? radius : 3);
+  const h = typeof seed === 'number' ? hashIntMix(seed | 0, Math.round(cx * 2), Math.round(cy * 2)) : hashText(`${seed}_${Math.round(cx * 2)}_${Math.round(cy * 2)}`);
+  // Crisp compact multi-lobe scalloped cloud silhouette: 5–6 lobes (10–12 pts) for trees,
+  // 3–4 lobes (6–8 pts) for tiny hedgerow tufts — organic billowing contour with 2.4x faster Canvas/SVG!
+  const lobes = r < 2.2 ? 3 + (h & 1) : 5 + (h & 1);
+  const baseAng = (((h >>> 3) % 360) * Math.PI) / 180;
+  const totalPts = lobes * 2;
+  const pts: Vec2[] = new Array(totalPts);
+  const stepAng = Math.PI / lobes;
+
+  for (let li = 0; li < lobes; li += 1) {
+    const lh = hashIntMix(h, li + 1, 71);
+    const cuspR = r * (0.72 + ((lh & 15) / 15) * 0.12);
+    const peakR = r * (0.94 + (((lh >>> 4) & 31) / 31) * 0.24);
+    const aCusp = baseAng + li * 2 * stepAng;
+    const aPeak = aCusp + stepAng;
+    pts[li * 2] = [cx + Math.cos(aCusp) * cuspR, cy + Math.sin(aCusp) * cuspR];
+    pts[li * 2 + 1] = [cx + Math.cos(aPeak) * peakR, cy + Math.sin(aPeak) * peakR];
+  }
+  return pts;
+}
+
+export interface FarmsteadStructure {
+  polygon: Vec2[];
+  ridgeAngle: number;
+  isMainHouse: boolean;
+}
+
+/**
+ * Deterministically places an occasional small thatched farmhouse (+ tiny companion barn)
+ * strictly inside ~22% of larger outer farmland strip parcels (0 boundary overhang).
+ * Shared 1:1 between Canvas 2D and SVG.
+ */
+export function computeFarmsteadBuildings(
+  farmPoly: readonly Vec2[],
+  blockId: string,
+  unitScale = 1,
+): FarmsteadStructure[] {
+  const ring = cleanOpenRing(farmPoly);
+  if (ring.length < 3) return [];
+  const h = hashText(`farmstead_${blockId}`);
+  if ((h % 100) >= 24) return [];
+
+  const safeScale = Math.max(0.35, Math.min(1.2, unitScale));
+  const area = Math.abs(signedRingAreaScreenYDown(ring));
+  if (area < 340 * safeScale * safeScale) return [];
+
+  const [cx, cy] = computeAreaCentroid(ring);
+  const ang = longestEdgeAngle(ring);
+  const cs = Math.cos(ang);
+  const sn = Math.sin(ang);
+  const nx = -sn;
+  const ny = cs;
+
+  // Bias farmstead gently toward an off-center roadside corner rather than dead center of the field
+  const [minX, minY, maxX, maxY] = computeRingBBox(ring);
+  const span = Math.min(maxX - minX, maxY - minY);
+  const shiftU = (((h >> 4) & 7) / 7 - 0.5) * span * 0.34;
+  const shiftV = (((h >> 8) & 7) / 7 - 0.5) * span * 0.28;
+  const hx = cx + cs * shiftU + nx * shiftV;
+  const hy = cy + sn * shiftU + ny * shiftV;
+
+  const makeBox = (bx: number, by: number, hw: number, hd: number, a: number): Vec2[] | null => {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    const wx = c * hw;
+    const wy = s * hw;
+    const dx = -s * hd;
+    const dy = c * hd;
+    const pad = 1.15;
+    const checkCorners: Vec2[] = [
+      [bx - wx * pad - dx * pad, by - wy * pad - dy * pad],
+      [bx + wx * pad - dx * pad, by + wy * pad - dy * pad],
+      [bx + wx * pad + dx * pad, by + wy * pad + dy * pad],
+      [bx - wx * pad + dx * pad, by - wy * pad + dy * pad],
+    ];
+    for (let k = 0; k < 4; k += 1) {
+      if (!pointInRing(checkCorners[k], ring)) return null;
+    }
+    return [
+      [bx - wx - dx, by - wy - dy],
+      [bx + wx - dx, by + wy - dy],
+      [bx + wx + dx, by + wy + dy],
+      [bx - wx + dx, by - wy + dy],
+    ];
+  };
+
+  const out: FarmsteadStructure[] = [];
+  const houseHW = (3.0 + ((h >> 12) & 3) * 0.4) * safeScale;
+  const houseHD = (1.9 + ((h >> 14) & 3) * 0.25) * safeScale;
+  const mainPoly = makeBox(hx, hy, houseHW, houseHD, ang);
+  if (!mainPoly) return [];
+  out.push({ polygon: mainPoly, ridgeAngle: ang, isMainHouse: true });
+
+  // Companion perpendicular timber barn on ~65% of farmsteads
+  if (((h >> 16) & 3) !== 0) {
+    const sideSign = ((h >> 18) & 1) === 0 ? 1 : -1;
+    const barnHW = houseHW * 0.72;
+    const barnHD = houseHD * 0.76;
+    const bx = hx + cs * (houseHW + barnHD + 1.4 * safeScale) * sideSign;
+    const by = hy + sn * (houseHW + barnHD + 1.4 * safeScale) * sideSign + ny * (houseHD * 0.5);
+    const barnPoly = makeBox(bx, by, barnHW, barnHD, ang + Math.PI * 0.5);
+    if (barnPoly) {
+      out.push({ polygon: barnPoly, ridgeAngle: ang + Math.PI * 0.5, isMainHouse: false });
+    }
+  }
+  return out;
 }
 
 export interface TreeCanopyLobe {

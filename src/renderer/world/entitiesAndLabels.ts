@@ -5,6 +5,7 @@
  */
 
 import type {
+  BBox,
   LayerVisibility,
   RenderScene,
   SettlementEntity,
@@ -18,7 +19,11 @@ import {
   isUnderworldStreetLayout,
   renderStreetLayoutOnionSkinToContext,
 } from '../drawStreetLayout';
-import { getLabelLetterSpacing, type PositionedLabel } from '../labels';
+import {
+  getLabelLetterSpacing,
+  resolveOverworldLabelHaloWidth,
+  type PositionedLabel,
+} from '../labels';
 import type { ZoomLodTier } from '../viewport';
 import {
   clamp,
@@ -418,14 +423,52 @@ export function drawVerticalPortals(
 export function filterLabelsByVisibility(
   labels: RenderScene['labels'],
   visibility: LayerVisibility,
+  hasStreetLayout = false,
 ): RenderScene['labels'] {
   return labels.filter((lbl) => {
+    if (hasStreetLayout) {
+      if (
+        lbl.layer === 'realms' ||
+        lbl.layer === 'provinces' ||
+        lbl.layer === 'regions' ||
+        lbl.layer === 'settlements' ||
+        lbl.style === 'realm' ||
+        lbl.style === 'province' ||
+        lbl.style === 'region' ||
+        lbl.style === 'water'
+      ) {
+        return false;
+      }
+    }
     if (lbl.layer === 'realms' && !visibility.realms) return false;
     if (lbl.layer === 'provinces' && visibility.provinces === false) return false;
     if (lbl.layer === 'settlements' && !visibility.settlements) return false;
     if (lbl.layer === 'annotations' && !visibility.annotations) return false;
     return true;
   });
+}
+
+/**
+ * Converts positioned overworld labels into world-space core text bounding boxes
+ * (`[minX, minY, maxX, maxY]`) used to softly fade heavy mountain/volcano/forest
+ * relief stamps behind legible Chinese realm, region, province, and settlement names.
+ */
+export function buildOverworldLabelCoreWorldBoxes(
+  labels: readonly PositionedLabel[],
+  viewportScale: number,
+): BBox[] {
+  if (labels.length === 0) return [];
+  const safeScale = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
+  const boxes: BBox[] = [];
+  for (let i = 0; i < labels.length; i += 1) {
+    const lbl = labels[i];
+    const padPx = lbl.style === 'realm' ? 6 : lbl.style === 'province' || lbl.style === 'region' ? 4.5 : 3.5;
+    const halfW = (lbl.estimatedWidth * 0.5 + padPx) / safeScale;
+    const halfH = (lbl.estimatedHeight * 0.5 + padPx * 0.75) / safeScale;
+    const [wx, wy] = lbl.anchorPosition;
+    boxes.push([wx - halfW, wy - halfH, wx + halfW, wy + halfH]);
+  }
+  return boxes;
 }
 
 export function resolveLabelColor(
@@ -486,6 +529,7 @@ export function drawLabelsOnCanvas(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
 
   for (const label of labels) {
     const worldFontSize = label.computedFontSize / safeScale;
@@ -525,18 +569,31 @@ export function drawLabelsOnCanvas(
       ctx.textAlign = 'center';
     };
 
-    ctx.globalAlpha =
-      label.style === 'realm'
-        ? 0.9
-        : label.style === 'province'
-          ? 0.86
-          : 0.96;
+    const haloPx = resolveOverworldLabelHaloWidth(label.style, theme.typography.haloWidth);
     ctx.strokeStyle = theme.typography.haloColor;
-    ctx.lineWidth =
-      (theme.typography.haloWidth / safeScale) *
-      (label.style === 'realm' ? 1.18 : label.style === 'province' ? 1.06 : 1);
+    // Soft outer wide parchment aura + crisp inner halo for effortless legibility over relief
+    ctx.globalAlpha = theme.isDark ? 0.62 : 0.72;
+    ctx.lineWidth = (haloPx * 1.42) / safeScale;
     drawTextWithTracking('stroke');
 
+    ctx.globalAlpha = theme.isDark ? 0.96 : 0.98;
+    ctx.lineWidth = haloPx / safeScale;
+    drawTextWithTracking('stroke');
+
+    ctx.globalAlpha =
+      label.style === 'realm'
+        ? theme.isDark
+          ? 0.96
+          : 0.93
+        : label.style === 'province'
+          ? theme.isDark
+            ? 0.92
+            : 0.89
+          : label.style === 'region'
+            ? theme.isDark
+              ? 0.94
+              : 0.92
+            : 0.97;
     ctx.fillStyle = resolveLabelColor(label, theme);
     drawTextWithTracking('fill');
   }

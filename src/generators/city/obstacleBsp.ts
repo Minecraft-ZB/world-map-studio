@@ -270,8 +270,8 @@ function bspEvalDimsAt(ev: BspCityEval, x: number, y: number): void {
         shortM *= 1.18;
         longM *= 1.12;
       } else if (ev.isHarborMega) {
-        shortM *= 1.08;
-        longM *= 1.04;
+        shortM *= 1.07;
+        longM *= 1.03;
       }
     } else {
       if (zone === 'noble_wealthy') {
@@ -299,8 +299,8 @@ function bspEvalDimsAt(ev: BspCityEval, x: number, y: number): void {
         shortM *= 0.962;
         longM *= 1.025;
       } else if (ev.isHarborMega) {
-        shortM *= 0.905;
-        longM *= 0.89;
+        shortM *= 0.924;
+        longM *= 0.908;
       } else {
         shortM *= 0.96;
         longM *= 0.92;
@@ -1245,7 +1245,7 @@ function bspProcessFreeNode(
   if (cityEval.farmlandTarget > 0) {
     const T = cityEval.farmlandTarget;
     const area = area2 < 0 ? -area2 * 0.5 : area2 * 0.5;
-    isLeaf = longExt <= T * 1.32 && area <= T * T * 1.2;
+    isLeaf = longExt <= T * 1.48 && area <= T * T * 0.88;
   } else {
     bspEvalDimsAt(cityEval, cenX, cenY);
     dimShort = cityEval.dimShort;

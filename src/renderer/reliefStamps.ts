@@ -61,6 +61,10 @@ export interface DrawReliefStampsCanvasOptions {
   visibleWorldBounds?: BBox;
   /** When false, suppresses vegetation/biome clusters (forests, dunes, wetlands) while keeping mountain/hill relief. */
   includeVegetation?: boolean;
+  /** Optional world-space core text boxes `[minX, minY, maxX, maxY]` of visible overworld labels.
+   *  Heavy mountain, volcano, forest, and hill stamps overlapping a label core box are softly faded
+   *  (`alpha * 0.28`) so Chinese realm, region, province, and settlement names remain effortlessly legible. */
+  labelExclusionBoxes?: readonly BBox[];
 }
 
 export interface BuildReliefStampsSvgOptions {
@@ -136,14 +140,14 @@ function resolveReliefPalette(theme: ThemeTokens): ReliefPalette {
   if (theme.id === 'dark-tactical') {
     return {
       ink: '#8fa3b8',
-      inkSoft: '#708499',
+      inkSoft: '#73889d',
       mtnLit: '#5a6c80',
-      mtnShade: '#313e4f',
-      mtnSnow: '#bccad9',
-      volcanoLit: '#525c69',
-      volcanoShade: '#2c3440',
-      volcanoCrater: '#a85c49',
-      volcanoPlume: '#8696a8',
+      mtnShade: '#394759',
+      mtnSnow: '#c2cfdc',
+      volcanoLit: '#616d7b',
+      volcanoShade: '#404b59',
+      volcanoCrater: '#b36d5b',
+      volcanoPlume: '#a2b1c0',
       hillLit: '#47586b',
       hillShade: '#2f3c4c',
       coniferFill: '#365c52',
@@ -165,15 +169,15 @@ function resolveReliefPalette(theme: ThemeTokens): ReliefPalette {
 
   if (theme.id === 'modern-atlas') {
     return {
-      ink: '#4e4338',
-      inkSoft: '#6c6052',
-      mtnLit: '#c8baaa',
-      mtnShade: '#8c7a69',
-      mtnSnow: '#eef2f5',
-      volcanoLit: '#8f8176',
-      volcanoShade: '#5d5049',
-      volcanoCrater: '#a35844',
-      volcanoPlume: '#848d94',
+      ink: '#6a5e51',
+      inkSoft: '#85796b',
+      mtnLit: '#d6cabd',
+      mtnShade: '#a69686',
+      mtnSnow: '#f2f5f7',
+      volcanoLit: '#aca095',
+      volcanoShade: '#81746b',
+      volcanoCrater: '#b2705d',
+      volcanoPlume: '#b0b7bd',
       hillLit: '#cdd4b4',
       hillShade: '#9ca682',
       coniferFill: '#6e9376',
@@ -193,19 +197,19 @@ function resolveReliefPalette(theme: ThemeTokens): ReliefPalette {
     };
   }
 
-  // Default: Parchment Fantasy & vintage copperplate iron-gall ink palette
+  // Default: Parchment Fantasy & warm vintage copperplate iron-gall sepia palette
   return {
-    ink: '#57412d',
-    inkSoft: '#705840',
-    mtnLit: '#ded3be',
-    mtnShade: '#a69378',
-    mtnSnow: '#f5f0e6',
-    volcanoLit: '#948374',
-    volcanoShade: '#625247',
-    volcanoCrater: '#9e5b47',
-    volcanoPlume: '#8d847a',
-    hillLit: '#d8ccb1',
-    hillShade: '#b4a182',
+    ink: '#735c45',
+    inkSoft: '#8b7359',
+    mtnLit: '#e6dcc8',
+    mtnShade: '#baa78d',
+    mtnSnow: '#f7f3ea',
+    volcanoLit: '#b8a898',
+    volcanoShade: '#8c7b6d',
+    volcanoCrater: '#b3725e',
+    volcanoPlume: '#b9b0a5',
+    hillLit: '#ddd2b9',
+    hillShade: '#baa98c',
     coniferFill: '#889a78',
     coniferShade: '#647657',
     coniferStroke: '#46563d',
@@ -312,7 +316,7 @@ function classifyCellStamp(
   const aboveSea = Math.max(0, (cell.elevation - seaLevel) / elevRange);
 
   // Align strictly with generator.ts mountain/snow thresholds (aboveSea > 0.56 / 0.78)
-  // so flat/mid-elevation plains & highland forests are NEVER spammed with mountain peaks.
+  // with airy, breathable intra-cluster spacing so peaks form graceful ranges instead of dark piles.
   if (
     (cell.biome === 'snow' && aboveSea >= 0.54) ||
     (cell.biome === 'mountain' && aboveSea >= 0.64) ||
@@ -320,9 +324,9 @@ function classifyCellStamp(
   ) {
     return {
       kind: 'alpine_peak',
-      prob: 0.78,
-      scale: 1.04 + Math.min(0.32, aboveSea * 0.28) + uScale * 0.18,
-      minSepFactor: 0.98,
+      prob: 0.66,
+      scale: 0.96 + Math.min(0.26, aboveSea * 0.24) + uScale * 0.18,
+      minSepFactor: 1.32,
     };
   }
 
@@ -333,9 +337,9 @@ function classifyCellStamp(
   ) {
     return {
       kind: 'mountain_ridge',
-      prob: 0.74,
-      scale: 0.94 + Math.min(0.24, aboveSea * 0.22) + uScale * 0.18,
-      minSepFactor: 0.96,
+      prob: 0.62,
+      scale: 0.88 + Math.min(0.22, aboveSea * 0.2) + uScale * 0.18,
+      minSepFactor: 1.28,
     };
   }
 
@@ -452,7 +456,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     return false;
   };
 
-  // Precompute bounding boxes for major rivers (`flow >= 8`) to keep opaque stamps clear of riverbeds
+  // Precompute bounding boxes for rivers (`flow >= 5`) to keep mountain foothills,
+  // volcanoes, and opaque stamps clear of river valleys and mouths.
   interface RiverGuard {
     points: readonly Vec2[];
     widths: readonly number[];
@@ -461,7 +466,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
   const majorRivers: RiverGuard[] = [];
   for (let i = 0; i < scene.rivers.length; i += 1) {
     const rv = scene.rivers[i];
-    if (rv.flow < 8 || rv.points.length < 2) continue;
+    if (rv.flow < 5 || rv.points.length < 2) continue;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -476,7 +481,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
       const w = rv.widths[k] ?? 1.8;
       if (w > maxW) maxW = w;
     }
-    const pad = Math.max(4.5, maxW * 1.45) + 2;
+    const pad = Math.max(18, maxW * 2.5 + 14);
     majorRivers.push({
       points: rv.points,
       widths: rv.widths,
@@ -484,15 +489,68 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     });
   }
 
-  const hitsMajorRiver = (px: number, py: number): boolean => {
+  const hitsMajorRiver = (
+    px: number,
+    py: number,
+    kind: ReliefStampKind,
+    scale: number,
+  ): boolean => {
+    const isHeavyPeak =
+      kind === 'alpine_peak' || kind === 'mountain_ridge' || kind === 'volcano';
     for (let i = 0; i < majorRivers.length; i += 1) {
       const rv = majorRivers[i];
       const bb = rv.bbox;
       if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) continue;
       for (let k = 0; k < rv.points.length - 1; k += 1) {
         const segW = rv.widths[k] ?? 1.8;
-        const minClearance = Math.max(4.0, segW * 1.32);
+        const minClearance = isHeavyPeak
+          ? Math.max(11.5 * scale, segW * 1.85 + 7.5 * scale)
+          : kind === 'hill'
+            ? Math.max(7.2 * scale, segW * 1.5 + 4.0 * scale)
+            : Math.max(5.2 * scale, segW * 1.4 + 2.5 * scale);
         if (pointToSegDistInline(px, py, rv.points[k], rv.points[k + 1]) < minClearance) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Precompute overland road & railway guards so mountain passes remain unobstructed
+  interface OverlandRouteGuard {
+    points: readonly Vec2[];
+    bbox: BBox;
+  }
+  const overlandRoutes: OverlandRouteGuard[] = [];
+  for (let i = 0; i < scene.routes.length; i += 1) {
+    const rt = scene.routes[i];
+    if ((rt.kind !== 'road' && rt.kind !== 'railway') || rt.waypoints.length < 2) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < rt.waypoints.length; k += 1) {
+      const p = rt.waypoints[k];
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    const pad = 12;
+    overlandRoutes.push({
+      points: rt.waypoints,
+      bbox: [minX - pad, minY - pad, maxX + pad, maxY + pad],
+    });
+  }
+
+  const hitsOverlandRoutePass = (px: number, py: number, scale: number): boolean => {
+    const clearance = 5.5 * scale;
+    for (let i = 0; i < overlandRoutes.length; i += 1) {
+      const rt = overlandRoutes[i];
+      const bb = rt.bbox;
+      if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) continue;
+      for (let k = 0; k < rt.points.length - 1; k += 1) {
+        if (pointToSegDistInline(px, py, rt.points[k], rt.points[k + 1]) < clearance) {
           return true;
         }
       }
@@ -531,6 +589,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     return true;
   };
 
+  // [RG-P1-5]: Align sea-clearance guard with actual rendered stamp half-widths (`~10–13.5 * scale`)
+  // across the full base span so strictly 0 stamp bases ever spill into sea or lake water!
   const isFootprintStrictlyOnLand = (
     px: number,
     py: number,
@@ -539,18 +599,41 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     hintCid?: number,
   ): boolean => {
     if (!isPointStrictlyLand(px, py, hintCid)) return false;
-    const isLandform =
-      kind === 'alpine_peak' ||
-      kind === 'mountain_ridge' ||
-      kind === 'hill' ||
-      kind === 'volcano';
-    const exactHalfW = (isLandform ? 7.5 : 5.5) * scale;
-    const paddedHalfW = (isLandform ? 8.3 : 6.3) * scale;
-    const baseY = py + 2.5 * scale;
+    let exactHalfW: number;
+    let paddedHalfW: number;
+    let baseYOffset: number;
+    if (kind === 'alpine_peak' || kind === 'mountain_ridge') {
+      exactHalfW = 12.6 * scale;
+      paddedHalfW = 13.5 * scale;
+      baseYOffset = 3.2 * scale;
+    } else if (kind === 'volcano') {
+      exactHalfW = 11.8 * scale;
+      paddedHalfW = 12.6 * scale;
+      baseYOffset = 2.8 * scale;
+    } else if (kind === 'hill') {
+      exactHalfW = 10.8 * scale;
+      paddedHalfW = 11.8 * scale;
+      baseYOffset = 2.6 * scale;
+    } else if (kind === 'dune_ripple') {
+      exactHalfW = 10.4 * scale;
+      paddedHalfW = 11.4 * scale;
+      baseYOffset = 2.6 * scale;
+    } else {
+      exactHalfW = 9.0 * scale;
+      paddedHalfW = 10.0 * scale;
+      baseYOffset = 2.6 * scale;
+    }
+    const baseY = py + baseYOffset;
+    const midHalfW = exactHalfW * 0.5;
+    if (!isPointStrictlyLand(px, baseY, hintCid)) return false;
+    if (!isPointStrictlyLand(px - midHalfW, baseY, hintCid)) return false;
+    if (!isPointStrictlyLand(px + midHalfW, baseY, hintCid)) return false;
     if (!isPointStrictlyLand(px - exactHalfW, baseY, hintCid)) return false;
     if (!isPointStrictlyLand(px + exactHalfW, baseY, hintCid)) return false;
     if (!isPointStrictlyLand(px - paddedHalfW, baseY, hintCid)) return false;
     if (!isPointStrictlyLand(px + paddedHalfW, baseY, hintCid)) return false;
+    if (!isPointStrictlyLand(px - exactHalfW, py, hintCid)) return false;
+    if (!isPointStrictlyLand(px + exactHalfW, py, hintCid)) return false;
     return true;
   };
 
@@ -580,7 +663,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
       const px = Math.round(Math.max(margin, Math.min(width - margin, probes[p][0])) * 100) / 100;
       const py = Math.round(Math.max(margin, Math.min(height - margin, probes[p][1])) * 100) / 100;
       if (hitsSettlement(px, py)) continue;
-      if (hitsMajorRiver(px, py)) continue;
+      if (hitsMajorRiver(px, py, 'volcano', vScale)) continue;
       if (!isFootprintStrictlyOnLand(px, py, 'volcano', vScale, feat.cellId)) continue;
       const cid = scene.mesh.findCell(px, py, feat.cellId);
       if (cid < 0 || cid >= scene.cells.length) continue;
@@ -590,7 +673,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
         position: [px, py],
         scale: vScale,
         variant: feat.variant & 3,
-        minSep: baseMinSep * 1.05,
+        minSep: baseMinSep * 1.42,
         priority: 5 * 0x10000000 + (hashCell(seedHash, cid, 59) & 0x0fffffff),
       });
       break;
@@ -625,9 +708,15 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     const spec = classifyCellStamp(hitCell, seaLevel, uVar, uScale);
     if (!spec) continue;
 
-    // Clip stamp base footprint strictly to smoothed land coastlines & keep opaque stamps off rivers
+    // Clip stamp base footprint strictly to smoothed land coastlines & keep opaque stamps off rivers/passes
     const roundedScale = Math.round(spec.scale * 100) / 100;
-    if (spec.kind !== 'wetland_reeds' && hitsMajorRiver(px, py)) continue;
+    if (spec.kind !== 'wetland_reeds' && hitsMajorRiver(px, py, spec.kind, roundedScale)) continue;
+    if (
+      (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') &&
+      hitsOverlandRoutePass(px, py, roundedScale)
+    ) {
+      continue;
+    }
     if (!isFootprintStrictlyOnLand(px, py, spec.kind, roundedScale, hitCid)) continue;
 
     // Organic woodland grove clustering: lightly boost probability when surrounded by same biome
@@ -674,12 +763,15 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
   // Priority-ordered Poisson-disk thinning via spatial hash grid
   candidates.sort((a, b) => b.priority - a.priority || a.cellId - b.cellId);
 
-  const gridSize = Math.max(16, baseMinSep * 1.15);
+  const gridSize = Math.max(20, baseMinSep * 1.62);
   const spatialBuckets = new Map<number, ReliefStampItem[]>();
   const bucketKey = (gx: number, gy: number): number => ((gx + 2048) << 12) ^ (gy + 2048);
 
   const accepted: ReliefStampItem[] = [];
   const maxStamps = Math.max(180, Math.min(480, Math.round((width * height) / 4200)));
+
+  const isMountainOrVolcano = (k: ReliefStampKind): boolean =>
+    k === 'alpine_peak' || k === 'mountain_ridge' || k === 'volcano';
 
   for (let i = 0; i < candidates.length && accepted.length < maxStamps; i += 1) {
     const c = candidates[i];
@@ -697,12 +789,9 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
           const other = list[k];
           const dx = cx - other.position[0];
           const dy = cy - other.position[1];
-          // Allow mountain chains to interlock slightly closer while keeping trees/hills airy
+          // Keep mountain ridges, alpine peaks & volcanoes airy and breathable (no dark jammed piles)
           const pairFactor =
-            (c.kind === 'alpine_peak' || c.kind === 'mountain_ridge') &&
-            (other.kind === 'alpine_peak' || other.kind === 'mountain_ridge')
-              ? 0.78
-              : 1;
+            isMountainOrVolcano(c.kind) && isMountainOrVolcano(other.kind) ? 1.04 : 1;
           if (dx * dx + dy * dy < minSepSq * pairFactor * pairFactor) {
             blocked = true;
             break;
@@ -1647,9 +1736,43 @@ function flushStrokeBatch(
   }
 }
 
+const LABEL_OVERLAP_FADE = 0.28;
+
+function getStampVisualWorldBox(st: ReliefStampItem): BBox {
+  const [x, y] = st.position;
+  const s = Math.max(7.5, Math.min(24, 12.2 * st.scale));
+  if (st.kind === 'alpine_peak' || st.kind === 'mountain_ridge' || st.kind === 'volcano') {
+    return [x - s * 0.95, y - s * 1.05, x + s * 0.95, y + s * 0.24];
+  }
+  if (
+    st.kind === 'conifer_cluster' ||
+    st.kind === 'deciduous_cluster' ||
+    st.kind === 'tropical_cluster'
+  ) {
+    return [x - s * 0.72, y - s * 0.72, x + s * 0.72, y + s * 0.35];
+  }
+  return [x - s * 0.65, y - s * 0.35, x + s * 0.65, y + s * 0.28];
+}
+
+function stampOverlapsLabelBox(
+  st: ReliefStampItem,
+  labelExclusionBoxes: readonly BBox[] | undefined,
+): boolean {
+  if (!labelExclusionBoxes || labelExclusionBoxes.length === 0) return false;
+  const sb = getStampVisualWorldBox(st);
+  for (let i = 0; i < labelExclusionBoxes.length; i += 1) {
+    const lb = labelExclusionBoxes[i];
+    if (sb[2] > lb[0] && sb[0] < lb[2] && sb[3] > lb[1] && sb[1] < lb[3]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Renders hand-drawn copperplate relief stamps onto Canvas 2D with `CANVAS_PATH_CHUNK = 128`
- * subpath batching, frustum culling, Y-band painter depth, and nonzero winding only.
+ * subpath batching, frustum culling, Y-band painter depth, label-clearance fading,
+ * and nonzero winding only.
  */
 export function drawReliefStampsCanvas(
   ctx: CanvasRenderingContext2D,
@@ -1663,6 +1786,8 @@ export function drawReliefStampsCanvas(
   const palette = resolveReliefPalette(theme);
   const bounds = options.visibleWorldBounds;
   const includeVeg = options.includeVegetation !== false;
+  const labelExclusionBoxes = options.labelExclusionBoxes;
+  const hasLabelExclusion = Boolean(labelExclusionBoxes && labelExclusionBoxes.length > 0);
   const safeScale =
     options.viewportScale !== undefined &&
     Number.isFinite(options.viewportScale) &&
@@ -1702,6 +1827,7 @@ export function drawReliefStampsCanvas(
     const bandEnd = Math.min(visible.length, bandStart + BAND_SIZE);
 
     const mountains: ReliefStampItem[] = [];
+    const fadedUnderLabel: ReliefStampItem[] = [];
 
     const hillRearLit: Array<(p: PathSink) => void> = [];
     const hillRearInk: Array<(p: PathSink) => void> = [];
@@ -1740,6 +1866,15 @@ export function drawReliefStampsCanvas(
       const st = visible[i];
       if (st.kind === 'alpine_peak' || st.kind === 'mountain_ridge' || st.kind === 'volcano') {
         mountains.push(st);
+        continue;
+      }
+      // Softly fade woodland/hill relief stamps that sit directly under an overworld label core box
+      if (
+        hasLabelExclusion &&
+        st.kind !== 'wetland_reeds' &&
+        stampOverlapsLabelBox(st, labelExclusionBoxes)
+      ) {
+        fadedUnderLabel.push(st);
         continue;
       }
       const geom = buildStampGeometry(st);
@@ -1792,72 +1927,119 @@ export function drawReliefStampsCanvas(
       }
     }
 
-    const baseAlpha = theme.isDark ? 0.88 : 0.92;
-    const fineW = 0.7 * invLineComp;
-    const inkW = 1.02 * invLineComp;
+    const baseAlpha = theme.isDark ? 0.86 : 0.88;
+    const fineW = 0.64 * invLineComp;
+    const inkW = 0.86 * invLineComp;
 
     // 1. Wetlands & Dunes (flat ground features first, rear dune complete before foreground dune)
     flushFillBatch(ctx, sink, marshPool, palette.marshWater, theme.isDark ? 0.24 : 0.28);
     flushStrokeBatch(ctx, sink, marshRipple, palette.marshWater, 0.9 * invLineComp, 0.76);
     flushStrokeBatch(ctx, sink, marshReed, palette.marshReed, 0.95 * invLineComp, 0.84);
 
-    flushFillBatch(ctx, sink, duneRearLit, palette.duneLit, 0.88);
-    flushFillBatch(ctx, sink, duneRearShade, palette.duneShade, 0.56);
-    flushStrokeBatch(ctx, sink, duneRearInk, palette.duneStroke, 0.96 * invLineComp, 0.76);
-    flushFillBatch(ctx, sink, duneLit, palette.duneLit, 0.94);
-    flushStrokeBatch(ctx, sink, duneInk, palette.duneStroke, 0.98 * invLineComp, 0.78);
+    flushFillBatch(ctx, sink, duneRearLit, palette.duneLit, 0.84);
+    flushFillBatch(ctx, sink, duneRearShade, palette.duneShade, 0.52);
+    flushStrokeBatch(ctx, sink, duneRearInk, palette.duneStroke, 0.9 * invLineComp, 0.72);
+    flushFillBatch(ctx, sink, duneLit, palette.duneLit, 0.88);
+    flushStrokeBatch(ctx, sink, duneInk, palette.duneStroke, 0.92 * invLineComp, 0.74);
 
     // 2. Foothills (rear dome complete before foreground dome -> 0 crossing arcs)
-    flushFillBatch(ctx, sink, hillRearLit, palette.hillLit, 0.78);
-    flushStrokeBatch(ctx, sink, hillRearInk, palette.inkSoft, 0.88 * invLineComp, 0.66);
-    flushFillBatch(ctx, sink, hillLit, palette.hillLit, 0.86);
-    flushFillBatch(ctx, sink, hillShade, palette.hillShade, 0.52);
-    flushStrokeBatch(ctx, sink, hillHatch, palette.inkSoft, fineW, 0.46);
-    flushStrokeBatch(ctx, sink, hillInk, palette.inkSoft, 0.94 * invLineComp, 0.74);
+    flushFillBatch(ctx, sink, hillRearLit, palette.hillLit, 0.72);
+    flushStrokeBatch(ctx, sink, hillRearInk, palette.inkSoft, 0.82 * invLineComp, 0.6);
+    flushFillBatch(ctx, sink, hillLit, palette.hillLit, 0.78);
+    flushFillBatch(ctx, sink, hillShade, palette.hillShade, 0.48);
+    flushStrokeBatch(ctx, sink, hillHatch, palette.inkSoft, fineW, 0.4);
+    flushStrokeBatch(ctx, sink, hillInk, palette.inkSoft, 0.86 * invLineComp, 0.66);
 
     // 3. Woodland clusters (Conifer rear->front, Deciduous, Tropical)
-    flushFillBatch(ctx, sink, conRearFill, palette.coniferFill, 0.95);
-    flushFillBatch(ctx, sink, conRearShade, palette.coniferShade, 0.62);
-    flushStrokeBatch(ctx, sink, conRearInk, palette.coniferStroke, 0.86 * invLineComp, 0.8);
-    flushFillBatch(ctx, sink, conFill, palette.coniferFill, 0.97);
-    flushFillBatch(ctx, sink, conShade, palette.coniferShade, 0.62);
-    flushStrokeBatch(ctx, sink, conInk, palette.coniferStroke, 0.88 * invLineComp, 0.82);
+    flushFillBatch(ctx, sink, conRearFill, palette.coniferFill, 0.9);
+    flushFillBatch(ctx, sink, conRearShade, palette.coniferShade, 0.58);
+    flushStrokeBatch(ctx, sink, conRearInk, palette.coniferStroke, 0.82 * invLineComp, 0.76);
+    flushFillBatch(ctx, sink, conFill, palette.coniferFill, 0.92);
+    flushFillBatch(ctx, sink, conShade, palette.coniferShade, 0.58);
+    flushStrokeBatch(ctx, sink, conInk, palette.coniferStroke, 0.84 * invLineComp, 0.78);
 
-    flushFillBatch(ctx, sink, decFill, palette.deciduousFill, baseAlpha * 0.92);
-    flushFillBatch(ctx, sink, decShade, palette.deciduousShade, baseAlpha * 0.56);
-    flushStrokeBatch(ctx, sink, decHatch, palette.deciduousStroke, fineW, 0.48);
-    flushStrokeBatch(ctx, sink, decInk, palette.deciduousStroke, 0.92 * invLineComp, 0.82);
+    flushFillBatch(ctx, sink, decFill, palette.deciduousFill, baseAlpha * 0.9);
+    flushFillBatch(ctx, sink, decShade, palette.deciduousShade, baseAlpha * 0.54);
+    flushStrokeBatch(ctx, sink, decHatch, palette.deciduousStroke, fineW, 0.44);
+    flushStrokeBatch(ctx, sink, decInk, palette.deciduousStroke, 0.86 * invLineComp, 0.78);
 
-    flushFillBatch(ctx, sink, troFill, palette.tropicalFill, baseAlpha * 0.88);
-    flushFillBatch(ctx, sink, troShade, palette.tropicalShade, baseAlpha * 0.54);
-    flushStrokeBatch(ctx, sink, troInk, palette.tropicalStroke, 0.94 * invLineComp, 0.84);
+    flushFillBatch(ctx, sink, troFill, palette.tropicalFill, baseAlpha * 0.86);
+    flushFillBatch(ctx, sink, troShade, palette.tropicalShade, baseAlpha * 0.52);
+    flushStrokeBatch(ctx, sink, troInk, palette.tropicalStroke, 0.88 * invLineComp, 0.8);
 
-    // 4. Mountain Ridges & Snow-Capped Alpine Peaks:
-    // Painted strictly back-to-front per peak layer in north-to-south Y order with opaque litBody
-    // so foreground peaks cleanly occlude rear sub-peaks & northern ridge outlines (ZERO X-ray bleed!).
-    const mtnLitAlpha = theme.isDark ? 0.95 : 0.98;
-    const mtnShadeAlpha = theme.isDark ? 0.72 : 0.74;
-    const mtnSnowAlpha = theme.isDark ? 0.72 : 0.92;
+    // 3b. Softly faded hills/woodlands/dunes under active overworld label core boxes (`alpha * 0.28`)
+    for (let f = 0; f < fadedUnderLabel.length; f += 1) {
+      const st = fadedUnderLabel[f];
+      const geom = buildStampGeometry(st);
+      const fillCol =
+        st.kind === 'hill'
+          ? palette.hillLit
+          : st.kind === 'conifer_cluster'
+            ? palette.coniferFill
+            : st.kind === 'deciduous_cluster'
+              ? palette.deciduousFill
+              : st.kind === 'tropical_cluster'
+                ? palette.tropicalFill
+                : palette.duneLit;
+      const strokeCol =
+        st.kind === 'hill'
+          ? palette.inkSoft
+          : st.kind === 'conifer_cluster'
+            ? palette.coniferStroke
+            : st.kind === 'deciduous_cluster'
+              ? palette.deciduousStroke
+              : st.kind === 'tropical_cluster'
+                ? palette.tropicalStroke
+                : palette.duneStroke;
+      ctx.fillStyle = fillCol;
+      ctx.globalAlpha = baseAlpha * LABEL_OVERLAP_FADE;
+      ctx.beginPath();
+      if (geom.rear) geom.rear.litBody(sink);
+      geom.litBody(sink);
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 0.82 * invLineComp;
+      ctx.globalAlpha = 0.72 * LABEL_OVERLAP_FADE;
+      ctx.beginPath();
+      if (geom.rear) geom.rear.inkOutline(sink);
+      geom.inkOutline(sink);
+      ctx.stroke();
+    }
+
+    // 4. Mountain Ridges, Alpine Peaks & Volcanoes:
+    // Softened copperplate opacity strictly controlled in 0.62–0.78 range (faded by 0.28 under label core boxes),
+    // with delicate light copperplate smoke wisps on volcanoes.
+    const mtnLitAlpha = theme.isDark ? 0.74 : 0.76;
+    const mtnShadeAlpha = theme.isDark ? 0.62 : 0.64;
+    const mtnSnowAlpha = theme.isDark ? 0.66 : 0.76;
+    const mtnInkAlpha = theme.isDark ? 0.68 : 0.7;
+    const volcLitAlpha = theme.isDark ? 0.72 : 0.74;
+    const volcInkAlpha = theme.isDark ? 0.68 : 0.72;
     for (let m = 0; m < mountains.length; m += 1) {
       const st = mountains[m];
+      const fade =
+        hasLabelExclusion && stampOverlapsLabelBox(st, labelExclusionBoxes)
+          ? LABEL_OVERLAP_FADE
+          : 1;
+
       if (st.kind === 'volcano') {
         const vGeom = buildStampGeometry(st);
         ctx.fillStyle = palette.volcanoLit;
-        ctx.globalAlpha = mtnLitAlpha;
+        ctx.globalAlpha = volcLitAlpha * fade;
         ctx.beginPath();
         vGeom.litBody(sink);
         ctx.fill();
 
         if (vGeom.shadeFace) {
           ctx.fillStyle = palette.volcanoShade;
-          ctx.globalAlpha = 0.78;
+          ctx.globalAlpha = 0.62 * fade;
           ctx.beginPath();
           vGeom.shadeFace(sink);
           ctx.fill();
         }
         if (vGeom.snowCap) {
           ctx.fillStyle = palette.volcanoCrater;
-          ctx.globalAlpha = 0.9;
+          ctx.globalAlpha = 0.74 * fade;
           ctx.beginPath();
           vGeom.snowCap(sink);
           ctx.fill();
@@ -1865,22 +2047,22 @@ export function drawReliefStampsCanvas(
         if (vGeom.hatchStrokes) {
           ctx.strokeStyle = palette.inkSoft;
           ctx.lineWidth = fineW;
-          ctx.globalAlpha = 0.56;
+          ctx.globalAlpha = 0.38 * fade;
           ctx.beginPath();
           vGeom.hatchStrokes(sink);
           ctx.stroke();
         }
         if (vGeom.accentStrokes) {
           ctx.strokeStyle = palette.volcanoPlume;
-          ctx.lineWidth = 0.95 * invLineComp;
-          ctx.globalAlpha = 0.72;
+          ctx.lineWidth = 0.68 * invLineComp;
+          ctx.globalAlpha = 0.34 * fade;
           ctx.beginPath();
           vGeom.accentStrokes(sink);
           ctx.stroke();
         }
         ctx.strokeStyle = palette.ink;
         ctx.lineWidth = inkW;
-        ctx.globalAlpha = 0.88;
+        ctx.globalAlpha = volcInkAlpha * fade;
         ctx.beginPath();
         vGeom.inkOutline(sink);
         ctx.stroke();
@@ -1891,21 +2073,21 @@ export function drawReliefStampsCanvas(
       for (let li = 0; li < layers.length; li += 1) {
         const layer = layers[li];
         ctx.fillStyle = palette.mtnLit;
-        ctx.globalAlpha = mtnLitAlpha;
+        ctx.globalAlpha = mtnLitAlpha * fade;
         ctx.beginPath();
         layer.litBody(sink);
         ctx.fill();
 
         if (layer.shadeFace) {
           ctx.fillStyle = palette.mtnShade;
-          ctx.globalAlpha = mtnShadeAlpha;
+          ctx.globalAlpha = mtnShadeAlpha * fade;
           ctx.beginPath();
           layer.shadeFace(sink);
           ctx.fill();
         }
         if (layer.snowCap) {
           ctx.fillStyle = palette.mtnSnow;
-          ctx.globalAlpha = mtnSnowAlpha;
+          ctx.globalAlpha = mtnSnowAlpha * fade;
           ctx.beginPath();
           layer.snowCap(sink);
           ctx.fill();
@@ -1913,14 +2095,14 @@ export function drawReliefStampsCanvas(
         if (layer.hatchStrokes) {
           ctx.strokeStyle = palette.inkSoft;
           ctx.lineWidth = fineW;
-          ctx.globalAlpha = 0.52;
+          ctx.globalAlpha = 0.38 * fade;
           ctx.beginPath();
           layer.hatchStrokes(sink);
           ctx.stroke();
         }
         ctx.strokeStyle = palette.ink;
         ctx.lineWidth = inkW;
-        ctx.globalAlpha = 0.84;
+        ctx.globalAlpha = mtnInkAlpha * fade;
         ctx.beginPath();
         layer.inkOutline(sink);
         ctx.stroke();
@@ -1987,9 +2169,12 @@ export function buildReliefStampsSvg(
   const clipAttr = options.clipPathAttr ? ` ${options.clipPathAttr.trim()}` : '';
 
   const parts: string[] = [];
-  const mtnLitAlpha = theme.isDark ? '0.95' : '0.98';
-  const mtnShadeAlpha = theme.isDark ? '0.72' : '0.74';
-  const mtnSnowAlpha = theme.isDark ? '0.72' : '0.92';
+  const mtnLitAlpha = theme.isDark ? '0.74' : '0.76';
+  const mtnShadeAlpha = theme.isDark ? '0.62' : '0.64';
+  const mtnSnowAlpha = theme.isDark ? '0.66' : '0.76';
+  const mtnInkAlpha = theme.isDark ? '0.68' : '0.7';
+  const volcLitAlpha = theme.isDark ? '0.72' : '0.74';
+  const volcInkAlpha = theme.isDark ? '0.68' : '0.72';
 
   for (let i = 0; i < layout.stamps.length; i += 1) {
     const st = layout.stamps[i];
@@ -2004,26 +2189,26 @@ export function buildReliefStampsSvg(
       const plumeD = recordSvgPath(vGeom.accentStrokes, fmt);
       const inkD = recordSvgPath(vGeom.inkOutline, fmt);
 
-      if (litD) parts.push(`<path data-stamp-kind="volcano" d="${litD}" fill="${palette.volcanoLit}" fill-opacity="${mtnLitAlpha}"/>`);
+      if (litD) parts.push(`<path data-stamp-kind="volcano" d="${litD}" fill="${palette.volcanoLit}" fill-opacity="${volcLitAlpha}"/>`);
       if (shadeD) {
-        parts.push(`<path d="${shadeD}" fill="${palette.volcanoShade}" fill-opacity="0.78"/>`);
+        parts.push(`<path d="${shadeD}" fill="${palette.volcanoShade}" fill-opacity="0.62"/>`);
       }
       if (craterD) {
-        parts.push(`<path d="${craterD}" fill="${palette.volcanoCrater}" fill-opacity="0.9"/>`);
+        parts.push(`<path d="${craterD}" fill="${palette.volcanoCrater}" fill-opacity="0.74"/>`);
       }
       if (hatchD) {
         parts.push(
-          `<path d="${hatchD}" fill="none" stroke="${palette.inkSoft}" stroke-opacity="0.56" stroke-width="0.7" stroke-linecap="round"/>`,
+          `<path d="${hatchD}" fill="none" stroke="${palette.inkSoft}" stroke-opacity="0.38" stroke-width="0.64" stroke-linecap="round"/>`,
         );
       }
       if (plumeD) {
         parts.push(
-          `<path d="${plumeD}" fill="none" stroke="${palette.volcanoPlume}" stroke-opacity="0.72" stroke-width="0.95" stroke-linecap="round"/>`,
+          `<path d="${plumeD}" fill="none" stroke="${palette.volcanoPlume}" stroke-opacity="0.34" stroke-width="0.68" stroke-linecap="round"/>`,
         );
       }
       if (inkD) {
         parts.push(
-          `<path d="${inkD}" fill="none" stroke="${palette.ink}" stroke-opacity="0.88" stroke-width="1.02" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${inkD}" fill="none" stroke="${palette.ink}" stroke-opacity="${volcInkAlpha}" stroke-width="0.86" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
       continue;
@@ -2048,12 +2233,12 @@ export function buildReliefStampsSvg(
         }
         if (hatchD) {
           parts.push(
-            `<path d="${hatchD}" fill="none" stroke="${palette.inkSoft}" stroke-opacity="0.52" stroke-width="0.7" stroke-linecap="round"/>`,
+            `<path d="${hatchD}" fill="none" stroke="${palette.inkSoft}" stroke-opacity="0.38" stroke-width="0.64" stroke-linecap="round"/>`,
           );
         }
         if (inkD) {
           parts.push(
-            `<path d="${inkD}" fill="none" stroke="${palette.ink}" stroke-opacity="0.84" stroke-width="1.02" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<path d="${inkD}" fill="none" stroke="${palette.ink}" stroke-opacity="${mtnInkAlpha}" stroke-width="0.86" stroke-linecap="round" stroke-linejoin="round"/>`,
           );
         }
       }

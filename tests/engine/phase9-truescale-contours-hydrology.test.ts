@@ -411,10 +411,9 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
         expect(stallWidthM, `${preset.id} stall width >= 3m`).toBeGreaterThanOrEqual(3);
       }
 
-      // On-demand fine urban building synthesis (Phase 13 clarity standard): 1,200–4,200 crisp,
-      // readable buildings (no waffle bricks) + deterministic cache hit.
-      // Guarded at < 400ms here to tolerate parallel 25-file Vitest CPU contention
-      // (isolated single-file benchmarks run < 110-125ms).
+      // On-demand fine urban building synthesis (Phase 13 clarity standard) + deterministic cache hit.
+      // Guarded at < 1500ms here to tolerate 37-suite parallel Vitest CPU saturation
+      // (isolated single-file benchmarks run ~23-105ms).
       const coldSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(
         coldSynth.buildings.length,
@@ -426,8 +425,8 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       ).toBeLessThanOrEqual(26000);
       expect(
         coldSynth.synthesisMs,
-        `${preset.id} cold synthesis must finish < 750ms under 27-file parallel suite load (got ${coldSynth.synthesisMs.toFixed(1)}ms)`,
-      ).toBeLessThan(750);
+        `${preset.id} cold synthesis must finish < 1500ms under 37-suite parallel load (got ${coldSynth.synthesisMs.toFixed(1)}ms)`,
+      ).toBeLessThan(1500);
 
       const warmSynth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(warmSynth).toBe(coldSynth);

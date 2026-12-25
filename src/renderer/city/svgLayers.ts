@@ -18,19 +18,22 @@ import {
   type StreetSvgPassContext,
 } from './caches';
 import {
+  computeBridgeCutwaterPiers,
   computeBridgeDimensions,
   computeDockedSailboats,
   computeFarmFurrowControl,
   computeFarmHedgerowDots,
   computeFarmOrchardTrees,
+  computeFarmsteadBuildings,
   computeMonumentalBridgeGeometry,
   computeQuayMasonryDetails,
   computeSandbarStipples,
+  computeTreeCanopySilhouette,
   computeWaterRippleSegments,
   extractWaterLandShorelines,
   isElevatedMonumentalStreet,
 } from './geometry/featureGeometry';
-import { buildArticulatedLandmarkPlan } from './geometry/landmarkPlans';
+import { buildArticulatedLandmarkPlan, buildLandmarkPrecinctDetails } from './geometry/landmarkPlans';
 import { blendHexColors, CLASSICAL_SERIF_FONT } from './geometry/lod';
 import { jitterClosedRing, jitterPolyline, orientRingForNonZero } from './geometry/ringMath';
 import {
@@ -44,6 +47,7 @@ import {
   deterministicHash,
   isUpperTieredCitadel,
   resolveCitadelPlinthStyle,
+  resolveLandmarkColors,
   resolveZoneBlockFill,
   safeColor,
   type LandmarkVisualStyle,
@@ -601,8 +605,15 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
   if (farmBlocks.length > 0) {
     const farmItems: string[] = [];
     const farmBorderW = fmt(Math.max(0.5, 0.78 * unitScale));
-    const farmFurrowW = fmt(Math.max(0.42, 0.65 * unitScale));
+    const farmFurrowW = fmt(Math.max(0.28, 0.48 * unitScale));
     const farmAmp = clampVal(0.45 * unitScale, 0.18, 0.55);
+    const thatchLit = theme.isDark ? '#706046' : '#c9ad78';
+    const thatchShade = theme.isDark ? '#544734' : '#a88c5c';
+    const barnLit = theme.isDark ? '#5e4f3c' : '#b28e64';
+    const barnShade = theme.isDark ? '#463a2c' : '#94734d';
+    const fsShadow = safeColor(palette.buildingShadow, 'rgba(64,48,34,0.14)');
+    const fsStroke = safeColor(palette.buildingStroke, '#5c4530');
+    const fsRidgeCol = theme.isDark ? 'rgba(220,200,156,0.45)' : 'rgba(250,240,214,0.65)';
     for (let i = 0; i < farmBlocks.length; i += 1) {
       const blk = farmBlocks[i];
       const farmRing = jitterClosedRing(blk.polygon, `farm_${blk.id}`, farmAmp, 22);
@@ -619,7 +630,7 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
         `<path d="${polyD}" fill="none" stroke="${safeColor(palette.treeCanopyDark, '#5b7042')}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(1.0, 1.8 * unitScale))}" stroke-linejoin="round"/>`,
         `<path d="${polyD}" fill="none" stroke="${safeColor(palette.farmBorder, 'rgba(92,74,48,0.38)')}" stroke-width="${farmBorderW}" stroke-linejoin="round"/>`,
       );
-      const furrows = computeFarmFurrows(blk.polygon, Math.max(6.2, 8.8 * Math.max(0.7, unitScale)));
+      const furrows = computeFarmFurrows(blk.polygon, Math.max(5.0, 7.2 * Math.max(0.7, unitScale)));
       if (furrows.length > 0) {
         let fD = '';
         for (let f = 0; f < furrows.length; f += 1) {
@@ -631,27 +642,61 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
           `<path d="${fD}" fill="none" stroke="${safeColor(palette.farmFurrow, 'rgba(96,78,50,0.24)')}" stroke-width="${farmFurrowW}" stroke-linecap="round"/>`,
         );
       }
+      const farmsteads = computeFarmsteadBuildings(blk.polygon, blk.id, unitScale);
+      if (farmsteads.length > 0) {
+        const fsShX = 1.4 * unitScale;
+        const fsShY = 1.7 * unitScale;
+        for (const fs of farmsteads) {
+          const facets = computePitchedRoofFacets(fs.polygon, fs.ridgeAngle);
+          const shD = polyPathOffsetSvg(fs.polygon, fsShX, fsShY, fmt);
+          const bD = polyPathSvg(fs.polygon, fmt);
+          const sdD = facets.shadedPoly && facets.shadedPoly.length >= 3 ? polyPathSvg(facets.shadedPoly, fmt) : '';
+          const rgSvg = facets.ridge
+            ? `<line x1="${fmt(facets.ridge[0][0])}" y1="${fmt(facets.ridge[0][1])}" x2="${fmt(facets.ridge[1][0])}" y2="${fmt(facets.ridge[1][1])}" stroke="${fsRidgeCol}" stroke-width="${fmt(Math.max(0.24, 0.55 * unitScale))}" stroke-linecap="round"/>`
+            : '';
+          farmItems.push(
+            `<g data-farmstead="true">` +
+              `<path d="${shD}" fill="${fsShadow}" fill-rule="nonzero"/>` +
+              `<path d="${bD}" fill="${fs.isMainHouse ? thatchLit : barnLit}" stroke="${fsStroke}" stroke-width="${fmt(Math.max(0.25, 0.62 * unitScale))}" stroke-linejoin="round"/>` +
+              (sdD ? `<path d="${sdD}" fill="${fs.isMainHouse ? thatchShade : barnShade}" fill-rule="nonzero"/>` : '') +
+              rgSvg +
+              `</g>`,
+          );
+        }
+      }
       const orchardTrees = computeFarmOrchardTrees(blk.polygon, blk.id, unitScale);
       if (orchardTrees.length > 0) {
         const tMid = safeColor(palette.treeCanopyMid, 'rgba(134,152,114,0.72)');
         const tLight = safeColor(palette.treeCanopyLight, 'rgba(166,180,142,0.62)');
         const tStroke = safeColor(palette.treeStroke, 'rgba(78,94,64,0.4)');
         const shColor = safeColor(palette.treeShadow, 'rgba(64,50,34,0.16)');
-        for (const ot of orchardTrees) {
-          farmItems.push(
-            `<circle cx="${fmt(ot.pos[0] + ot.r * 0.34)}" cy="${fmt(ot.pos[1] + ot.r * 0.38)}" r="${fmt(ot.r * 0.92)}" fill="${shColor}"/>` +
-              `<circle cx="${fmt(ot.pos[0])}" cy="${fmt(ot.pos[1])}" r="${fmt(ot.r * 1.06)}" fill="${tMid}" stroke="${tStroke}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(0.18, 0.38 * unitScale))}"/>` +
-              `<circle cx="${fmt(ot.pos[0] - ot.r * 0.24)}" cy="${fmt(ot.pos[1] - ot.r * 0.24)}" r="${fmt(ot.r * 0.5)}" fill="${tLight}"/>`,
-          );
+        let shD = '';
+        let midD = '';
+        let hlD = '';
+        for (let oi = 0; oi < orchardTrees.length; oi += 1) {
+          const ot = orchardTrees[oi];
+          const cPoly = computeTreeCanopySilhouette(ot.pos[0], ot.pos[1], ot.r * 1.08, `${blk.id}_ot_${oi}`);
+          const hlPoly = computeTreeCanopySilhouette(ot.pos[0] - ot.r * 0.22, ot.pos[1] - ot.r * 0.22, ot.r * 0.56, `${blk.id}_ohl_${oi}`);
+          shD += polyPathOffsetSvg(cPoly, ot.r * 0.34, ot.r * 0.38, fmt);
+          midD += polyPathSvg(cPoly, fmt);
+          hlD += polyPathSvg(hlPoly, fmt);
         }
+        farmItems.push(
+          `<path d="${shD}" fill="${shColor}" fill-rule="nonzero"/>` +
+            `<path d="${midD}" fill="none" stroke="${tStroke}" stroke-opacity="0.42" stroke-width="${fmt(Math.max(0.45, 0.95 * unitScale))}" stroke-linejoin="round"/>` +
+            `<path d="${midD}" fill="${tMid}" fill-rule="nonzero"/>` +
+            `<path d="${hlD}" fill="${tLight}" fill-rule="nonzero"/>`,
+        );
       }
       const hedges = computeFarmHedgerowDots(blk.polygon, blk.id, unitScale);
       if (hedges.length > 0) {
         const hFill = safeColor(palette.treeCanopyDark, 'rgba(110,128,92,0.56)');
-        const dots = hedges
-          .map((hd) => `<circle cx="${fmt(hd.pos[0])}" cy="${fmt(hd.pos[1])}" r="${fmt(hd.r)}"/>`)
-          .join('');
-        farmItems.push(`<g fill="${hFill}" fill-opacity="0.44">${dots}</g>`);
+        let hdD = '';
+        for (let hi = 0; hi < hedges.length; hi += 1) {
+          const hd = hedges[hi];
+          hdD += polyPathSvg(computeTreeCanopySilhouette(hd.pos[0], hd.pos[1], hd.r * 1.12, `${blk.id}_hd_${hi}`), fmt);
+        }
+        farmItems.push(`<path d="${hdD}" fill="${hFill}" fill-opacity="0.46" fill-rule="nonzero"/>`);
       }
     }
     if (farmItems.length > 0) {
@@ -712,9 +757,14 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
       );
       if (blk.kind === 'park' && !hasExplicitTrees) {
         const dots = computeParkTreeDots(blk.polygon, blk.id);
+        const dotR = Math.max(1.8, 4.2 * unitScale);
+        let pkD = '';
         for (let d = 0; d < dots.length; d += 1) {
+          pkD += polyPathSvg(computeTreeCanopySilhouette(dots[d][0], dots[d][1], dotR, `${blk.id}_pk_${d}`), fmt);
+        }
+        if (pkD) {
           blockItems.push(
-            `<circle cx="${fmt(dots[d][0])}" cy="${fmt(dots[d][1])}" r="4.2" fill="${safeColor(palette.parkTreeFill, 'rgba(134,152,114,0.72)')}"/>`,
+            `<path d="${pkD}" fill="${safeColor(palette.parkTreeFill, 'rgba(134,152,114,0.72)')}" fill-rule="nonzero"/>`,
           );
         }
       }
@@ -736,16 +786,19 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
               const shrubCount = 2 + (gh % 3);
               const baseSr = Math.max(1.1, Math.min(3.4, Math.min(gW, gH) * 0.11));
               const shrubFill = safeColor(p11.shrubFill, 'rgba(134,152,114,0.72)');
-              let shrubSvg = '';
+              let shrubD = '';
               for (let si = 0; si < shrubCount; si += 1) {
                 const ang = ((gh % 360) * Math.PI) / 180 + si * 2.15 + ((gh >> (si * 3)) & 7) * 0.14;
                 const dist = Math.min(gW, gH) * (0.14 + (((gh >> (si * 4 + 2)) & 7) / 7) * 0.12);
                 const sr = baseSr * (0.78 + (((gh >> (si * 2 + 5)) & 3) / 3) * 0.45);
-                shrubSvg += `<circle cx="${fmt(gcx + Math.cos(ang) * dist)}" cy="${fmt(gcy + Math.sin(ang) * dist)}" r="${fmt(sr)}" fill="${shrubFill}"/>`;
+                shrubD += polyPathSvg(
+                  computeTreeCanopySilhouette(gcx + Math.cos(ang) * dist, gcy + Math.sin(ang) * dist, sr * 1.08, `${blk.id}_sh_${si}`),
+                  fmt,
+                );
               }
               blockItems.push(
                 `<path d="M${fmt(gcx - gW * 0.28)},${fmt(gcy)}L${fmt(gcx + gW * 0.28)},${fmt(gcy)}M${fmt(gcx)},${fmt(gcy - gH * 0.28)}L${fmt(gcx)},${fmt(gcy + gH * 0.28)}" fill="none" stroke="${safeColor(p11.gardenPath, 'rgba(243,235,214,0.82)')}" stroke-width="${fmt(Math.max(0.38, 1.15 * unitScale))}"/>`,
-                shrubSvg,
+                `<path d="${shrubD}" fill="${shrubFill}" fill-rule="nonzero"/>`,
               );
             }
           }
@@ -754,6 +807,54 @@ export function appendCitySubstrateAndBlocksSvg(svg: StreetSvgPassContext): void
     }
     if (blockItems.length > 0 || plinthItems.length > 0) {
       parts.push(`<g id="street-blocks">${blockItems.join('')}${plinthItems.join('')}</g>`);
+    }
+  }
+
+  // 2b. Ground stone precinct terrace aprons around EVERY landmark (emitted strictly BENEATH water, streets, walls & roofs!)
+  const groundLandmarks = layout.landmarks ?? [];
+  if (groundLandmarks.length > 0) {
+    const terraceItems: string[] = [];
+    const pvStroke = safeColor(palette.landmarkCourtyardStroke, '#735638');
+    const pierFill = safeColor(palette.towerFill, '#baa688');
+    for (const lm of groundLandmarks) {
+      const precinct = buildLandmarkPrecinctDetails(lm, unitScale);
+      if (!precinct || precinct.terracePoly.length < 3) continue;
+      const colors = resolveLandmarkColors(lm, palette, theme);
+      const wallCol = safeColor(
+        lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
+          ? colors.accent
+          : palette.landmarkCourtyardStroke,
+        '#735638',
+      );
+      const dash = lm.category === 'black_market' ? ' stroke-dasharray="4 3"' : '';
+      const sub: string[] = [
+        `<polygon data-landmark-terrace="fill" points="${polyPointsSvg(precinct.terracePoly, fmt)}" fill="${safeColor(colors.courtyard, '#e4d7b8')}" stroke="none"/>`,
+      ];
+      if (precinct.terracePavingLines.length > 0) {
+        const pvD = precinct.terracePavingLines
+          .map((sg) => `M${fmt(sg[0][0])},${fmt(sg[0][1])}L${fmt(sg[1][0])},${fmt(sg[1][1])}`)
+          .join('');
+        sub.push(
+          `<path data-landmark-terrace="paving" d="${pvD}" fill="none" stroke="${pvStroke}" stroke-opacity="0.28" stroke-width="${fmt(Math.max(0.18, 0.48 * unitScale))}" stroke-linecap="round"/>`,
+        );
+      }
+      if (precinct.terraceWallSegments.length > 0) {
+        const wD = precinct.terraceWallSegments.map((sg) => linePathSvg(sg, fmt)).filter(Boolean).join('');
+        if (wD) {
+          sub.push(
+            `<path data-landmark-terrace="wall" d="${wD}" fill="none" stroke="${wallCol}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.28, (lm.size === 'monumental' ? 1.55 : 1.1) * unitScale))}" stroke-linecap="round" stroke-linejoin="round"${dash}/>`,
+          );
+        }
+      }
+      for (const gp of precinct.terraceGatePiers) {
+        sub.push(
+          `<polygon data-landmark-terrace="gate-pier" points="${polyPointsSvg(gp, fmt)}" fill="${pierFill}" stroke="${wallCol}" stroke-width="${fmt(Math.max(0.22, 0.68 * unitScale))}" stroke-linejoin="round"/>`,
+        );
+      }
+      terraceItems.push(`<g data-landmark-terrace-id="${sanitizeSvgId(lm.id)}">${sub.join('')}</g>`);
+    }
+    if (terraceItems.length > 0) {
+      parts.push(`<g id="street-landmark-terraces">${terraceItems.join('')}</g>`);
     }
   }
 
@@ -957,18 +1058,33 @@ export function appendCityMoatsAndWaterSvg(svg: StreetSvgPassContext): void {
       }
     }
 
-    // Pass 4: Wooden piers cleanly above unified water
+    // Pass 4: Wooden piers cleanly above unified water (with transverse deck planks & mooring bollards!)
     for (let i = 0; i < layout.waterFeatures.length; i += 1) {
       const wf = layout.waterFeatures[i];
       if (wf.piers && wf.piers.length > 0) {
+        const bolR = fmt(Math.max(0.36, 0.78 * unitScale));
+        const pStroke = safeColor(palette.pierStroke, '#573b21');
+        const pPlank = safeColor(palette.pierPlank, 'rgba(87,59,33,0.34)');
         for (let p = 0; p < wf.piers.length; p += 1) {
           const pier = wf.piers[p];
           const pD = polyPathSvg(pier, fmt);
           if (!pD) continue;
           const shD = polyPathOffsetSvg(pier, 1.8 * unitScale, 2.2 * unitScale, fmt);
+          const planks = computeFarmFurrows(pier, Math.max(2.0, 4.4 * unitScale));
+          const planksD = planks
+            .map((pl) => `M${fmt(pl[0][0])},${fmt(pl[0][1])}L${fmt(pl[1][0])},${fmt(pl[1][1])}`)
+            .join('');
+          let bolSvg = '';
+          for (let vi = 0; vi < Math.min(4, pier.length); vi += 1) {
+            bolSvg += `<circle cx="${fmt(pier[vi][0])}" cy="${fmt(pier[vi][1])}" r="${bolR}" fill="${pStroke}"/>`;
+          }
           waterItems.push(
             `<path d="${shD}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>`,
-            `<path d="${pD}" fill="${safeColor(palette.pierFill, '#9e764d')}" stroke="${safeColor(palette.pierStroke, '#573b21')}" stroke-width="${fmt(Math.max(0.35, 1.05 * unitScale))}" stroke-linejoin="round"/>`,
+            `<path d="${pD}" fill="${safeColor(palette.pierFill, '#9e764d')}" stroke="${pStroke}" stroke-width="${fmt(Math.max(0.35, 1.05 * unitScale))}" stroke-linejoin="round"/>`,
+            ...(planksD
+              ? [`<path d="${planksD}" fill="none" stroke="${pPlank}" stroke-width="${fmt(Math.max(0.24, 0.72 * unitScale))}" stroke-linecap="round"/>`]
+              : []),
+            ...(bolSvg ? [bolSvg] : []),
           );
         }
       }
@@ -1150,33 +1266,93 @@ export function appendCityStreetsAndBridgesSvg(svg: StreetSvgPassContext): void 
     }
   }
 
-  // 5. Bridges & moat gate causeways
+  // 5. Stone Arch Cutwater Bridges (`分水桥墩`) & moat gate causeways
   const bridgeItems: string[] = [];
   for (const wf of layout.waterFeatures) {
     if (!wf.bridges) continue;
     for (const br of wf.bridges) {
       const dims = computeBridgeDimensions(br, unitScale);
       const { halfLen, halfW, wingOut, wingDrop } = dims;
-      const shX = Math.max(0.55, Math.min(2.0 * unitScale, halfW * 0.48));
-      const shY = Math.max(0.65, Math.min(2.3 * unitScale, halfW * 0.56));
-      const parapetW = Math.max(0.32, Math.min(halfW * 0.34, 1.35 * unitScale));
+      const cutwaters = computeBridgeCutwaterPiers(br, unitScale);
+      const isMainRiver = halfLen >= 8.0;
+      const effScale = Math.max(isMainRiver ? 0.72 : 0.5, unitScale);
+      const shX = Math.max(0.85, Math.min(2.8 * effScale, halfW * 0.55));
+      const shY = Math.max(1.0, Math.min(3.2 * effScale, halfW * 0.65));
+      const parapetW = Math.max(
+        isMainRiver ? 0.85 : 0.42,
+        Math.min(halfW * 0.34, (isMainRiver ? 1.85 : 1.45) * effScale),
+      );
+      const flareOut = Math.max(wingOut, Math.min(4.8 * effScale, halfW * 0.85));
+      const flareDrop = Math.max(wingDrop, Math.min(2.6 * effScale, halfW * 0.48));
       const deg = (br.angle * 180) / Math.PI;
       const parapetColor = safeColor(palette.bridgeParapet, '#5a4028');
+      const shadowCol = safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)');
+      const pierUpCol = safeColor(palette.towerFill, '#baa688');
+      const pierDnCol = safeColor(palette.wallCore, '#8f775e');
+      const wakeCol = safeColor(palette.waterCurrent, 'rgba(66,88,98,0.28)');
       const deckPts =
-        `${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)} ` +
+        `${fmt(-halfLen - flareOut)},${fmt(-halfW - flareDrop)} ` +
         `${fmt(-halfLen)},${fmt(-halfW)} ` +
         `${fmt(halfLen)},${fmt(-halfW)} ` +
-        `${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)} ` +
-        `${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)} ` +
+        `${fmt(halfLen + flareOut)},${fmt(-halfW - flareDrop)} ` +
+        `${fmt(halfLen + flareOut)},${fmt(halfW + flareDrop)} ` +
         `${fmt(halfLen)},${fmt(halfW)} ` +
         `${fmt(-halfLen)},${fmt(halfW)} ` +
-        `${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}`;
+        `${fmt(-halfLen - flareOut)},${fmt(halfW + flareDrop)}`;
+
+      let wakeD = '';
+      let pierShD = '';
+      let cutwaterSvg = '';
+      let archRibsD = `M${fmt(-halfLen)},${fmt(-halfW)}L${fmt(-halfLen)},${fmt(halfW)}M${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(halfW)}`;
+      if (cutwaters.length > 0) {
+        const cwSw = fmt(Math.max(0.38, parapetW * 0.85));
+        for (const cw of cutwaters) {
+          for (const wl of cw.wakeLines) {
+            wakeD += `M${fmt(wl[0][0])},${fmt(wl[0][1])}L${fmt(wl[1][0])},${fmt(wl[1][1])}`;
+          }
+          pierShD += polyPathOffsetSvg(cw.shaftPoly, shX * 0.9, shY * 0.9, fmt);
+          const facetPts =
+            cw.upstreamPoly.length >= 5
+              ? `${fmt(cw.stationX)},${fmt(-halfW)} ${fmt(cw.upstreamPoly[2][0])},${fmt(cw.upstreamPoly[2][1])} ${fmt(cw.upstreamPoly[3][0])},${fmt(cw.upstreamPoly[3][1])} ${fmt(cw.upstreamPoly[4][0])},${fmt(cw.upstreamPoly[4][1])}`
+              : '';
+          cutwaterSvg +=
+            `<polygon data-bridge-cutwater="upstream" points="${polyPointsSvg(cw.upstreamPoly, fmt)}" fill="${pierUpCol}" stroke="${parapetColor}" stroke-width="${cwSw}" stroke-linejoin="miter"/>` +
+            (facetPts ? `<polygon points="${facetPts}" fill="${pierDnCol}" fill-opacity="0.52"/>` : '') +
+            `<polygon data-bridge-cutwater="downstream" points="${polyPointsSvg(cw.downstreamPoly, fmt)}" fill="${pierDnCol}" stroke="${parapetColor}" stroke-width="${cwSw}" stroke-linejoin="miter"/>`;
+          archRibsD += `M${fmt(cw.stationX)},${fmt(-halfW)}L${fmt(cw.stationX)},${fmt(halfW)}`;
+        }
+      } else {
+        archRibsD += `M0,${fmt(-halfW)}L0,${fmt(halfW)}`;
+      }
+      const innerCopingSvg = isMainRiver
+        ? `<path d="M${fmt(-halfLen)},${fmt(-Math.max(0.4, halfW - parapetW * 0.52))}L${fmt(halfLen)},${fmt(-Math.max(0.4, halfW - parapetW * 0.52))}M${fmt(-halfLen)},${fmt(Math.max(0.4, halfW - parapetW * 0.52))}L${fmt(halfLen)},${fmt(Math.max(0.4, halfW - parapetW * 0.52))}" fill="none" stroke="${safeColor(palette.wallCrest, '#c4b296')}" stroke-opacity="0.72" stroke-width="${fmt(Math.max(0.24, parapetW * 0.36))}"/>`
+        : '';
+      const bolR = Math.max(0.65, Math.min(1.8 * effScale, parapetW * 0.92));
+      const bolSw = fmt(Math.max(0.26, parapetW * 0.55));
+      const bollardPts: Array<[number, number]> = [
+        [-halfLen - flareOut, -halfW - flareDrop],
+        [halfLen + flareOut, -halfW - flareDrop],
+        [halfLen + flareOut, halfW + flareDrop],
+        [-halfLen - flareOut, halfW + flareDrop],
+      ];
+      const bollardSvg = bollardPts
+        .map(
+          ([bxC, byC]) =>
+            `<rect x="${fmt(bxC - bolR)}" y="${fmt(byC - bolR)}" width="${fmt(bolR * 2)}" height="${fmt(bolR * 2)}" fill="${pierUpCol}" stroke="${parapetColor}" stroke-width="${bolSw}"/>`,
+        )
+        .join('');
+
       bridgeItems.push(
-        `<g transform="translate(${fmt(br.position[0])},${fmt(br.position[1])}) rotate(${fmt(deg)})">` +
-          `<rect x="${fmt(-halfLen + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${safeColor(palette.bridgeShadow, 'rgba(58,39,21,0.24)')}"/>` +
+        `<g data-bridge-cutwaters="${cutwaters.length}" transform="translate(${fmt(br.position[0])},${fmt(br.position[1])}) rotate(${fmt(deg)})">` +
+          (wakeD ? `<path d="${wakeD}" fill="none" stroke="${wakeCol}" stroke-opacity="0.62" stroke-width="${fmt(Math.max(0.32, 0.88 * effScale))}" stroke-linecap="round"/>` : '') +
+          `<rect x="${fmt(-halfLen + shX)}" y="${fmt(-halfW + shY)}" width="${fmt(halfLen * 2)}" height="${fmt(halfW * 2)}" fill="${shadowCol}"/>` +
+          (pierShD ? `<path d="${pierShD}" fill="${shadowCol}" fill-rule="nonzero"/>` : '') +
+          cutwaterSvg +
           `<polygon points="${deckPts}" fill="${safeColor(palette.bridgeDeck, '#ded0b4')}"/>` +
-          `<line x1="0" y1="${fmt(-halfW)}" x2="0" y2="${fmt(halfW)}" stroke="${parapetColor}" stroke-opacity="0.24" stroke-width="${fmt(Math.max(0.24, parapetW * 0.65))}"/>` +
-          `<path d="M${fmt(-halfLen - wingOut)},${fmt(-halfW - wingDrop)}L${fmt(-halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen + wingOut)},${fmt(-halfW - wingDrop)}M${fmt(-halfLen - wingOut)},${fmt(halfW + wingDrop)}L${fmt(-halfLen)},${fmt(halfW)}L${fmt(halfLen)},${fmt(halfW)}L${fmt(halfLen + wingOut)},${fmt(halfW + wingDrop)}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(parapetW)}" stroke-linecap="round" stroke-linejoin="round"/>` +
+          `<path d="${archRibsD}" fill="none" stroke="${parapetColor}" stroke-opacity="0.34" stroke-width="${fmt(Math.max(0.28, parapetW * 0.56))}"/>` +
+          `<path d="M${fmt(-halfLen - flareOut)},${fmt(-halfW - flareDrop)}L${fmt(-halfLen)},${fmt(-halfW)}L${fmt(halfLen)},${fmt(-halfW)}L${fmt(halfLen + flareOut)},${fmt(-halfW - flareDrop)}M${fmt(-halfLen - flareOut)},${fmt(halfW + flareDrop)}L${fmt(-halfLen)},${fmt(halfW)}L${fmt(halfLen)},${fmt(halfW)}L${fmt(halfLen + flareOut)},${fmt(halfW + flareDrop)}" fill="none" stroke="${parapetColor}" stroke-width="${fmt(parapetW)}" stroke-linecap="round" stroke-linejoin="round"/>` +
+          innerCopingSvg +
+          bollardSvg +
           `</g>`,
       );
     }

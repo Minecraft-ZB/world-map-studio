@@ -746,8 +746,9 @@ export function buildBlocksAndAlleys(
     );
     let kind = cls.kind;
     const zoneArchetype = cls.zoneArchetype;
-    // Small dedicated parks ONLY in noble_wealthy or outer residential fringe (STRICTLY 0 parks in slum_tenement!)
+    // Small dedicated parks ONLY in noble_wealthy or outer residential fringe (STRICTLY 0 parks in slums or fortresses!)
     if (
+      !config.isFortress &&
       zoneArchetype !== 'slum_tenement' &&
       zoneArchetype !== 'workshop_harbor' &&
       zoneArchetype !== 'commercial_bustling' &&
@@ -770,16 +771,19 @@ export function buildBlocksAndAlleys(
       const pPark = zoneArchetype === 'noble_wealthy' ? 0.032 : nearWall ? 0.025 : 0.008;
       if (rng.chance(pPark)) kind = 'park';
     }
-    const id = `blk-${blocks.length}`;
     const microElevM = opts.microTerrain ? r2(opts.microTerrain.sampleMeters(c[0], c[1])) : undefined;
     // Convert tiny residual urban slivers (< 600 m²) into paved pocket squares / micro-parks instead of naked beige voids
     const areaM2 = area * mpu * mpu;
+    let isPocketPlaza = false;
     if (areaM2 < 600 && kind !== 'farm' && kind !== 'park' && kind !== 'plaza') {
       kind =
-        zoneArchetype === 'noble_wealthy' || (zoneArchetype === 'residential_middle' && rng.chance(0.45))
+        !config.isFortress &&
+        (zoneArchetype === 'noble_wealthy' || (zoneArchetype === 'residential_middle' && rng.chance(0.45)))
           ? 'park'
           : 'plaza';
+      if (kind === 'plaza') isPocketPlaza = true;
     }
+    const id = isPocketPlaza ? `plaza-pocket-${blocks.length}` : `blk-${blocks.length}`;
     const blk: StreetBlockZone = {
       id,
       kind,
@@ -798,24 +802,32 @@ export function buildBlocksAndAlleys(
         if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(22, area * 0.28)) {
           blk.courtyard = closeRing(ensurePositiveWinding(inner.map(roundPt)));
         }
-        blk.hasCourtyardGarden = rng.chance(0.72);
+        blk.hasCourtyardGarden = !config.isFortress && rng.chance(0.72);
       } else if (isImperial && zoneArchetype !== 'slum_tenement' && zoneArchetype !== 'workshop_harbor') {
         if (rng.chance(area >= 240 ? 0.90 : 0.80)) {
-          const dIn = clamp(13 / mpu, 2.0, 4.6);
+          const dIn = clamp(15 / mpu, 2.2, 5.2);
           const inner = insetConvexPolyFast(poly, dIn, 1) ?? insetPolygonByHalfPlanes(poly, dIn);
-          if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(12, area * 0.10)) {
+          if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(12, area * 0.14)) {
             blk.courtyard = closeRing(ensurePositiveWinding(inner.map(roundPt)));
-            if (dn > 0.72 && rng.chance(0.18)) {
+            if (!config.isFortress && dn > 0.72 && rng.chance(0.24)) {
               blk.hasCourtyardGarden = true;
             }
           }
         }
-      } else if (zoneArchetype === 'residential_middle' && dn > 0.74 && rng.chance(0.16)) {
-        const dIn = clamp(13 / mpu, 2.2, 4.6);
+      } else if (zoneArchetype !== 'slum_tenement') {
+        // Real enclosed urban courtyards (20%–40% interior breathing room) framed by street-fronting perimeter rows!
+        const dIn = clamp(
+          (zoneArchetype === 'commercial_bustling' || zoneArchetype === 'workshop_harbor' ? 25.0 : 21.5) / mpu,
+          3.0,
+          9.5,
+        );
         const inner = insetConvexPolyFast(poly, dIn, 1) ?? insetPolygonByHalfPlanes(poly, dIn);
-        if (inner.length >= 3 && Math.abs(signedArea(inner)) >= Math.max(18, area * 0.16)) {
+        const innerA = inner.length >= 3 ? Math.abs(signedArea(inner)) : 0;
+        if (inner.length >= 3 && innerA >= Math.max(18, area * 0.14) && innerA <= area * 0.50) {
           blk.courtyard = closeRing(ensurePositiveWinding(inner.map(roundPt)));
-          blk.hasCourtyardGarden = true;
+          if (!config.isFortress && zoneArchetype === 'residential_middle' && dn > 0.66 && rng.chance(0.32)) {
+            blk.hasCourtyardGarden = true;
+          }
         }
       }
       if (zoneArchetype === 'commercial_bustling' && area >= 220 && area <= 2200) {
@@ -834,6 +846,14 @@ export function buildBlocksAndAlleys(
     for (const cand of commercialSquareCandidates) {
       if (pickedCenters.length >= targetSquares) break;
       if (pickedCenters.some((p) => dist(p, cand.c) < 75)) continue;
+      const oldId = cand.blk.id;
+      const newId = `plaza-market-${pickedCenters.length}`;
+      const prevRole = ringRolesByBlockId.get(oldId);
+      cand.blk.id = newId;
+      if (prevRole) {
+        ringRolesByBlockId.delete(oldId);
+        ringRolesByBlockId.set(newId, prevRole);
+      }
       cand.blk.kind = 'plaza';
       cand.blk.courtyard = undefined;
       cand.blk.hasCourtyardGarden = false;
@@ -975,7 +995,9 @@ export function buildBlocksAndAlleys(
       countryRoads.push([roundPt(coreCenter), ...st.points]);
     }
     fwards = applyRadialWardLines(fwards, countryRoads, coreCenter, 40, 0.5);
-    const farmEval = createBspCityEval(null, false, false, false, false, false, mpu, coreX, coreY, invMaxRadius, 148);
+    // Subdivide exterior agriculture along riverbanks & outgoing roads into staggered 50–150m strip/terrace parcels
+    const farmTargetU = clamp(340 / mpu, 68, 96);
+    const farmEval = createBspCityEval(null, false, false, false, false, false, mpu, coreX, coreY, invMaxRadius, farmTargetU);
     const fb = runObstacleBsp(
       fwards,
       farmObs,
@@ -984,8 +1006,8 @@ export function buildBlocksAndAlleys(
       {
         orthogonal: false,
         cityEval: farmEval,
-        minLeafArea: 420,
-        minLeafWidth: 14,
+        minLeafArea: 520,
+        minLeafWidth: 13.5,
         gridOrigin: coreCenter,
         pitch: 0,
         maxNodes: 20000,
@@ -995,7 +1017,7 @@ export function buildBlocksAndAlleys(
     const farms: StreetBlockZone[] = [];
     for (const leaf of fb.leaves) {
       const poly = ensurePositiveWinding(leaf.map(roundPt));
-      if (poly.length < 3 || Math.abs(signedArea(poly)) < 420) continue;
+      if (poly.length < 3 || Math.abs(signedArea(poly)) < 520) continue;
       const c = polygonCentroid(poly);
       if (pointInPolyCache(c[0], c[1], boundaryCache)) continue;
       if (pointInAnyWater(c[0], c[1], water.waterCaches, 3)) continue;

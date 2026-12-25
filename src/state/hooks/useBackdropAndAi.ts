@@ -41,6 +41,8 @@ import {
 import type { BackdropImportMode, PendingBackdropReplaceState } from '../types';
 import type { StudioCore } from './studioContext';
 import {
+  MAX_PERSISTED_LABEL_LENGTH,
+  MAX_PERSISTED_TITLE_LENGTH,
   closeCanvasSource,
   computeSceneFitViewport,
   decodeBlobToCanvasSource,
@@ -48,6 +50,8 @@ import {
   ensureDocZLayers,
   resolveActiveBackdrop,
   resolveActiveZLayer,
+  sanitizeBoundedText,
+  sanitizeNonEmptyLabel,
 } from './studioHelpers';
 import { useAiExtraction } from './useAiExtraction';
 
@@ -348,6 +352,7 @@ export function useBackdropAndAi(
     liveBackdropSourceRef,
     liveBackdropHashRef,
     liveBackdropSeqRef,
+    activeBackdropIngestCountRef,
     toolSettingsRef,
     mountedWorldbookRef,
     aiAutoAbortRef,
@@ -356,6 +361,7 @@ export function useBackdropAndAi(
     bridgeRef,
     hasUserActedRef,
     getIdbAdapter,
+    scheduleOrphanBlobGc,
     showToast,
     syncUndoFlags,
     syncRealmBrushDefault,
@@ -424,6 +430,18 @@ export function useBackdropAndAi(
       liveBackdropHashRef.current = null;
       setBackdropLiveImage(null);
       let liveSourceReleased = false;
+
+      // Guard background orphan-blob GC while new backdrop + tile blobs are being written to IDB
+      activeBackdropIngestCountRef.current += 1;
+      let ingestGuardReleased = false;
+      const releaseIngestGuard = () => {
+        if (ingestGuardReleased) return;
+        ingestGuardReleased = true;
+        activeBackdropIngestCountRef.current = Math.max(
+          0,
+          activeBackdropIngestCountRef.current - 1,
+        );
+      };
 
       setBackdropImportState({
         stage: 'reading',
@@ -543,6 +561,7 @@ export function useBackdropAndAi(
 
         // Abort safely if the user created/loaded another world while decoding
         if (isStaleImport()) {
+          releaseIngestGuard();
           if (result.liveSourceImage) {
             closeCanvasSource(result.liveSourceImage);
           }
@@ -615,7 +634,11 @@ export function useBackdropAndAi(
         } else if (shouldCleanCanvas) {
           const cleanTitle = file.name.replace(/\.[^.]+$/, '').trim();
           if (cleanTitle) {
-            baseDoc.meta.title = cleanTitle;
+            baseDoc.meta.title = sanitizeNonEmptyLabel(
+              cleanTitle,
+              baseDoc.meta.title,
+              MAX_PERSISTED_TITLE_LENGTH,
+            );
           }
           baseDoc.generator = {
             ...baseDoc.generator,
@@ -701,6 +724,7 @@ export function useBackdropAndAi(
 
         const overviewDrawable = await decodeBlobToCanvasSource(result.overviewBlob);
         if (isStaleImport()) {
+          releaseIngestGuard();
           closeCanvasSource(overviewDrawable);
           return;
         }
@@ -793,8 +817,26 @@ export function useBackdropAndAi(
               fileName: file.name,
               error: err instanceof Error ? err.message : '后台切片失败（仍可使用概览图）',
             });
+          })
+          .finally(() => {
+            releaseIngestGuard();
+            // Trigger non-blocking orphan GC after debounced autosave persists the swapped backdrop
+            // while protecting all in-memory + live backdrop hashes.
+            if (!isStaleImport()) {
+              scheduleOrphanBlobGc({
+                delayMs: 1200,
+                useIdleCallback: true,
+                extraProtectedHashes: [
+                  cleanBackdropHash,
+                  ...(cleanBackdrop.tilePyramid?.overviewHash
+                    ? [cleanBackdrop.tilePyramid.overviewHash]
+                    : []),
+                ],
+              });
+            }
           });
       } catch (err) {
+        releaseIngestGuard();
         if (isStaleImport()) return;
         const msg = err instanceof Error ? err.message : '导入底图图片失败';
         setBackdropImportState({
@@ -807,6 +849,7 @@ export function useBackdropAndAi(
       }
     },
     [
+      activeBackdropIngestCountRef,
       activeNodeIdRef,
       aiAutoAbortRef,
       aiAutoRunIdRef,
@@ -825,6 +868,7 @@ export function useBackdropAndAi(
       revisionRef,
       sceneRef,
       scheduleAutoSave,
+      scheduleOrphanBlobGc,
       setAiAutoState,
       setAiCropRect,
       setBackdropAiHintDismissed,
@@ -987,6 +1031,8 @@ export function useBackdropAndAi(
     setBackdropImportState({ stage: 'idle', percent: 0 });
     setAiCropRect(null);
     scheduleAutoSave(nextDoc);
+    // Schedule non-blocking GC after debounced autosave flushes the backdrop removal
+    scheduleOrphanBlobGc({ delayMs: 1200, useIdleCallback: true });
     showToast('已移除当前底图图片', 'info');
   }, [
     aiAutoAbortRef,
@@ -997,6 +1043,7 @@ export function useBackdropAndAi(
     hasUserActedRef,
     revisionRef,
     scheduleAutoSave,
+    scheduleOrphanBlobGc,
     setAiAutoState,
     setAiCropRect,
     setBackdropAiHintDismissed,
@@ -1158,7 +1205,12 @@ export function useBackdropAndAi(
       let realmColorIdx = workingDoc.layers.realms.length;
 
       for (const r of plan.realmsToCreate) {
-        const key = normEntityKey(r.name);
+        const safeRealmName = sanitizeNonEmptyLabel(
+          r.name,
+          `势力 ${realmColorIdx + 1}`,
+          MAX_PERSISTED_LABEL_LENGTH,
+        );
+        const key = normEntityKey(safeRealmName);
         if (!key || existingRealmNames.has(key)) continue;
         const tooCloseSameRealm = workingDoc.layers.realms.some((ex) => {
           const exKey = normEntityKey(ex.name);
@@ -1174,11 +1226,12 @@ export function useBackdropAndAi(
         entityMutations.push({
           type: 'realm:create',
           realm: {
-            name: r.name.trim(),
+            name: safeRealmName,
             type: 'kingdom',
             color: REALM_COLOR_PALETTE[realmColorIdx % REALM_COLOR_PALETTE.length],
             labelAnchor: r.position,
-            summary: r.summary,
+            summary:
+              r.summary !== undefined ? sanitizeBoundedText(r.summary, 1000) : undefined,
             source: 'manual',
             allowAnyCanvas: true,
           },
@@ -1188,7 +1241,12 @@ export function useBackdropAndAi(
       }
 
       for (const s of plan.settlementsToCreate) {
-        const key = normEntityKey(s.name);
+        const safeSettlementName = sanitizeNonEmptyLabel(
+          s.name,
+          `聚落 ${settlementsAdded + 1}`,
+          MAX_PERSISTED_LABEL_LENGTH,
+        );
+        const key = normEntityKey(safeSettlementName);
         if (!key || existingSettlementNames.has(key)) continue;
         const tooCloseSame = workingDoc.layers.settlements.some((ex) => {
           const exKey = normEntityKey(ex.name);
@@ -1205,23 +1263,33 @@ export function useBackdropAndAi(
         existingSettlementNames.add(key);
         entityMutations.push({
           type: 'settlement:create',
-          settlement: s,
+          settlement: {
+            ...s,
+            name: safeSettlementName,
+            ...(s.summary !== undefined
+              ? { summary: sanitizeBoundedText(s.summary, 1000) }
+              : {}),
+          },
         });
         settlementsAdded += 1;
       }
 
       if (entityMutations.length > 0) {
-        const merged = applyMutation(
-          workingDoc,
-          {
-            type: 'world:batch',
-            mutations: entityMutations,
-            summary: '世界书实体坐标合并',
-          },
-          { actor: 'user', recordLog: false },
-        );
-        workingDoc = merged.document;
-        workingScene = merged.scene;
+        // Chunk batches <= 200 to satisfy world:batch schema limit on 300+ entry worldbooks
+        for (let offset = 0; offset < entityMutations.length; offset += 200) {
+          const batchSlice = entityMutations.slice(offset, offset + 200);
+          const merged = applyMutation(
+            workingDoc,
+            {
+              type: 'world:batch',
+              mutations: batchSlice,
+              summary: '世界书实体坐标合并',
+            },
+            { actor: 'user', recordLog: false },
+          );
+          workingDoc = merged.document;
+          workingScene = merged.scene;
+        }
       }
 
       let routesAdded = 0;
@@ -1274,11 +1342,17 @@ export function useBackdropAndAi(
         snapshotId: finalDoc.timeline.activeSnapshotId,
         actor: 'user',
         summary: summaryText,
-        mutation: {
-          type: 'world:batch',
-          mutations: entityMutations.slice(0, 120),
-          summary: summaryText,
-        },
+        mutation:
+          entityMutations.length > 0
+            ? {
+                type: 'world:batch',
+                mutations: entityMutations.slice(0, 120),
+                summary: summaryText,
+              }
+            : {
+                type: 'meta:update',
+                patch: {},
+              },
       });
       finalDoc.meta.updatedAt = new Date().toISOString();
 

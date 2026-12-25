@@ -1075,29 +1075,58 @@ export function buildMarketTownLayout(
         inY = -inY;
       }
       const ang = Math.atan2(ty, tx);
-      let cursor = 1.2;
-      while (cursor + 4.4 < eLen - 0.8 && totalBldgs < maxTownBldgs) {
-        const bw = mToU(rng.range(8.6, 12.8), mpu);
-        const bd = mToU(rng.range(10.2, 14.8), mpu);
-        if (cursor + bw > eLen - 0.6) break;
-        const bx = a[0] + tx * (cursor + bw * 0.5) + inX * (bd * 0.5 + 0.4);
-        const by = a[1] + ty * (cursor + bw * 0.5) + inY * (bd * 0.5 + 0.4);
+      let cursor = 0.8;
+      let clusterLeft = rng.nextInt(3, 6);
+      let prevTier = -1;
+      const minTownBayU = mToU(5.6, mpu);
+      while (cursor + minTownBayU < eLen - 0.6 && totalBldgs < maxTownBldgs) {
+        const roll = rng.next();
+        let tier = roll < 0.42 ? 0 : roll < 0.74 ? 1 : 2;
+        if (tier === 2 && prevTier === 2 && rng.chance(0.65)) tier = 0;
+        const remain = eLen - 0.6 - cursor;
+        // 3-tier medieval market-town bay rhythm: narrow shopfronts (5.6–8.2m), townhouses (10.2–14.2m), wide inns/halls (16.8–23.5m)
+        const bwM = tier === 0 ? rng.range(5.6, 8.2) : tier === 1 ? rng.range(10.2, 14.2) : rng.range(16.8, 23.5);
+        let bdM = tier === 0 ? rng.range(9.0, 12.2) : tier === 1 ? rng.range(10.6, 14.4) : rng.range(12.2, 16.0);
+        let bw = mToU(bwM, mpu);
+        if (bw > remain) {
+          if (remain >= minTownBayU) {
+            bw = remain;
+            tier = 0;
+            bdM = rng.range(9.0, 12.0);
+          } else {
+            break;
+          }
+        }
+        const bd = mToU(bdM, mpu);
+        const bx = a[0] + tx * (cursor + bw * 0.5) + inX * (bd * 0.5 + 0.35);
+        const by = a[1] + ty * (cursor + bw * 0.5) + inY * (bd * 0.5 + 0.35);
         const fpOpen = makeRectPoly(bx, by, bw * 0.5, bd * 0.5, ang).map(roundPt);
         const allInside = fpOpen.every((p) => pointInOpenPolyXY(p[0], p[1], rec.poly));
-        if (allInside && isRuralBuildingClear(fpOpen, streets, waterCaches, placedPolys, 0.75, 0.55)) {
+        if (allInside && isRuralBuildingClear(fpOpen, streets, waterCaches, placedPolys, 0.75, 0.08)) {
           placedPolys.push({ open: fpOpen, box: bboxOfPts(fpOpen) });
           blkBldgs.push({
             id: `t-b-${totalBldgs}`,
             polygon: closeRing(ensurePositiveWinding(fpOpen)),
             kind: blkKind,
             roofColor: palette[totalBldgs % palette.length],
-            heightTier: isComm && rng.chance(0.45) ? 2 : rng.chance(0.18) ? 2 : 1,
+            heightTier: tier === 2 || (isComm && rng.chance(0.45)) ? 2 : rng.chance(0.16) ? 2 : 1,
             ridgeAngle: r2(ang),
             zoneArchetype: zoneArch,
           });
           totalBldgs += 1;
+          prevTier = tier;
+          clusterLeft -= 1;
+          if (clusterLeft > 0) {
+            // Hairline party-wall seam inside row cluster
+            cursor += bw + rng.range(0.10, 0.20);
+          } else {
+            // Courtyard passage alley between clusters
+            cursor += bw + rng.range(1.4, 2.3);
+            clusterLeft = rng.nextInt(3, 6);
+          }
+        } else {
+          cursor += Math.max(minTownBayU * 0.55, 1.2);
         }
-        cursor += bw + rng.range(0.55, 1.35);
       }
     }
 

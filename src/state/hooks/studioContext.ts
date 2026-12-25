@@ -70,10 +70,12 @@ import type {
   PendingBackdropReplaceState,
   PendingRegenerateState,
   PendingSnapshotSwitchState,
+  PersistenceErrorKind,
   RouteDraftState,
   SaveIndicatorState,
   StudioRuntimeConfig,
   StudioToast,
+  StudioToastAction,
   StudioTool,
   ToolSettings,
   TwoPointCalibrationState,
@@ -321,6 +323,8 @@ export interface UseMapStudioReturn {
   openImportExport: (tab?: ImportExportTab) => void;
   closeImportExport: () => void;
   saveState: SaveIndicatorState;
+  saveErrorKind: PersistenceErrorKind | null;
+  cleanOrphanBackdropCache: () => Promise<{ freedCount: number; saved: boolean }>;
   savedDrafts: MapSummary[];
   refreshSavedDrafts: () => Promise<void>;
   loadSavedDraft: (id: string) => Promise<void>;
@@ -445,7 +449,11 @@ export interface UseMapStudioReturn {
 
   // Toast & host connection status
   toast: StudioToast | null;
-  showToast: (message: string, tone?: StudioToast['tone']) => void;
+  showToast: (
+    message: string,
+    tone?: StudioToast['tone'],
+    options?: { action?: StudioToastAction; durationMs?: number },
+  ) => void;
   dismissToast: () => void;
   hostLockedOrigin: string | null;
 }
@@ -492,6 +500,7 @@ export interface StudioCore {
   setImportExportOpen: Dispatch<SetStateAction<boolean>>;
   setImportExportTab: Dispatch<SetStateAction<ImportExportTab>>;
   setSaveState: Dispatch<SetStateAction<SaveIndicatorState>>;
+  setSaveErrorKind: Dispatch<SetStateAction<PersistenceErrorKind | null>>;
   setSavedDrafts: Dispatch<SetStateAction<MapSummary[]>>;
   setViewport: Dispatch<SetStateAction<ViewportTransform>>;
   setActiveToolState: Dispatch<SetStateAction<StudioTool>>;
@@ -513,6 +522,9 @@ export interface StudioCore {
   docGenerationRef: MutableRefObject<number>;
   savedViewportsByNodeRef: MutableRefObject<Map<string, { center: Vec2; zoom: number }>>;
   lastSaveErrorToastRef: MutableRefObject<number>;
+  lastSaveErrorKindRef: MutableRefObject<PersistenceErrorKind | null>;
+  autoSaveSeqRef: MutableRefObject<number>;
+  activeBackdropIngestCountRef: MutableRefObject<number>;
   sceneRef: MutableRefObject<RenderScene>;
   revisionRef: MutableRefObject<number>;
   viewportRef: MutableRefObject<ViewportTransform>;
@@ -560,7 +572,18 @@ export interface StudioCore {
   // Stable core callbacks
   getIdbAdapter: () => IndexedDbStorageAdapter;
   getLocalFileAdapter: () => LocalFileStorageAdapter;
-  showToast: (message: string, tone?: StudioToast['tone']) => void;
+  getProtectedBlobHashes: (extraHashes?: Iterable<string>) => Set<string>;
+  scheduleOrphanBlobGc: (options?: {
+    delayMs?: number;
+    useIdleCallback?: boolean;
+    extraProtectedHashes?: Iterable<string>;
+  }) => () => void;
+  cleanOrphanBackdropCache: () => Promise<{ freedCount: number; saved: boolean }>;
+  showToast: (
+    message: string,
+    tone?: StudioToast['tone'],
+    options?: { action?: StudioToastAction; durationMs?: number },
+  ) => void;
   dismissToast: () => void;
   syncUndoFlags: () => void;
   syncRealmBrushDefault: (doc: MapDocumentV1) => void;

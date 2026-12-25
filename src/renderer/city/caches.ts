@@ -99,6 +99,8 @@ interface PreparedStreetBuildings {
   lod1ByTheme: Map<string, Lod1ThemeBuildingCache>;
   /** Lazily built browser Path2D chunks for LOD 1 soft SE building cast shadows. */
   lod1ShadowPathChunks: Path2DChunk[] | null;
+  /** Lazily built browser Path2D chunks for LOD 1 borderless SE pitched-roof shading overlay. */
+  lod1ShadedPathChunks: Path2DChunk[] | null;
 }
 
 interface PreparedWaterDetailCache {
@@ -416,6 +418,53 @@ export function ensureLod1ShadowPathChunks(prepared: PreparedStreetBuildings): P
   return chunks;
 }
 
+export function ensureLod1ShadedPathChunks(prepared: PreparedStreetBuildings): Path2DChunk[] {
+  if (prepared.lod1ShadedPathChunks) return prepared.lod1ShadedPathChunks;
+  const chunks: Path2DChunk[] = [];
+  let current = new Path2D();
+  let count = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const { buildings, bboxes } = prepared;
+  for (let i = 0; i < buildings.length; i += 1) {
+    const facets = getBuildingFacets(prepared, i, false);
+    const pushPoly = (ring: readonly Vec2[] | null | undefined): void => {
+      if (!ring || ring.length < 3) return;
+      current.moveTo(ring[0][0], ring[0][1]);
+      for (let v = 1; v < ring.length; v += 1) {
+        current.lineTo(ring[v][0], ring[v][1]);
+      }
+      current.closePath();
+    };
+    pushPoly(facets.shadedPoly);
+    if (facets.extraParts) {
+      for (let k = 0; k < facets.extraParts.length; k += 1) {
+        pushPoly(facets.extraParts[k].shadedPoly);
+      }
+    }
+    const base = i * 4;
+    if (bboxes[base] < minX) minX = bboxes[base];
+    if (bboxes[base + 1] < minY) minY = bboxes[base + 1];
+    if (bboxes[base + 2] > maxX) maxX = bboxes[base + 2];
+    if (bboxes[base + 3] > maxY) maxY = bboxes[base + 3];
+    count += 1;
+    if (count >= CANVAS_PATH_CHUNK) {
+      chunks.push({ path: current, minX, minY, maxX, maxY });
+      current = new Path2D();
+      count = 0;
+      minX = Infinity;
+      minY = Infinity;
+      maxX = -Infinity;
+      maxY = -Infinity;
+    }
+  }
+  if (count > 0) chunks.push({ path: current, minX, minY, maxX, maxY });
+  prepared.lod1ShadedPathChunks = chunks;
+  return chunks;
+}
+
 export function ensureLod1FillPathChunks(
   prepared: PreparedStreetBuildings,
   themeCache: Lod1ThemeBuildingCache,
@@ -693,6 +742,7 @@ export function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedS
     ],
     lod1ByTheme: new Map(),
     lod1ShadowPathChunks: null,
+    lod1ShadedPathChunks: null,
   };
   preparedBuildingsWeakCache.set(layout, prepared);
   return prepared;

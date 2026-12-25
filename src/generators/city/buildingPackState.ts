@@ -493,8 +493,9 @@ function packPerimeterCheckClear(
     packCandBB.maxY = maxY;
     for (let i = 0; i < lms.length; i += 1) {
       const lm = lms[i];
-      if (bboxGap4(packCandBB, lm.box) >= 3.6) continue;
-      if (polyPolyCloserThan(packScratchQuad, lm.open, 3.5)) return false;
+      const cl = lm.clear;
+      if (bboxGap4(packCandBB, lm.box) >= cl + 0.1) continue;
+      if (polyPolyCloserThan(packScratchQuad, lm.open, cl)) return false;
     }
   }
   if (!scope.skipMoat) {
@@ -694,6 +695,16 @@ export function packGeneralCommit(
   if (minX < Fc.minX || maxX > Fc.maxX || minY < Fc.minY || maxY > Fc.maxY) return false;
   if (!skipSimple && !isSimplePoly(poly)) return false;
   if (!hasCleanRoundedMinEdge(poly, 2.62 * st.invMpu)) return false;
+  if (!st.isImperial && kind === 'residential') {
+    const maxEdgeSq = (35.4 * st.invMpu) * (35.4 * st.invMpu);
+    for (let ei = 0; ei < nPoly; ei += 1) {
+      const pa = poly[ei];
+      const pb = poly[ei + 1 < nPoly ? ei + 1 : 0];
+      const dx = pb[0] - pa[0];
+      const dy = pb[1] - pa[1];
+      if (dx * dx + dy * dy > maxEdgeSq) return false;
+    }
+  }
   let polyA: number;
   let hw = 0;
   let hd = 0;

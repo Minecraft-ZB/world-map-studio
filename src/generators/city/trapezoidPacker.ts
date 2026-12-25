@@ -852,36 +852,34 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
   const out = st.out;
   const isSlum = st.zone === 'slum_tenement';
   if (isSlum) rng.next();
-  const absMinWU = prof.altSpec.wMin * 0.82 * invMpu;
+  const absMinWU = Math.min(prof.narrowSpec.wMin, prof.spec.wMin, prof.altSpec.wMin) * 0.86 * invMpu;
   const frontFactorSafe = isSlum ? 1.32 : 1.30;
   const maxEdgeFactor = isSlum ? 1.34 : 1.32;
-  const slumMinWU = 9.2 * invMpu;
-  const slumSnapWU = 9.4 * invMpu;
-  const slumTightDU = 11.4 * invMpu;
+  const slumMinWU = 6.8 * invMpu;
+  const slumSnapWU = 8.4 * invMpu;
+  const slumTightDU = 10.2 * invMpu;
   const hg = minGap * 0.5;
   const frontLoVal = prof.frontOffLo;
-  const frontHiVal = isOuterRes ? 0.32 : prof.frontOffHi;
-  const maxPosWU = Math.max(prof.spec.wMax, prof.altSpec.wMax) * 1.12 * invMpu;
-  const maxPosDU = Math.max(prof.spec.dMax, prof.altSpec.dMax) * depthScale * 1.05 * invMpu;
+  const frontHiVal = isOuterRes ? 0.18 : prof.frontOffHi;
+  const maxPosWU = Math.max(prof.narrowSpec.wMax, prof.spec.wMax, prof.altSpec.wMax) * 1.12 * invMpu;
+  const maxPosDU = Math.max(prof.narrowSpec.dMax, prof.spec.dMax, prof.altSpec.dMax) * depthScale * 1.06 * invMpu;
   const maxEdgeReach = maxEdgeFactor * Math.sqrt(maxPosWU * maxPosWU + maxPosDU * maxPosDU) + frontHiVal + maxPosDU * 0.5 + 0.08;
   const maxCandV = frontHiVal + maxPosDU + hg;
-  const minSpecD = Math.min(prof.spec.dMin, prof.altSpec.dMin);
+  const minSpecD = Math.min(prof.narrowSpec.dMin, prof.spec.dMin, prof.altSpec.dMin);
   const dAbsMinU =
     (isSlum
-      ? Math.min(11.4, minSpecD * 0.92 * 0.88)
+      ? Math.min(10.2, minSpecD * 0.90)
       : Math.max(8.5, minSpecD * 0.84)) * invMpu;
   const minJumpW = isSlum && slumMinWU < absMinWU ? slumMinWU : absMinWU;
   const fastSafeEdgeD = Math.max(0.55, frontFactorSafe * minJumpW - frontHiVal - maxPosDU * 0.5 - 0.16);
-  const maxGuard = isSlum ? 76 : 56;
-  const failStepFactor = isSlum ? 0.32 : 0.42;
-  const failStepMin = isSlum ? 0.45 : 0.60;
-  let breakProb = -0.5;
-  if (!isSuburb) {
-    if (isOuterRes) breakProb = 0.05;
-    else if (st.zone === 'workshop_harbor') breakProb = 0.12;
-  }
-  const breakLo = isOuterRes ? 1.6 * invMpu : 3.0 * invMpu;
-  const breakHi = isOuterRes ? 2.8 * invMpu : 5.5 * invMpu;
+  const maxGuard = isSlum ? 86 : 56;
+  const failStepFactor = isSlum ? 0.23 : 0.38;
+  const failStepMin = isSlum ? 0.33 : 0.52;
+  // Courtyard passage alleys (2.5–4.5m on normal wards; tight 1.6–2.4m tenement lanes in slums) separate party-wall clusters!
+  const alleyLoU = (isSlum ? 1.6 : isOuterRes ? 2.7 : st.zone === 'workshop_harbor' ? 2.6 : 2.5) * invMpu;
+  const alleyHiU = (isSlum ? 2.4 : isOuterRes ? 3.8 : st.zone === 'workshop_harbor' ? 3.6 : 3.2) * invMpu;
+  const clusterMinN = isSlum ? 5 : 4;
+  const clusterMaxN = isSlum ? 9 : isOuterRes ? 7 : 8;
   const trackPrevSameEdge = gapLo < minGap;
   const targetArea = targetCov * blockArea;
   const hasCourt = st.hasCourt;
@@ -985,8 +983,11 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
         }
       }
     }
-    let s = rng.range(0.01, isSuburb ? 1.6 : 0.08);
+    let s = rng.range(0.01, isSuburb ? 1.6 : 0.06);
     let guard = 0;
+    let clusterLeft = isSuburb ? 1 : rng.nextInt(clusterMinN, clusterMaxN);
+    let prevDepthM = -1;
+    let prevTier = -1;
     const nBlk = packBlkLen;
     const eLen = e.len;
     const eLim = eLen - 0.35;
@@ -995,16 +996,41 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
         for (let m = 0; m < nBlk; m += 1) {
           if (s < packBlkHi[m] && s + minJumpW > packBlkLo[m]) {
             s = packBlkHi[m];
+            prevDepthM = -1;
           }
         }
         if (eLen - s < minJumpW) break;
       }
       guard += 1;
-      const baseSpec = isSuburb ? COTTAGE_SPEC : rng.chance(0.75) ? prof.spec : prof.altSpec;
+      let curTier = 1;
+      let baseSpec = COTTAGE_SPEC;
+      if (!isSuburb) {
+        const tierRoll = rng.next();
+        // Authentic medieval street rhythm: mix narrow shopfronts, townhouses & wide guildhalls/manors
+        curTier = isSlum
+          ? tierRoll < 0.36 ? 0 : tierRoll < 0.74 ? 1 : 2
+          : st.zone === 'commercial_bustling' || st.zone === 'workshop_harbor'
+            ? tierRoll < 0.34 ? 0 : tierRoll < 0.73 ? 1 : 2
+            : tierRoll < 0.38 ? 0 : tierRoll < 0.74 ? 1 : 2;
+        // Avoid monotonous runs of 3 identical wide bays in a row
+        if (curTier === 2 && prevTier === 2 && rng.chance(0.65)) curTier = 0;
+        baseSpec = curTier === 0 ? prof.narrowSpec : curTier === 1 ? prof.spec : prof.altSpec;
+      }
       const remain = eLen - s;
       const minWU = baseSpec.wMin * invMpu;
       if (remain < absMinWU) break;
-      const rawDSamp = rng.range(baseSpec.dMin, baseSpec.dMax) * depthScale;
+      let rawDSamp = rng.range(baseSpec.dMin, baseSpec.dMax) * depthScale;
+      // Stepped rear facades (±1.8m–4.0m depth contrast against previous party-wall neighbor!)
+      if (!isSuburb && prevDepthM > 0 && Math.abs(rawDSamp - prevDepthM) < 1.8) {
+        const stepM = rng.range(2.0, 3.8);
+        const dLoS = baseSpec.dMin * depthScale * 0.90;
+        const dHiS = baseSpec.dMax * depthScale * 1.05;
+        const upCand = prevDepthM + stepM;
+        const dnCand = prevDepthM - stepM;
+        if (upCand <= dHiS && (dnCand < dLoS || rng.chance(0.5))) rawDSamp = upCand;
+        else if (dnCand >= dLoS) rawDSamp = dnCand;
+        else rawDSamp = Math.abs(dHiS - prevDepthM) >= Math.abs(prevDepthM - dLoS) ? dHiS : dLoS;
+      }
       const wSamp = rng.range(baseSpec.wMin, baseSpec.wMax) * invMpu;
       const frontOff = rng.range(frontLoVal, frontHiVal);
 
@@ -1054,7 +1080,7 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
       const rawD = rawDSamp < dLoC ? dLoC : rawDSamp > dHiC ? dHiC : rawDSamp;
       const dFull = rawD * invMpu;
       const dMidU = rawD * 0.88 * invMpu;
-      const dMinU = Math.max(8.5, baseSpec.dMin * 0.84) * invMpu;
+      const dMinU = Math.max(st.zone === 'workshop_harbor' ? 22.6 : st.zone === 'commercial_bustling' ? 19.6 : 8.5, baseSpec.dMin * (st.zone === 'commercial_bustling' || st.zone === 'workshop_harbor' ? 0.94 : 0.84)) * invMpu;
       const dSlumTightU = isSlum ? slumTightDU : dMinU;
       let w = wSamp < remain ? wSamp : remain;
       if (remain - w < absMinWU && remain <= baseSpec.wMax * invMpu * 1.12) {
@@ -1064,8 +1090,15 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
       const dTrial0 = dFull;
       const dTrial1 = isSlum ? dMidU : dMinU;
       const dTrial2 = dSlumTightU;
+      const narrowFallbackU = Math.max(absMinWU, prof.narrowSpec.wMin * invMpu);
       const wCand0 = w;
-      const wCand1 = w > absMinWU * 1.05 ? Math.min(remain, Math.max(absMinWU, minWU * 0.96)) : -1.5;
+      const midFallbackU = prof.spec.wMin * 0.94 * invMpu;
+      const wCand1 =
+        remain < midFallbackU && remain >= narrowFallbackU
+          ? remain
+          : w > narrowFallbackU * 1.08
+            ? Math.min(remain, Math.max(st.zone === 'commercial_bustling' ? midFallbackU : narrowFallbackU, Math.min(midFallbackU, w * 0.60)))
+            : -1.5;
       const wCand2 = isSlum && remain >= slumMinWU ? Math.min(remain, slumSnapWU) : -1.5;
 
       if (fcConvex) {
@@ -1179,9 +1212,10 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
                 const uBR = clamp(uFR + sR * dd, uLoB + 0.06, uHiB - 0.06);
                 const backW = uBR - uBL;
                 const minBackFrac = isSlum ? 0.85 : 0.46;
+                const maxBackWU = !st.isImperial && baseSpec.kind === 'residential' ? Math.min(wwF * 1.62, 34.5 * invMpu) : wwF * 1.62;
                 if (
                   backW >= Math.max(5.05 * invMpu, wwF * minBackFrac) &&
-                  backW <= wwF * 1.62 &&
+                  backW <= maxBackWU &&
                   (Math.abs(uBL - uFL) >= dd * 0.152 || Math.abs(uBR - uFR) >= dd * 0.152)
                 ) {
                   const trapQuad: Vec2[] = [
@@ -1348,12 +1382,28 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
         }
       }
       if (ok) {
-        let adv = rng.range(gapLo, gapHi);
-        if (breakProb > 0 && rng.chance(breakProb)) adv += rng.range(breakLo, breakHi);
+        prevDepthM = rawD;
+        prevTier = curTier;
+        let adv: number;
+        if (isSuburb || isSlum) {
+          adv = rng.range(gapLo, gapHi);
+        } else {
+          clusterLeft -= 1;
+          if (clusterLeft > 0) {
+            // Flush abutting party wall (0.02–0.11u, strictly <= 0.18u!)
+            adv = rng.range(gapLo, gapHi);
+          } else {
+            // Courtyard passage alley (穿堂窄巷, 2.5–4.5m) leading into the enclosed block courtyard!
+            adv = rng.range(alleyLoU, alleyHiU);
+            clusterLeft = rng.nextInt(clusterMinN, clusterMaxN);
+            prevDepthM = -1;
+          }
+        }
         s += usedW + adv;
       } else {
-        const failStep = minWU * failStepFactor;
+        const failStep = Math.min(minWU, narrowFallbackU) * failStepFactor;
         s += failStep > failStepMin ? failStep : failStepMin;
+        prevDepthM = -1;
       }
     }
   }

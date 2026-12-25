@@ -12,6 +12,7 @@ import type {
   RenderedLabel,
   ThemeId,
   Vec2,
+  ViewportTransform,
 } from '../schema';
 import { getZoomLodTier } from './viewport';
 
@@ -47,6 +48,97 @@ export interface LabelLayoutOptions {
   themeId?: ThemeId;
   /** Enable bottom -> top -> right -> left 4-quadrant fallback on collision (default true). */
   enableFourQuadrant?: boolean;
+  /** Optional screen-space exclusion boxes in `screenBox` coordinates (`[screenX - tx, screenY - ty]`),
+   *  used to keep labels off the bottom-left compass rose and scale bar. */
+  exclusionBoxes?: readonly BBox[];
+}
+
+export interface HudExclusionBoxOptions {
+  viewport: ViewportTransform;
+  safeInsets?: { left?: number; right?: number; top?: number; bottom?: number };
+  decorationLayout?: 'bottom-left' | 'corners';
+  scaleBarPixelWidth?: number;
+}
+
+/**
+ * Computes screen-space HUD exclusion boxes (bottom-left compass rose & scale bar,
+ * or corner layout equivalents) transformed into `layoutVisibleLabels`'s `screenBox`
+ * coordinate frame (`[screenX - tx, screenY - ty]`).
+ */
+export function computeHudExclusionBoxes(options: HudExclusionBoxOptions): BBox[] {
+  const { viewport, safeInsets, decorationLayout = 'bottom-left' } = options;
+  const vw = Math.max(1, viewport.viewportWidth);
+  const vh = Math.max(1, viewport.viewportHeight);
+  const safeLeft = Math.max(0, safeInsets?.left ?? 0);
+  const safeRight = Math.max(0, safeInsets?.right ?? 0);
+  const safeBottom = Math.max(0, safeInsets?.bottom ?? 0);
+  const scaleBarW = Math.max(88, Math.min(184, options.scaleBarPixelWidth ?? 148));
+  const tx = Number.isFinite(viewport.tx) ? viewport.tx : 0;
+  const ty = Number.isFinite(viewport.ty) ? viewport.ty : 0;
+
+  const toLayoutBox = (x0: number, y0: number, x1: number, y1: number): BBox => [
+    x0 - tx,
+    y0 - ty,
+    x1 - tx,
+    y1 - ty,
+  ];
+
+  if (decorationLayout === 'corners') {
+    return [
+      toLayoutBox(
+        safeLeft + 16,
+        vh - safeBottom - 58,
+        safeLeft + 36 + scaleBarW + 18,
+        vh - safeBottom + 4,
+      ),
+      toLayoutBox(
+        vw - safeRight - 104,
+        vh - safeBottom - 104,
+        vw - safeRight - 12,
+        vh - safeBottom - 12,
+      ),
+    ];
+  }
+
+  // Default 'bottom-left' layout matching MapCanvasRenderer screen decorations
+  const compact = vw < 640;
+  const compassR = compact ? 18 : 24;
+  const leftMargin = safeLeft + (compact ? 14 : 20);
+  const bottomEdge = vh - safeBottom;
+  const compassCx = leftMargin + compassR * 1.32 + 4;
+  const compassCy = bottomEdge - 16 - compassR * 1.32;
+  const compassOuter = compassR * 1.5;
+  const scaleStartX = compassCx + compassR * 1.42 + 16;
+
+  const minX = Math.max(0, compassCx - compassOuter - 6);
+  const minY = Math.max(0, Math.min(compassCy - compassOuter - 8, bottomEdge - 64));
+  const maxX = Math.min(vw, scaleStartX + scaleBarW + 16);
+  const maxY = bottomEdge + 6;
+  return [toLayoutBox(minX, minY, maxX, maxY)];
+}
+
+/**
+ * Resolves a strengthened parchment / atlas halo width in CSS screen pixels for
+ * overworld cartographic typography so Chinese realm, region, province, and settlement
+ * labels remain effortlessly crisp across mountain foothills and coastlines.
+ */
+export function resolveOverworldLabelHaloWidth(
+  style: LabelStyleKind,
+  baseHaloWidth: number,
+): number {
+  const base = Number.isFinite(baseHaloWidth) && baseHaloWidth > 0 ? baseHaloWidth : 3.5;
+  switch (style) {
+    case 'realm':
+      return Math.round(Math.max(base * 1.46, 5.2) * 10) / 10;
+    case 'province':
+    case 'region':
+      return Math.round(Math.max(base * 1.34, 4.7) * 10) / 10;
+    case 'capital':
+    case 'city':
+      return Math.round(Math.max(base * 1.28, 4.5) * 10) / 10;
+    default:
+      return Math.round(Math.max(base * 1.18, 4.1) * 10) / 10;
+  }
 }
 
 const STYLE_RANK: Record<LabelStyleKind, number> = {
@@ -262,6 +354,7 @@ export function layoutVisibleLabels(
   const boosted = options.boostedEntityIds;
   const visibleBounds = options.visibleWorldBounds;
   const enableFourQuadrant = options.enableFourQuadrant !== false;
+  const exclusionBoxes = options.exclusionBoxes;
   const marginWorld = 120 / safeScale;
 
   interface Candidate {
@@ -420,10 +513,20 @@ export function layoutVisibleLabels(
       const box: BBox = [sx - halfW, sy - halfH, sx + halfW, sy + halfH];
 
       let collided = false;
-      for (let i = 0; i < placedBoxes.length; i += 1) {
-        if (boxesOverlap(box, placedBoxes[i])) {
-          collided = true;
-          break;
+      if (exclusionBoxes && exclusionBoxes.length > 0) {
+        for (let i = 0; i < exclusionBoxes.length; i += 1) {
+          if (boxesOverlap(box, exclusionBoxes[i])) {
+            collided = true;
+            break;
+          }
+        }
+      }
+      if (!collided) {
+        for (let i = 0; i < placedBoxes.length; i += 1) {
+          if (boxesOverlap(box, placedBoxes[i])) {
+            collided = true;
+            break;
+          }
         }
       }
       if (!collided && isPointAnchored) {

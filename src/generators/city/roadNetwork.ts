@@ -604,7 +604,7 @@ export function buildArterialsAndExternalRoads(
 
     let openArtCount = 0;
     for (const anchor of overlandAnchors) {
-      const anchorPt: Vec2 = roundPt(
+      let anchorPt: Vec2 = roundPt(
         Array.isArray(anchor.position) && anchor.position.length === 2
           ? [clamp(anchor.position[0], 0, width), clamp(anchor.position[1], 0, height)]
           : [
@@ -612,7 +612,38 @@ export function buildArterialsAndExternalRoads(
               anchor.edge === 'north' ? 0 : anchor.edge === 'south' ? height : clamp(anchor.edgeOffset * height, 0, height),
             ],
       );
-      if (water.harborPoly && pointInPolyCache(anchorPt[0], anchorPt[1], water.harborPoly)) continue;
+      // If a coastal port overland anchor lands in bay water, step it onto dry coastal ground/quay rather than dropping it!
+      if (water.harborPoly && pointInPolyCache(anchorPt[0], anchorPt[1], water.harborPoly)) {
+        let stepped: Vec2 | null = null;
+        // 1. Try sliding along the same canvas border edge onto dry land first (preserves <= 2u border connection!)
+        const onVerticalEdge = anchorPt[0] <= 2 || anchorPt[0] >= width - 2;
+        const onHorizontalEdge = anchorPt[1] <= 2 || anchorPt[1] >= height - 2;
+        for (let step = 12; step <= Math.max(width, height) * 0.65 && !stepped; step += 12) {
+          const cands: Vec2[] = [];
+          if (onVerticalEdge) {
+            cands.push([anchorPt[0], clamp(anchorPt[1] - seaDir[1] * step, 4, height - 4)]);
+            cands.push([anchorPt[0], clamp(anchorPt[1] - step, 4, height - 4)]);
+            cands.push([anchorPt[0], clamp(anchorPt[1] + step, 4, height - 4)]);
+          }
+          if (onHorizontalEdge) {
+            cands.push([clamp(anchorPt[0] - seaDir[0] * step, 4, width - 4), anchorPt[1]]);
+            cands.push([clamp(anchorPt[0] - step, 4, width - 4), anchorPt[1]]);
+            cands.push([clamp(anchorPt[0] + step, 4, width - 4), anchorPt[1]]);
+          }
+          cands.push([
+            clamp(anchorPt[0] - seaDir[0] * step, 4, width - 4),
+            clamp(anchorPt[1] - seaDir[1] * step, 4, height - 4),
+          ]);
+          for (const cp of cands) {
+            if (!pointInPolyCache(cp[0], cp[1], water.harborPoly) && !pointInAnyWater(cp[0], cp[1], water.waterCaches, 3.0)) {
+              stepped = roundPt(cp);
+              break;
+            }
+          }
+        }
+        if (!stepped) continue;
+        anchorPt = stepped;
+      }
       let bestIdx = 0;
       let bestCost = Infinity;
       for (let ni = 0; ni < openHubNodes.length; ni += 1) {

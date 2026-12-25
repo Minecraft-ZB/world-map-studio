@@ -16,6 +16,7 @@ import {
   BUILDING_GRID_ROWS,
   canUseBrowserPath2D,
   ensureLod1FillPathChunks,
+  ensureLod1ShadedPathChunks,
   ensureLod1ShadowPathChunks,
   getBuildingDoorway,
   getBuildingFacets,
@@ -24,7 +25,7 @@ import {
   getPreparedStreetBuildings,
   type StreetCanvasPassContext,
 } from './caches';
-import { computeTreeCanopyLobes } from './geometry/featureGeometry';
+import { computeTreeCanopySilhouette } from './geometry/featureGeometry';
 import { resolveStreetZoomLod } from './geometry/lod';
 import { pointInRing } from './geometry/ringMath';
 import { computeRoofTileHatchSegments, derivePitchedRoofColors } from './geometry/roofGeometry';
@@ -143,13 +144,26 @@ function drawTreesCanvas(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  const visible: Array<{ tree: StreetTreeDot; geom: ReturnType<typeof computeTreeCanopyLobes> }> = [];
+  const visible: Array<{
+    tree: StreetTreeDot;
+    poly: Vec2[];
+    shadePoly: Vec2[];
+    lightPoly: Vec2[];
+    shDx: number;
+    shDy: number;
+  }> = [];
   for (let i = 0; i < trees.length; i += 1) {
     const t = trees[i];
     if (clipBounds && !isPointNearClip(t.position, clipBounds, 18)) continue;
+    const r = Math.max(0.55, Number.isFinite(t.radius) ? t.radius : 3);
+    const [tx, ty] = t.position;
     visible.push({
       tree: t,
-      geom: computeTreeCanopyLobes(t.position[0], t.position[1], t.radius, i, t.kind),
+      poly: computeTreeCanopySilhouette(tx, ty, r * 1.12, i * 17 + 3),
+      shadePoly: computeTreeCanopySilhouette(tx + r * 0.22, ty + r * 0.24, r * 0.78, i * 17 + 7),
+      lightPoly: computeTreeCanopySilhouette(tx - r * 0.24, ty - r * 0.24, r * 0.62, i * 17 + 11),
+      shDx: r * 0.34,
+      shDy: r * 0.40,
     });
   }
   if (visible.length === 0) {
@@ -157,21 +171,13 @@ function drawTreesCanvas(
     return;
   }
 
-  // Pass 1: Chunked soft SE cast ground shadows across overlapping Poisson clusters
+  // Pass 1: Offset soft SE cast ground shadows beneath multi-lobe canopies
   ctx.fillStyle = palette.treeShadow;
   ctx.beginPath();
   let tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    const sx = tree.position[0] + geom.shadowDx;
-    const sy = tree.position[1] + geom.shadowDy;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      const lx = sx + lobe.dx;
-      const ly = sy + lobe.dy;
-      ctx.moveTo(lx + lobe.r, ly);
-      ctx.arc(lx, ly, lobe.r, 0, Math.PI * 2);
-    }
+    const v = visible[i];
+    tracePolyOffset(ctx, v.poly, v.shDx, v.shDy);
     tc += 1;
     if (tc >= CANVAS_PATH_CHUNK) {
       ctx.fill('nonzero');
@@ -181,21 +187,35 @@ function drawTreesCanvas(
   }
   if (tc > 0) ctx.fill('nonzero');
 
-  // Pass 2: Chunked soft muted sage-olive watercolor wash merging overlapping canopies cleanly
+  // Pass 2: Fused hand-drawn dark-moss cluster contour drawn BEFORE fill so overlapping canopies merge into unified cloud clusters!
+  const mossOutlineAlpha = lod.isMacroOverview ? 0.44 : 0.52 + 0.14 * lod.hairlineAlpha;
+  const mossStrokeW = lod.isMacroOverview
+    ? Math.max(0.55, 1.15 * Math.min(unitScale, scaleComp))
+    : clampVal(1.35 / safeZoom, 0.14, 0.85);
+  ctx.strokeStyle = palette.treeStroke;
+  ctx.globalAlpha = mossOutlineAlpha;
+  ctx.lineWidth = mossStrokeW;
+  ctx.beginPath();
+  tc = 0;
+  for (let i = 0; i < visible.length; i += 1) {
+    tracePoly(ctx, visible[i].poly);
+    tc += 1;
+    if (tc >= CANVAS_PATH_CHUNK) {
+      ctx.stroke();
+      ctx.beginPath();
+      tc = 0;
+    }
+  }
+  if (tc > 0) ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Pass 3: Muted sage-olive mid-tone canopy fills (erasing internal contour overlaps into a fused cloud silhouette!)
   ctx.fillStyle = palette.treeCanopyMid;
   ctx.beginPath();
   tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    if (tree.kind === 'avenue') continue;
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r * 1.04, ly);
-      ctx.arc(lx, ly, lobe.r * 1.04, 0, Math.PI * 2);
-    }
+    if (visible[i].tree.kind === 'avenue') continue;
+    tracePoly(ctx, visible[i].poly);
     tc += 1;
     if (tc >= CANVAS_PATH_CHUNK) {
       ctx.fill('nonzero');
@@ -209,16 +229,8 @@ function drawTreesCanvas(
   ctx.beginPath();
   tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    if (tree.kind !== 'avenue') continue;
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r * 1.02, ly);
-      ctx.arc(lx, ly, lobe.r * 1.02, 0, Math.PI * 2);
-    }
+    if (visible[i].tree.kind !== 'avenue') continue;
+    tracePoly(ctx, visible[i].poly);
     tc += 1;
     if (tc >= CANVAS_PATH_CHUNK) {
       ctx.fill('nonzero');
@@ -228,21 +240,13 @@ function drawTreesCanvas(
   }
   if (tc > 0) ctx.fill('nonzero');
 
-  // Pass 3: Soft shaded SE moss depth wash (merged inside clusters, zero harsh marble rings!)
+  // Pass 4: Soft shaded SE foliage volume wash
   ctx.fillStyle = palette.treeCanopyDark;
+  ctx.globalAlpha = 0.55;
   ctx.beginPath();
   tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      if (lobe.tone !== 'dark') continue;
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r * 0.88, ly);
-      ctx.arc(lx, ly, lobe.r * 0.88, 0, Math.PI * 2);
-    }
+    tracePoly(ctx, visible[i].shadePoly);
     tc += 1;
     if (tc >= CANVAS_PATH_CHUNK) {
       ctx.fill('nonzero');
@@ -251,26 +255,14 @@ function drawTreesCanvas(
     }
   }
   if (tc > 0) ctx.fill('nonzero');
+  ctx.globalAlpha = 1;
 
-  // Pass 4: Gentle NW sunlit sage highlight wash
+  // Pass 5: Sunlit NW sage-gold crown highlight lobes
   ctx.fillStyle = palette.treeCanopyLight;
   ctx.beginPath();
   tc = 0;
   for (let i = 0; i < visible.length; i += 1) {
-    const { tree, geom } = visible[i];
-    const [tx, ty] = tree.position;
-    for (let li = 0; li < geom.lobes.length; li += 1) {
-      const lobe = geom.lobes[li];
-      if (lobe.tone !== 'light') continue;
-      const lx = tx + lobe.dx;
-      const ly = ty + lobe.dy;
-      ctx.moveTo(lx + lobe.r * 0.82, ly);
-      ctx.arc(lx, ly, lobe.r * 0.82, 0, Math.PI * 2);
-    }
-    const hx = tx + geom.highlightDx;
-    const hy = ty + geom.highlightDy;
-    ctx.moveTo(hx + geom.highlightR, hy);
-    ctx.arc(hx, hy, geom.highlightR, 0, Math.PI * 2);
+    tracePoly(ctx, visible[i].lightPoly);
     tc += 1;
     if (tc >= CANVAS_PATH_CHUNK) {
       ctx.fill('nonzero');
@@ -279,32 +271,6 @@ function drawTreesCanvas(
     }
   }
   if (tc > 0) ctx.fill('nonzero');
-
-  // Pass 5: Delicate darker moss ink edge on outer canopies (whisper-thin; fades smoothly in LOD 2-3)
-  const mossOutlineAlpha = lod.isMacroOverview ? 0.24 : 0.32 + 0.14 * lod.hairlineAlpha;
-  const mossStrokeW = lod.isMacroOverview
-    ? Math.max(0.14, 0.34 * Math.min(unitScale, scaleComp))
-    : clampVal(0.45 / safeZoom, 0.05, 0.32);
-  ctx.strokeStyle = palette.treeStroke;
-  ctx.globalAlpha = mossOutlineAlpha;
-  ctx.lineWidth = mossStrokeW;
-  ctx.beginPath();
-  tc = 0;
-  for (let i = 0; i < visible.length; i += 1) {
-    const { tree } = visible[i];
-    const [tx, ty] = tree.position;
-    const r = Math.max(0.55, tree.radius * 0.98);
-    ctx.moveTo(tx + r, ty);
-    ctx.arc(tx, ty, r, 0, Math.PI * 2);
-    tc += 1;
-    if (tc >= CANVAS_PATH_CHUNK) {
-      ctx.stroke();
-      ctx.beginPath();
-      tc = 0;
-    }
-  }
-  if (tc > 0) ctx.stroke();
-  ctx.globalAlpha = 1;
 
   ctx.restore();
 }
@@ -370,6 +336,19 @@ export function renderCityBuildingsAndPropsPass(pass: StreetCanvasPassContext): 
           const chunks = fillChunks[g].chunks;
           for (let ci = 0; ci < chunks.length; ci += 1) {
             const ch = chunks[ci];
+            if (clip && (ch.maxX < cMinX || ch.minX > cMaxX || ch.maxY < cMinY || ch.minY > cMaxY)) {
+              continue;
+            }
+            ctx.fill(ch.path, 'nonzero');
+          }
+        }
+
+        // Fill-only borderless SE pitched-roof slope wash (ZERO strokes at LOD 1, crisp 2.5D sunlit/shaded roof ridge!)
+        if (!isUnderworld && !isTracingTheme) {
+          const shadedChunks = ensureLod1ShadedPathChunks(preparedBuildings);
+          ctx.fillStyle = theme.isDark ? 'rgba(8, 10, 18, 0.22)' : 'rgba(58, 38, 22, 0.14)';
+          for (let ci = 0; ci < shadedChunks.length; ci += 1) {
+            const ch = shadedChunks[ci];
             if (clip && (ch.maxX < cMinX || ch.minX > cMaxX || ch.maxY < cMinY || ch.minY > cMaxY)) {
               continue;
             }
@@ -457,6 +436,46 @@ export function renderCityBuildingsAndPropsPass(pass: StreetCanvasPassContext): 
             }
           }
           if (fc > 0) ctx.fill('nonzero');
+        }
+
+        // Fill-only borderless SE pitched-roof slope wash (ZERO strokeCalls at LOD 1; fast-path skips 16k facet clip on headless non-Path2D overview)
+        if (!isUnderworld && !isTracingTheme && buildings.length <= 4500) {
+          ctx.fillStyle = theme.isDark ? 'rgba(8, 10, 18, 0.22)' : 'rgba(58, 38, 22, 0.14)';
+          ctx.beginPath();
+          let sc = 0;
+          for (let i = 0; i < buildings.length; i += 1) {
+            if (clip) {
+              const base = i * 4;
+              if (
+                bboxes[base + 2] < cMinX ||
+                bboxes[base] > cMaxX ||
+                bboxes[base + 3] < cMinY ||
+                bboxes[base + 1] > cMaxY
+              ) {
+                continue;
+              }
+            }
+            const facets = getBuildingFacets(preparedBuildings, i, false);
+            if (facets.shadedPoly && facets.shadedPoly.length >= 3) {
+              tracePoly(ctx, facets.shadedPoly);
+              sc += 1;
+            }
+            if (facets.extraParts) {
+              for (let k = 0; k < facets.extraParts.length; k += 1) {
+                const ep = facets.extraParts[k].shadedPoly;
+                if (ep && ep.length >= 3) {
+                  tracePoly(ctx, ep);
+                  sc += 1;
+                }
+              }
+            }
+            if (sc >= CANVAS_PATH_CHUNK) {
+              ctx.fill('nonzero');
+              ctx.beginPath();
+              sc = 0;
+            }
+          }
+          if (sc > 0) ctx.fill('nonzero');
         }
 
         // Only `tracing-overlay` (whisper-thin technical line) or B1 underworld (crisp carved vault walls) outlines at overview zoom

@@ -6,8 +6,12 @@
 
 import type { RenderedCityLandmark, ThemeTokens } from '../../schema';
 import type { StreetCanvasPassContext } from './caches';
+import { computeTreeCanopySilhouette } from './geometry/featureGeometry';
 import type { PlacedVerticalLinkPillItem } from './geometry/labelPlacement';
-import { buildArticulatedLandmarkPlan } from './geometry/landmarkPlans';
+import {
+  buildArticulatedLandmarkPlan,
+  buildLandmarkPrecinctDetails,
+} from './geometry/landmarkPlans';
 import {
   computePitchedRoofFacets,
   computeRoofTileHatchSegments,
@@ -495,26 +499,155 @@ export function renderCityLandmarksPass(pass: StreetCanvasPassContext): void {
         ctx.fill();
       }
 
-      // 7a. Paved courtyard & compound enclosure wall
+      // 7a. Paved courtyard precinct: flagstone/radial paving, low precinct walls with gate piers, front steps, fountain/stalls & corner trees
+      const precinct = buildLandmarkPrecinctDetails(lm, unitScale);
+      const wallColor =
+        lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
+          ? colors.accent
+          : palette.landmarkCourtyardStroke;
+
       if (lm.courtyard && lm.courtyard.length >= 3) {
         ctx.beginPath();
         tracePoly(ctx, lm.courtyard);
         ctx.fillStyle = colors.courtyard;
         ctx.fill('nonzero');
 
-        if (lm.category === 'black_market') {
-          ctx.setLineDash([4 * lmStrokeScale, 3 * lmStrokeScale]);
+        if (precinct) {
+          // Flagstone grid or radial courtyard stone paving lines
+          if (precinct.pavingLines.length > 0) {
+            ctx.strokeStyle = palette.landmarkCourtyardStroke;
+            ctx.globalAlpha = 0.32;
+            ctx.lineWidth = Math.max(0.18, 0.5 * lmStrokeScale);
+            ctx.beginPath();
+            for (let pi = 0; pi < precinct.pavingLines.length; pi += 1) {
+              const seg = precinct.pavingLines[pi];
+              ctx.moveTo(seg[0][0], seg[0][1]);
+              ctx.lineTo(seg[1][0], seg[1][1]);
+            }
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+
+          // Low precinct enclosure walls leaving an open street-facing entrance gateway
+          if (precinct.wallSegments.length > 0) {
+            if (lm.category === 'black_market') {
+              ctx.setLineDash([4 * lmStrokeScale, 3 * lmStrokeScale]);
+            }
+            ctx.strokeStyle = wallColor;
+            ctx.lineWidth = Math.max(
+              0.32,
+              (lm.size === 'monumental' ? 1.8 : 1.3) * lmStrokeScale,
+            );
+            ctx.beginPath();
+            for (let wi = 0; wi < precinct.wallSegments.length; wi += 1) {
+              const seg = precinct.wallSegments[wi];
+              if (seg.length < 2) continue;
+              ctx.moveTo(seg[0][0], seg[0][1]);
+              for (let k = 1; k < seg.length; k += 1) ctx.lineTo(seg[k][0], seg[k][1]);
+            }
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Twin square stone gate piers flanking the open gateway
+          if (precinct.gatePiers.length > 0) {
+            ctx.fillStyle = isUnderworld || theme.isDark ? palette.towerFill : '#c2ae90';
+            ctx.strokeStyle = wallColor;
+            ctx.lineWidth = Math.max(0.24, 0.72 * lmStrokeScale);
+            for (let gi = 0; gi < precinct.gatePiers.length; gi += 1) {
+              ctx.beginPath();
+              tracePoly(ctx, precinct.gatePiers[gi]);
+              ctx.fill('nonzero');
+              ctx.stroke();
+            }
+          }
+        } else {
+          if (lm.category === 'black_market') {
+            ctx.setLineDash([4 * lmStrokeScale, 3 * lmStrokeScale]);
+          }
+          ctx.strokeStyle = wallColor;
+          ctx.lineWidth = Math.max(
+            0.3,
+            (lm.size === 'monumental' ? 1.85 : 1.35) * lmStrokeScale,
+          );
+          ctx.stroke();
+          ctx.setLineDash([]);
         }
-        ctx.strokeStyle =
-          lm.size === 'monumental' || lm.category === 'palace' || lm.category === 'black_market'
-            ? colors.accent
-            : palette.landmarkCourtyardStroke;
-        ctx.lineWidth = Math.max(
-          0.3,
-          (lm.size === 'monumental' ? 1.85 : 1.35) * lmStrokeScale,
-        );
-        ctx.stroke();
-        ctx.setLineDash([]);
+      }
+
+      // 7a-ii. Ceremonial forecourt entrance steps, focal fountain/plinth, market stalls & corner courtyard trees
+      if (precinct) {
+        if (precinct.stairLines.length > 0) {
+          ctx.strokeStyle = wallColor;
+          ctx.globalAlpha = 0.76;
+          ctx.lineWidth = Math.max(0.24, 0.65 * lmStrokeScale);
+          ctx.beginPath();
+          for (let si = 0; si < precinct.stairLines.length; si += 1) {
+            const st = precinct.stairLines[si];
+            ctx.moveTo(st[0][0], st[0][1]);
+            ctx.lineTo(st[1][0], st[1][1]);
+          }
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+
+        if (precinct.fountain) {
+          const ft = precinct.fountain;
+          ctx.beginPath();
+          ctx.arc(ft.pos[0], ft.pos[1], ft.r, 0, Math.PI * 2);
+          ctx.fillStyle = ft.isWater
+            ? palette.waterFill
+            : isUnderworld || theme.isDark
+              ? palette.towerFill
+              : '#c2ae90';
+          ctx.fill();
+          ctx.strokeStyle = wallColor;
+          ctx.lineWidth = Math.max(0.24, 0.75 * lmStrokeScale);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(ft.pos[0], ft.pos[1], Math.max(0.32, ft.r * 0.42), 0, Math.PI * 2);
+          ctx.fillStyle = colors.courtyard;
+          ctx.fill();
+        }
+
+        if (precinct.stalls.length > 0) {
+          const stallColors = ['#c48e6c', '#b57f61', '#c2a57c', '#b89b7e'];
+          for (let si = 0; si < precinct.stalls.length; si += 1) {
+            const st = precinct.stalls[si];
+            ctx.beginPath();
+            tracePoly(ctx, st.poly);
+            ctx.fillStyle = stallColors[st.colorIdx % stallColors.length];
+            ctx.fill('nonzero');
+            ctx.strokeStyle = palette.buildingStroke;
+            ctx.lineWidth = Math.max(0.18, 0.45 * lmStrokeScale);
+            ctx.stroke();
+          }
+        }
+
+        if (!isUnderworld && pass.layout.settlementKind !== 'fortress' && precinct.trees.length > 0) {
+          for (let ti = 0; ti < precinct.trees.length; ti += 1) {
+            const tr = precinct.trees[ti];
+            const cPoly = computeTreeCanopySilhouette(tr.pos[0], tr.pos[1], tr.r, `${lm.id}_tr_${ti}`);
+            ctx.beginPath();
+            tracePolyOffset(ctx, cPoly, tr.r * 0.34, tr.r * 0.38);
+            ctx.fillStyle = palette.treeShadow;
+            ctx.fill('nonzero');
+            ctx.beginPath();
+            tracePoly(ctx, cPoly);
+            ctx.fillStyle = palette.treeCanopyMid;
+            ctx.fill('nonzero');
+            ctx.strokeStyle = palette.treeStroke;
+            ctx.globalAlpha = 0.46;
+            ctx.lineWidth = Math.max(0.22, 0.55 * lmStrokeScale);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+            const hlPoly = computeTreeCanopySilhouette(tr.pos[0] - tr.r * 0.22, tr.pos[1] - tr.r * 0.22, tr.r * 0.54, `${lm.id}_th_${ti}`);
+            ctx.beginPath();
+            tracePoly(ctx, hlPoly);
+            ctx.fillStyle = palette.treeCanopyLight;
+            ctx.fill('nonzero');
+          }
+        }
       }
 
       // 7b. Flanking wings & annex towers (`wings`) with 2.5D two-facet pitched roofs

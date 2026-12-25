@@ -43,9 +43,12 @@ import {
 } from './geometry';
 import {
   buildWallSegCaches,
+  closestPointOnSeg,
   offsetRadialRing,
   pointInAnyWater,
   polylineLength,
+  properCrossPoint,
+  segSegClosestPair,
   simplifyRdp,
   type WallSegCache,
 } from './polylineOps';
@@ -309,27 +312,96 @@ function clipWallRingAgainstHazards(
       break;
     }
   }
+  // Flush riverbank seating: whenever a wall endpoint stopped > 3u back from an unquayed riverbank
+  // (or obliquely far behind a quay), advance it cleanly perpendicular toward the riverbank
+  // WITHOUT ever crossing or entering keepOut clearance of any riverside/harbor quay arterial!
+  const snapEndpointFlushToRiverbank = (ep: Vec2): Vec2 => {
+    if (waters.length === 0) return ep;
+    let bestD = Infinity;
+    let bestBankPt: Vec2 | null = null;
+    for (let wi = 0; wi < waters.length; wi += 1) {
+      const openW = waters[wi].open;
+      if (openW.length < 3) continue;
+      if (bboxOutsidePolyBands(ep[0], ep[1], ep[0], ep[1], 24, waters[wi])) continue;
+      for (let k = 0; k < openW.length; k += 1) {
+        const qa = openW[k];
+        const qb = openW[(k + 1) % openW.length];
+        const q = closestPointOnSeg(ep, qa, qb);
+        const d = dist(ep, q);
+        if (d < bestD) {
+          bestD = d;
+          bestBankPt = q;
+        }
+      }
+    }
+    if (!bestBankPt || bestD <= bankSetback + 0.6 || bestD > 22) return ep;
+    const dx = ep[0] - bestBankPt[0];
+    const dy = ep[1] - bestBankPt[1];
+    const dl = Math.max(1e-6, Math.hypot(dx, dy));
+    const ux = dx / dl;
+    const uy = dy / dl;
+    const targetClear = Math.max(1.8, bankSetback * 0.85);
+    // March toward riverbank in 1.2u steps, stopping cleanly before any water or quay arterial keepOut!
+    let bestCand: Vec2 = ep;
+    const maxAdv = bestD - targetClear;
+    for (let adv = 1.2; adv <= maxAdv + 0.01; adv += 1.2) {
+      const stepAdv = Math.min(adv, maxAdv);
+      const cand: Vec2 = roundPt([ep[0] - ux * stepAdv, ep[1] - uy * stepAdv]);
+      if (pointInAnyWater(cand[0], cand[1], waters, targetClear - 0.1)) break;
+      let hitsQuay = false;
+      const sMinX = Math.min(ep[0], cand[0]);
+      const sMaxX = Math.max(ep[0], cand[0]);
+      const sMinY = Math.min(ep[1], cand[1]);
+      const sMaxY = Math.max(ep[1], cand[1]);
+      for (let ki = 0; ki < keepOut.length && !hitsQuay; ki += 1) {
+        const ko = keepOut[ki];
+        const clr = ko.clearance;
+        if (sMaxX + clr < ko.box.minX || sMinX - clr > ko.box.maxX || sMaxY + clr < ko.box.minY || sMinY - clr > ko.box.maxY) {
+          continue;
+        }
+        for (let j = 1; j < ko.line.length; j += 1) {
+          const ka = ko.line[j - 1];
+          const kb = ko.line[j];
+          if (properCrossPoint(ep, cand, ka, kb)) {
+            hitsQuay = true;
+            break;
+          }
+          const cl = segSegClosestPair(ep, cand, ka, kb);
+          if (cl.d < clr) {
+            hitsQuay = true;
+            break;
+          }
+        }
+      }
+      if (hitsQuay) break;
+      bestCand = cand;
+    }
+    return bestCand;
+  };
+
   const segments: Vec2[][] = [];
   const towers: Vec2[] = [];
   let current: Vec2[] = [];
+  const pushClippedRun = (run: Vec2[]): void => {
+    if (run.length < 3 || polylineLength(run) < minSegLen) return;
+    const simp = simplifyRdp(run, 0.2).map(roundPt);
+    const pStart = snapEndpointFlushToRiverbank(simp[0]);
+    if (dist(pStart, simp[0]) >= 1.2) simp.unshift(pStart);
+    const pEnd = snapEndpointFlushToRiverbank(simp[simp.length - 1]);
+    if (dist(pEnd, simp[simp.length - 1]) >= 1.2) simp.push(pEnd);
+    segments.push(simp);
+    towers.push(simp[0], simp[simp.length - 1]);
+  };
   for (let k = 0; k < m; k += 1) {
     const idx = (startWet + k) % m;
     if (denseDry[idx] === 1) {
       current.push(roundPt(dense[idx]));
     } else if (current.length > 0) {
-      if (current.length >= 3 && polylineLength(current) >= minSegLen) {
-        const simp = simplifyRdp(current, 0.2).map(roundPt);
-        segments.push(simp);
-        towers.push(simp[0], simp[simp.length - 1]);
-      }
+      pushClippedRun(current);
       current = [];
     }
   }
-  if (current.length >= 3 && polylineLength(current) >= minSegLen) {
-    const simp = simplifyRdp(current, 0.2).map(roundPt);
-    segments.push(simp);
-    towers.push(simp[0], simp[simp.length - 1]);
-  }
+  if (current.length > 0) pushClippedRun(current);
   if (segments.length === 0) {
     return { segments: [], towers: [] };
   }
@@ -596,9 +668,9 @@ export function buildWallsStep(
         }
       }
     }
-    // Drop tiny disconnected wall islands (< 155u outer, < 85u outer on multi-canal Venice so SE/corner arcs stay fortified!, < 290u inner)
+    // Keep legitimate riverbank wall arcs intact while dropping tiny disconnected splinters!
     const isCanalCity = config.waterFeatureMode === 'canal_network' || config.morphology === 'canal_venice';
-    const minSegLen = r === 0 ? (isCanalCity ? 85 : 155) : 290;
+    const minSegLen = r === 0 ? (isCanalCity ? 82 : 145) : 260;
     const clipped = clipWallRingAgainstHazards(
       ringPts,
       water.waterCaches,
@@ -714,7 +786,8 @@ export function buildWallsStep(
         // Coastline edge boundary is NOT a city gate; sea_lane on a walled coastal city gets a waterfront harbor_gate directly on the coastal hull!
         if (isHarborCity && anchor.kind === 'coastline') continue;
         if (!isHarborCity && (anchor.kind === 'sea_lane' || anchor.kind === 'coastline')) continue;
-        const gateKind: StreetWallGate['kind'] =
+        // River anchors are only harbor_gate when actually flush on a riverbank; sea_lane only when adjacent to harborPoly!
+        let gateKind: StreetWallGate['kind'] =
           anchor.kind === 'railway'
             ? 'rail_gate'
             : anchor.kind === 'sea_lane' || anchor.kind === 'coastline' || anchor.kind === 'river'
@@ -784,9 +857,16 @@ export function buildWallsStep(
             edgeNext = openRing[(snapIdx + 1) % openRing.length];
           }
         }
-        // If non-sea anchor ray landed in clipped water or on top of a watergate tower, snap to nearest solid wall vertex!
-        // Keep coastal sea_lane harbor_gate right on the coastal dry rim facing the harbor polygon (<= 15u from harbor!).
-        if (!(isHarborCity && anchor.kind === 'sea_lane') && !isSolidSpot(gp, 18)) {
+        // Allow river & coastal sea_lane anchors to sit flush on riverbanks / coastal quays instead of snapping 40–140u onto dry inland wall!
+        if (anchor.kind === 'river') {
+          let nearWaterD = Infinity;
+          for (let wi = 0; wi < water.waterCaches.length; wi += 1) {
+            const d = pointToPolyDistance(gp[0], gp[1], water.waterCaches[wi].open);
+            if (d < nearWaterD) nearWaterD = d;
+          }
+          // River crossing already handled by twin riverbank watergate bastions; skip emitting a duplicate dry-land harbor_gate
+          if (nearWaterD > 26 || towers.some((tw) => dist(tw, gp!) < 28)) continue;
+        } else if (!(isHarborCity && anchor.kind === 'sea_lane') && !isSolidSpot(gp, 18)) {
           let snapIdx = -1;
           let snapD = 140;
           for (let i = 0; i < openRing.length; i += 1) {
@@ -802,6 +882,22 @@ export function buildWallsStep(
             gp = openRing[snapIdx];
             edgePrev = openRing[(snapIdx - 1 + openRing.length) % openRing.length];
             edgeNext = openRing[(snapIdx + 1) % openRing.length];
+          }
+        }
+        // Hard Shift-Left invariant: NEVER emit a harbor_gate on a dry / non-water edge!
+        if (gateKind === 'harbor_gate') {
+          let minWaterEdgeD = Infinity;
+          if (water.harborPoly) {
+            minWaterEdgeD = pointToPolyDistance(gp[0], gp[1], water.harborPoly.open);
+          } else {
+            for (let wi = 0; wi < water.waterCaches.length; wi += 1) {
+              const d = pointToPolyDistance(gp[0], gp[1], water.waterCaches[wi].open);
+              if (d < minWaterEdgeD) minWaterEdgeD = d;
+            }
+          }
+          if (minWaterEdgeD > 28) {
+            if (anchor.kind === 'sea_lane' || anchor.kind === 'coastline' || anchor.kind === 'river') continue;
+            gateKind = 'gate';
           }
         }
         if (gates.some((g) => dist(g.position, gp!) < 20)) continue;

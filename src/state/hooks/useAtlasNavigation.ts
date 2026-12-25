@@ -51,7 +51,10 @@ import type {
 } from '../types';
 import type { StudioCore } from './studioContext';
 import {
+  MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+  MAX_PERSISTED_TITLE_LENGTH,
   buildCityBlueprintFromWorldbookQuery,
+  collectInMemoryProtectedBlobHashes,
   collectOtherOverworldSettlementNames,
   computeDynamicMinZoom,
   computeSceneFitViewport,
@@ -62,6 +65,9 @@ import {
   resolveActiveZLayer,
   resolveParentSettlementNameForNode,
   resolveProceduralCityTheme,
+  sanitizeBoundaryAnchor,
+  sanitizeBoundedText,
+  sanitizeNonEmptyLabel,
 } from './studioHelpers';
 
 export interface UseAtlasNavigationDeps {
@@ -120,6 +126,7 @@ export function useAtlasNavigation(
     liveBackdropSourceRef,
     liveBackdropHashRef,
     liveBackdropSeqRef,
+    activeBackdropIngestCountRef,
     mountedWorldbookRef,
     aiAutoAbortRef,
     aiAutoRunIdRef,
@@ -129,6 +136,7 @@ export function useAtlasNavigation(
     aiGeoRunningRef,
     hasUserActedRef,
     getIdbAdapter,
+    scheduleOrphanBlobGc,
     showToast,
     syncUndoFlags,
     syncRealmBrushDefault,
@@ -167,6 +175,17 @@ export function useAtlasNavigation(
       setGeoDraft([]);
       setAiCropRect(null);
       hydrateBackdropForDoc(nextDoc);
+      // Schedule non-blocking orphan GC after persistence, protecting current in-memory hashes
+      const protectedForNextDoc = collectInMemoryProtectedBlobHashes(
+        nextNodes,
+        nextDoc,
+        null,
+      );
+      scheduleOrphanBlobGc({
+        delayMs: 1200,
+        useIdleCallback: true,
+        extraProtectedHashes: protectedForNextDoc,
+      });
     },
     [
       activeNodeIdRef,
@@ -176,6 +195,7 @@ export function useAtlasNavigation(
       hydrateBackdropForDoc,
       nodesByIdRef,
       savedViewportsByNodeRef,
+      scheduleOrphanBlobGc,
       setActiveNodeId,
       setAiCropRect,
       setAtlasManifest,
@@ -555,6 +575,16 @@ export function useAtlasNavigation(
       };
       const parentScene = sceneRef.current;
 
+      let childIngestGuardReleased = true;
+      const releaseChildIngestGuard = () => {
+        if (childIngestGuardReleased) return;
+        childIngestGuardReleased = true;
+        activeBackdropIngestCountRef.current = Math.max(
+          0,
+          activeBackdropIngestCountRef.current - 1,
+        );
+      };
+
       try {
         let ingestedOverview: CanvasImageSource | null = null;
         let ingestedAssetRecord: MapDocumentV1['assets'][string] | null = null;
@@ -618,6 +648,8 @@ export function useAtlasNavigation(
         let childLiveReleased = false;
 
         if (options?.backdropFile) {
+          activeBackdropIngestCountRef.current += 1;
+          childIngestGuardReleased = false;
           childLiveSeq = ++liveBackdropSeqRef.current;
           liveBackdropSourceRef.current = null;
           liveBackdropHashRef.current = null;
@@ -753,6 +785,15 @@ export function useAtlasNavigation(
         );
 
         const childDoc = deepClone(materialized.document);
+        childDoc.meta.title = sanitizeNonEmptyLabel(
+          childDoc.meta.title,
+          '未命名子图',
+          MAX_PERSISTED_TITLE_LENGTH,
+        );
+        childDoc.meta.description = sanitizeBoundedText(
+          childDoc.meta.description,
+          MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+        );
         if (ingestedAssetRecord) {
           childDoc.assets = {
             ...childDoc.assets,
@@ -861,14 +902,31 @@ export function useAtlasNavigation(
             })
             .catch(() => {
               setBackdropImportState({ stage: 'idle', percent: 0 });
+            })
+            .finally(() => {
+              releaseChildIngestGuard();
+              scheduleOrphanBlobGc({
+                delayMs: 1200,
+                useIdleCallback: true,
+                extraProtectedHashes: [
+                  backdropHash,
+                  ...(ingestedBackdrop?.tilePyramid?.overviewHash
+                    ? [ingestedBackdrop.tilePyramid.overviewHash]
+                    : []),
+                ],
+              });
             });
+        } else {
+          releaseChildIngestGuard();
         }
       } catch (err) {
+        releaseChildIngestGuard();
         const msg = err instanceof Error ? err.message : '创建内部详图失败';
         showToast(msg, 'error');
       }
     },
     [
+      activeBackdropIngestCountRef,
       activeNodeIdRef,
       animateViewportTo,
       atlasManifestRef,
@@ -885,6 +943,7 @@ export function useAtlasNavigation(
       savedViewportsByNodeRef,
       sceneRef,
       scheduleAutoSave,
+      scheduleOrphanBlobGc,
       setActiveNodeId,
       setAtlasManifest,
       setBackdropImportState,
@@ -964,7 +1023,7 @@ export function useAtlasNavigation(
         width: prevTargetDoc.coordinateSystem.width,
         height: prevTargetDoc.coordinateSystem.height,
       };
-      const boundaryAnchors =
+      const rawBoundaryAnchors =
         parentDoc && targetStub?.parentAnchorRef
           ? computeBoundaryAnchors(
               parentDoc,
@@ -980,13 +1039,20 @@ export function useAtlasNavigation(
                 atlasExt?.boundaryAnchors ??
                 [],
             );
+      const boundaryAnchors = rawBoundaryAnchors.map((a, idx) =>
+        sanitizeBoundaryAnchor(a, idx),
+      );
 
       const savedBlueprint = prevTargetDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
         | unknown
         | undefined as CityBlueprintSpec | undefined;
       const effectiveBlueprint = opts.blueprint
         ? normalizeCityBlueprintSpec(opts.blueprint, {
-            title: opts.blueprint.title?.trim() || prevTargetDoc.meta.title,
+            title: sanitizeNonEmptyLabel(
+              opts.blueprint.title?.trim() || prevTargetDoc.meta.title,
+              '未命名城池',
+              MAX_PERSISTED_TITLE_LENGTH,
+            ),
             settlementKind,
           })
         : savedBlueprint
@@ -999,7 +1065,11 @@ export function useAtlasNavigation(
         prevTargetDoc.view.themeId,
         effectiveEraPreset,
       );
-      const resolvedTitle = opts.blueprint?.title?.trim() || prevTargetDoc.meta.title;
+      const resolvedTitle = sanitizeNonEmptyLabel(
+        opts.blueprint?.title?.trim() || prevTargetDoc.meta.title,
+        '未命名城池',
+        MAX_PERSISTED_TITLE_LENGTH,
+      );
 
       const regenerated = streetPlugin.generate({
         seed: nextSeed,
@@ -1019,6 +1089,15 @@ export function useAtlasNavigation(
       });
 
       regenerated.meta.id = prevTargetDoc.meta.id;
+      regenerated.meta.title = sanitizeNonEmptyLabel(
+        regenerated.meta.title,
+        resolvedTitle,
+        MAX_PERSISTED_TITLE_LENGTH,
+      );
+      regenerated.meta.description = sanitizeBoundedText(
+        regenerated.meta.description,
+        MAX_PERSISTED_META_DESCRIPTION_LENGTH,
+      );
       if (prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset) {
         regenerated.view.eraPreset =
           prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset;

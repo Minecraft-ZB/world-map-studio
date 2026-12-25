@@ -22,6 +22,98 @@ export function inflateBox(box: BBox, pad: number): BBox {
   return [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
 }
 
+/**
+ * Unified spatial-hash occupancy grid enforcing strict zero-overlap (`overlap === 0`)
+ * across ALL city label tiers (`Landmarks > Districts > Arterial/Landmark Streets >
+ * Secondary Streets/Alleys > Water/Quay/Dock/Vertical Links`) and HUD exclusion zones.
+ */
+export class CityLabelOccupancyGrid {
+  private readonly cellSize: number;
+  private readonly boxes: BBox[] = [];
+  private readonly buckets = new Map<number, number[]>();
+
+  constructor(cellSize = 64) {
+    this.cellSize = Math.max(16, cellSize);
+  }
+
+  private bucketKey(gx: number, gy: number): number {
+    return (gx + 8192) * 32768 + (gy + 8192);
+  }
+
+  public register(box: BBox, pad = 0): void {
+    const stored: BBox =
+      pad > 0 ? inflateBox(box, pad) : [box[0], box[1], box[2], box[3]];
+    const idx = this.boxes.length;
+    this.boxes.push(stored);
+    const gx0 = Math.floor(stored[0] / this.cellSize);
+    const gy0 = Math.floor(stored[1] / this.cellSize);
+    const gx1 = Math.floor(stored[2] / this.cellSize);
+    const gy1 = Math.floor(stored[3] / this.cellSize);
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        const key = this.bucketKey(gx, gy);
+        const list = this.buckets.get(key);
+        if (list) list.push(idx);
+        else this.buckets.set(key, [idx]);
+      }
+    }
+  }
+
+  public registerAll(boxes: readonly BBox[], pad = 0): void {
+    for (let i = 0; i < boxes.length; i += 1) {
+      this.register(boxes[i], pad);
+    }
+  }
+
+  public hasOverlap(box: BBox, pad = 0): boolean {
+    const q: BBox = pad > 0 ? inflateBox(box, pad) : box;
+    const gx0 = Math.floor(q[0] / this.cellSize);
+    const gy0 = Math.floor(q[1] / this.cellSize);
+    const gx1 = Math.floor(q[2] / this.cellSize);
+    const gy1 = Math.floor(q[3] / this.cellSize);
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        const list = this.buckets.get(this.bucketKey(gx, gy));
+        if (!list) continue;
+        for (let k = 0; k < list.length; k += 1) {
+          if (boxesOverlapBBox(q, this.boxes[list[k]])) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public overlapArea(box: BBox, pad = 0): number {
+    const q: BBox = pad > 0 ? inflateBox(box, pad) : box;
+    const gx0 = Math.floor(q[0] / this.cellSize);
+    const gy0 = Math.floor(q[1] / this.cellSize);
+    const gx1 = Math.floor(q[2] / this.cellSize);
+    const gy1 = Math.floor(q[3] / this.cellSize);
+    const multiCell = gx1 > gx0 || gy1 > gy0;
+    const seen = multiCell ? new Set<number>() : null;
+    let total = 0;
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        const list = this.buckets.get(this.bucketKey(gx, gy));
+        if (!list) continue;
+        for (let k = 0; k < list.length; k += 1) {
+          const idx = list[k];
+          if (seen) {
+            if (seen.has(idx)) continue;
+            seen.add(idx);
+          }
+          total += boxOverlapAreaBBox(q, this.boxes[idx]);
+        }
+      }
+    }
+    return total;
+  }
+
+  public snapshotBoxes(): BBox[] {
+    return this.boxes.slice();
+  }
+}
+
 export function segmentIntersectsBox(a: Vec2, b: Vec2, box: BBox): boolean {
   const minX = Math.min(a[0], b[0]);
   const maxX = Math.max(a[0], b[0]);

@@ -319,6 +319,8 @@ export function seatRiverBridgeInlandApproaches(layout: StreetLayoutScene): BBox
     .map((p) => stripClosingDuplicate(p))
     .filter((p) => p.length >= 3)
     .map((poly) => ({ poly, box: bboxOfPts(poly) }));
+  const plinthBlk = layout.blocks.find((b) => b.id === 'plaza-citadel-2f-plinth' && b.polygon.length >= 4);
+  const plinthCache = plinthBlk ? buildPolyCache(plinthBlk.polygon) : null;
   const balconyDisks: Array<{ center: Vec2; radius: number }> = [];
   for (const st of layout.streets) {
     const isElev = Boolean(st.elevated) || st.style === 'monumental_bridge' || st.style === 'viaduct';
@@ -340,6 +342,7 @@ export function seatRiverBridgeInlandApproaches(layout: StreetLayoutScene): BBox
       const t = s / steps;
       const px = a[0] + (b[0] - a[0]) * t;
       const py = a[1] + (b[1] - a[1]) * t;
+      if (plinthCache && pointInPolyCache(px, py, plinthCache)) return false;
       for (let wi = 0; wi < waterCaches.length; wi += 1) {
         if (pointInPolyCache(px, py, waterCaches[wi])) return false;
       }
@@ -1322,6 +1325,26 @@ function enforceWallPostPass(
       }
     }
     w.gates = kept;
+    // Ensure EVERY unjoined open wall segment endpoint (outer, inner, or palace) has an explicit Watergate Bastion
+    if (w.segments && w.segments.length > 0) {
+      const openEnds: Vec2[] = [];
+      for (const seg of w.segments) {
+        if (seg.length < 2) continue;
+        openEnds.push(seg[0], seg[seg.length - 1]);
+      }
+      const existingTowers = w.watergateTowers ? w.watergateTowers.slice() : [];
+      let addedTower = false;
+      for (let ei = 0; ei < openEnds.length; ei += 1) {
+        const ep = openEnds[ei];
+        const joined = openEnds.some((other, ej) => ej !== ei && dist(ep, other) <= 3.5);
+        if (joined) continue;
+        if (w.gates.some((g) => dist(ep, g.position) <= 10)) continue;
+        if (existingTowers.some((t) => dist(ep, t) <= 4.5)) continue;
+        existingTowers.push(roundPt(ep));
+        addedTower = true;
+      }
+      if (addedTower) w.watergateTowers = existingTowers;
+    }
     if (w.bastions && w.bastions.length > 0) {
       w.bastions = w.bastions.filter(
         (b) =>
@@ -1329,6 +1352,115 @@ function enforceWallPostPass(
           !(w.watergateTowers ?? []).some((t) => dist(b, t) < 18),
       );
     }
+  }
+}
+
+/**
+ * Shift-Left cleanup: prunes any orphaned river bridge stranded outside the city wall without
+ * real connecting approach roads on both banks, AND removes isolated river/canal timber piers
+ * sitting outside the walled city or on a roadless farmland bank!
+ */
+function pruneOrphanBridgesAndIsolatedPiers(layout: StreetLayoutScene): void {
+  const walls = layout.walls && layout.walls.length > 0 ? layout.walls : layout.wall ? [layout.wall] : [];
+  const outerWallCache =
+    walls.length > 0 && walls[0].outerRing.length >= 3 ? buildPolyCache(walls[0].outerRing) : null;
+
+  const groundRoads: Array<{ st: StreetSegment; box: BBox4; isNonQuay: boolean; isUrban: boolean }> = [];
+  for (let si = 0; si < layout.streets.length; si += 1) {
+    const st = layout.streets[si];
+    if (st.elevated || st.id.startsWith('st-bridge-') || st.points.length < 2) continue;
+    if (st.kind !== 'arterial' && st.kind !== 'street' && st.kind !== 'alley' && st.kind !== 'dirt_path') continue;
+    const isNonQuay = !st.id.startsWith('st-quay-bank-') && !st.id.startsWith('st-canal-quay-');
+    const isUrban = !st.id.startsWith('st-ext-') && st.kind !== 'dirt_path';
+    groundRoads.push({ st, box: bboxOfPts(st.points), isNonQuay, isUrban });
+  }
+
+  const nearRoad = (pt: Vec2, maxD: number, requireNonQuay: boolean, requireUrban: boolean): boolean => {
+    const px = pt[0];
+    const py = pt[1];
+    for (let i = 0; i < groundRoads.length; i += 1) {
+      const gr = groundRoads[i];
+      if (requireNonQuay && !gr.isNonQuay) continue;
+      if (requireUrban && !gr.isUrban) continue;
+      if (px < gr.box.minX - maxD || px > gr.box.maxX + maxD || py < gr.box.minY - maxD || py > gr.box.maxY + maxD) continue;
+      if (polylineWithinDist(px, py, gr.st.points, maxD)) return true;
+    }
+    return false;
+  };
+
+  const removedBridgeCenters: Vec2[] = [];
+
+  for (const wf of layout.waterFeatures) {
+    // 1. Prune orphan farmland bridges on rivers (never drop below 2 bridges on a main urban river!)
+    if (wf.kind === 'river' && wf.bridges && wf.bridges.length > 0) {
+      const keptBridges: NonNullable<typeof wf.bridges> = [];
+      for (const br of wf.bridges) {
+        const halfL = (br.length ?? Math.max(18, br.width * 2.5)) * 0.5;
+        const ca = Math.cos(br.angle);
+        const sa = Math.sin(br.angle);
+        const endA: Vec2 = [br.position[0] + ca * halfL, br.position[1] + sa * halfL];
+        const endB: Vec2 = [br.position[0] - ca * halfL, br.position[1] - sa * halfL];
+        const insideCity = !outerWallCache || pointInPolyCache(br.position[0], br.position[1], outerWallCache);
+        if (insideCity) {
+          const hasA = nearRoad(endA, 16, false, false);
+          const hasB = nearRoad(endB, 16, false, false);
+          if (hasA || hasB) {
+            keptBridges.push(br);
+            continue;
+          }
+        } else {
+          // Outside outer city wall: keep ONLY if a real non-quay approach/external road connects BOTH banks!
+          const hasNonQuayA = nearRoad(endA, 14, true, false);
+          const hasNonQuayB = nearRoad(endB, 14, true, false);
+          const hasCrossing = nearRoad(br.position, 14, true, false);
+          if ((hasNonQuayA && hasNonQuayB) || hasCrossing) {
+            keptBridges.push(br);
+            continue;
+          }
+        }
+        removedBridgeCenters.push(br.position);
+      }
+      if (keptBridges.length > 0 || wf.bridges.length === 0) {
+        wf.bridges = keptBridges;
+      }
+    }
+
+    // 2. Prune isolated river/canal piers sitting outside the city wall or on a roadless farmland bank!
+    if ((wf.kind === 'river' || wf.kind === 'canal') && wf.piers && wf.piers.length > 0) {
+      const keptPiers: Vec2[][] = [];
+      for (const pier of wf.piers) {
+        const openP = stripClosingDuplicate(pier);
+        if (openP.length < 3) continue;
+        const pc = polygonCentroid(openP);
+        if (outerWallCache) {
+          const inWall = pointInPolyCache(pc[0], pc[1], outerWallCache);
+          if (!inWall && minDistToOpenRing(pc[0], pc[1], outerWallCache.open) > 6) continue;
+        }
+        // Must connect flush to an urban quay or street on the bank!
+        let connectedToRoad = nearRoad(pc, 20, false, true);
+        if (!connectedToRoad) {
+          for (let vi = 0; vi < openP.length; vi += 1) {
+            if (nearRoad(openP[vi], 14, false, true)) {
+              connectedToRoad = true;
+              break;
+            }
+          }
+        }
+        if (!connectedToRoad) continue;
+        if ((wf.bridges ?? []).some((br) => dist(pc, br.position) < 12)) continue;
+        keptPiers.push(pier);
+      }
+      wf.piers = keptPiers;
+    }
+  }
+
+  // Remove orphaned st-bridge-* road decks belonging to pruned farmland bridges
+  if (removedBridgeCenters.length > 0) {
+    layout.streets = layout.streets.filter((st) => {
+      if (!st.id.startsWith('st-bridge-') || st.points.length < 2) return true;
+      const mid = st.points[Math.floor(st.points.length * 0.5)];
+      return !removedBridgeCenters.some((rc) => dist(mid, rc) < 22);
+    });
   }
 }
 
@@ -1344,6 +1476,7 @@ export function enforceWallRoadContract(layout: StreetLayoutScene): void {
     sanitizeStreetHairpins(layout.streets);
     pruneOrphanRoadFragments(layout);
     seatRiverBridgeInlandApproaches(layout);
+    pruneOrphanBridgesAndIsolatedPiers(layout);
     sanitizeStreetHairpins(layout.streets);
     return;
   }
@@ -1406,4 +1539,5 @@ export function enforceWallRoadContract(layout: StreetLayoutScene): void {
   const { traversingByStreet, allGatePts } = enforceWallGatePass(layout, walls, wallBands, streetBoxes, maxX, maxY, isOrth, MIN_GATE_GAP);
   const outBoxes = enforceWallRoadTrimPass(layout, walls, wallBands, streetBoxes, traversingByStreet, allGatePts, maxX, maxY);
   enforceWallPostPass(layout, walls, outBoxes);
+  pruneOrphanBridgesAndIsolatedPiers(layout);
 }

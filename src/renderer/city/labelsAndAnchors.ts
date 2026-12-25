@@ -12,87 +12,31 @@ import type {
   ThemeTokens,
   Vec2,
 } from '../../schema';
-import { smoothRoutePolyline } from '../drawRoutes';
-import { estimateTextWidth } from '../labels';
 import { preparedLabelWeakCache, type StreetCanvasPassContext } from './caches';
-import { isElevatedMonumentalStreet } from './geometry/featureGeometry';
 import {
+  CityLabelOccupancyGrid,
   EMPTY_LABEL_OBSTACLE_FIELD,
-  orientedLabelHitsBridge,
-  orientedLabelHitsWall,
-  orientedLabelHitsWater,
-  orientedLabelRoofHits,
   type LabelObstacleField,
-  type OrientedLabelBox,
 } from './geometry/labelObstacles';
 import {
   resolveDistrictLabelTracking,
   solveMegacityLabels,
   solveStreetLayoutBoundaryAnchorPlaques,
+  solveStreetLabelsOnGrid,
+  stripDistrictLabelBrackets,
   type PlacedDistrictLabelItem,
 } from './geometry/labelPlacement';
 import { CLASSICAL_SERIF_FONT } from './geometry/lod';
 import { drawVerticalLinkCanvas } from './landmarksCanvas';
 import { isUnderworldStreetLayout, type StreetLayoutPalette } from './palette';
-import {
-  boxesOverlap,
-  boxOverlapArea,
-  normalizeUprightAngleRad,
-  type StreetLabelPlacement,
-} from './sharedGeometry';
-
-function samplePolylineAtDistance(
-  pts: readonly Vec2[],
-  cumLen: readonly number[],
-  targetDist: number,
-): Vec2 {
-  const n = pts.length;
-  if (n === 0) return [0, 0];
-  if (n === 1 || targetDist <= 0) return [pts[0][0], pts[0][1]];
-  const total = cumLen[n - 1];
-  if (targetDist >= total) return [pts[n - 1][0], pts[n - 1][1]];
-
-  let lo = 0;
-  let hi = n - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >> 1;
-    if (cumLen[mid] <= targetDist) lo = mid;
-    else hi = mid;
-  }
-  const segLen = Math.max(1e-6, cumLen[hi] - cumLen[lo]);
-  const t = (targetDist - cumLen[lo]) / segLen;
-  return [
-    pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t,
-    pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t,
-  ];
-}
-
-function computeRotatedBox(
-  center: Vec2,
-  w: number,
-  h: number,
-  angleRad: number,
-  scaleComp = 1,
-): BBox {
-  const cos = Math.abs(Math.cos(angleRad));
-  const sin = Math.abs(Math.sin(angleRad));
-  const halfW = (w * cos + h * sin) * 0.5 + 3 * scaleComp;
-  const halfH = (w * sin + h * cos) * 0.5 + 2.5 * scaleComp;
-  return [center[0] - halfW, center[1] - halfH, center[0] + halfW, center[1] + halfH];
-}
+import { type StreetLabelPlacement } from './sharedGeometry';
 
 /**
  * Computes upright tangent-aligned placements for named street segments (`street.name`),
- * prioritizing `isLandmarkStreet === true` while avoiding overlap with landmark titles
- * and badges. Shared between Canvas 2D and SVG export.
+ * prioritizing `isLandmarkStreet` / `arterial` -> `street` -> `alley` -> waterfront/quay
+ * while enforcing strict zero overlap (`overlap === 0`) against the unified occupancy grid.
+ * Shared 1:1 between Canvas 2D and SVG export.
  */
-function streetLabelKindRank(kind: StreetSegment['kind']): number {
-  if (kind === 'arterial') return 3;
-  if (kind === 'street') return 2;
-  if (kind === 'alley') return 1;
-  return 0;
-}
-
 export function computeStreetLabelPlacements(
   streets: readonly StreetSegment[],
   obstacleBoxes: readonly BBox[] = [],
@@ -100,177 +44,10 @@ export function computeStreetLabelPlacements(
   scaleComp = 1,
   obstacleField: LabelObstacleField = EMPTY_LABEL_OBSTACLE_FIELD,
 ): StreetLabelPlacement[] {
-  const named = streets.filter(
-    (s) =>
-      typeof s.name === 'string' &&
-      s.name.trim().length > 0 &&
-      s.points.length >= 2 &&
-      !isElevatedMonumentalStreet(s),
-  );
-  if (named.length === 0) return [];
-
-  // Priority: landmark avenues -> major arterials -> streets -> alleys (wider first, id tiebreak)
-  const sorted = [...named].sort((a, b) => {
-    const la = a.isLandmarkStreet ? 1 : 0;
-    const lb = b.isLandmarkStreet ? 1 : 0;
-    if (lb !== la) return lb - la;
-    const ka = streetLabelKindRank(a.kind);
-    const kb = streetLabelKindRank(b.kind);
-    if (kb !== ka) return kb - ka;
-    if (b.width !== a.width) return b.width - a.width;
-    return a.id.localeCompare(b.id);
-  });
-
-  const usedBoxes: BBox[] = [...obstacleBoxes];
-  const seenNames = new Set<string>();
-  const placements: StreetLabelPlacement[] = [];
-
-  for (let i = 0; i < sorted.length; i += 1) {
-    const seg = sorted[i];
-    const cleanName = seg.name!.trim();
-    const isLandmark = Boolean(seg.isLandmarkStreet);
-
-    // Avoid repeating the same street name twice on split sub-segments unless unique
-    const nameKey = cleanName.toLowerCase();
-    if (seenNames.has(nameKey)) continue;
-
-    const smoothed = smoothRoutePolyline(seg.points, 3);
-    if (smoothed.length < 2) continue;
-
-    const cumLen: number[] = new Array(smoothed.length);
-    cumLen[0] = 0;
-    for (let k = 1; k < smoothed.length; k += 1) {
-      cumLen[k] =
-        cumLen[k - 1] +
-        Math.hypot(
-          smoothed[k][0] - smoothed[k - 1][0],
-          smoothed[k][1] - smoothed[k - 1][1],
-        );
-    }
-    const totalLen = cumLen[cumLen.length - 1];
-    if (totalLen < 28) continue;
-
-    const fontSize = Math.max(
-      1.4,
-      (isLandmark ? 10.6 : 9.4) * scaleComp,
-    );
-    const estW = estimateTextWidth(cleanName, fontSize, false, 0.35 * scaleComp);
-    const estH = fontSize * 1.22;
-    // Minor lanes too short to carry their own name are dropped rather than overhanging into soup
-    if (!isLandmark && estW > totalLen * 1.1) continue;
-    const tangentHalfWindow = Math.min(18, Math.max(6, totalLen * 0.14));
-
-    const ratios = [0.5, 0.38, 0.62, 0.28, 0.72, 0.44, 0.56, 0.2, 0.8, 0.33, 0.67];
-    let chosen: StreetLabelPlacement | null = null;
-    let fallback: { placement: StreetLabelPlacement; score: number } | null = null;
-
-    for (let r = 0; r < ratios.length; r += 1) {
-      const s = totalLen * ratios[r];
-      const pos = samplePolylineAtDistance(smoothed, cumLen, s);
-      const p0 = samplePolylineAtDistance(smoothed, cumLen, Math.max(0, s - tangentHalfWindow));
-      const p1 = samplePolylineAtDistance(
-        smoothed,
-        cumLen,
-        Math.min(totalLen, s + tangentHalfWindow),
-      );
-      const dx = p1[0] - p0[0];
-      const dy = p1[1] - p0[1];
-      if (Math.hypot(dx, dy) < 1e-3) continue;
-
-      const angleRad = normalizeUprightAngleRad(Math.atan2(dy, dx));
-      const angleDeg = (angleRad * 180) / Math.PI;
-      const nx = -Math.sin(angleRad);
-      const ny = Math.cos(angleRad);
-      const nudgeDist = Math.max(8.5 * scaleComp, seg.width * 0.5 + fontSize * 0.55);
-
-      // Small probes along the street normal (on-road first, then clear verge bands)
-      const offsets = [0, -nudgeDist, nudgeDist, -nudgeDist * 1.8, nudgeDist * 1.8];
-      for (let oi = 0; oi < offsets.length; oi += 1) {
-        const off = offsets[oi];
-        const candPos: Vec2 = [pos[0] + nx * off, pos[1] + ny * off];
-        const box = computeRotatedBox(candPos, estW, estH, angleRad, scaleComp);
-        const oriented: OrientedLabelBox = {
-          center: candPos,
-          halfW: estW * 0.5 + 2.5 * scaleComp,
-          halfH: estH * 0.5 + 1.8 * scaleComp,
-          angle: angleRad,
-        };
-
-        let penalty = Math.abs(off) * 0.4;
-        // Hard collisions: other labels / badges, wall strokes, monumental roofs
-        let hardCollided = false;
-        for (let b = 0; b < usedBoxes.length; b += 1) {
-          if (boxesOverlap(box, usedBoxes[b])) {
-            hardCollided = true;
-            penalty += boxOverlapArea(box, usedBoxes[b]) + 80;
-          }
-        }
-        if (orientedLabelHitsWall(obstacleField, oriented, 2.4 * scaleComp)) {
-          hardCollided = true;
-          penalty += 160;
-        }
-        if (orientedLabelHitsBridge(obstacleField, oriented, 2.8 * scaleComp)) {
-          hardCollided = true;
-          penalty += 180;
-        }
-        if (orientedLabelHitsWater(obstacleField, oriented, 2.0 * scaleComp)) {
-          hardCollided = true;
-          penalty += 160;
-        }
-        const roofHits = orientedLabelRoofHits(obstacleField, oriented, 1.4 * scaleComp);
-        if (roofHits > 0) {
-          hardCollided = true;
-          penalty += 120 * roofHits;
-        }
-        // Soft collision: too close to a landmark badge center
-        let softCollided = false;
-        const lmClearance = 22 * scaleComp;
-        for (let lc = 0; lc < landmarkCenters.length; lc += 1) {
-          const d = Math.hypot(
-            candPos[0] - landmarkCenters[lc][0],
-            candPos[1] - landmarkCenters[lc][1],
-          );
-          if (d < lmClearance) {
-            softCollided = true;
-            penalty += (lmClearance - d) * 18;
-          }
-        }
-
-        const candidate: StreetLabelPlacement = {
-          streetId: seg.id,
-          name: cleanName,
-          isLandmarkStreet: isLandmark,
-          position: candPos,
-          angleRad,
-          angleDeg,
-          fontSize,
-          box,
-        };
-
-        if (!hardCollided && !softCollided) {
-          chosen = candidate;
-          break;
-        }
-        if (!fallback || penalty < fallback.score) {
-          fallback = { placement: candidate, score: penalty };
-        }
-      }
-      if (chosen) break;
-    }
-
-    const finalPlacement = chosen ?? (isLandmark && fallback ? fallback.placement : null);
-    if (finalPlacement) {
-      usedBoxes.push(inflateLabelBox(finalPlacement.box, 1.2 * scaleComp));
-      seenNames.add(nameKey);
-      placements.push(finalPlacement);
-    }
-  }
-
-  return placements;
-}
-
-function inflateLabelBox(box: BBox, pad: number): BBox {
-  return [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
+  if (streets.length === 0) return [];
+  const grid = new CityLabelOccupancyGrid(64);
+  grid.registerAll(obstacleBoxes);
+  return solveStreetLabelsOnGrid(streets, grid, landmarkCenters, scaleComp, obstacleField);
 }
 
 function drawDistrictLabelsCanvas(
@@ -293,10 +70,10 @@ function drawDistrictLabelsCanvas(
 
   for (let i = 0; i < districts.length; i += 1) {
     const item = districts[i];
-    const text = item.label.name.trim();
+    const text = stripDistrictLabelBrackets(item.label.name);
     if (!text) continue;
     const spacing = resolveDistrictLabelTracking(text, scaleComp);
-    ctx.font = `700 ${item.fontSize}px ${family}`;
+    ctx.font = `600 ${item.fontSize}px ${family}`;
 
     const chars = Array.from(text);
     const widths = chars.map((ch) => ctx.measureText(ch).width);
@@ -306,23 +83,23 @@ function drawDistrictLabelsCanvas(
     const y = item.position[1];
 
     ctx.textAlign = 'left';
-    // Wide, ultra-soft parchment halo so district typography floats effortlessly over dense city fabric
+    // Wide, ultra-soft parchment halo so spacious classical serif district titles float effortlessly over city fabric
     ctx.strokeStyle = palette.districtLabelHalo;
-    ctx.lineWidth = Math.max(1.2, 5.4 * scaleComp);
-    ctx.globalAlpha = 0.62;
+    ctx.lineWidth = Math.max(1.25, 5.8 * scaleComp);
+    ctx.globalAlpha = 0.68;
     let cursor = startX;
     for (let k = 0; k < chars.length; k += 1) {
       ctx.strokeText(chars[k], cursor, y);
       cursor += widths[k] + spacing;
     }
     ctx.globalAlpha = 0.96;
-    ctx.lineWidth = Math.max(0.85, 3.6 * scaleComp);
+    ctx.lineWidth = Math.max(0.85, 3.8 * scaleComp);
     cursor = startX;
     for (let k = 0; k < chars.length; k += 1) {
       ctx.strokeText(chars[k], cursor, y);
       cursor += widths[k] + spacing;
     }
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = 0.92;
 
     ctx.fillStyle = palette.districtLabelFill;
     cursor = startX;
@@ -480,7 +257,8 @@ export function renderCityLabelsAndLinksPass(pass: StreetCanvasPassContext): voi
       nameOverrides: options.landmarkNameOverrides,
     });
     const solvedStreets =
-      layout.streets.length > 0
+      solved.streets ??
+      (layout.streets.length > 0
         ? computeStreetLabelPlacements(
             layout.streets,
             solved.obstacleBoxes,
@@ -488,7 +266,7 @@ export function renderCityLabelsAndLinksPass(pass: StreetCanvasPassContext): voi
             labelScaleComp,
             solved.obstacleField,
           )
-        : [];
+        : []);
     cachedLabels = {
       key: labelCacheKey,
       labelSolution: solved,

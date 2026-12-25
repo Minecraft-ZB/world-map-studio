@@ -568,6 +568,7 @@ export function buildClusteredTrees(
     visitR: Int32Array;
     stamp: { v: number };
   },
+  isFortress = false,
 ): StreetTreeDot[] {
   const trees: StreetTreeDot[] = [];
   const boundaryOpen = stripClosingDuplicate(boundaryRing);
@@ -601,7 +602,12 @@ export function buildClusteredTrees(
   const gardenBlockIds = new Set<string>();
   for (let i = 0; i < blocks.length; i += 1) {
     const blk = blocks[i];
-    if (blk.zoneArchetype === 'noble_wealthy' || blk.hasCourtyardGarden || blk.kind === 'park') {
+    if (
+      blk.zoneArchetype === 'noble_wealthy' ||
+      blk.hasCourtyardGarden ||
+      blk.kind === 'park' ||
+      (!isFortress && blk.courtyard && blk.zoneArchetype !== 'slum_tenement')
+    ) {
       gardenBlockIds.add(blk.id);
     }
   }
@@ -825,17 +831,33 @@ export function buildClusteredTrees(
     }
   }
 
-  for (let bi = 0; bi < blocks.length; bi += 1) {
-    if (trees.length >= MAX_TREES) break;
-    const blk = blocks[bi];
-    if (blk.zoneArchetype === 'slum_tenement') continue;
-    if (blk.courtyard && blk.hasCourtyardGarden && blk.zoneArchetype !== 'noble_wealthy' && blk.kind !== 'park') {
-      const cRaw = stripClosingDuplicate(blk.courtyard);
-      const cInset = insetConvexPolyFast(cRaw, 1.2) ?? insetPolygonByHalfPlanes(cRaw, 1.2);
-      const cc = buildPolyCache(cInset.length >= 3 ? cInset : cRaw);
-      if (cc.open.length >= 3) {
-        const fl = treePreCullBoxFlags(state, cc, 1.5);
-        treeEmitOrganicCluster(state, cc.cx, cc.cy, 3, 5, 1.7, 3.1, 'park', 1.5, cc, false, fl.wt, fl.wl, fl.structs, fl.roads);
+  if (!isFortress) {
+    for (let bi = 0; bi < blocks.length; bi += 1) {
+      if (trees.length >= MAX_TREES * 0.88) break;
+      const blk = blocks[bi];
+      if (blk.zoneArchetype === 'slum_tenement' || blk.zoneArchetype === 'noble_wealthy' || blk.kind === 'park') continue;
+      if (!blk.courtyard || blk.courtyard.length < 3) continue;
+      if (blk.hasCourtyardGarden) {
+        const cRaw = stripClosingDuplicate(blk.courtyard);
+        const cInset = insetConvexPolyFast(cRaw, 1.2) ?? insetPolygonByHalfPlanes(cRaw, 1.2);
+        const cc = buildPolyCache(cInset.length >= 3 ? cInset : cRaw);
+        if (cc.open.length >= 3) {
+          const fl = treePreCullBoxFlags(state, cc, 1.5);
+          treeEmitOrganicCluster(state, cc.cx, cc.cy, 3, 5, 1.7, 3.1, 'park', 1.5, cc, false, fl.wt, fl.wl, fl.structs, fl.roads);
+        }
+      } else if (
+        (blk.zoneArchetype === 'residential_middle' || blk.zoneArchetype === 'commercial_bustling' || blk.zoneArchetype === 'royal_civic') &&
+        rng.chance(0.28)
+      ) {
+        const cRaw = stripClosingDuplicate(blk.courtyard);
+        if (Math.abs(signedArea(cRaw)) >= 36) {
+          const cInset = insetConvexPolyFast(cRaw, 1.4) ?? insetPolygonByHalfPlanes(cRaw, 1.4);
+          const cc = buildPolyCache(cInset.length >= 3 ? cInset : cRaw);
+          if (cc.open.length >= 3) {
+            const fl = treePreCullBoxFlags(state, cc, 1.5);
+            treeEmitOrganicCluster(state, cc.cx, cc.cy, 1, 3, 1.4, 2.5, 'park', 1.5, cc, false, fl.wt, fl.wl, fl.structs, fl.roads);
+          }
+        }
       }
     }
   }

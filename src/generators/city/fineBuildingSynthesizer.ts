@@ -269,8 +269,9 @@ function probeQuadIsClearDirect(
             visitL[li] = lStp;
           }
           const lm = lms[li];
-          if (bboxGap4(probeBB, lm.box) >= 3.6) continue;
-          if (polyPolyCloserThan(probeQuad, lm.open, 3.5)) return false;
+          const cl = lm.clear;
+          if (bboxGap4(probeBB, lm.box) >= cl + 0.1) continue;
+          if (polyPolyCloserThan(probeQuad, lm.open, cl)) return false;
         }
       }
     }
@@ -386,7 +387,7 @@ function packNobleBlockCold(
   ) {
     for (let li = 0; li < ctx.landmarks.length; li += 1) {
       const lm = ctx.landmarks[li];
-      if (bboxGap4(blkBox, lm.box) < 3.7) packLocalLandmarks.push(lm);
+      if (bboxGap4(blkBox, lm.box) < lm.clear + 0.2) packLocalLandmarks.push(lm);
     }
   }
   packLocalRoads.length = 0;
@@ -1047,6 +1048,17 @@ function finalizeUrbanBlocksCold(
   };
   const coreCx = coreCenter[0];
   const coreCy = coreCenter[1];
+  const isFortressLayout = layout.settlementKind === 'fortress';
+  const emptyFallbackKind = (zone: CityUrbanZoneArchetype | undefined): 'plaza' | 'park' =>
+    isFortressLayout || zone === 'slum_tenement' ? 'plaza' : 'park';
+  const markEmptyFallback = (blk: StreetBlockZone): void => {
+    const k = emptyFallbackKind(blk.zoneArchetype);
+    blk.kind = k;
+    if (k === 'plaza' && !blk.id.startsWith('plaza-')) blk.id = `plaza-pocket-${blk.id}`;
+    blk.courtyard = undefined;
+    blk.hasCourtyardGarden = false;
+    blk.buildings = [];
+  };
   let storedTotal = 0;
   const MAX_STORED_TOTAL = 28;
   for (let bi = 0; bi < blocks.length; bi += 1) {
@@ -1056,10 +1068,7 @@ function finalizeUrbanBlocksCold(
       continue;
     }
     if (buildings.length >= URBAN_MAX) {
-      blk.kind = blk.zoneArchetype === 'slum_tenement' ? 'plaza' : 'park';
-      blk.courtyard = undefined;
-      blk.hasCourtyardGarden = false;
-      blk.buildings = [];
+      markEmptyFallback(blk);
       continue;
     }
     const poly = blk.polygon;
@@ -1070,10 +1079,7 @@ function finalizeUrbanBlocksCold(
       if (Math.abs(first[0] - last[0]) < 1e-6 && Math.abs(first[1] - last[1]) < 1e-6) n -= 1;
     }
     if (n < 3) {
-      blk.kind = blk.zoneArchetype === 'slum_tenement' ? 'plaza' : 'park';
-      blk.courtyard = undefined;
-      blk.hasCourtyardGarden = false;
-      blk.buildings = [];
+      markEmptyFallback(blk);
       continue;
     }
     let area2 = 0;
@@ -1149,10 +1155,7 @@ function finalizeUrbanBlocksCold(
         continue;
       }
       if (isMega) {
-        blk.kind = blk.zoneArchetype === 'slum_tenement' ? 'plaza' : 'park';
-        blk.courtyard = undefined;
-        blk.hasCourtyardGarden = false;
-        blk.buildings = [];
+        markEmptyFallback(blk);
         continue;
       }
     }
@@ -1172,10 +1175,7 @@ function finalizeUrbanBlocksCold(
     if (buildings.length + list.length > URBAN_MAX) list = list.slice(0, URBAN_MAX - buildings.length);
     for (let k = 0; k < list.length; k += 1) buildings.push(list[k]);
     if (list.length === 0) {
-      blk.kind = blk.zoneArchetype === 'slum_tenement' ? 'plaza' : 'park';
-      blk.courtyard = undefined;
-      blk.hasCourtyardGarden = false;
-      blk.buildings = [];
+      markEmptyFallback(blk);
     } else if (storedTotal < MAX_STORED_TOTAL) {
       blk.buildings = [list[0]];
       storedTotal += 1;
@@ -1468,8 +1468,10 @@ export function finalizeStreetLayoutBuildings(
       }
     }
     const stallsList = layout.marketStalls ?? [];
+    const isFortress = layout.settlementKind === 'fortress';
     for (const blk of layout.blocks) {
       if (
+        isFortress ||
         blk.kind !== 'plaza' ||
         blk.zoneArchetype === 'slum_tenement' ||
         blk.id === 'plaza-ceremonial-forecourt' ||
@@ -1544,6 +1546,7 @@ export function finalizeStreetLayoutBuildings(
             stamp: synthCtx.stamp,
           }
         : undefined,
+      isFortress,
     );
   }
 }
