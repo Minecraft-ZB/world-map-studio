@@ -40,9 +40,13 @@ import {
   exportToGeoJSON,
   type EmbedControlsMode,
   type ExportGeoJsonOptions,
+  type ExportSvgOptions,
   type GeoProjectionPreset,
+  type MapDocumentV1,
+  type RenderScene,
 } from '../schema';
 import type { ImportExportTab, UseMapStudioReturn } from '../state';
+import { ConfirmDialog } from './ConfirmDialog';
 import { MAP_SCALE_LABELS, formatBytesZh } from './labelsZh';
 
 interface ImportExportModalProps {
@@ -100,6 +104,11 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [pendingDeleteDraft, setPendingDeleteDraft] = useState<{
+    id: string;
+    title: string;
+    isCurrent: boolean;
+  } | null>(null);
 
   // Dual-track export state
   const [selectedSyncNodeIds, setSelectedSyncNodeIds] = useState<string[]>(() =>
@@ -312,30 +321,56 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
 
   const handleExportSvg = () => {
     try {
-      const svg = exportToSvg(
-        scene,
-        doc,
-        theme,
-        {
-          background: svgBg,
-          precision: 2,
-          includeOverlays: svgIncludeOverlays,
-          decorations: {
-            title: svgTitle,
-            legend: svgLegend,
-            compass: svgCompass,
-            scaleBar: svgScaleBar,
-            frame: svgFrame,
-          },
+      const isNonSurface = activeZLayer.kind !== 'surface';
+      const svgDoc: MapDocumentV1 = isNonSurface
+        ? {
+            ...doc,
+            view: {
+              ...doc.view,
+              activeZLayerId: activeZLayer.id,
+            },
+          }
+        : doc;
+      const svgScene: RenderScene = isNonSurface
+        ? {
+            ...scene,
+            activeZLayerId: activeZLayer.id,
+          }
+        : scene;
+
+      const svgOptions: ExportSvgOptions = {
+        background: svgBg,
+        precision: 2,
+        includeOverlays: svgIncludeOverlays,
+        decorations: {
+          title: svgTitle,
+          legend: svgLegend,
+          compass: svgCompass,
+          scaleBar: svgScaleBar,
+          frame: svgFrame,
         },
+      };
+
+      const svg = exportToSvg(
+        svgScene,
+        svgDoc,
+        theme,
+        svgOptions,
         allOverlays,
       );
-      const filename = sanitizeDownloadFilename(
-        doc.meta.title.trim() || 'world-map',
-        '.svg',
-      );
+      const baseTitle = doc.meta.title.trim() || 'world-map';
+      const stem = isNonSurface ? `${baseTitle}-${activeZLayer.label}` : baseTitle;
+      const filename = sanitizeDownloadFilename(stem, '.svg');
       downloadTextFile(svg, filename, 'image/svg+xml;charset=utf-8');
-      showToast('已导出 10 层真矢量 SVG', 'success');
+      const layerDisplay = activeZLayer.label.endsWith('层')
+        ? activeZLayer.label
+        : `${activeZLayer.label}层`;
+      showToast(
+        isNonSurface
+          ? `已导出「${layerDisplay}」真矢量 SVG`
+          : '已导出 10 层真矢量 SVG',
+        'success',
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'SVG 导出失败', 'error');
     }
@@ -375,11 +410,40 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   };
 
   const copyText = (text: string, label: string) => {
+    const legacyExecCopy = (): boolean => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(
         () => showToast(`已复制${label}`, 'success'),
-        () => showToast(`请手动复制${label}`, 'warning'),
+        () => {
+          if (legacyExecCopy()) {
+            showToast(`已复制${label}`, 'success');
+          } else {
+            showToast(`当前环境不支持剪贴板写入，请手动选中复制${label}`, 'warning');
+          }
+        },
       );
+    } else if (legacyExecCopy()) {
+      showToast(`已复制${label}`, 'success');
+    } else {
+      showToast(`当前环境不支持剪贴板写入，请手动选中复制${label}`, 'warning');
     }
   };
 
@@ -727,7 +791,13 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                             )}
                             <button
                               type="button"
-                              onClick={() => void deleteSavedDraft(item.id)}
+                              onClick={() =>
+                                setPendingDeleteDraft({
+                                  id: item.id,
+                                  title: item.title,
+                                  isCurrent,
+                                })
+                              }
                               aria-label={`删除草稿 ${item.title}`}
                               className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
                             >
@@ -1105,7 +1175,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
 
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-[var(--wms-text-muted)]">嵌入地址</span>
+                  <span className="font-medium text-[var(--wms-text-muted)]">嵌入地址（仅含种子与主题）</span>
                   <button
                     type="button"
                     onClick={() => copyText(embedUrl, '嵌入链接')}
@@ -1118,6 +1188,9 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                 <div className="overflow-x-auto rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-2 font-mono text-[13px] break-all">
                   {embedUrl}
                 </div>
+                <p className="m-0 rounded-xl border border-[var(--wms-warning)]/40 bg-[var(--wms-warning-soft)] px-3 py-2 text-[12px] leading-relaxed text-[var(--wms-text)]">
+                  注意：URL 仅携带世界种子（<code>seed</code>）与主题参数，<strong>不包含本地手动编辑、自定义底图或子地图</strong>。若要在外部站点加载含手改内容的完整作品，请先在「工程文件」导出 <code>.worldmap.json</code> 或 WorldLoom 基准底图，再通过上方离线 ESM 运行时或 <code>map:load</code> 文档加载接口载入。
+                </p>
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -1142,6 +1215,26 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteDraft !== null}
+        title="确认删除本地草稿？"
+        description={
+          pendingDeleteDraft?.isCurrent
+            ? `「${pendingDeleteDraft.title}」正是当前正在编辑的工程草稿，删除后将从浏览器本地草稿列表中永久移除（建议先下载 .worldmap.zip 备份）。`
+            : `确定从浏览器本地草稿列表中永久删除「${pendingDeleteDraft?.title ?? ''}」吗？此操作无法撤销。`
+        }
+        confirmLabel="确认删除草稿"
+        cancelLabel="取消"
+        onConfirm={() => {
+          const target = pendingDeleteDraft;
+          setPendingDeleteDraft(null);
+          if (target) {
+            void deleteSavedDraft(target.id);
+          }
+        }}
+        onCancel={() => setPendingDeleteDraft(null)}
+      />
     </div>
   );
 }

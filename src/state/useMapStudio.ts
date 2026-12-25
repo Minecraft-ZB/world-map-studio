@@ -24,6 +24,7 @@ import {
   estimateExportSizes,
   exportWorldMapZip,
   extractMagicWandPolygonFromImage,
+  type MagicWandPolygon,
   formatWorldbookContextForAiGeography,
   importWorldMapFile,
   indexWorldbookText,
@@ -98,6 +99,7 @@ import {
   type HostBridge,
 } from '../integration';
 import {
+  clampViewportToScene,
   computeDynamicMaxZoom,
   exportToPng,
   exportToSvg,
@@ -190,6 +192,7 @@ import type {
   EntitySelection,
   ImportExportTab,
   LeftPanelTab,
+  PendingBackdropReplaceState,
   PendingRegenerateState,
   PendingSnapshotSwitchState,
   RouteDraftState,
@@ -270,9 +273,47 @@ export function generateRandomSeed(): string {
   return `${adj}-${noun}-${num}`;
 }
 
-export function hasDocumentManualEdits(doc: MapDocumentV1): boolean {
-  if (Object.keys(doc.overrides.cells).length > 0) return true;
-  if (Object.keys(doc.overrides.realmCells).length > 0) return true;
+export function hasDocumentManualEdits(
+  doc: MapDocumentV1,
+  atlasManifest?: AtlasManifest | null,
+  nodesById?: Record<string, MapDocumentV1> | null,
+): boolean {
+  if (atlasManifest && atlasManifest.nodes) {
+    const manifestNodes = Object.values(atlasManifest.nodes);
+    if (manifestNodes.length > 1) return true;
+    if (
+      manifestNodes.some(
+        (n) =>
+          n.nodeId !== atlasManifest.rootNodeId &&
+          n.status === 'materialized',
+      )
+    ) {
+      return true;
+    }
+  }
+  if (nodesById && Object.keys(nodesById).length > 1) {
+    return true;
+  }
+  const baseCells = doc.timeline?.base?.state?.overrides?.cells ?? {};
+  const curCellKeys = Object.keys(doc.overrides.cells);
+  const baseCellKeys = Object.keys(baseCells);
+  if (
+    curCellKeys.length !== baseCellKeys.length ||
+    curCellKeys.some(
+      (k) => JSON.stringify(doc.overrides.cells[k]) !== JSON.stringify(baseCells[k]),
+    )
+  ) {
+    return true;
+  }
+  const baseRealmCells = doc.timeline?.base?.state?.overrides?.realmCells ?? {};
+  const curRealmKeys = Object.keys(doc.overrides.realmCells);
+  const baseRealmKeys = Object.keys(baseRealmCells);
+  if (
+    curRealmKeys.length !== baseRealmKeys.length ||
+    curRealmKeys.some((k) => doc.overrides.realmCells[k] !== baseRealmCells[k])
+  ) {
+    return true;
+  }
   if (doc.timeline.snapshots.length > 0) return true;
   if (doc.timeline.eventLog.length > 0) return true;
   if (doc.layers.annotations.length > 0) return true;
@@ -506,10 +547,20 @@ function syncStreetLandmarkWithSettlement(
   settlement: SettlementEntity,
 ): boolean {
   let touched = false;
+  let matchedBlueprintLmId: string | null = null;
+  let previousLandmarkName: string | null = null;
+
   const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
     | Record<string, StreetLayoutScene>
     | undefined;
   if (byLayer && byLayer[layerId]) {
+    const existingLm = (byLayer[layerId].landmarks ?? []).find(
+      (lm) => lm.entityId === settlement.id,
+    );
+    if (existingLm) {
+      matchedBlueprintLmId = existingLm.id;
+      previousLandmarkName = existingLm.name;
+    }
     if (syncLandmarkArrayWithSettlement(byLayer[layerId].landmarks, settlement)) {
       touched = true;
     }
@@ -517,14 +568,60 @@ function syncStreetLandmarkWithSettlement(
   const primary = doc.extensions[STREET_LAYOUT_EXTENSION_KEY] as
     | unknown
     | undefined as StreetLayoutScene | undefined;
-  if (primary && syncLandmarkArrayWithSettlement(primary.landmarks, settlement)) {
-    touched = true;
+  if (primary) {
+    if (!matchedBlueprintLmId) {
+      const existingLm = (primary.landmarks ?? []).find(
+        (lm) => lm.entityId === settlement.id,
+      );
+      if (existingLm) {
+        matchedBlueprintLmId = existingLm.id;
+        previousLandmarkName = existingLm.name;
+      }
+    }
+    if (syncLandmarkArrayWithSettlement(primary.landmarks, settlement)) {
+      touched = true;
+    }
   }
   const mirrorIdx = doc.layers.settlements.findIndex((s) => s.id === settlement.id);
   if (mirrorIdx >= 0) {
+    if (!previousLandmarkName) {
+      previousLandmarkName = doc.layers.settlements[mirrorIdx].name;
+    }
     doc.layers.settlements[mirrorIdx] = deepClone(settlement);
     touched = true;
   }
+
+  // Keep persisted wms.cityBlueprint in sync as single source of truth so reshaping preserves user edits
+  const savedBp = doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+    | unknown
+    | undefined as CityBlueprintSpec | undefined;
+  if (savedBp && Array.isArray(savedBp.landmarks)) {
+    const extMeta = settlement.extensions?.['wms.landmark'] as
+      | { category?: CityLandmarkCategory; blueprintLandmarkId?: string }
+      | undefined;
+    const targetBpId = extMeta?.blueprintLandmarkId ?? matchedBlueprintLmId;
+    let bpLm = savedBp.landmarks.find(
+      (lm) =>
+        lm.id === settlement.id ||
+        (targetBpId !== null && lm.id === targetBpId),
+    );
+    if (!bpLm && previousLandmarkName) {
+      bpLm = savedBp.landmarks.find(
+        (lm) =>
+          lm.name === previousLandmarkName &&
+          (!lm.tierId || lm.tierId === layerId || layerId === 'surface'),
+      );
+    }
+    if (bpLm) {
+      bpLm.name = settlement.name;
+      bpLm.summary = settlement.summary;
+      if (extMeta?.category) {
+        bpLm.category = extMeta.category;
+      }
+      touched = true;
+    }
+  }
+
   return touched;
 }
 
@@ -534,10 +631,18 @@ function removeStreetLandmarkByEntityId(
   entityId: string,
 ): boolean {
   let touched = false;
+  let removedLmId: string | null = null;
+  let removedLmName: string | null = null;
+
   const byLayer = doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] as
     | Record<string, StreetLayoutScene>
     | undefined;
   if (byLayer && byLayer[layerId] && Array.isArray(byLayer[layerId].landmarks)) {
+    const match = byLayer[layerId].landmarks!.find((lm) => lm.entityId === entityId);
+    if (match) {
+      removedLmId = match.id;
+      removedLmName = match.name;
+    }
     const before = byLayer[layerId].landmarks!.length;
     byLayer[layerId].landmarks = byLayer[layerId].landmarks!.filter(
       (lm) => lm.entityId !== entityId,
@@ -548,14 +653,161 @@ function removeStreetLandmarkByEntityId(
     | unknown
     | undefined as StreetLayoutScene | undefined;
   if (primary && Array.isArray(primary.landmarks)) {
+    if (!removedLmId) {
+      const match = primary.landmarks.find((lm) => lm.entityId === entityId);
+      if (match) {
+        removedLmId = match.id;
+        removedLmName = match.name;
+      }
+    }
     const before = primary.landmarks.length;
     primary.landmarks = primary.landmarks.filter((lm) => lm.entityId !== entityId);
     if (primary.landmarks.length !== before) touched = true;
   }
   const beforeMirror = doc.layers.settlements.length;
+  const mirrorMatch = doc.layers.settlements.find((s) => s.id === entityId);
+  if (mirrorMatch && !removedLmName) {
+    removedLmName = mirrorMatch.name;
+  }
   doc.layers.settlements = doc.layers.settlements.filter((s) => s.id !== entityId);
   if (doc.layers.settlements.length !== beforeMirror) touched = true;
+
+  const savedBp = doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
+    | unknown
+    | undefined as CityBlueprintSpec | undefined;
+  if (savedBp && Array.isArray(savedBp.landmarks)) {
+    const beforeBp = savedBp.landmarks.length;
+    savedBp.landmarks = savedBp.landmarks.filter((lm) => {
+      if (lm.id === entityId) return false;
+      if (removedLmId && lm.id === removedLmId) return false;
+      if (
+        removedLmName &&
+        lm.name === removedLmName &&
+        (!lm.tierId || lm.tierId === layerId || layerId === 'surface')
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (savedBp.landmarks.length !== beforeBp) touched = true;
+  }
+
   return touched;
+}
+
+function computeDynamicMinZoom(
+  vp: ViewportTransform,
+  sc: RenderScene,
+): number {
+  const vw = Math.max(120, vp.viewportWidth || 1280);
+  const vh = Math.max(120, vp.viewportHeight || 720);
+  const sw = Math.max(1, sc.width || 1600);
+  const sh = Math.max(1, sc.height || 1000);
+  const fitScale = Math.min((vw - 24) / sw, (vh - 24) / sh);
+  return Math.min(0.25, Math.max(0.08, fitScale * 0.85));
+}
+
+function isSelectionValidInDoc(
+  sel: EntitySelection | null,
+  doc: MapDocumentV1,
+  scene: RenderScene,
+  overlaysByNs: Record<string, TransientOverlayPin[]>,
+): boolean {
+  if (!sel) return false;
+  const activeLayer = resolveActiveZLayer(doc);
+  switch (sel.layer) {
+    case 'settlements':
+      return (
+        doc.layers.settlements.some((s) => s.id === sel.entityId) ||
+        (activeLayer.settlements ?? []).some((s) => s.id === sel.entityId)
+      );
+    case 'routes':
+      if (sel.entityId.startsWith('monumental-street:')) {
+        const sid = sel.entityId.slice('monumental-street:'.length);
+        return Boolean(scene.streetLayout?.streets?.some((s) => s.id === sid));
+      }
+      return (
+        doc.layers.routes.some((r) => r.id === sel.entityId) ||
+        (activeLayer.routes ?? []).some((r) => r.id === sel.entityId)
+      );
+    case 'realms':
+      return doc.layers.realms.some((r) => r.id === sel.entityId);
+    case 'provinces':
+      return (doc.layers.provinces ?? []).some((p) => p.id === sel.entityId);
+    case 'regions':
+      return doc.layers.regions.some((r) => r.id === sel.entityId);
+    case 'annotations':
+      return (
+        doc.layers.annotations.some((a) => a.id === sel.entityId) ||
+        (activeLayer.annotations ?? []).some((a) => a.id === sel.entityId)
+      );
+    case 'overlays':
+      return Object.values(overlaysByNs)
+        .flat()
+        .some((p) => p.id === sel.entityId);
+  }
+}
+
+function preserveViewPreferencesAcrossUndo(
+  restoredDoc: MapDocumentV1,
+  currentDoc: MapDocumentV1,
+): MapDocumentV1 {
+  const restoredLayers = ensureDocZLayers(restoredDoc);
+  const currentActiveZ = currentDoc.view.activeZLayerId ?? 'surface';
+  const keepCurrentZ = restoredLayers.some(
+    (l) => l.id === currentActiveZ && l.enabled,
+  );
+  const nextActiveZLayerId = keepCurrentZ
+    ? currentActiveZ
+    : (restoredDoc.view.activeZLayerId ?? 'surface');
+
+  // Preserve backdrop opacity/brightness when the restored doc keeps the same backdrop image
+  let nextBackdrop = restoredDoc.view.backdrop;
+  if (
+    nextBackdrop &&
+    currentDoc.view.backdrop &&
+    nextBackdrop.hash === currentDoc.view.backdrop.hash
+  ) {
+    nextBackdrop = {
+      ...nextBackdrop,
+      opacity: currentDoc.view.backdrop.opacity,
+      brightness: currentDoc.view.backdrop.brightness,
+    };
+  }
+
+  let nextZLayers = restoredDoc.zLayers;
+  if (nextZLayers && currentDoc.zLayers) {
+    nextZLayers = nextZLayers.map((zl) => {
+      if (!zl.backdrop) return zl;
+      const curMatch = currentDoc.zLayers?.find((cl) => cl.id === zl.id);
+      if (curMatch?.backdrop && curMatch.backdrop.hash === zl.backdrop.hash) {
+        return {
+          ...zl,
+          backdrop: {
+            ...zl.backdrop,
+            opacity: curMatch.backdrop.opacity,
+            brightness: curMatch.backdrop.brightness,
+          },
+        };
+      }
+      return zl;
+    });
+  }
+
+  return {
+    ...restoredDoc,
+    ...(nextZLayers ? { zLayers: nextZLayers } : {}),
+    view: {
+      ...restoredDoc.view,
+      themeId: currentDoc.view.themeId,
+      layerVisibility: { ...currentDoc.view.layerVisibility },
+      activeZLayerId: nextActiveZLayerId,
+      onionSkin: currentDoc.view.onionSkin
+        ? { ...currentDoc.view.onionSkin }
+        : restoredDoc.view.onionSkin,
+      backdrop: nextBackdrop,
+    },
+  };
 }
 
 function buildRegularPolygonRing(
@@ -1155,8 +1407,20 @@ export interface UseMapStudioReturn {
   } | null>;
   importBackdropImage: (
     file: File,
-    options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
+    options?: {
+      mode?: BackdropImportMode;
+      autoSwitchTracing?: boolean;
+      preserveUndo?: boolean;
+      clearStreetLayout?: boolean;
+    },
   ) => Promise<void>;
+  pendingBackdropReplace: PendingBackdropReplaceState | null;
+  requestReplaceCityBackdrop: (
+    file: File,
+    options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
+  ) => void;
+  confirmBackdropReplace: () => void;
+  cancelBackdropReplace: () => void;
   updateBackdropConfig: (
     patch: Partial<
       Pick<
@@ -1547,6 +1811,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const [pendingRegenerate, setPendingRegenerate] =
     useState<PendingRegenerateState | null>(null);
+  const [pendingBackdropReplace, setPendingBackdropReplace] =
+    useState<PendingBackdropReplaceState | null>(null);
   const [toast, setToast] = useState<StudioToast | null>(null);
   const [hostLockedOrigin, setHostLockedOrigin] = useState<string | null>(null);
   const [canUndo, setCanUndo] = useState<boolean>(false);
@@ -1554,6 +1820,13 @@ export function useMapStudio(): UseMapStudioReturn {
 
   // Synchronous mirrors so burst postMessage commands & rapid pointer events never read stale closures
   const docRef = useRef<MapDocumentV1>(initialBundle.document);
+  const docGenerationRef = useRef<number>(1);
+  const savedViewportsByNodeRef = useRef<Map<string, { center: Vec2; zoom: number }>>(
+    new Map(),
+  );
+  const lastSaveErrorToastRef = useRef<number>(0);
+  const hasManualEditsRef = useRef<boolean>(false);
+  const hasUnsavedSnapshotChangesRef = useRef<boolean>(false);
   const sceneRef = useRef<RenderScene>(initialBundle.scene);
   const revisionRef = useRef<number>(1);
   const viewportRef = useRef<ViewportTransform>(viewport);
@@ -1690,11 +1963,22 @@ export function useMapStudio(): UseMapStudioReturn {
     [overlaysByNamespace],
   );
 
-  const hasManualEdits = useMemo(() => hasDocumentManualEdits(document), [document]);
-  const hasUnsavedSnapshotChanges = useMemo(
-    () => hasUnsavedChangesComparedToActiveSnapshot(document),
-    [document],
-  );
+  const hasManualEdits = useMemo(() => {
+    if (brushStrokeActiveRef.current) {
+      return hasManualEditsRef.current;
+    }
+    const edited = hasDocumentManualEdits(document, atlasManifest, nodesById);
+    hasManualEditsRef.current = edited;
+    return edited;
+  }, [atlasManifest, document, nodesById]);
+  const hasUnsavedSnapshotChanges = useMemo(() => {
+    if (brushStrokeActiveRef.current) {
+      return hasUnsavedSnapshotChangesRef.current;
+    }
+    const dirty = hasUnsavedChangesComparedToActiveSnapshot(document);
+    hasUnsavedSnapshotChangesRef.current = dirty;
+    return dirty;
+  }, [document]);
 
   const showToast = useCallback(
     (message: string, tone: StudioToast['tone'] = 'info') => {
@@ -1704,9 +1988,10 @@ export function useMapStudio(): UseMapStudioReturn {
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current);
       }
+      const durationMs = tone === 'error' ? 7500 : tone === 'warning' ? 4800 : 3400;
       toastTimerRef.current = setTimeout(() => {
         setToast((prev) => (prev && prev.id === id ? null : prev));
-      }, 3400);
+      }, durationMs);
     },
     [],
   );
@@ -1794,13 +2079,22 @@ export function useMapStudio(): UseMapStudioReturn {
         void savePromise
           .then(() => {
             setSaveState('saved');
+            lastSaveErrorToastRef.current = 0;
           })
           .catch(() => {
             setSaveState('error');
+            const now = Date.now();
+            if (now - lastSaveErrorToastRef.current > 25_000) {
+              lastSaveErrorToastRef.current = now;
+              showToast(
+                '本地自动保存失败（浏览器存储配额可能已满），请立即点击右上角「保存失败 · 立即备份」导出本地工程文件！',
+                'error',
+              );
+            }
           });
       }, 650);
     },
-    [getIdbAdapter, syncActiveDocIntoAtlas],
+    [getIdbAdapter, showToast, syncActiveDocIntoAtlas],
   );
 
   const scheduleBackdropRepaint = useCallback(() => {
@@ -1831,6 +2125,7 @@ export function useMapStudio(): UseMapStudioReturn {
   const hydrateBackdropForDoc = useCallback(
     (targetDoc: MapDocumentV1) => {
       const seq = ++backdropHydrateSeqRef.current;
+      const expectedGen = docGenerationRef.current;
       const layer = resolveActiveZLayer(targetDoc);
       const bd = resolveActiveBackdrop(targetDoc, layer);
 
@@ -1864,7 +2159,10 @@ export function useMapStudio(): UseMapStudioReturn {
           }
         }
 
-        if (seq !== backdropHydrateSeqRef.current) {
+        if (
+          seq !== backdropHydrateSeqRef.current ||
+          expectedGen !== docGenerationRef.current
+        ) {
           closeCanvasSource(drawable);
           return;
         }
@@ -1926,14 +2224,23 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const commitViewport = useCallback(
     (next: ViewportTransform, emitEvent = true) => {
-      viewportRef.current = next;
-      setViewport(next);
+      const clamped =
+        next.viewportWidth > 0 && next.viewportHeight > 0
+          ? clampViewportToScene(
+              next,
+              sceneRef.current.width,
+              sceneRef.current.height,
+              96,
+            )
+          : next;
+      viewportRef.current = clamped;
+      setViewport(clamped);
       if (emitEvent && bridgeRef.current) {
-        const state = viewportTransformToState(next);
+        const state = viewportTransformToState(clamped);
         bridgeRef.current.emit('viewport:change', {
           center: state.center,
           zoom: state.zoom,
-          visibleBounds: getVisibleWorldBounds(next),
+          visibleBounds: getVisibleWorldBounds(clamped),
         });
       }
     },
@@ -2025,7 +2332,8 @@ export function useMapStudio(): UseMapStudioReturn {
         undefined,
         { hasStreetLayout: Boolean(sceneRef.current.streetLayout), dpr },
       );
-      const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
+      const minZoom = computeDynamicMinZoom(vp, sceneRef.current);
+      const next = zoomAtPoint(vp, focal, factor, minZoom, maxZoom);
       commitViewport(next, true);
     },
     [cancelViewportAnimation, commitViewport],
@@ -2050,8 +2358,9 @@ export function useMapStudio(): UseMapStudioReturn {
         undefined,
         { hasStreetLayout: Boolean(sceneRef.current.streetLayout), dpr },
       );
+      const minZoom = computeDynamicMinZoom(vp, sceneRef.current);
       const factor = targetScale / Math.max(0.01, vp.scale);
-      const next = zoomAtPoint(vp, focal, factor, 0.35, maxZoom);
+      const next = zoomAtPoint(vp, focal, factor, minZoom, maxZoom);
       animateViewportTo(next, animate);
     },
     [animateViewportTo],
@@ -2246,6 +2555,7 @@ export function useMapStudio(): UseMapStudioReturn {
       syncRealmBrushDefault(nextDoc);
 
       if (options?.resetUndo) {
+        docGenerationRef.current += 1;
         undoManagerRef.current.reset(nextDoc);
         syncUndoFlags();
         setSelection(null);
@@ -2268,7 +2578,11 @@ export function useMapStudio(): UseMapStudioReturn {
         mapId: nextDoc.meta.id,
         revision: nextRev,
         reason,
-        dirty: hasDocumentManualEdits(nextDoc),
+        dirty: hasDocumentManualEdits(
+          nextDoc,
+          atlasManifestRef.current,
+          nodesByIdRef.current,
+        ),
         changedLayers: [
           'terrain',
           'biomes',
@@ -2459,8 +2773,9 @@ export function useMapStudio(): UseMapStudioReturn {
       return;
     }
     setTimelinePlaying(false);
-    const prevDoc = undoManagerRef.current.undo();
-    if (!prevDoc) return;
+    const rawPrevDoc = undoManagerRef.current.undo();
+    if (!rawPrevDoc) return;
+    const prevDoc = preserveViewPreferencesAcrossUndo(rawPrevDoc, docRef.current);
     const rebuilt = buildRenderScene(prevDoc);
     docRef.current = prevDoc;
     sceneRef.current = rebuilt;
@@ -2468,6 +2783,11 @@ export function useMapStudio(): UseMapStudioReturn {
     setDocument(prevDoc);
     setScene(rebuilt);
     setRevision(revisionRef.current);
+    setSelection((prevSel) =>
+      prevSel && isSelectionValidInDoc(prevSel, prevDoc, rebuilt, overlaysRef.current)
+        ? prevSel
+        : null,
+    );
     syncUndoFlags();
     syncRealmBrushDefault(prevDoc);
     hydrateBackdropForDoc(prevDoc);
@@ -2481,8 +2801,9 @@ export function useMapStudio(): UseMapStudioReturn {
       return;
     }
     setTimelinePlaying(false);
-    const nextDoc = undoManagerRef.current.redo();
-    if (!nextDoc) return;
+    const rawNextDoc = undoManagerRef.current.redo();
+    if (!rawNextDoc) return;
+    const nextDoc = preserveViewPreferencesAcrossUndo(rawNextDoc, docRef.current);
     const rebuilt = buildRenderScene(nextDoc);
     docRef.current = nextDoc;
     sceneRef.current = rebuilt;
@@ -2490,6 +2811,11 @@ export function useMapStudio(): UseMapStudioReturn {
     setDocument(nextDoc);
     setScene(rebuilt);
     setRevision(revisionRef.current);
+    setSelection((prevSel) =>
+      prevSel && isSelectionValidInDoc(prevSel, nextDoc, rebuilt, overlaysRef.current)
+        ? prevSel
+        : null,
+    );
     syncUndoFlags();
     syncRealmBrushDefault(nextDoc);
     hydrateBackdropForDoc(nextDoc);
@@ -2620,20 +2946,40 @@ export function useMapStudio(): UseMapStudioReturn {
   const importBackdropImage = useCallback(
     async (
       file: File,
-      options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
+      options?: {
+        mode?: BackdropImportMode;
+        autoSwitchTracing?: boolean;
+        preserveUndo?: boolean;
+        clearStreetLayout?: boolean;
+      },
     ) => {
       hasUserActedRef.current = true;
       const targetNodeId = activeNodeIdRef.current;
-      const targetZLayerId = resolveActiveZLayer(docRef.current).id;
+      const expectedDocGen = docGenerationRef.current;
+      const initialTargetDoc = nodesByIdRef.current[targetNodeId] ?? docRef.current;
+      const targetZLayerId = resolveActiveZLayer(initialTargetDoc).id;
+      const hasProceduralCityStreetLayout = Boolean(
+        initialTargetDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] ||
+          initialTargetDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY],
+      );
       const importMode: BackdropImportMode = options?.mode ?? 'clean-canvas';
+      const shouldClearCityBuildings =
+        hasProceduralCityStreetLayout &&
+        (importMode === 'clean-canvas' || options?.clearStreetLayout === true);
       const shouldCleanCanvas =
-        targetZLayerId === 'surface' && importMode === 'clean-canvas';
+        importMode === 'clean-canvas' &&
+        (targetZLayerId === 'surface' || shouldClearCityBuildings);
+      const shouldPreserveUndo =
+        options?.preserveUndo === true || shouldClearCityBuildings;
       const shouldSwitchTracing =
         options?.autoSwitchTracing !== undefined
           ? options.autoSwitchTracing
           : shouldCleanCanvas;
 
       const liveSeq = ++liveBackdropSeqRef.current;
+      const isStaleImport = () =>
+        docGenerationRef.current !== expectedDocGen ||
+        liveBackdropSeqRef.current !== liveSeq;
       if (aiAutoAbortRef.current) {
         aiAutoRunIdRef.current += 1;
         aiAutoAbortRef.current.abort();
@@ -2665,6 +3011,7 @@ export function useMapStudio(): UseMapStudioReturn {
           completedLevel: number,
           isComplete: boolean,
         ) => {
+          if (isStaleImport()) return;
           if (!cleanAssetId || !cleanBackdropHash) return;
           const sourceDoc = nodesByIdRef.current[targetNodeId] ?? docRef.current;
           const nextAssets = sourceDoc.assets[cleanAssetId]
@@ -2680,10 +3027,7 @@ export function useMapStudio(): UseMapStudioReturn {
           let nextView = sourceDoc.view;
           let nextZLayers = sourceDoc.zLayers;
 
-          if (
-            targetZLayerId === 'surface' &&
-            sourceDoc.view.backdrop?.hash === cleanBackdropHash
-          ) {
+          if (sourceDoc.view.backdrop?.hash === cleanBackdropHash) {
             nextView = {
               ...sourceDoc.view,
               backdrop: {
@@ -2691,9 +3035,10 @@ export function useMapStudio(): UseMapStudioReturn {
                 tilePyramid: pyramid,
               },
             };
-          } else if (targetZLayerId !== 'surface' && sourceDoc.zLayers) {
+          }
+          if (sourceDoc.zLayers) {
             nextZLayers = sourceDoc.zLayers.map((l) =>
-              l.id === targetZLayerId && l.backdrop?.hash === cleanBackdropHash
+              l.backdrop?.hash === cleanBackdropHash
                 ? { ...l, backdrop: { ...l.backdrop, tilePyramid: pyramid } }
                 : l,
             );
@@ -2731,6 +3076,7 @@ export function useMapStudio(): UseMapStudioReturn {
           sceneWidth: targetSceneDoc.coordinateSystem.width,
           sceneHeight: targetSceneDoc.coordinateSystem.height,
           onProgress: (stage, percent) => {
+            if (isStaleImport()) return;
             setBackdropImportState((prev) => ({
               ...prev,
               stage,
@@ -2751,7 +3097,7 @@ export function useMapStudio(): UseMapStudioReturn {
             }
           },
           getPriorityViewport: () => {
-            if (activeNodeIdRef.current !== targetNodeId) return null;
+            if (isStaleImport() || activeNodeIdRef.current !== targetNodeId) return null;
             const vp = viewportRef.current;
             if (!vp || vp.viewportWidth <= 0 || vp.viewportHeight <= 0) return null;
             return {
@@ -2761,6 +3107,14 @@ export function useMapStudio(): UseMapStudioReturn {
             };
           },
         });
+
+        // Abort safely if the user created/loaded another world while decoding
+        if (isStaleImport()) {
+          if (result.liveSourceImage) {
+            closeCanvasSource(result.liveSourceImage);
+          }
+          return;
+        }
 
         // Strip ephemeral blob URL before writing metadata to document
         const cleanBackdrop: BackdropImageConfig = {
@@ -2777,7 +3131,7 @@ export function useMapStudio(): UseMapStudioReturn {
           !liveSourceReleased &&
           result.liveSourceImage &&
           activeNodeIdRef.current === targetNodeId &&
-          liveBackdropSeqRef.current === liveSeq
+          !isStaleImport()
         ) {
           liveBackdropSourceRef.current = result.liveSourceImage;
           liveBackdropHashRef.current = cleanBackdrop.hash;
@@ -2789,7 +3143,45 @@ export function useMapStudio(): UseMapStudioReturn {
           nodesByIdRef.current[targetNodeId] ?? docRef.current,
         );
 
-        if (shouldCleanCanvas) {
+        if (shouldClearCityBuildings) {
+          // City submap backdrop replacement: clear procedural synthesized buildings across ALL layers
+          // ('surface', 'floor-1f', 'floor-2f', 'floor-b1', etc.) while preserving undo stack!
+          const clearedExtensions = new Set<string>([
+            STREET_LAYOUT_EXTENSION_KEY,
+            STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
+          ]);
+          for (const ns of clearedExtensions) {
+            delete baseDoc.extensions[ns];
+          }
+          baseDoc.extensionsUsed = baseDoc.extensionsUsed.filter(
+            (ns) => !clearedExtensions.has(ns),
+          );
+          baseDoc.assets = {
+            ...baseDoc.assets,
+            [cleanAssetRecord.id]: cleanAssetRecord,
+          };
+          baseDoc.view = {
+            ...baseDoc.view,
+            backdrop: cleanBackdrop,
+            layerVisibility: {
+              ...baseDoc.view.layerVisibility,
+              realms: true,
+              provinces: true,
+              settlements: true,
+              routes: true,
+              labels: true,
+              annotations: true,
+              contours: false,
+              hypsometric: false,
+            },
+            ...(shouldSwitchTracing ? { themeId: 'tracing-overlay' } : {}),
+          };
+          if (targetZLayerId !== 'surface') {
+            baseDoc.zLayers = ensureDocZLayers(baseDoc).map((l) =>
+              l.id === targetZLayerId ? { ...l, backdrop: cleanBackdrop } : l,
+            );
+          }
+        } else if (shouldCleanCanvas) {
           const cleanTitle = file.name.replace(/\.[^.]+$/, '').trim();
           if (cleanTitle) {
             baseDoc.meta.title = cleanTitle;
@@ -2878,6 +3270,10 @@ export function useMapStudio(): UseMapStudioReturn {
 
         // Immediately decode <=2560px overview fallback while liveSourceImage delivers instant 1:1 clarity
         const overviewDrawable = await decodeBlobToCanvasSource(result.overviewBlob);
+        if (isStaleImport()) {
+          closeCanvasSource(overviewDrawable);
+          return;
+        }
         if (activeNodeIdRef.current === targetNodeId) {
           const nextScene = buildRenderScene(baseDoc);
           docRef.current = baseDoc;
@@ -2886,7 +3282,7 @@ export function useMapStudio(): UseMapStudioReturn {
           nodesByIdRef.current = nextNodes;
           revisionRef.current += 1;
 
-          if (shouldCleanCanvas) {
+          if (shouldCleanCanvas && !shouldPreserveUndo) {
             undoManagerRef.current.reset(baseDoc);
             setSelection(null);
             setRouteDraft(null);
@@ -2909,6 +3305,19 @@ export function useMapStudio(): UseMapStudioReturn {
             }
           } else {
             undoManagerRef.current.push(baseDoc);
+            if (shouldClearCityBuildings) {
+              setSelection(null);
+              const vp = viewportRef.current;
+              if (vp.viewportWidth > 0 && vp.viewportHeight > 0) {
+                const fitted = computeSceneFitViewport(
+                  nextScene,
+                  vp.viewportWidth,
+                  vp.viewportHeight,
+                  24,
+                );
+                animateViewportTo(fitted, false);
+              }
+            }
           }
 
           syncUndoFlags();
@@ -2928,15 +3337,18 @@ export function useMapStudio(): UseMapStudioReturn {
         }
 
         showToast(
-          shouldCleanCanvas
-            ? `已以「${file.name}」新建干净画布（透明描图就绪），可直接圈地标注或使用 AI 智能识图`
-            : `已替换底图「${file.name}」（原有势力、城镇与标注均已完整保留）`,
+          shouldClearCityBuildings
+            ? `已改贴城图「${file.name}」并隐藏全部楼层程序化建筑（支持按 Ctrl+Z 撤销恢复原城池）`
+            : shouldCleanCanvas
+              ? `已以「${file.name}」新建干净画布（透明描图就绪），可直接圈地标注或使用 AI 智能识图`
+              : `已替换底图「${file.name}」（原有势力、城镇与标注均已完整保留）`,
           'success',
         );
 
         // Background silent 512px tile pyramid completion (progressive batches already pushed live)
         void result.tilingPromise
           .then((pyramid) => {
+            if (isStaleImport()) return;
             applyTilePyramidToTarget(pyramid, pyramid.maxZoomLevel, true);
             setBackdropImportState({
               stage: 'done',
@@ -2945,6 +3357,7 @@ export function useMapStudio(): UseMapStudioReturn {
             });
           })
           .catch((err) => {
+            if (isStaleImport()) return;
             setBackdropImportState({
               stage: 'error',
               percent: 0,
@@ -2953,6 +3366,7 @@ export function useMapStudio(): UseMapStudioReturn {
             });
           });
       } catch (err) {
+        if (isStaleImport()) return;
         const msg = err instanceof Error ? err.message : '导入底图图片失败';
         setBackdropImportState({
           stage: 'error',
@@ -2973,6 +3387,52 @@ export function useMapStudio(): UseMapStudioReturn {
       syncUndoFlags,
     ],
   );
+
+  const requestReplaceCityBackdrop = useCallback(
+    (
+      file: File,
+      options?: { mode?: BackdropImportMode; autoSwitchTracing?: boolean },
+    ) => {
+      const curDoc = docRef.current;
+      const hasProceduralCity = Boolean(
+        curDoc.extensions[STREET_LAYOUT_EXTENSION_KEY] ||
+          curDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY],
+      );
+      if (hasProceduralCity) {
+        setPendingBackdropReplace({
+          file,
+          mode: options?.mode ?? 'clean-canvas',
+          autoSwitchTracing: options?.autoSwitchTracing ?? true,
+          preserveUndo: true,
+          title: '确认改贴现成城图？',
+          description: `将使用「${file.name}」替换当前城池底图，并清空所有楼层的程序化生成建筑与街道（原有地标标记保留，且支持按 Ctrl+Z 一键撤销恢复原城池）。`,
+        });
+        return;
+      }
+      void importBackdropImage(file, {
+        mode: options?.mode ?? 'clean-canvas',
+        autoSwitchTracing: options?.autoSwitchTracing ?? true,
+        preserveUndo: true,
+      });
+    },
+    [importBackdropImage],
+  );
+
+  const confirmBackdropReplace = useCallback(() => {
+    const pending = pendingBackdropReplace;
+    if (!pending) return;
+    setPendingBackdropReplace(null);
+    void importBackdropImage(pending.file, {
+      mode: pending.mode,
+      autoSwitchTracing: pending.autoSwitchTracing,
+      preserveUndo: pending.preserveUndo ?? true,
+      clearStreetLayout: true,
+    });
+  }, [importBackdropImage, pendingBackdropReplace]);
+
+  const cancelBackdropReplace = useCallback(() => {
+    setPendingBackdropReplace(null);
+  }, []);
 
   const updateBackdropConfig = useCallback(
     (
@@ -3127,11 +3587,21 @@ export function useMapStudio(): UseMapStudioReturn {
     (
       ring: Vec2[],
       actionVerb: string,
+      holes?: Vec2[][],
     ): { id: string; name: string; isProvince: boolean } | null => {
       if (ring.length < 3) return null;
       const curDoc = docRef.current;
+      const curLayer = resolveActiveZLayer(curDoc);
+      if (curLayer.kind !== 'surface') {
+        showToast(
+          `当前位于「${curLayer.label}」，国家与行省疆域绘制仅在地表层可用`,
+          'warning',
+        );
+        return null;
+      }
       const settings = toolSettingsRef.current;
       const subtractOthers = settings.realmSubtractOthers;
+      const holesPatch = holes && holes.length > 0 ? { holes } : {};
 
       if (settings.territoryEditTarget === 'province') {
         const existingProvinces = curDoc.layers.provinces ?? [];
@@ -3145,6 +3615,7 @@ export function useMapStudio(): UseMapStudioReturn {
               type: 'province:addPolygon',
               provinceId: targetProv.id,
               ring,
+              ...holesPatch,
               mode: 'append',
               smoothPasses: 0,
               subtractOthers,
@@ -3193,6 +3664,7 @@ export function useMapStudio(): UseMapStudioReturn {
             type: 'province:addPolygon',
             provinceId: newProvId,
             ring,
+            ...holesPatch,
             mode: 'append',
             smoothPasses: 0,
             subtractOthers,
@@ -3226,6 +3698,7 @@ export function useMapStudio(): UseMapStudioReturn {
             type: 'realm:addPolygon',
             realmId: existingRealm.id,
             ring,
+            ...holesPatch,
             mode: 'append',
             smoothPasses: 0,
             updateSettlements: true,
@@ -3275,6 +3748,7 @@ export function useMapStudio(): UseMapStudioReturn {
           type: 'realm:addPolygon',
           realmId: newRealmId,
           ring,
+          ...holesPatch,
           mode: 'append',
           smoothPasses: 0,
           updateSettlements: true,
@@ -3294,7 +3768,7 @@ export function useMapStudio(): UseMapStudioReturn {
       setToolSettings((prev) => ({ ...prev, realmBrushTargetId: newRealmId }));
       return { id: newRealmId, name: newRealmName, isProvince: false };
     },
-    [runMutation],
+    [runMutation, showToast],
   );
 
   const appendPolygonDraftPoint = useCallback((point: Vec2) => {
@@ -3345,6 +3819,15 @@ export function useMapStudio(): UseMapStudioReturn {
   }, []);
 
   const commitGeoDraft = useCallback((): boolean => {
+    const curLayer = resolveActiveZLayer(docRef.current);
+    if (curLayer.kind !== 'surface') {
+      showToast(
+        `当前位于「${curLayer.label}」，手绘河湖仅在地表层可用`,
+        'warning',
+      );
+      setGeoDraft([]);
+      return false;
+    }
     const pts = geoDraftRef.current;
     const brushMode = toolSettingsRef.current.terrainBrushMode;
     const geoExt = docRef.current.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
@@ -3462,7 +3945,12 @@ export function useMapStudio(): UseMapStudioReturn {
           );
           return false;
         }
-        const committed = commitRingToActiveTerritory(res.ring, '魔棒吸色圈地');
+        const wandHoles = (res as MagicWandPolygon & { holes?: Vec2[][] }).holes;
+        const committed = commitRingToActiveTerritory(
+          res.ring,
+          '魔棒吸色圈地',
+          wandHoles,
+        );
         if (committed) {
           showToast(
             committed.isProvince
@@ -4903,9 +5391,19 @@ export function useMapStudio(): UseMapStudioReturn {
       setRevision(revisionRef.current);
       setSelection(null);
       setRouteDraft(null);
+      if (targetLayer.kind !== 'surface') {
+        setActiveToolState((prev) =>
+          prev === 'terrain' || prev === 'realm' ? 'select' : prev,
+        );
+        setPolygonDraft([]);
+        setGeoDraft([]);
+      }
       hydrateBackdropForDoc(nextDoc);
       scheduleAutoSave(nextDoc);
-      showToast(`已开启并切换至「${targetLayer.label}」层`, 'success');
+      const displayLayerName = targetLayer.label.endsWith('层')
+        ? targetLayer.label
+        : `${targetLayer.label}层`;
+      showToast(`已开启并切换至「${displayLayerName}」`, 'success');
     },
     [hydrateBackdropForDoc, scheduleAutoSave, showToast, syncUndoFlags],
   );
@@ -4948,10 +5446,24 @@ export function useMapStudio(): UseMapStudioReturn {
       setScene(nextScene);
       setSelection(null);
       setRouteDraft(null);
+      if (target.kind !== 'surface') {
+        setActiveToolState((prev) => {
+          if (prev === 'terrain' || prev === 'realm') {
+            showToast(
+              `已切至「${target.label}」，地形与疆域画笔仅在地表层可用，已自动切回选择工具`,
+              'info',
+            );
+            return 'select';
+          }
+          return prev;
+        });
+        setPolygonDraft([]);
+        setGeoDraft([]);
+      }
       hydrateBackdropForDoc(nextDoc);
       scheduleAutoSave(nextDoc);
     },
-    [hydrateBackdropForDoc, scheduleAutoSave],
+    [hydrateBackdropForDoc, scheduleAutoSave, showToast],
   );
 
   const toggleOnionSkin = useCallback(() => {
@@ -5425,6 +5937,8 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const resetAtlasToSingleDoc = useCallback(
     (nextDoc: MapDocumentV1) => {
+      docGenerationRef.current += 1;
+      savedViewportsByNodeRef.current.clear();
       const nextManifest = createAtlasManifest(nextDoc);
       const nextNodes = { [nextManifest.rootNodeId]: nextDoc };
       atlasManifestRef.current = nextManifest;
@@ -5460,6 +5974,9 @@ export function useMapStudio(): UseMapStudioReturn {
         Object.keys(nextNodes)[0];
       const activeDoc = resolvedId ? nextNodes[resolvedId] : undefined;
       if (!activeDoc || !resolvedId) return;
+
+      docGenerationRef.current += 1;
+      savedViewportsByNodeRef.current.clear();
 
       const normalizedManifest: AtlasManifest = {
         ...nextManifest,
@@ -5537,11 +6054,16 @@ export function useMapStudio(): UseMapStudioReturn {
       setTimelinePlaying(false);
 
       // Persist current node's latest edits + viewport before switching
+      const currentVpState = viewportTransformToState(viewportRef.current);
+      savedViewportsByNodeRef.current.set(activeNodeIdRef.current, {
+        center: [currentVpState.center[0], currentVpState.center[1]],
+        zoom: currentVpState.zoom,
+      });
       const savedCurrentDoc: MapDocumentV1 = {
         ...docRef.current,
         view: {
           ...docRef.current.view,
-          viewport: viewportTransformToState(viewportRef.current),
+          viewport: currentVpState,
         },
       };
       const updatedNodes: Record<string, MapDocumentV1> = {
@@ -5602,15 +6124,53 @@ export function useMapStudio(): UseMapStudioReturn {
       syncUndoFlags();
       syncRealmBrushDefault(targetDoc);
 
-      // Reset viewport cleanly to fit target node
+      // Restore remembered viewport center/zoom (e.g. parent overworld zoom) or fit on first visit
       const vp = viewportRef.current;
-      const fitted = computeSceneFitViewport(
-        nextScene,
-        vp.viewportWidth,
-        vp.viewportHeight,
-        24,
-      );
-      animateViewportTo(fitted, true);
+      const remembered = savedViewportsByNodeRef.current.get(nodeId);
+      if (
+        remembered &&
+        Number.isFinite(remembered.zoom) &&
+        remembered.zoom > 0 &&
+        Number.isFinite(remembered.center[0]) &&
+        Number.isFinite(remembered.center[1])
+      ) {
+        const vw = Math.max(120, vp.viewportWidth || 1280);
+        const vh = Math.max(120, vp.viewportHeight || 720);
+        const targetLayer = resolveActiveZLayer(targetDoc);
+        const targetBd = resolveActiveBackdrop(targetDoc, targetLayer);
+        const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        const maxZ = computeDynamicMaxZoom(
+          nextScene.width,
+          nextScene.height,
+          targetBd,
+          6,
+          undefined,
+          { hasStreetLayout: Boolean(nextScene.streetLayout), dpr },
+        );
+        const minZ = computeDynamicMinZoom(vp, nextScene);
+        const restoredScale = Math.max(minZ, Math.min(maxZ, remembered.zoom));
+        const restoredVp = clampViewportToScene(
+          {
+            tx: vw * 0.5 - remembered.center[0] * restoredScale,
+            ty: vh * 0.5 - remembered.center[1] * restoredScale,
+            scale: restoredScale,
+            viewportWidth: vw,
+            viewportHeight: vh,
+          },
+          nextScene.width,
+          nextScene.height,
+          96,
+        );
+        animateViewportTo(restoredVp, true);
+      } else {
+        const fitted = computeSceneFitViewport(
+          nextScene,
+          vp.viewportWidth,
+          vp.viewportHeight,
+          24,
+        );
+        animateViewportTo(fitted, true);
+      }
       hydrateBackdropForDoc(targetDoc);
       scheduleAutoSave(targetDoc);
     },
@@ -5654,11 +6214,16 @@ export function useMapStudio(): UseMapStudioReturn {
       setTimelinePlaying(false);
 
       const parentNodeId = activeNodeIdRef.current;
+      const parentVpState = viewportTransformToState(viewportRef.current);
+      savedViewportsByNodeRef.current.set(parentNodeId, {
+        center: [parentVpState.center[0], parentVpState.center[1]],
+        zoom: parentVpState.zoom,
+      });
       const parentDoc: MapDocumentV1 = {
         ...docRef.current,
         view: {
           ...docRef.current.view,
-          viewport: viewportTransformToState(viewportRef.current),
+          viewport: parentVpState,
         },
       };
       const parentScene = sceneRef.current;
@@ -6817,13 +7382,24 @@ export function useMapStudio(): UseMapStudioReturn {
       description?: string,
       options?: { closeDrawerOnSuccess?: boolean },
     ) => {
-      if (hasDocumentManualEdits(docRef.current)) {
+      const manifest = atlasManifestRef.current;
+      const allNodes = nodesByIdRef.current;
+      if (hasDocumentManualEdits(docRef.current, manifest, allNodes)) {
+        const childCount = Math.max(
+          Object.keys(manifest.nodes).length - 1,
+          Object.keys(allNodes).length - 1,
+        );
+        const childWarning =
+          childCount > 0
+            ? `（同时将不可撤销地清空已展开的 ${childCount} 张子地图及城池精修内容）`
+            : '';
         setPendingRegenerate({
           seed,
           params: { ...params },
           description:
-            description ??
-            '当前地图包含手动编辑、时间线快照或自定义标注，重新生成将覆盖这些修改。建议先导出 .worldmap.json 备份。',
+            description
+              ? `${description}${childWarning}`
+              : `当前地图包含手动编辑、已展开子地图、时间线快照或自定义标注，重新生成将覆盖这些修改${childWarning}。建议先导出 .worldmap.zip / .worldmap.json 备份。`,
           closeDrawerOnSuccess: options?.closeDrawerOnSuccess,
         });
         return;
@@ -6905,16 +7481,48 @@ export function useMapStudio(): UseMapStudioReturn {
     setHighlightColors(new Map());
   }, []);
 
-  const setActiveTool = useCallback((tool: StudioTool) => {
-    setActiveToolState(tool);
-    setRouteDraft(null);
-    if (tool !== 'realm') {
+  const setGenerateDrawerOpenSafe = useCallback((open: boolean) => {
+    setGenerateDrawerOpen(open);
+    if (open) {
+      setActiveToolState('select');
+      setRouteDraft(null);
       setPolygonDraft([]);
-    }
-    if (tool !== 'terrain') {
       setGeoDraft([]);
     }
   }, []);
+
+  const setSelectionSafe = useCallback((sel: EntitySelection | null) => {
+    setSelection(sel);
+    if (sel !== null) {
+      setLayersSearchOpen(false);
+    }
+  }, []);
+
+  const setActiveTool = useCallback(
+    (tool: StudioTool) => {
+      const curLayer = resolveActiveZLayer(docRef.current);
+      if (curLayer.kind !== 'surface' && (tool === 'terrain' || tool === 'realm')) {
+        showToast(
+          `当前位于「${curLayer.label}」，地形与势力疆域画笔仅在地表层可用（避免误涂毁坏地表大陆与版图）`,
+          'warning',
+        );
+        setActiveToolState('select');
+        return;
+      }
+      setActiveToolState(tool);
+      if (tool !== 'select') {
+        setGenerateDrawerOpen(false);
+      }
+      setRouteDraft(null);
+      if (tool !== 'realm') {
+        setPolygonDraft([]);
+      }
+      if (tool !== 'terrain') {
+        setGeoDraft([]);
+      }
+    },
+    [showToast],
+  );
 
   const updateToolSettings = useCallback((patch: Partial<ToolSettings>) => {
     const prevTerrainMode = toolSettingsRef.current.terrainBrushMode;
@@ -7410,24 +8018,86 @@ export function useMapStudio(): UseMapStudioReturn {
           }
           const docs = baseDocs.map((bm) => baseMapToMapDocument(bm));
           const rootDoc = docs[0];
+          const rootWorldKey = baseDocs[0].worldKey ?? 'main';
           const manifest = createAtlasManifest(rootDoc, {
-            worldKey: baseDocs[0].worldKey ?? 'main',
+            worldKey: rootWorldKey,
           });
           const nodeMap: Record<string, MapDocumentV1> = {
             [manifest.rootNodeId]: rootDoc,
           };
+
+          // Preserve multi-node atlas hierarchy from wms.atlas metadata or hierarchical `::` worldKeys
+          const assignedNodeIds: string[] = [manifest.rootNodeId];
+          const worldKeyToNodeId = new Map<string, string>([
+            [rootWorldKey, manifest.rootNodeId],
+          ]);
+          const usedNodeIds = new Set<string>([manifest.rootNodeId]);
+
           for (let i = 1; i < docs.length; i++) {
-            const nid = `node_${i}`;
-            nodeMap[nid] = docs[i];
+            const atlasExt = docs[i].extensions?.['wms.atlas'] as
+              | { nodeId?: string; parentNodeId?: string; parentAnchorRef?: MapNodeParentAnchorRef; generatorId?: string }
+              | undefined;
+            let candidateId =
+              typeof atlasExt?.nodeId === 'string' && atlasExt.nodeId.trim().length > 0
+                ? atlasExt.nodeId.trim()
+                : `node_${i}`;
+            while (usedNodeIds.has(candidateId)) {
+              candidateId = `${candidateId}_${i}`;
+            }
+            usedNodeIds.add(candidateId);
+            assignedNodeIds.push(candidateId);
+            const wk = baseDocs[i].worldKey ?? `${rootWorldKey}::${candidateId}`;
+            if (!worldKeyToNodeId.has(wk)) {
+              worldKeyToNodeId.set(wk, candidateId);
+            }
+          }
+
+          for (let i = 1; i < docs.length; i++) {
+            const nid = assignedNodeIds[i];
+            const childDoc = docs[i];
+            const wk = baseDocs[i].worldKey ?? `${rootWorldKey}::${nid}`;
+            const atlasExt = childDoc.extensions?.['wms.atlas'] as
+              | {
+                  parentNodeId?: string;
+                  parentAnchorRef?: MapNodeParentAnchorRef;
+                  generatorId?: string;
+                }
+              | undefined;
+
+            let resolvedParentId = manifest.rootNodeId;
+            if (
+              typeof atlasExt?.parentNodeId === 'string' &&
+              usedNodeIds.has(atlasExt.parentNodeId) &&
+              atlasExt.parentNodeId !== nid
+            ) {
+              resolvedParentId = atlasExt.parentNodeId;
+            } else if (wk.includes('::')) {
+              const segments = wk.split('::');
+              for (let cut = segments.length - 1; cut >= 1; cut -= 1) {
+                const prefix = segments.slice(0, cut).join('::');
+                const matchedParent = worldKeyToNodeId.get(prefix);
+                if (matchedParent && matchedParent !== nid) {
+                  resolvedParentId = matchedParent;
+                  break;
+                }
+              }
+            }
+
+            nodeMap[nid] = childDoc;
             manifest.nodes[nid] = {
               nodeId: nid,
-              worldKey: baseDocs[i].worldKey ?? `main::${nid}`,
-              title: docs[i].meta.title,
-              parentNodeId: manifest.rootNodeId,
-              scaleKind: docs[i].scaleKind ?? 'settlement',
-              metersPerUnit: docs[i].coordinateSystem.scale.unitsPerLogicalUnit * 1000,
-              seed: docs[i].generator.seed,
-              generatorId: 'child-skeleton',
+              worldKey: wk,
+              title: childDoc.meta.title,
+              parentNodeId: resolvedParentId,
+              ...(atlasExt?.parentAnchorRef
+                ? { parentAnchorRef: atlasExt.parentAnchorRef }
+                : {}),
+              scaleKind: childDoc.scaleKind ?? 'settlement',
+              metersPerUnit: inferMetersPerUnitFromScale(
+                childDoc.coordinateSystem.scale,
+              ),
+              seed: childDoc.generator.seed,
+              generatorId: atlasExt?.generatorId ?? 'child-skeleton',
               status: 'materialized',
             };
           }
@@ -7533,7 +8203,7 @@ export function useMapStudio(): UseMapStudioReturn {
           .flat()
           .find((p) => p.id === hit.entityId);
         if (pin) {
-          setSelection({ layer: 'overlays', entityId: pin.id });
+          setSelectionSafe({ layer: 'overlays', entityId: pin.id });
           bridgeRef.current?.emit('overlay:click', {
             pin,
             canvasPoint: hit.worldPoint,
@@ -7548,7 +8218,7 @@ export function useMapStudio(): UseMapStudioReturn {
           (p) => p.id === hit.entityId,
         );
         if (prov) {
-          setSelection({ layer: 'provinces', entityId: prov.id });
+          setSelectionSafe({ layer: 'provinces', entityId: prov.id });
           return;
         }
       }
@@ -7570,7 +8240,7 @@ export function useMapStudio(): UseMapStudioReturn {
       if (matchedLayer && hit.entityId) {
         const entity = resolveEntityObject(docRef.current, matchedLayer, hit.entityId);
         if (entity) {
-          setSelection({ layer: matchedLayer as SelectableLayer, entityId: hit.entityId });
+          setSelectionSafe({ layer: matchedLayer as SelectableLayer, entityId: hit.entityId });
           bridgeRef.current?.emit('entity:click', {
             layer: matchedLayer,
             entityId: hit.entityId,
@@ -7583,13 +8253,13 @@ export function useMapStudio(): UseMapStudioReturn {
         }
       }
 
-      setSelection(null);
+      setSelectionSafe(null);
       bridgeRef.current?.emit('canvas:click', {
         canvasPoint: hit.worldPoint,
         terrainInfo: hit.terrainInfo,
       });
     },
-    [],
+    [setSelectionSafe],
   );
 
   // Hydrate latest local draft from IndexedDB in editor mode when no explicit URL seed was requested
@@ -8121,6 +8791,10 @@ export function useMapStudio(): UseMapStudioReturn {
           setPendingRegenerate(null);
           return;
         }
+        if (pendingBackdropReplace) {
+          setPendingBackdropReplace(null);
+          return;
+        }
         if (layersSearchOpen) {
           setLayersSearchOpen(false);
           return;
@@ -8206,8 +8880,52 @@ export function useMapStudio(): UseMapStudioReturn {
         return;
       }
 
-      // Tab: toggle zen canvas mode
+      // Tab: toggle zen canvas mode ONLY when no modal/dialog is open and focus is not on an interactive control
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const domDoc = typeof window !== 'undefined' ? window.document : undefined;
+        const hasOpenModal =
+          importExportOpen ||
+          aiExtractOpen ||
+          cityBlueprintModalState.open ||
+          pendingRegenerate !== null ||
+          pendingSnapshotSwitch !== null ||
+          pendingBackdropReplace !== null ||
+          scalePopoverOpen ||
+          Boolean(
+            domDoc?.querySelector(
+              '[role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+            ),
+          );
+        const activeEl = (domDoc?.activeElement as HTMLElement | null) ?? null;
+        const isInteractiveTarget = (el: HTMLElement | null): boolean => {
+          if (!el) return false;
+          const tag = el.tagName;
+          if (
+            tag === 'INPUT' ||
+            tag === 'TEXTAREA' ||
+            tag === 'SELECT' ||
+            tag === 'BUTTON' ||
+            tag === 'A' ||
+            el.isContentEditable
+          ) {
+            return true;
+          }
+          if (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1') {
+            return true;
+          }
+          return Boolean(
+            el.closest(
+              'button, a, input, textarea, select, [tabindex]:not([tabindex="-1"]), [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+            ),
+          );
+        };
+        if (
+          hasOpenModal ||
+          isInteractiveTarget(target) ||
+          isInteractiveTarget(activeEl)
+        ) {
+          return;
+        }
         e.preventDefault();
         setPanelsHidden((prev) => !prev);
         return;
@@ -8256,6 +8974,7 @@ export function useMapStudio(): UseMapStudioReturn {
         !cityBlueprintModalState.open &&
         !importExportOpen &&
         !pendingRegenerate &&
+        !pendingBackdropReplace &&
         !pendingSnapshotSwitch
       ) {
         const curStub = atlasManifestRef.current.nodes[activeNodeIdRef.current];
@@ -8315,6 +9034,7 @@ export function useMapStudio(): UseMapStudioReturn {
     layersSearchOpen,
     navigateToParentNode,
     openLayersSearch,
+    pendingBackdropReplace,
     pendingRegenerate,
     pendingSnapshotSwitch,
     popGeoDraftPoint,
@@ -8425,6 +9145,10 @@ export function useMapStudio(): UseMapStudioReturn {
     pinVisibleBackdropTiles,
     loadBackdropHighResImage,
     importBackdropImage,
+    pendingBackdropReplace,
+    requestReplaceCityBackdrop,
+    confirmBackdropReplace,
+    cancelBackdropReplace,
     updateBackdropConfig,
     removeBackdropImage,
     switchToTracingOverlay,
@@ -8486,11 +9210,11 @@ export function useMapStudio(): UseMapStudioReturn {
     isReadOnly,
     controls: configRef.current.controls,
     leftPanelOpen: generateDrawerOpen,
-    setLeftPanelOpen: setGenerateDrawerOpen,
+    setLeftPanelOpen: setGenerateDrawerOpenSafe,
     leftPanelTab,
     setLeftPanelTab,
     generateDrawerOpen,
-    setGenerateDrawerOpen,
+    setGenerateDrawerOpen: setGenerateDrawerOpenSafe,
     layersSearchOpen,
     setLayersSearchOpen,
     layersSearchFocusToken,
@@ -8535,7 +9259,7 @@ export function useMapStudio(): UseMapStudioReturn {
     routeDraft,
     setRouteDraft,
     selection,
-    setSelection,
+    setSelection: setSelectionSafe,
     hoveredEntityId,
     setHoveredEntityId,
     highlightedEntityIds,

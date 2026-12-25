@@ -22,8 +22,9 @@ const LOCAL_FIXTURE_MIME: Record<string, string> = {
 };
 
 /**
- * Dev/preview-only, read-only access to the git-ignored `.local-fixtures/` folder.
- * Never copied into `dist/`, never placed in `public/`. Traversal-safe; 404 when absent.
+ * Dev-only, read-only access to the git-ignored `.local-fixtures/` folder.
+ * Never mounted in `vite preview`, never copied into `dist/`, never placed in `public/`.
+ * Traversal-safe and fully non-blocking (async `fs.promises` + stream); 404 when absent.
  */
 function localFixturesPlugin(): Plugin {
   const handler = (
@@ -38,8 +39,11 @@ function localFixturesPlugin(): Plugin {
       return;
     }
     const deny = (code: number): void => {
-      res.statusCode = code;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      if (res.writableEnded) return;
+      if (!res.headersSent) {
+        res.statusCode = code;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      }
       res.end(code === 403 ? 'Forbidden' : 'Not Found');
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -64,46 +68,46 @@ function localFixturesPlugin(): Plugin {
       deny(403);
       return;
     }
-    try {
-      if (!fs.existsSync(LOCAL_FIXTURES_ROOT)) {
+
+    void (async () => {
+      try {
+        const rootReal = await fs.promises.realpath(LOCAL_FIXTURES_ROOT);
+        const target = path.resolve(rootReal, rel);
+        if (target !== rootReal && !target.startsWith(rootReal + path.sep)) {
+          deny(403);
+          return;
+        }
+        const real = await fs.promises.realpath(target);
+        if (!real.startsWith(rootReal + path.sep)) {
+          deny(403);
+          return;
+        }
+        const stat = await fs.promises.stat(real);
+        if (!stat.isFile()) {
+          deny(404);
+          return;
+        }
+        const mime =
+          LOCAL_FIXTURE_MIME[path.extname(real).toLowerCase()] ?? 'application/octet-stream';
+        res.statusCode = 200;
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Cache-Control', 'no-store');
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(real);
+        stream.on('error', () => deny(404));
+        stream.pipe(res);
+      } catch {
         deny(404);
-        return;
       }
-      const rootReal = fs.realpathSync(LOCAL_FIXTURES_ROOT);
-      const target = path.resolve(rootReal, rel);
-      if (target !== rootReal && !target.startsWith(rootReal + path.sep)) {
-        deny(403);
-        return;
-      }
-      if (!fs.existsSync(target)) {
-        deny(404);
-        return;
-      }
-      const real = fs.realpathSync(target);
-      if (!real.startsWith(rootReal + path.sep) || !fs.statSync(real).isFile()) {
-        deny(404);
-        return;
-      }
-      const mime =
-        LOCAL_FIXTURE_MIME[path.extname(real).toLowerCase()] ?? 'application/octet-stream';
-      res.statusCode = 200;
-      res.setHeader('Content-Type', mime);
-      res.setHeader('Cache-Control', 'no-store');
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-      res.end(fs.readFileSync(real));
-    } catch {
-      deny(404);
-    }
+    })();
   };
   return {
     name: 'wms-local-fixtures-readonly',
     configureServer(server) {
-      server.middlewares.use(handler);
-    },
-    configurePreviewServer(server) {
       server.middlewares.use(handler);
     },
   };

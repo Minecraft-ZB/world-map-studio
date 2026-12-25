@@ -41,7 +41,7 @@ import {
   encodeImageBlobToWebp,
   fitDimensionsWithinEdge,
 } from './imageTilePyramid';
-import type { BinaryBlobStore } from './indexedDbStorage';
+import { computeBlobHash, type BinaryBlobBatchEntry, type BinaryBlobStore } from './indexedDbStorage';
 import {
   extensionFromMimeType,
   isZipFileBlob,
@@ -653,6 +653,8 @@ export interface ImportWorldMapFileOptions {
   blobStore?: BinaryBlobStore;
   maxJsonBytes?: number;
   maxZipBytes?: number;
+  maxAssetEntryBytes?: number;
+  maxTotalUncompressedBytes?: number;
   verifyAssetCrc?: boolean;
 }
 
@@ -1051,15 +1053,39 @@ export async function importWorldMapFile(
     try {
       const unpacked = await unpackWorldMapZip(file, {
         maxJsonEntryBytes: options?.maxJsonBytes,
+        maxAssetEntryBytes: options?.maxAssetEntryBytes,
+        maxTotalUncompressedBytes: options?.maxTotalUncompressedBytes,
         verifyAssetCrc: options?.verifyAssetCrc,
       });
 
-      if (options?.blobStore) {
+      if (options?.blobStore && unpacked.assets.size > 0) {
+        const sha256HexPattern = /^[a-f0-9]{64}$/i;
+        const verifiedEntries: BinaryBlobBatchEntry[] = [];
         for (const [hash, assetBlob] of unpacked.assets.entries()) {
-          await options.blobStore.putBlob(hash, assetBlob, {
-            mimeType: assetBlob.type || 'application/octet-stream',
-            byteSize: assetBlob.size,
+          if (sha256HexPattern.test(hash)) {
+            const actualHash = await computeBlobHash(assetBlob);
+            if (actualHash.toLowerCase() !== hash.toLowerCase()) {
+              throw new StorageAdapterError(
+                'INVALID_DOCUMENT',
+                `导入归档资产 "${hash}" SHA-256 哈希校验失败，已阻止写入共享资产池。`,
+              );
+            }
+          }
+          verifiedEntries.push({
+            hash,
+            blob: assetBlob,
+            meta: {
+              mimeType: assetBlob.type || 'application/octet-stream',
+              byteSize: assetBlob.size,
+            },
           });
+        }
+        if (typeof options.blobStore.putBlobsBatch === 'function') {
+          await options.blobStore.putBlobsBatch(verifiedEntries);
+        } else {
+          for (const entry of verifiedEntries) {
+            await options.blobStore.putBlob(entry.hash, entry.blob, entry.meta);
+          }
         }
       }
 

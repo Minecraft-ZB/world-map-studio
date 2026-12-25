@@ -36,6 +36,7 @@ import {
   type RealmEntity,
   type RealmType,
   type RouteEntity,
+  type SettlementEntity,
   type SettlementKind,
   type SingleWorldMutation,
   type TerrainModifyMutation,
@@ -227,6 +228,65 @@ export function mapDocumentToBaseMap(
     realmToRegionIds[realm.id] = [regionId];
     for (let c = 0; c < realm.cellIds.length; c++) {
       cellToRegionId[String(realm.cellIds[c])] = regionId;
+    }
+  }
+
+  // 1b. Preserve historically dissolved or future-era realms from timeline snapshots so
+  //     scrubbing to any earlier or later tick has full region geometry in baseMap.regions.
+  const allSnapshots: TimelineSnapshot[] = [doc.timeline.base, ...doc.timeline.snapshots];
+  for (let s = 0; s < allSnapshots.length; s++) {
+    const snap = allSnapshots[s];
+    const missingRealms = snap.state.layers.realms.filter(
+      (r) => !regionGeometries[makeRealmRegionId(r.id)],
+    );
+    if (missingRealms.length === 0) continue;
+
+    const snapDoc: MapDocumentV1 = {
+      ...doc,
+      overrides: snap.state.overrides,
+      layers: snap.state.layers,
+    };
+    const snapScene = buildRenderScene(snapDoc);
+    const snapSceneRealmById = new Map(snapScene.realms.map((r) => [r.id, r]));
+
+    for (let m = 0; m < missingRealms.length; m++) {
+      const realm = missingRealms[m];
+      const regionId = makeRealmRegionId(realm.id);
+      if (regionGeometries[regionId]) continue;
+
+      const rendered = snapSceneRealmById.get(realm.id);
+      const center: [number, number] = rendered
+        ? [rendered.labelAnchor[0], rendered.labelAnchor[1]]
+        : [realm.labelAnchor[0], realm.labelAnchor[1]];
+      const tags = ['realm', realm.type, 'historical'];
+      let polygons: [number, number][][][];
+      if (rendered && rendered.polygons.length > 0) {
+        polygons = clonePolygons(rendered.polygons);
+      } else if (realm.geometry) {
+        polygons =
+          realm.geometry.type === 'Polygon'
+            ? clonePolygons([realm.geometry.coordinates])
+            : clonePolygons(realm.geometry.coordinates);
+      } else {
+        polygons = [];
+      }
+
+      regions.push({
+        regionId,
+        name: realm.name,
+        center,
+        tags,
+      });
+      regionGeometries[regionId] = {
+        regionId,
+        name: realm.name,
+        center: [center[0], center[1]],
+        polygons,
+        cellIds: rendered ? [...rendered.cellIds] : [],
+        realmId: realm.id,
+        tags: [...tags],
+      };
+      realmToRegionIds[realm.id] = [regionId];
     }
   }
 
@@ -605,6 +665,68 @@ export function baseMapToMapDocument(
     if (options?.themeId !== undefined) {
       restored.view.themeId = options.themeId;
     }
+
+    // Merge host-added or host-updated `baseMap.places` into `restored.layers.settlements`
+    // while preserving all original studio realms, provinces, routes, wms.* extensions,
+    // zLayers, and metric/imperial coordinateSystem.scale losslessly.
+    const validRealmIds = new Set(restored.layers.realms.map((r) => r.id));
+    const regionToRealmId = new Map<string, string>();
+    const storedRegions = baseMap.geometry.regionGeometries;
+    for (const rid of Object.keys(storedRegions)) {
+      const entry = storedRegions[rid];
+      if (entry?.realmId && validRealmIds.has(entry.realmId)) {
+        regionToRealmId.set(rid, entry.realmId);
+      }
+    }
+    if (baseMap.geometry.realmToRegionIds) {
+      for (const [realmId, rids] of Object.entries(baseMap.geometry.realmToRegionIds)) {
+        if (!validRealmIds.has(realmId) || !Array.isArray(rids)) continue;
+        for (const rid of rids) {
+          if (!regionToRealmId.has(rid)) {
+            regionToRealmId.set(rid, realmId);
+          }
+        }
+      }
+    }
+
+    const settlementById = new Map<string, SettlementEntity>();
+    for (let i = 0; i < restored.layers.settlements.length; i++) {
+      const s = restored.layers.settlements[i];
+      settlementById.set(s.id, s);
+    }
+
+    for (let i = 0; i < baseMap.places.length; i++) {
+      const place = baseMap.places[i];
+      const existing = settlementById.get(place.placeId);
+      const mappedRealmId =
+        place.regionId !== undefined ? (regionToRealmId.get(place.regionId) ?? null) : null;
+
+      if (existing) {
+        existing.name = place.name;
+        existing.position = [place.coord[0], place.coord[1]];
+        if (place.kind !== undefined && VALID_SETTLEMENT_KIND_SET.has(place.kind)) {
+          existing.kind = place.kind as SettlementKind;
+        }
+        if (place.regionId !== undefined && mappedRealmId !== null) {
+          existing.realmId = mappedRealmId;
+        }
+      } else {
+        const kind = normalizeSettlementKind(place.kind);
+        const added: SettlementEntity = {
+          id: place.placeId,
+          name: place.name,
+          kind,
+          status: kind === 'ruin' ? 'ruined' : 'thriving',
+          position: [place.coord[0], place.coord[1]],
+          realmId: mappedRealmId,
+          importance: kind === 'capital' ? 5 : kind === 'city' ? 4 : 3,
+          source: 'manual',
+        };
+        restored.layers.settlements.push(added);
+        settlementById.set(added.id, added);
+      }
+    }
+
     return restored;
   }
 
@@ -711,6 +833,7 @@ function mapTerrainModifyOp(mut: TerrainModifyMutation): TerrainMutationOp {
     case 'set_biome':
       return 'biome_change';
     case 'set_elevation':
+    case 'smooth':
       return 'terraforming';
   }
 }
@@ -815,7 +938,24 @@ export function mapDocumentToSnapshotAtTick(
       ? `${activeSnap.era} · ${activeSnap.label}`
       : activeSnap?.label);
 
-  // Build faction roster across current + historical snapshots (mark vanished realms dissolved)
+  // Reconcile unsaved live edits in `doc.layers` onto the active snapshot tick so
+  // `baseMap` and `snapshot` never suffer split-brain across multi-snapshot exports.
+  const timelineStates: Array<{
+    tick: number;
+    suffix: string;
+    layers: MapDocumentV1['layers'];
+  }> = orderedSnapshots.map((snap, idx) => ({
+    tick: originTick + idx * tickStep,
+    suffix: orderedSnapshots.length === 1 ? 'current' : snap.id,
+    layers: idx === activeSnapshotIdx ? doc.layers : snap.state.layers,
+  }));
+
+  const baseLayers = timelineStates[0].layers;
+  const baseRealmIds = new Set<string>(baseLayers.realms.map((r) => r.id));
+
+  // Build faction roster across current + historical snapshots (mark vanished realms dissolved).
+  // CRITICAL blind-play invariant: `territoryIds` ONLY reflects ownership at `originTick` (`baseLayers`)
+  // so future-founded realms NEVER leak as `sovereign` at `tick = 0` when `spoilers: false`.
   const totalRealmArea = Math.max(
     1,
     scene.realms.reduce((sum, r) => sum + r.area, 0),
@@ -838,7 +978,7 @@ export function mapDocumentToSnapshotAtTick(
       scaleTier: inferScaleTier(realm.type, areaRatio),
       scaleWeight: Number(areaRatio.toFixed(4)),
       dissolved,
-      territoryIds: dissolved ? [] : [regionId],
+      territoryIds: baseRealmIds.has(realm.id) ? [regionId] : [],
     };
     if (worldKey !== undefined) {
       info.worldKey = worldKey;
@@ -846,8 +986,8 @@ export function mapDocumentToSnapshotAtTick(
     factionById.set(realm.id, info);
   };
 
-  for (let s = 0; s < orderedSnapshots.length; s++) {
-    const snapRealms = orderedSnapshots[s].state.layers.realms;
+  for (let s = 0; s < timelineStates.length; s++) {
+    const snapRealms = timelineStates[s].layers.realms;
     for (let r = 0; r < snapRealms.length; r++) {
       const realm = snapRealms[r];
       if (!currentRealmIds.has(realm.id) && !factionById.has(realm.id)) {
@@ -859,17 +999,44 @@ export function mapDocumentToSnapshotAtTick(
     upsertFaction(doc.layers.realms[r], false);
   }
 
-  // Emit territory control deltas & route deltas across timeline snapshots (plus current doc state)
+  // Emit territory control deltas (with explicit unclaimed baselines & dissolution clears)
+  // and route deltas (with explicit `abandoned` tombstones for deleted routes).
   const territories: TerritoryControlDelta[] = [];
   const routes: RouteDelta[] = [];
 
-  const appendStateLayers = (
-    layers: MapDocumentV1['layers'],
-    stateTick: number,
-    suffix: string,
-  ) => {
+  const allRealmIds = new Set<string>();
+  for (let s = 0; s < timelineStates.length; s++) {
+    for (const realm of timelineStates[s].layers.realms) {
+      allRealmIds.add(realm.id);
+    }
+  }
+
+  const buildRouteWaypoints = (route: RouteEntity): RouteDelta['waypoints'] =>
+    route.waypoints.map((pt, idx) => {
+      const wp: RouteDelta['waypoints'][number] = {
+        coord: [pt[0], pt[1]],
+      };
+      if (idx === 0 && route.fromId) {
+        wp.placeId = route.fromId;
+      } else if (idx === route.waypoints.length - 1 && route.toId) {
+        wp.placeId = route.toId;
+      }
+      if (worldKey !== undefined) {
+        wp.worldKey = worldKey;
+      }
+      return wp;
+    });
+
+  let prevRealmIds = new Set<string>();
+  let prevRoutesById = new Map<string, RouteEntity>();
+
+  for (let s = 0; s < timelineStates.length; s++) {
+    const { tick: stateTick, suffix, layers } = timelineStates[s];
+    const currRealmIds = new Set<string>();
+
     for (let r = 0; r < layers.realms.length; r++) {
       const realm = layers.realms[r];
+      currRealmIds.add(realm.id);
       const delta: TerritoryControlDelta = {
         id: `terr::${suffix}::${realm.id}`,
         tick: stateTick,
@@ -883,30 +1050,55 @@ export function mapDocumentToSnapshotAtTick(
       territories.push(delta);
     }
 
+    if (s === 0) {
+      // Explicitly mark future-founded realms as unclaimed (`orgId: null`) at `originTick`
+      // so blind-play evaluation at `originTick` never falls back to future ownership.
+      for (const realmId of allRealmIds) {
+        if (!currRealmIds.has(realmId)) {
+          const unclaimedDelta: TerritoryControlDelta = {
+            id: `terr::${suffix}::unclaimed::${realmId}`,
+            tick: stateTick,
+            regionId: makeRealmRegionId(realmId),
+            orgId: null,
+            controlKind: 'sovereign',
+            visibility: 'public',
+            playerVisible: true,
+          };
+          if (worldKey !== undefined) unclaimedDelta.worldKey = worldKey;
+          territories.push(unclaimedDelta);
+        }
+      }
+    } else {
+      // Emit explicit relinquishment deltas for realms dissolved between `s - 1` and `s`
+      for (const prevId of prevRealmIds) {
+        if (!currRealmIds.has(prevId)) {
+          const clearDelta: TerritoryControlDelta = {
+            id: `terr::${suffix}::dissolved::${prevId}`,
+            tick: stateTick,
+            regionId: makeRealmRegionId(prevId),
+            orgId: null,
+            controlKind: 'sovereign',
+            visibility: 'public',
+            playerVisible: true,
+          };
+          if (worldKey !== undefined) clearDelta.worldKey = worldKey;
+          territories.push(clearDelta);
+        }
+      }
+    }
+
+    const currRoutesById = new Map<string, RouteEntity>();
     for (let k = 0; k < layers.routes.length; k++) {
       const route = layers.routes[k];
+      currRoutesById.set(route.id, route);
       const status = mapStudioRouteStatus(route.status);
-      const waypoints = route.waypoints.map((pt, idx) => {
-        const wp: RouteDelta['waypoints'][number] = {
-          coord: [pt[0], pt[1]],
-        };
-        if (idx === 0 && route.fromId) {
-          wp.placeId = route.fromId;
-        } else if (idx === route.waypoints.length - 1 && route.toId) {
-          wp.placeId = route.toId;
-        }
-        if (worldKey !== undefined) {
-          wp.worldKey = worldKey;
-        }
-        return wp;
-      });
       const routeDelta: RouteDelta = {
         id: `route::${suffix}::${route.id}`,
         routeId: route.id,
         tick: stateTick,
         kind: route.kind,
         name: route.name,
-        waypoints,
+        waypoints: buildRouteWaypoints(route),
         status,
         progress: status === 'building' ? 0.5 : 1,
         visibility: 'public',
@@ -915,16 +1107,31 @@ export function mapDocumentToSnapshotAtTick(
       if (worldKey !== undefined) routeDelta.worldKey = worldKey;
       routes.push(routeDelta);
     }
-  };
 
-  if (orderedSnapshots.length > 1) {
-    for (let s = 0; s < orderedSnapshots.length; s++) {
-      const snap = orderedSnapshots[s];
-      const snapTick = originTick + s * tickStep;
-      appendStateLayers(snap.state.layers, snapTick, snap.id);
+    // Emit explicit tombstone RouteDelta (`status: 'abandoned'`) for any route deleted since `s - 1`
+    if (s > 0) {
+      for (const [prevRouteId, prevRoute] of prevRoutesById.entries()) {
+        if (!currRoutesById.has(prevRouteId)) {
+          const tombstone: RouteDelta = {
+            id: `route::${suffix}::removed::${prevRoute.id}`,
+            routeId: prevRoute.id,
+            tick: stateTick,
+            kind: prevRoute.kind,
+            name: prevRoute.name,
+            waypoints: buildRouteWaypoints(prevRoute),
+            status: 'abandoned',
+            progress: 0,
+            visibility: 'public',
+            playerVisible: true,
+          };
+          if (worldKey !== undefined) tombstone.worldKey = worldKey;
+          routes.push(tombstone);
+        }
+      }
     }
-  } else {
-    appendStateLayers(doc.layers, originTick, 'current');
+
+    prevRealmIds = currRealmIds;
+    prevRoutesById = currRoutesById;
   }
 
   // Terrain mutations from event log

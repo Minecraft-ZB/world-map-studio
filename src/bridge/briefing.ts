@@ -504,13 +504,13 @@ export function describeLocationAtTick(
   if (matchedMutations.length > 0) {
     if (locale === 'en') {
       const items = matchedMutations.map((m) => {
-        const opText = TERRAIN_OP_LABELS_EN[m.op];
+        const opText = TERRAIN_OP_LABELS_EN[m.op] ?? 'terrain alteration';
         return m.label.trim().length > 0 ? `${opText} "${m.label.trim()}"` : opText;
       });
       envClauses.push(`Nearby terrain changes: ${items.join(', ')}`);
     } else {
       const items = matchedMutations.map((m) => {
-        const opText = TERRAIN_OP_LABELS_ZH[m.op];
+        const opText = TERRAIN_OP_LABELS_ZH[m.op] ?? '地形改造';
         const trimmedLabel = m.label.trim();
         if (trimmedLabel.length === 0) return opText;
         return trimmedLabel.includes(opText) ? `「${trimmedLabel}」` : `${opText}「${trimmedLabel}」`;

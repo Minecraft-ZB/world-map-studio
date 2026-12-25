@@ -351,6 +351,22 @@ function buildRouteSvg(
     parts.push(
       `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.82" stroke-width="${fmt(theme.routes.seaLaneWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
+    // Subtle nautical waypoint beads on active sea lanes (matches Canvas 2D drawSeaLane)
+    if (route.status === 'active') {
+      const beads = sampleRouteAlongArc(smoothed, 44, 22);
+      if (beads.length > 0) {
+        const beadR = fmt(Math.max(1.2, theme.routes.seaLaneWidth * 0.9));
+        const circles = beads
+          .map(
+            (b) =>
+              `<circle cx="${fmt(b.point[0])}" cy="${fmt(b.point[1])}" r="${beadR}"/>`,
+          )
+          .join('');
+        parts.push(
+          `<g data-route-detail="sea-beads" fill="${color}" fill-opacity="0.82">${circles}</g>`,
+        );
+      }
+    }
   } else if (route.kind === 'air_lane' && airGeom) {
     const color = sanitizeColor(
       isDisrupted
@@ -393,6 +409,28 @@ function buildRouteSvg(
           fmt,
         ),
       );
+    }
+    // Subtle directional flight chevrons on long active corridors (matches Canvas 2D drawAirLane)
+    if (route.status === 'active' && airGeom.totalLength >= 220) {
+      const chevrons = sampleRouteAlongArc(airGeom.airArc, 96, 52);
+      const midDist = airGeom.totalLength * 0.5;
+      const sz = 4.0;
+      let chevD = '';
+      for (const c of chevrons) {
+        if (Math.abs(c.distance - midDist) < 28) continue;
+        const backX = c.point[0] - Math.cos(c.angle) * sz;
+        const backY = c.point[1] - Math.sin(c.angle) * sz;
+        const lx = backX + c.normal[0] * sz * 0.65;
+        const ly = backY + c.normal[1] * sz * 0.65;
+        const rx = backX - c.normal[0] * sz * 0.65;
+        const ry = backY - c.normal[1] * sz * 0.65;
+        chevD += `M${fmt(lx)},${fmt(ly)}L${fmt(c.point[0])},${fmt(c.point[1])}L${fmt(rx)},${fmt(ry)}`;
+      }
+      if (chevD) {
+        parts.push(
+          `<path data-route-detail="air-chevrons" d="${chevD}" fill="none" stroke="${color}" stroke-opacity="0.78" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`,
+        );
+      }
     }
   } else {
     // road
@@ -807,24 +845,49 @@ export function exportToSvg(
       `<clipPath id="wms-backdrop-clip"><rect x="${fmt(bdBounds[0])}" y="${fmt(bdBounds[1])}" width="${fmt(Math.max(0, bdBounds[2] - bdBounds[0]))}" height="${fmt(Math.max(0, bdBounds[3] - bdBounds[1]))}"/></clipPath>`,
     );
   }
-  const hasStreetLayout = Boolean(scene.streetLayout);
-  const activeZLayerId = scene.activeZLayerId ?? doc.view.activeZLayerId ?? 'surface';
+  const activeZLayerId =
+    scene.activeZLayerId && scene.activeZLayerId !== 'surface'
+      ? scene.activeZLayerId
+      : doc.view.activeZLayerId ?? scene.activeZLayerId ?? 'surface';
   const activeZLayer =
     activeZLayerId !== 'surface'
       ? doc.zLayers?.find((l) => l.id === activeZLayerId) ?? null
       : null;
-  const isFloorZLayer = activeZLayer?.kind === 'floor';
-  const effectiveRoutes = isFloorZLayer
-    ? activeZLayer.routes ?? []
+  const activeZKind =
+    activeZLayer?.kind ??
+    (activeZLayerId.toLowerCase() === 'bathymetry'
+      ? 'bathymetry'
+      : activeZLayerId.toLowerCase() === 'subterranean'
+        ? 'subterranean'
+        : activeZLayerId.toLowerCase() === 'sky'
+          ? 'sky'
+          : activeZLayerId.toLowerCase().startsWith('floor')
+            ? 'floor'
+            : 'surface');
+  const isNonSurfaceZLayer = activeZKind !== 'surface';
+  const isBathymetryZLayer = activeZKind === 'bathymetry';
+  const isSubterraneanOrSkyZLayer =
+    activeZKind === 'subterranean' || activeZKind === 'sky';
+  const activeStreetLayout =
+    scene.streetLayoutsByLayer?.[activeZLayerId] ??
+    (isSubterraneanOrSkyZLayer && scene.streetLayout?.tierMeta?.layerId !== activeZLayerId
+      ? undefined
+      : scene.streetLayout);
+  const hasStreetLayout = Boolean(activeStreetLayout);
+  const isBlankFloorZLayer = activeZKind === 'floor' && !hasStreetLayout;
+  const skipSurfaceGeography =
+    (isSubterraneanOrSkyZLayer && !hasStreetLayout) || isBlankFloorZLayer;
+  const effectiveRoutes = isNonSurfaceZLayer
+    ? activeZLayer?.routes ?? []
     : scene.routes;
-  const effectiveSettlements = isFloorZLayer
-    ? activeZLayer.settlements ?? []
+  const effectiveSettlements = isNonSurfaceZLayer
+    ? activeZLayer?.settlements ?? []
     : scene.settlements;
-  const effectiveAnnotations = isFloorZLayer
-    ? activeZLayer.annotations ?? []
+  const effectiveAnnotations = isNonSurfaceZLayer
+    ? activeZLayer?.annotations ?? []
     : scene.annotations;
   const streetLandmarkEntityIds = new Set<string>(
-    (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
+    (activeStreetLayout?.landmarks ?? []).map((lm) => lm.entityId),
   );
   const landmarkNameOverrides = new Map<string, string>();
   for (const s of effectiveSettlements) {
@@ -835,7 +898,102 @@ export function exportToSvg(
   /* 1. layer-background                                                    */
   /* ---------------------------------------------------------------------- */
   const bgParts: string[] = [];
-  if (isBackdropTracingSvg) {
+  if (skipSurfaceGeography) {
+    // Non-surface blank substrate (subterranean cavern / sky deck / architectural floorplan):
+    // emit clean Z-layer backdrop and strictly omit surface ocean, biomes, landmasses & relief.
+    if (activeZKind === 'subterranean') {
+      if (background === 'theme') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="#141219"/>`,
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="#1b1822" stroke="rgba(217, 168, 108, 0.35)" stroke-width="1.6"/>`,
+        );
+      } else if (background !== 'transparent') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, '#141219')}"/>`,
+        );
+      }
+    } else if (activeZKind === 'sky') {
+      const skyBg = activeTheme.isDark ? '#0a162e' : '#dcebf7';
+      if (background === 'theme') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${skyBg}"/>`,
+        );
+      } else if (background !== 'transparent') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, skyBg)}"/>`,
+        );
+      }
+    } else {
+      const floorBg = activeTheme.isDark ? '#141f30' : '#faf8f2';
+      if (background === 'theme') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${floorBg}"/>`,
+        );
+      } else if (background !== 'transparent') {
+        bgParts.push(
+          `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, floorBg)}"/>`,
+        );
+      }
+    }
+  } else if (isBathymetryZLayer) {
+    // Dedicated seabed bathymetry Z-layer: vivid 5-tier ocean depth bands + muted land silhouettes
+    if (background === 'theme') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="#071130"/>`,
+      );
+    } else if (background !== 'transparent') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, '#071130')}"/>`,
+      );
+    }
+
+    const bathyPalette = getBathymetryZonePalette(activeTheme, 'bathymetry');
+    const byZone = new Map<string, string[]>();
+    for (const cell of scene.cells) {
+      if (cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
+      const d = polygonRingToPath(cell.polygon, fmt);
+      if (!d) continue;
+      const zone = resolveCellBathymetryZone(cell, scene.seaLevel);
+      const list = byZone.get(zone);
+      if (list) list.push(d);
+      else byZone.set(zone, [d]);
+    }
+    if (byZone.size > 0) {
+      const zoneOrder = ['trench', 'basin', 'slope', 'shelf', 'shoal'] as const;
+      for (const z of zoneOrder) {
+        const paths = byZone.get(z);
+        if (!paths || paths.length === 0) continue;
+        const zFill = sanitizeColor(bathyPalette[z], '#142d6b');
+        bgParts.push(
+          `<path data-bathymetry-zone="${z}" d="${paths.join('')}" fill="${zFill}" fill-opacity="0.96" stroke="${zFill}" stroke-opacity="0.96" stroke-width="0.65"/>`,
+        );
+      }
+    }
+
+    if (
+      visibility.contours !== true &&
+      scene.bathymetry?.contourSegments &&
+      scene.bathymetry.contourSegments.length > 0
+    ) {
+      let isoD = '';
+      for (const level of scene.bathymetry.contourSegments) {
+        for (const [a, b] of level.segments) {
+          isoD += `M${fmt(a[0])},${fmt(a[1])}L${fmt(b[0])},${fmt(b[1])}`;
+        }
+      }
+      if (isoD) {
+        bgParts.push(
+          `<path id="ocean-bathymetry-contours" d="${isoD}" fill="none" stroke="rgba(186, 230, 253, 0.52)" stroke-width="0.95" stroke-linecap="round"/>`,
+        );
+      }
+    }
+
+    if (landmassCombinedD) {
+      bgParts.push(
+        `<path id="bathymetry-land-silhouettes" d="${landmassCombinedD}" fill="${activeTheme.isDark ? '#141c28' : '#252f3b'}" stroke="rgba(148, 163, 184, 0.5)" stroke-width="1.25" stroke-linejoin="round"/>`,
+      );
+    }
+  } else if (isBackdropTracingSvg) {
     // Tracing-overlay with external artwork backdrop: emit clean vector paper/transparent
     // canvas + safe metadata attributes (zero <image> elements!)
     if (background === 'theme') {
@@ -847,10 +1005,10 @@ export function exportToSvg(
         `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, activeTheme.ui.surface)}"/>`,
       );
     }
-  } else if (hasStreetLayout && scene.streetLayout) {
+  } else if (hasStreetLayout && activeStreetLayout) {
     // Structured city / tiered citadel / underworld / rural village street map substrate
     const streetGround = sanitizeColor(
-      getStreetLayoutBackdropColor(activeTheme, scene.streetLayout),
+      getStreetLayoutBackdropColor(activeTheme, activeStreetLayout),
       activeTheme.land.base,
     );
     if (background === 'theme') {
@@ -936,7 +1094,12 @@ export function exportToSvg(
 
   if (
     visibility.grid ||
-    (!isBackdropTracingSvg && !hasStreetLayout && activeTheme.id === 'dark-tactical' && background === 'theme')
+    (!isBackdropTracingSvg &&
+      !hasStreetLayout &&
+      !skipSurfaceGeography &&
+      !isBathymetryZLayer &&
+      activeTheme.id === 'dark-tactical' &&
+      background === 'theme')
   ) {
     const subtle = !visibility.grid;
     const step = Math.max(80, Math.round(width / 16));
@@ -948,8 +1111,14 @@ export function exportToSvg(
       gridD += `M0,${fmt(y)}L${fmt(width)},${fmt(y)}`;
     }
     if (gridD) {
+      const gridStroke =
+        activeZKind === 'subterranean'
+          ? 'rgba(196, 174, 146, 0.16)'
+          : isBathymetryZLayer
+            ? 'rgba(125, 211, 252, 0.18)'
+            : sanitizeColor(activeTheme.ocean.gridLine, 'rgba(92,70,46,0.14)');
       bgParts.push(
-        `<path d="${gridD}" fill="none" stroke="${sanitizeColor(activeTheme.ocean.gridLine, 'rgba(92,70,46,0.14)')}" stroke-opacity="${subtle ? '0.45' : '1'}" stroke-width="${subtle ? '0.7' : '0.85'}"/>`,
+        `<path d="${gridD}" fill="none" stroke="${gridStroke}" stroke-opacity="${subtle ? '0.45' : '1'}" stroke-width="${subtle ? '0.7' : '0.85'}"/>`,
       );
     }
   }
@@ -957,6 +1126,8 @@ export function exportToSvg(
   if (
     !isBackdropTracingSvg &&
     !hasStreetLayout &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
     (visibility.water || visibility.terrain) &&
     scene.shallowWaterPolygons.length > 0
   ) {
@@ -976,6 +1147,8 @@ export function exportToSvg(
   if (
     !isBackdropTracingSvg &&
     !hasStreetLayout &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
     (visibility.water || visibility.terrain) &&
     rippleCount > 0 &&
     landmassCombinedD
@@ -1001,6 +1174,8 @@ export function exportToSvg(
   if (
     !isBackdropTracingSvg &&
     !hasStreetLayout &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
     (visibility.terrain || visibility.biomes || hypsometricActive) &&
     landmassCombinedD
   ) {
@@ -1022,6 +1197,8 @@ export function exportToSvg(
 
   if (
     !hasStreetLayout &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
     scene.cells.length > 0 &&
     (hypsometricActive || subtleBackdropContourWash || (!isBackdropTracingSvg && visibility.biomes))
   ) {
@@ -1142,10 +1319,10 @@ export function exportToSvg(
   /* 3. layer-terrain (multi-level contours + hand-drawn vegetation symbols)*/
   /* ---------------------------------------------------------------------- */
   const terrainParts: string[] = [];
-  if (!hasStreetLayout) {
+  if (!hasStreetLayout && !skipSurfaceGeography) {
     if (contoursActive) {
       const isTracingTheme = activeTheme.id === 'tracing-overlay' || isBackdropTracingSvg;
-      const contrastHalo = activeTheme.isDark ? '#060b16' : '#fffdf8';
+      const contrastHalo = activeTheme.isDark || isBathymetryZLayer ? '#060b16' : '#fffdf8';
 
       // Graduated marine-blue ocean bathymetry isobaths alongside land contours
       if (scene.bathymetry?.contourSegments && scene.bathymetry.contourSegments.length > 0) {
@@ -1155,7 +1332,7 @@ export function exportToSvg(
           if (!lvl.segments.length) continue;
           const isMajor = c % 2 === 0 || lvl.depthMeters >= 2000;
           const bandColor = sanitizeColor(
-            resolveBathymetryContourColor(lvl.depthMeters, activeTheme.isDark),
+            resolveBathymetryContourColor(lvl.depthMeters, activeTheme.isDark || isBathymetryZLayer),
             '#0284c7',
           );
           let segD = '';
@@ -1164,7 +1341,7 @@ export function exportToSvg(
           }
           if (!segD) continue;
           const sw = isMajor ? (isTracingTheme ? 1.65 : 1.55) : (isTracingTheme ? 1.0 : 0.92);
-          if (isMajor && (isTracingTheme || activeTheme.isDark)) {
+          if (isMajor && (isTracingTheme || activeTheme.isDark || isBathymetryZLayer)) {
             bathyParts.push(
               `<path data-contour-tier="bathymetry-halo" d="${segD}" fill="none" stroke="${contrastHalo}" stroke-opacity="0.62" stroke-width="${fmt(sw + 1.4)}" stroke-linecap="round"/>`,
             );
@@ -1181,7 +1358,7 @@ export function exportToSvg(
       }
 
       // Color-coded smoothed multi-level land elevation contours + downhill hachure ticks (`示坡线`)
-      const landContours = scene.elevationContours;
+      const landContours = isBathymetryZLayer ? undefined : scene.elevationContours;
       if (landContours && landContours.length > 0) {
         const elevParts: string[] = [];
 
@@ -1277,7 +1454,7 @@ export function exportToSvg(
             `<g id="terrain-elevation-contours">${elevParts.join('')}</g>`,
           );
         }
-      } else {
+      } else if (!isBathymetryZLayer) {
         const fallbackSegs = extractContourSegments(scene);
         if (fallbackSegs.length > 0) {
           let fallbackD = '';
@@ -1296,7 +1473,7 @@ export function exportToSvg(
           }
         }
       }
-    } else if (!isBackdropTracingSvg && visibility.terrain) {
+    } else if (!isBackdropTracingSvg && !isBathymetryZLayer && visibility.terrain) {
       const contourSegs = extractContourSegments(scene);
       if (contourSegs.length > 0 && activeTheme.land.contourLine) {
         let contourD = '';
@@ -1319,11 +1496,14 @@ export function exportToSvg(
 
   // Hand-drawn Azgaar/copperplate relief stamps are emitted cleanly as `<g id="layer-relief-stamps">`
   // right after water & coastlines and strictly before routes, settlements, and labels.
-  const reliefStampsActive = shouldRenderReliefStamps(visibility, {
-    hasBackdrop: hasBackdropMeta,
-    themeId: activeTheme.id,
-    hasStreetLayout,
-  });
+  const reliefStampsActive =
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
+    shouldRenderReliefStamps(visibility, {
+      hasBackdrop: hasBackdropMeta,
+      themeId: activeTheme.id,
+      hasStreetLayout,
+    });
   const reliefStampsSvg = reliefStampsActive
     ? buildReliefStampsSvg(buildReliefStampLayout(scene), activeTheme, {
         precision: options.precision ?? 2,
@@ -1338,7 +1518,7 @@ export function exportToSvg(
   /*    stay crisp and unobstructed, matching the live Canvas renderer.     */
   /* ---------------------------------------------------------------------- */
   const realmParts: string[] = [];
-  if (visibility.realms && scene.realms.length > 0) {
+  if (!skipSurfaceGeography && !isBathymetryZLayer && visibility.realms && scene.realms.length > 0) {
     const dashAttr =
       activeTheme.realms.borderDash.length > 0
         ? ` stroke-dasharray="${activeTheme.realms.borderDash.map(fmt).join(' ')}"`
@@ -1402,7 +1582,13 @@ export function exportToSvg(
   /* 4b. layer-provinces (subtle secondary wash + fine dashed borders)      */
   /* ---------------------------------------------------------------------- */
   const provinceParts: string[] = [];
-  if (visibility.provinces !== false && scene.provinces && scene.provinces.length > 0) {
+  if (
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
+    visibility.provinces !== false &&
+    scene.provinces &&
+    scene.provinces.length > 0
+  ) {
     const provFillOpacity =
       activeTheme.id === 'tracing-overlay' ? '0.08' : activeTheme.isDark ? '0.11' : '0.095';
     const provStrokeWidth = fmt(Math.max(0.85, activeTheme.realms.borderWidth * 0.56));
@@ -1448,12 +1634,19 @@ export function exportToSvg(
   /* ---------------------------------------------------------------------- */
   /* 4c. layer-street-layout (settlement / rural village cartographic plan) */
   /* ---------------------------------------------------------------------- */
+  const effectiveCityLodZoom =
+    typeof options.lodZoom === 'number' &&
+    Number.isFinite(options.lodZoom) &&
+    options.lodZoom > 0
+      ? options.lodZoom
+      : 4.0;
   const streetLayoutSvg =
-    hasStreetLayout && scene.streetLayout
-      ? buildStreetLayoutSvg(scene.streetLayout, activeTheme, fmt, {
+    hasStreetLayout && activeStreetLayout
+      ? buildStreetLayoutSvg(activeStreetLayout, activeTheme, fmt, {
           landmarkNameOverrides,
           sceneWidth: width,
           sceneHeight: height,
+          lodZoom: effectiveCityLodZoom,
         })
       : '';
 
@@ -1461,7 +1654,7 @@ export function exportToSvg(
   /* 5. layer-water (lakes, flow-tapered rivers, crisp coastline ink)       */
   /* ---------------------------------------------------------------------- */
   const waterParts: string[] = [];
-  if (visibility.water) {
+  if (visibility.water && !skipSurfaceGeography && !isBathymetryZLayer) {
     if (scene.lakes.length > 0) {
       const lakesD = scene.lakes
         .map((lk) => polygonRingToPath(lk.points, fmt))
@@ -1481,6 +1674,8 @@ export function exportToSvg(
   if (
     !isBackdropTracingSvg &&
     !hasStreetLayout &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
     (visibility.terrain || visibility.biomes || visibility.water) &&
     landmassCombinedD
   ) {
@@ -1641,7 +1836,10 @@ export function exportToSvg(
   }
 
   if (showLegend) {
-    const shownRealms = visibility.realms ? scene.realms.slice(0, 5) : [];
+    const shownRealms =
+      visibility.realms && !skipSurfaceGeography && !isBathymetryZLayer
+        ? scene.realms.slice(0, 5)
+        : [];
     const lx = 30;
     const ly = showTitle ? 92 : 30;
     const boxW = 186;
@@ -1704,17 +1902,20 @@ export function exportToSvg(
   }
 
   // Child map four-edge external junction anchor signposts (shapes in decorations, text in layer-labels)
-  const filteredAnchors = filterStreetLayoutBoundaryAnchors(
-    scene.boundaryAnchors,
-    scene.streetLayout,
-    width,
-    height,
-  );
+  const filteredAnchors =
+    skipSurfaceGeography || isBathymetryZLayer
+      ? []
+      : filterStreetLayoutBoundaryAnchors(
+          scene.boundaryAnchors,
+          activeStreetLayout,
+          width,
+          height,
+        );
   if (filteredAnchors.length > 0) {
     const pillBg = activeTheme.isDark ? '#0d1522' : '#f4ead2';
     const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#29180b');
     const anchorShapes: string[] = [];
-    if (hasStreetLayout && scene.streetLayout) {
+    if (hasStreetLayout && activeStreetLayout) {
       const plaqueBg = activeTheme.isDark ? '#141a26' : '#f1e8d4';
       const plaqueBorder = activeTheme.isDark ? '#c8a566' : '#6c5035';
       const anchorFont =
@@ -1723,7 +1924,7 @@ export function exportToSvg(
           : activeTheme.typography.sansFamily;
       const solvedPlaques = solveStreetLayoutBoundaryAnchorPlaques(
         filteredAnchors,
-        scene.streetLayout,
+        activeStreetLayout,
         width,
         height,
       );
@@ -1812,7 +2013,7 @@ export function exportToSvg(
   /* ---------------------------------------------------------------------- */
   const labelParts: string[] = [];
   if (visibility.labels) {
-    const sourceLabels = isFloorZLayer
+    const sourceLabels = isNonSurfaceZLayer
       ? [
           ...effectiveSettlements
             .filter((s) => !streetLandmarkEntityIds.has(s.id))
@@ -1867,19 +2068,19 @@ export function exportToSvg(
   }
 
   // Inline upright collision-avoided elevation & bathymetry contour labels with band-colored pills (consolidated in layer-labels!)
-  if (contoursActive && visibility.labels && !hasStreetLayout) {
+  if (contoursActive && visibility.labels && !hasStreetLayout && !skipSurfaceGeography) {
     const contourLabels = selectContourElevationLabels(
-      scene.elevationContours,
+      isBathymetryZLayer ? undefined : scene.elevationContours,
       scene.bathymetry?.contourSegments,
       { viewportScale: 1, maxLabels: 44 },
     );
-    const pillFill = activeTheme.isDark ? '#090f1c' : '#fffdf8';
+    const pillFill = activeTheme.isDark || isBathymetryZLayer ? '#090f1c' : '#fffdf8';
     const fontSize = 10;
     for (let i = 0; i < contourLabels.length; i += 1) {
       const cl = contourLabels[i];
       const bandColor = sanitizeColor(
         cl.isBathymetry
-          ? resolveBathymetryContourColor(cl.elevationMeters, activeTheme.isDark)
+          ? resolveBathymetryContourColor(cl.elevationMeters, activeTheme.isDark || isBathymetryZLayer)
           : resolveElevationContourColor(cl.elevationMeters, activeTheme.isDark),
         '#8e2a1b',
       );
@@ -1900,7 +2101,13 @@ export function exportToSvg(
   }
 
   // Italic along-river waterway labels (placed cleanly inside layer-labels!)
-  if (visibility.water && visibility.labels && scene.rivers.length > 0) {
+  if (
+    visibility.water &&
+    visibility.labels &&
+    !skipSurfaceGeography &&
+    !isBathymetryZLayer &&
+    scene.rivers.length > 0
+  ) {
     const riverLabels = selectMajorRiverLabels(scene.rivers, 6);
     const waterFill = sanitizeColor(activeTheme.typography.waterColor, '#3b6070');
     const halo = sanitizeColor(activeTheme.typography.haloColor, '#f6ecd7');
@@ -1943,16 +2150,20 @@ export function exportToSvg(
     ? ` data-backdrop-asset="${escapeXml(doc.view.backdrop.assetId)}" data-backdrop-size="${fmt(doc.view.backdrop.width)}x${fmt(doc.view.backdrop.height)}"`
     : '';
 
+  const zLayerAttrs = isNonSurfaceZLayer
+    ? ` data-z-layer="${escapeXml(activeZLayerId)}" data-z-layer-kind="${escapeXml(activeZKind)}"`
+    : '';
+
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}" role="img" aria-label="${titleText}" data-theme="${escapeXml(activeTheme.id)}" data-seed="${escapeXml(scene.seed)}"${backdropAttrs}>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}" role="img" aria-label="${titleText}" data-theme="${escapeXml(activeTheme.id)}" data-seed="${escapeXml(scene.seed)}"${backdropAttrs}${zLayerAttrs}>`,
     `  <title>${titleText}</title>`,
     `  <defs>${defsParts.join('')}</defs>`,
     `  <g id="layer-background">${bgParts.join('')}</g>`,
     `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
     `  <g id="layer-terrain"${visibility.terrain || contoursActive ? '' : ' display="none"'}${backdropClipAttr}>${terrainParts.join('')}</g>`,
-    ...(hasStreetLayout
-      ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(scene.streetLayout!.style)}">${streetLayoutSvg}</g>`]
+    ...(hasStreetLayout && activeStreetLayout
+      ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(activeStreetLayout.style)}">${streetLayoutSvg}</g>`]
       : []),
     `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}${backdropClipAttr}>${realmParts.join('')}</g>`,
     `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}${backdropClipAttr}>${provinceParts.join('')}</g>`,

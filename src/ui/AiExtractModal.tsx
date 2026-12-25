@@ -166,8 +166,16 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     showToast,
   } = studio;
 
-  // --- Full-Auto BYOK Config State (stored strictly in localStorage) ---
-  const [config, setConfig] = useState<AiVisionProviderConfig>(() => loadAiVisionConfig());
+  // --- Full-Auto BYOK Config State (sessionStorage by default; localStorage opt-in via persistApiKey) ---
+  type AiVisionConfigWithPersist = AiVisionProviderConfig & {
+    persistApiKey?: boolean;
+  };
+  const [config, setConfig] = useState<AiVisionConfigWithPersist>(() =>
+    loadAiVisionConfig() as AiVisionConfigWithPersist,
+  );
+  const [persistApiKey, setPersistApiKey] = useState<boolean>(
+    () => (loadAiVisionConfig() as AiVisionConfigWithPersist).persistApiKey === true,
+  );
   const [apiConfigExpanded, setApiConfigExpanded] = useState<boolean>(
     () => loadAiVisionConfig().apiKey.trim().length === 0,
   );
@@ -252,9 +260,10 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       setSavingProfileOpen(false);
       return;
     }
-    const saved = loadAiVisionConfig();
+    const saved = loadAiVisionConfig() as AiVisionConfigWithPersist;
     const profiles = loadSavedAiVisionProfiles();
     setConfig(saved);
+    setPersistApiKey(saved.persistApiKey === true);
     setSavedProfiles(profiles);
     setApiConfigExpanded(saved.apiKey.trim().length === 0);
     const matched = profiles.find(
@@ -382,20 +391,26 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   const mapTitleStem = doc.meta.title.trim() || 'world-map';
 
   const updateConfig = (
-    patch: Partial<AiVisionProviderConfig>,
+    patch: Partial<AiVisionConfigWithPersist>,
     resetTest = true,
   ) => {
     const endpointChanged =
       (patch.provider !== undefined && patch.provider !== config.provider) ||
       (patch.baseUrl !== undefined && patch.baseUrl !== config.baseUrl);
+    const nextPersist =
+      patch.persistApiKey !== undefined ? patch.persistApiKey : persistApiKey;
     setConfig((prev) => {
-      const next: AiVisionProviderConfig = {
+      const next: AiVisionConfigWithPersist = {
         ...prev,
         ...patch,
+        persistApiKey: nextPersist,
       };
       saveAiVisionConfig(next);
       return next;
     });
+    if (patch.persistApiKey !== undefined) {
+      setPersistApiKey(patch.persistApiKey);
+    }
     if (resetTest) {
       setTestResult(null);
     }
@@ -442,7 +457,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     fetchModelsAbortRef.current = controller;
     setFetchingModels(true);
     setFetchModelsNotice(null);
-    saveAiVisionConfig(config);
+    saveAiVisionConfig({ ...config, persistApiKey } as AiVisionConfigWithPersist);
 
     try {
       const res = await fetchAiVisionModels(config, {
@@ -493,8 +508,8 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     setModelSearchQuery('');
     setTestResult(null);
     setSavingProfileOpen(false);
-    setConfig({ ...found.config });
-    saveAiVisionConfig(found.config);
+    setConfig({ ...found.config, persistApiKey });
+    saveAiVisionConfig({ ...found.config, persistApiKey } as AiVisionConfigWithPersist);
     showToast(`已切换方案「${found.name}」`, 'info');
   };
 
@@ -559,7 +574,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
     testAbortRef.current = controller;
     setTestingConnection(true);
     setTestResult(null);
-    saveAiVisionConfig(config);
+    saveAiVisionConfig({ ...config, persistApiKey } as AiVisionConfigWithPersist);
 
     try {
       const res = await testAiVisionConnection(config, {
@@ -664,7 +679,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
 
   const handleStartAuto = () => {
     if (!canStartAuto) return;
-    saveAiVisionConfig(config);
+    saveAiVisionConfig({ ...config, persistApiKey } as AiVisionConfigWithPersist);
     const places = parsePlaceListInput(knownPlacesDraft);
     const finalPlaces = places.length > 0 ? places : aiAutoState.knownPlaces;
     // Automatically switch to live-watching canvas mode (collapse modal + show top floating progress bar)
@@ -674,7 +689,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
 
   const handleStartAiGeography = () => {
     if (!canStartAuto) return;
-    saveAiVisionConfig(config);
+    saveAiVisionConfig({ ...config, persistApiKey } as AiVisionConfigWithPersist);
     void startAutoAiGeographyExtraction(config);
   };
 
@@ -852,15 +867,39 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   };
 
   const handleCopyPrompt = () => {
+    const legacyExecCopy = (): boolean => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = promptText;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+    const onCopied = () => {
+      setCopiedPrompt(true);
+      showToast('已复制 AI 识图提示词，可直接连同参考图发给任意视觉 AI', 'success');
+      setTimeout(() => setCopiedPrompt(false), 2400);
+    };
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(promptText).then(
+        onCopied,
         () => {
-          setCopiedPrompt(true);
-          showToast('已复制 AI 识图提示词，可直接连同参考图发给任意视觉 AI', 'success');
-          setTimeout(() => setCopiedPrompt(false), 2400);
+          if (legacyExecCopy()) onCopied();
+          else showToast('复制受限，请全选下方文本框手动复制', 'warning');
         },
-        () => showToast('复制受限，请全选下方文本框手动复制', 'warning'),
       );
+    } else if (legacyExecCopy()) {
+      onCopied();
     } else {
       showToast('当前环境不支持自动剪贴板，请手动全选复制', 'warning');
     }
@@ -1592,10 +1631,31 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                         <span className="hidden sm:inline">清除 Key</span>
                       </button>
                     </div>
+                    <label className="mt-1 flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--wms-text)]">
+                      <input
+                        type="checkbox"
+                        checked={persistApiKey}
+                        onChange={(e) =>
+                          updateConfig({ persistApiKey: e.target.checked }, false)
+                        }
+                        aria-label="在本机浏览器记住 API Key（持久化至 localStorage）"
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--wms-accent)]"
+                      />
+                      <span className="leading-snug">
+                        <strong className="font-medium">
+                          在本机浏览器记住 API Key（持久化保存）
+                        </strong>
+                        <span className="mt-0.5 block text-[11px] text-[var(--wms-text-muted)]">
+                          {persistApiKey
+                            ? '安全提示：勾选后 API Key 将保存在本机 localStorage（同源页面或共享电脑可读），仅建议在私人可信设备启用。'
+                            : '默认仅暂存于当前标签页会话（sessionStorage），关闭标签页自动清除，绝不写入地图存档或任何导出文件。'}
+                        </span>
+                      </span>
+                    </label>
                     <div className="flex items-center gap-1.5 pt-0.5 text-[11.5px] text-[var(--wms-text-muted)]">
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
                       <span>
-                        仅保存在本机浏览器 localStorage，绝不会写入地图存档、日志或任何导出文件
+                        密钥仅在本机浏览器直连所选 HTTPS 接口，绝不会写入地图存档、日志或任何导出文件
                       </span>
                     </div>
                   </div>
@@ -1944,7 +2004,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
                   {aiGeoState.lastResult && !aiGeoState.running && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[12px] text-[var(--wms-text)]">
                       <span className="inline-flex items-center gap-1.5">
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" />
                         已雕刻 {aiGeoState.lastResult.modifiedCells} 格地形、新增{' '}
                         {aiGeoState.lastResult.riversAdded} 条河道 /{' '}
                         {aiGeoState.lastResult.lakesAdded} 处湖泊（已开启等高线，现有国家与城镇完好保留）

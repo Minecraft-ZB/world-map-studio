@@ -836,6 +836,8 @@ export interface ExportPngOptions {
   background?: 'theme' | 'transparent' | string;
   themeId?: ThemeId;
   includeOverlays?: boolean;
+  /** Optional explicit city LOD zoom override (defaults to viewport.scale * effectiveExportScale). */
+  lodZoom?: number;
 }
 
 export interface ExportSvgOptions {
@@ -846,6 +848,8 @@ export interface ExportSvgOptions {
   /** Coordinate decimal precision (default 2). */
   precision?: number;
   includeOverlays?: boolean;
+  /** Optional explicit city street-layout LOD zoom (defaults to LOD 3 fine detail for city exports). */
+  lodZoom?: number;
 }
 
 export interface ExportGeoJsonOptions {
@@ -858,6 +862,8 @@ export interface ExportGeoJsonOptions {
   /** Optional landmass MultiPolygon rings from RenderScene when 'terrain' is included. */
   landmassPolygons?: Vec2[][][];
   includeExtensions?: boolean;
+  /** Optional geographic anchor [lon, lat] for metric local/city submap projection (defaults to [0, 0]). */
+  localAnchorLonLat?: [number, number];
 }
 
 /* -------------------------------------------------------------------------- */

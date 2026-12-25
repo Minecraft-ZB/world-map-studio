@@ -308,17 +308,57 @@ export function hitTest(
     }
   }
 
-  // 8. Realm territory hit (via O(1) Voronoi cell lookup when realms layer is visible)
-  if (allowRealms && cell.realmId !== null) {
-    return {
-      kind: 'realm',
-      entityId: cell.realmId,
-      layer: 'realms',
-      cellId,
-      worldPoint: pt,
-      distance: 0,
-      terrainInfo,
-    };
+  // 8. Realm territory hit: check materialized/custom realm polygons (respecting holes) first,
+  // preferring the smallest enclosing polygon area so clicking an inner enclave inside a hole
+  // hits the enclave and never the surrounding ring realm; then fall back to Voronoi cell.realmId.
+  if (allowRealms) {
+    let bestRealmId: string | null = null;
+    let bestRealmArea = Infinity;
+
+    for (let i = 0; i < scene.realms.length; i += 1) {
+      const realm = scene.realms[i];
+      if (!realm.polygons || realm.polygons.length === 0) continue;
+      for (let p = 0; p < realm.polygons.length; p += 1) {
+        const poly = realm.polygons[p];
+        if (poly.length === 0) continue;
+        if (pointInPolygonWithHoles(pt, poly)) {
+          let netArea = polygonArea(poly[0]);
+          for (let h = 1; h < poly.length; h += 1) {
+            netArea -= polygonArea(poly[h]);
+          }
+          const effectiveArea = netArea > 0 ? netArea : polygonArea(poly[0]);
+          if (effectiveArea < bestRealmArea) {
+            bestRealmArea = effectiveArea;
+            bestRealmId = realm.id;
+          }
+          break;
+        }
+      }
+    }
+
+    if (bestRealmId !== null) {
+      return {
+        kind: 'realm',
+        entityId: bestRealmId,
+        layer: 'realms',
+        cellId,
+        worldPoint: pt,
+        distance: 0,
+        terrainInfo,
+      };
+    }
+
+    if (cell.realmId !== null) {
+      return {
+        kind: 'realm',
+        entityId: cell.realmId,
+        layer: 'realms',
+        cellId,
+        worldPoint: pt,
+        distance: 0,
+        terrainInfo,
+      };
+    }
   }
 
   // 8. Geographic Region geometry hit (Polygon / MultiPolygon containment or LineString distance)

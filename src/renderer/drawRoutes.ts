@@ -43,16 +43,19 @@ export interface DrawRoutesOptions {
   hubSettlementIds?: ReadonlySet<string>;
 }
 
+const ROUTE_SCALE_COMP_AT_2 = Math.pow(2, -0.32);
+
 /**
  * Computes stroke scale compensation across overview, regional, and deep-detail zooms.
- * Gently thins strokes above 2x so high-zoom vector lines never bloat or obscure terrain.
+ * Uses a continuous, monotonically non-increasing curve across 2x so high-zoom vector lines
+ * gently thin without any sudden visual step jump or obscuring terrain.
  */
 export function computeRouteScaleComp(viewportScale: number): number {
   const zoom = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
   if (zoom > 2.0) {
-    return Math.max(0.38, Math.min(0.84, 1 / Math.pow(zoom, 0.44)));
+    return Math.max(0.38, ROUTE_SCALE_COMP_AT_2 * Math.pow(zoom / 2.0, -0.44));
   }
-  return Math.max(0.55, Math.min(1.35, 1 / Math.pow(zoom, 0.32)));
+  return Math.max(0.55, Math.min(1.35, Math.pow(zoom, -0.32)));
 }
 
 /**

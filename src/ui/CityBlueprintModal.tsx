@@ -83,6 +83,7 @@ import {
   generateRandomSeed,
   type UseMapStudioReturn,
 } from '../state';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface CityBlueprintModalProps {
   studio: UseMapStudioReturn;
@@ -274,9 +275,34 @@ function buildInitialBlueprintFromDoc(
     | unknown
     | undefined as CityBlueprintSpec | undefined;
   if (savedBp && typeof savedBp === 'object') {
-    return normalizeCityBlueprintSpec(deepClone(savedBp), {
-      title: savedBp.title?.trim() || fallbackTitle,
-      settlementKind: savedBp.settlementKind ?? fallbackKind,
+    const clonedBp = deepClone(savedBp);
+    // Overlay any live canvas landmark renames/summary edits from floor/surface settlements
+    if (Array.isArray(clonedBp.landmarks)) {
+      const liveSettlements = [
+        ...targetDoc.layers.settlements,
+        ...(targetDoc.zLayers ?? []).flatMap((l) => l.settlements ?? []),
+      ];
+      const byId = new Map(liveSettlements.map((s) => [s.id, s]));
+      const byBpId = new Map<string, (typeof liveSettlements)[number]>();
+      for (const s of liveSettlements) {
+        const ext = s.extensions?.['wms.landmark'] as
+          | { blueprintLandmarkId?: string }
+          | undefined;
+        if (ext?.blueprintLandmarkId) {
+          byBpId.set(ext.blueprintLandmarkId, s);
+        }
+      }
+      for (const lm of clonedBp.landmarks) {
+        const live = byId.get(lm.id) ?? byBpId.get(lm.id);
+        if (live) {
+          if (live.name.trim()) lm.name = live.name.trim();
+          if (live.summary !== undefined) lm.summary = live.summary;
+        }
+      }
+    }
+    return normalizeCityBlueprintSpec(clonedBp, {
+      title: clonedBp.title?.trim() || fallbackTitle,
+      settlementKind: clonedBp.settlementKind ?? fallbackKind,
     });
   }
 
@@ -647,6 +673,8 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     message: string;
   } | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [confirmFlattenSingleOpen, setConfirmFlattenSingleOpen] =
+    useState<boolean>(false);
 
   const aiAbortRef = useRef<AbortController | null>(null);
   const worldbookInputRef = useRef<HTMLInputElement | null>(null);
@@ -825,34 +853,45 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
 
   /* ---- Stack Mode & Presets ---- */
 
-  const handleSelectStackMode = (nextMode: CityStackMode) => {
+  const applySingleModeFlatten = () => {
     setBlueprint((prev) => {
-      if (nextMode === 'single') {
-        const primaryTier =
-          prev.tiers.find((t) => t.zIndex === 0) ??
-          prev.tiers[0] ?? {
-            id: 'floor-1f',
-            zIndex: 0,
-            label: `${cityTitle || '城池'}·主城区`,
-            shortCode: '1F',
-            role: 'outer' as const,
-            radiusRatio: 1,
-          };
-        const singleTier: CityTierSpec = {
-          ...primaryTier,
+      const primaryTier =
+        prev.tiers.find((t) => t.zIndex === 0) ??
+        prev.tiers[0] ?? {
+          id: 'floor-1f',
           zIndex: 0,
+          label: `${cityTitle || '城池'}·主城区`,
           shortCode: '1F',
+          role: 'outer' as const,
           radiusRatio: 1,
         };
-        return {
-          ...prev,
-          stackMode: 'single',
-          tiers: [singleTier],
-          landmarks: prev.landmarks.map((lm) => ({ ...lm, tierId: singleTier.id })),
-          namedStreets: prev.namedStreets.map((st) => ({ ...st, tierId: singleTier.id })),
-        };
-      }
+      const singleTier: CityTierSpec = {
+        ...primaryTier,
+        zIndex: 0,
+        shortCode: '1F',
+        radiusRatio: 1,
+      };
+      return {
+        ...prev,
+        stackMode: 'single',
+        tiers: [singleTier],
+        landmarks: prev.landmarks.map((lm) => ({ ...lm, tierId: singleTier.id })),
+        namedStreets: prev.namedStreets.map((st) => ({ ...st, tierId: singleTier.id })),
+      };
+    });
+  };
 
+  const handleSelectStackMode = (nextMode: CityStackMode) => {
+    if (nextMode === 'single') {
+      if (blueprint.tiers.length > 1) {
+        setConfirmFlattenSingleOpen(true);
+        return;
+      }
+      applySingleModeFlatten();
+      return;
+    }
+
+    setBlueprint((prev) => {
       if (prev.tiers.length < 2) {
         const baseTier: CityTierSpec = prev.tiers[0]
           ? { ...prev.tiers[0], zIndex: 0, shortCode: '1F', radiusRatio: 1 }
@@ -1454,7 +1493,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/45 bg-emerald-500/12 px-3.5 py-2.5 text-[12.5px] text-[var(--wms-text)] shadow-xs"
             >
               <div className="flex min-w-0 flex-1 items-start gap-2">
-                <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" />
                 <div className="min-w-0">
                   <div className="font-semibold text-[var(--wms-text)]">
                     检测到世界书「{mountedWorldbook.sourceName}」含「{mountedCityQuery.cityName}」真实设定（{mountedCityQuery.totalMatchedCount} 条）
@@ -1469,7 +1508,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 disabled={submitting || aiPlanning}
                 onClick={() => void handleReplacePresetAndRebuildFromWorldbook()}
                 aria-label="用世界书真实设定替换当前预设并重建"
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 {submitting ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
@@ -1876,7 +1915,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                   aria-label="本地秒解析（0 费用）"
                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] disabled:opacity-50"
                 >
-                  <Zap className="h-3.5 w-3.5 text-amber-500" />
+                  <Zap className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
                   本地秒解析（0 费用）
                 </button>
 
@@ -1943,7 +1982,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
             {aiMissingKeyHint && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-[var(--wms-text)]">
                 <span className="inline-flex items-center gap-1.5">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
                   尚未填写 AI API Key（本地秒解析完全免费可用，如需 AI 深度扩写请先填一次 Key）
                 </span>
                 <button
@@ -1969,9 +2008,9 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 }`}
               >
                 {plannerNotice.tone === 'success' ? (
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
                 ) : (
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
                 )}
                 <span>{plannerNotice.message}</span>
               </div>
@@ -2417,11 +2456,26 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                   ? '确认重塑该城并进入'
                   : isReshapeCurrent
                     ? '确认重塑当前城池'
-                    : '开始生成多层城池'}
+                    : blueprint.tiers.length <= 1
+                      ? '开始生成城池'
+                      : '开始生成多层城池'}
             </button>
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmFlattenSingleOpen}
+        title="确认切换为单层平铺？"
+        description={`当前城池包含 ${blueprint.tiers.length} 个立体分层（共 ${blueprint.landmarks.length} 处地标）。切换为「单层平铺」会将全部楼层合并为单一主城层（1F），已配置的多层分层归属会被平铺合并，确认继续吗？`}
+        confirmLabel="确认平铺为单层"
+        cancelLabel="保留多层结构"
+        onConfirm={() => {
+          setConfirmFlattenSingleOpen(false);
+          applySingleModeFlatten();
+        }}
+        onCancel={() => setConfirmFlattenSingleOpen(false)}
+      />
     </div>
   );
 }

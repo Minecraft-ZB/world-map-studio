@@ -45,6 +45,7 @@ import {
 import {
   ALL_ANNOTATION_KINDS,
   ALL_REALM_TYPES,
+  ALL_REGION_KINDS,
   ALL_ROUTE_KINDS,
   ALL_ROUTE_STATUSES,
   ALL_SETTLEMENT_KINDS,
@@ -55,6 +56,7 @@ import {
   type CityLandmarkSize,
   type ExtensionMap,
   type RealmType,
+  type RegionKind,
   type RouteKind,
   type RouteStatus,
   type SettlementKind,
@@ -576,17 +578,42 @@ function LocationBriefingSection({
 
   const handleCopyBriefing = () => {
     if (!briefingText) return;
+    const legacyExecCopy = (): boolean => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = briefingText;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+    const onCopied = () => {
+      setCopied(true);
+      showToast('已复制地理局势简报，可直接粘贴至世界书或剧情上下文', 'success');
+      setTimeout(() => setCopied(false), 1800);
+    };
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(briefingText).then(
+        onCopied,
         () => {
-          setCopied(true);
-          showToast('已复制地理局势简报，可直接粘贴至世界书或剧情上下文', 'success');
-          setTimeout(() => setCopied(false), 1800);
-        },
-        () => {
-          showToast('浏览器未授权剪贴板，请直接选中上方文字复制', 'warning');
+          if (legacyExecCopy()) {
+            onCopied();
+          } else {
+            showToast('浏览器未授权剪贴板，请直接选中上方文字复制', 'warning');
+          }
         },
       );
+    } else if (legacyExecCopy()) {
+      onCopied();
     } else {
       showToast('请直接选中上方简报文字手动复制', 'info');
     }
@@ -1316,10 +1343,10 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             : '宏伟大路';
       const styleBadgeClass =
         street.style === 'monumental_bridge'
-          ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+          ? 'border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200'
           : street.style === 'viaduct'
-            ? 'border-sky-500/40 bg-sky-500/15 text-sky-800 dark:text-sky-200'
-            : 'border-stone-500/40 bg-stone-500/15 text-stone-800 dark:text-stone-200';
+            ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-200'
+            : 'border-stone-500/40 bg-stone-500/15 text-stone-900 dark:text-stone-200';
       const isElevated =
         Boolean(street.elevated) ||
         street.style === 'monumental_bridge' ||
@@ -1449,11 +1476,14 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       );
     };
 
+    const lookupSettlements = isRouteFromZLayer
+      ? [...(activeZLayer.settlements ?? []), ...doc.layers.settlements]
+      : doc.layers.settlements;
     const fromName = rte.fromId
-      ? doc.layers.settlements.find((s) => s.id === rte.fromId)?.name
+      ? lookupSettlements.find((s) => s.id === rte.fromId)?.name
       : null;
     const toName = rte.toId
-      ? doc.layers.settlements.find((s) => s.id === rte.toId)?.name
+      ? lookupSettlements.find((s) => s.id === rte.toId)?.name
       : null;
 
     return (
@@ -1528,7 +1558,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
           </div>
         )}
 
-        {!isReadOnly && !isRouteFromZLayer && (
+        {!isReadOnly && (
           <div className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--wms-text-muted)]">
             共 <strong className="font-mono text-[var(--wms-text)]">{rte.waypoints.length}</strong>{' '}
             个路径点：画布上可<strong>拖圆点改弯曲</strong>、<strong>点/拖「+」加弯点</strong>、
@@ -2266,7 +2296,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     );
   }
 
-  /* ---- 5. Region Inspector (Geographic Regions + 0-Cost AI Briefing) ---- */
+  /* ---- 5. Region Inspector (Editable Geographic Regions + 0-Cost AI Briefing) ---- */
   if (selection.layer === 'regions') {
     const reg = doc.layers.regions.find((r) => r.id === selection.entityId);
     if (!reg) {
@@ -2278,20 +2308,111 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     }
 
     return (
-      <div className="flex flex-col gap-3 text-[13px] text-[var(--wms-text)]">
-        <div className="font-semibold text-[15px]">{reg.name}</div>
-        <div className="text-[var(--wms-text-muted)]">
-          地理区域 · {REGION_KIND_LABELS[reg.kind]}
+      <div className="flex flex-col gap-3.5 text-[13px] text-[var(--wms-text)]">
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">地理区域名称</label>
+          <DebouncedTextInput
+            disabled={isReadOnly}
+            value={reg.name}
+            ariaLabel="地理区域名称"
+            onCommit={(nextName) => {
+              const trimmed = nextName.trim();
+              if (trimmed && trimmed !== reg.name) {
+                runMutation(
+                  {
+                    type: 'region:upsert',
+                    region: { ...reg, name: trimmed },
+                  },
+                  { actor: 'user', summary: `重命名地理区域为「${trimmed}」` },
+                );
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          />
         </div>
-        {reg.summary && <p className="m-0 leading-relaxed">{reg.summary}</p>}
-        <button
-          type="button"
-          onClick={() => focusEntity('regions', reg.id, { animate: true })}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[13px] hover:bg-[var(--wms-surface-hover)]"
-        >
-          <Crosshair className="h-3.5 w-3.5" />
-          定位至该区域
-        </button>
+
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">地貌类型</label>
+          <select
+            disabled={isReadOnly}
+            aria-label="地理区域类型"
+            value={reg.kind}
+            onChange={(e) => {
+              const nextKind = e.target.value as RegionKind;
+              if (nextKind !== reg.kind) {
+                runMutation(
+                  {
+                    type: 'region:upsert',
+                    region: { ...reg, kind: nextKind },
+                  },
+                  {
+                    actor: 'user',
+                    summary: `修改地理区域「${reg.name}」类型为${REGION_KIND_LABELS[nextKind]}`,
+                  },
+                );
+              }
+            }}
+            className="w-full rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          >
+            {ALL_REGION_KINDS.map((k) => (
+              <option key={k} value={k}>
+                {REGION_KIND_LABELS[k]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">区域说明</label>
+          <DebouncedTextArea
+            rows={3}
+            disabled={isReadOnly}
+            value={reg.summary ?? ''}
+            placeholder="记录该山脉、林海、荒漠或海域的地理风貌与传闻..."
+            ariaLabel="地理区域说明"
+            onCommit={(nextSummary) => {
+              if (nextSummary !== (reg.summary ?? '')) {
+                runMutation(
+                  {
+                    type: 'region:upsert',
+                    region: { ...reg, summary: nextSummary },
+                  },
+                  { actor: 'user', summary: `更新地理区域「${reg.name}」说明` },
+                );
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={() => focusEntity('regions', reg.id, { animate: true })}
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[13px] hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            定位至该区域
+          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                runMutation(
+                  { type: 'region:remove', id: reg.id },
+                  { actor: 'user', summary: `删除地理区域「${reg.name}」` },
+                );
+                setSelection(null);
+                showToast(`已移除地理区域「${reg.name}」`, 'info');
+              }}
+              aria-label={`删除地理区域「${reg.name}」`}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--wms-danger-soft)] px-3 py-2 text-[13px] font-medium text-[var(--wms-danger)]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              删除
+            </button>
+          )}
+        </div>
 
         <LocationBriefingSection
           studio={studio}
@@ -2354,9 +2475,10 @@ const LAYER_TITLE_MAP = {
 } as const;
 
 export function InspectorDrawer({ studio }: InspectorDrawerProps) {
-  const { selection, setSelection, panelsHidden } = studio;
+  const { selection, setSelection, panelsHidden, layersSearchOpen } = studio;
 
-  if (panelsHidden || !selection) {
+  // Mutually exclusive on desktop with LayersSearchDrawer (right-4 top-[68px]) so they never collide
+  if (panelsHidden || !selection || layersSearchOpen) {
     return null;
   }
 

@@ -27,9 +27,14 @@ import {
   type MapDocumentV1,
 } from '../schema';
 import { StorageAdapterError, cloneDocument } from './errors';
+import { computeBlobHash } from './indexedDbStorage';
 
 export const ZIP_METHOD_STORE = 0;
 export const ZIP_METHOD_DEFLATE = 8;
+export const DEFAULT_MAX_ASSET_ENTRY_BYTES = 128 * 1024 * 1024; // 128 MB per binary asset entry
+export const DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MB cumulative archive limit
+
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
 
 const LFH_SIGNATURE = 0x04034b50;
 const CDFH_SIGNATURE = 0x02014b50;
@@ -56,6 +61,10 @@ export interface PackWorldMapZipInput {
 export interface UnpackWorldMapZipOptions {
   /** Maximum uncompressed byte size allowed for JSON entries (`manifest.json` / `nodes/*.json`). */
   maxJsonEntryBytes?: number;
+  /** Maximum uncompressed byte size allowed for a single `assets/*` entry (default 128 MB). */
+  maxAssetEntryBytes?: number;
+  /** Maximum cumulative uncompressed byte size allowed across all entries in the archive (default 256 MB). */
+  maxTotalUncompressedBytes?: number;
   /** When true, also streams CRC-32 verification over stored binary assets (default false for instant large-file open). */
   verifyAssetCrc?: boolean;
 }
@@ -227,6 +236,16 @@ function toOwnedUint8Array(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
+function formatByteLimitLabel(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${Math.round((bytes / (1024 * 1024)) * 10) / 10}MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round((bytes / 1024) * 10) / 10}KB`;
+  }
+  return `${bytes}B`;
+}
+
 async function readStreamWithLimit(
   stream: ReadableStream<Uint8Array>,
   maxBytes?: number,
@@ -245,7 +264,7 @@ async function readStreamWithLimit(
         await reader.cancel();
         throw new StorageAdapterError(
           'FILE_TOO_LARGE',
-          `归档内轻壳 JSON 解压后体积超过 ${Math.round(maxBytes / (1024 * 1024))}MB 安全上限，已中止解包。`,
+          `归档条目解压后体积超过 ${formatByteLimitLabel(maxBytes)} 安全上限，已中止解包。`,
         );
       }
       chunks.push(value);
@@ -285,7 +304,7 @@ async function tryDeflateRaw(
 
 async function inflateRawSlice(
   slice: Blob,
-  maxBytes?: number,
+  maxBytes: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof DecompressionStream !== 'function') {
     throw new StorageAdapterError(
@@ -706,6 +725,19 @@ export async function unpackWorldMapZip(
   }
 
   const maxJsonBytes = options?.maxJsonEntryBytes ?? MAX_DOCUMENT_JSON_BYTES;
+  const maxAssetBytes = options?.maxAssetEntryBytes ?? DEFAULT_MAX_ASSET_ENTRY_BYTES;
+  const maxTotalBytes = options?.maxTotalUncompressedBytes ?? DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES;
+  let totalUncompressedBytes = 0;
+
+  const assertCumulativeBudget = (entryName: string, additionalBytes: number): void => {
+    if (additionalBytes < 0 || totalUncompressedBytes + additionalBytes > maxTotalBytes) {
+      throw new StorageAdapterError(
+        'FILE_TOO_LARGE',
+        `归档累计解压体积在条目 "${entryName}" 处超过 ${formatByteLimitLabel(maxTotalBytes)} 安全上限，已中止解包。`,
+      );
+    }
+  };
+
   const tailSize = Math.min(file.size, MAX_EOCD_SCAN_BYTES);
   const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
   const { totalEntries, centralDirSize, centralDirOffset } = locateEocd(new Uint8Array(tailBuf));
@@ -730,24 +762,46 @@ export async function unpackWorldMapZip(
     if (entry.uncompressedSize > maxJsonBytes) {
       throw new StorageAdapterError(
         'FILE_TOO_LARGE',
-        `归档内 JSON 条目 "${entry.name}" 超过 ${Math.round(maxJsonBytes / (1024 * 1024))}MB 安全上限，已拒绝解包。`,
+        `归档内 JSON 条目 "${entry.name}" 超过 ${formatByteLimitLabel(maxJsonBytes)} 安全上限，已拒绝解包。`,
       );
     }
+    assertCumulativeBudget(entry.name, entry.uncompressedSize);
 
     const { dataStart, dataEnd } = await resolveEntryDataRange(file, entry);
+    const actualSliceBytes = dataEnd - dataStart;
     const slice = file.slice(dataStart, dataEnd);
 
     let decodedBytes: Uint8Array;
     if (entry.method === ZIP_METHOD_STORE) {
+      // Never trust a forged small `uncompressedSize` header on STORE entries — check real slice length!
+      if (actualSliceBytes > maxJsonBytes) {
+        throw new StorageAdapterError(
+          'FILE_TOO_LARGE',
+          `归档内 JSON 条目 "${entry.name}" 实际存储体积（${actualSliceBytes}B）超过 ${formatByteLimitLabel(maxJsonBytes)} 安全上限，已拒绝解包。`,
+        );
+      }
+      assertCumulativeBudget(entry.name, actualSliceBytes);
       decodedBytes = new Uint8Array(await slice.arrayBuffer());
+      if (decodedBytes.byteLength > maxJsonBytes) {
+        throw new StorageAdapterError(
+          'FILE_TOO_LARGE',
+          `归档内 JSON 条目 "${entry.name}" 超过 ${formatByteLimitLabel(maxJsonBytes)} 安全上限，已拒绝解包。`,
+        );
+      }
+      assertCumulativeBudget(entry.name, decodedBytes.byteLength);
     } else if (entry.method === ZIP_METHOD_DEFLATE) {
-      decodedBytes = await inflateRawSlice(slice, maxJsonBytes);
+      const remainingTotal = Math.max(0, maxTotalBytes - totalUncompressedBytes);
+      const effectiveLimit = Math.min(maxJsonBytes, remainingTotal);
+      decodedBytes = await inflateRawSlice(slice, effectiveLimit);
+      assertCumulativeBudget(entry.name, decodedBytes.byteLength);
     } else {
       throw new StorageAdapterError(
         'INVALID_DOCUMENT',
         `归档条目 "${entry.name}" 使用了不受支持的压缩方式（Method ${entry.method}），仅支持 STORE(0) 与 DEFLATE(8)。`,
       );
     }
+
+    totalUncompressedBytes += decodedBytes.byteLength;
 
     const actualCrc = crc32(decodedBytes);
     if (actualCrc !== entry.crc32 >>> 0) {
@@ -832,15 +886,44 @@ export async function unpackWorldMapZip(
       const ext = dotIdx > 0 ? filename.slice(dotIdx + 1) : '';
       const mimeType = mimeTypeFromExtension(ext);
 
+      if (entry.uncompressedSize > maxAssetBytes) {
+        throw new StorageAdapterError(
+          'FILE_TOO_LARGE',
+          `归档内资产条目 "${entry.name}" 声明体积超过 ${formatByteLimitLabel(maxAssetBytes)} 安全上限，已拒绝解包。`,
+        );
+      }
+      assertCumulativeBudget(entry.name, entry.uncompressedSize);
+
       const { dataStart, dataEnd } = await resolveEntryDataRange(file, entry);
+      const actualSliceBytes = dataEnd - dataStart;
 
       let assetBlob: Blob;
       if (entry.method === ZIP_METHOD_STORE) {
+        // Never trust forged small `uncompressedSize` header on STORE entries — check real slice length!
+        if (actualSliceBytes > maxAssetBytes) {
+          throw new StorageAdapterError(
+            'FILE_TOO_LARGE',
+            `归档内资产条目 "${entry.name}" 实际存储体积（${actualSliceBytes}B）超过 ${formatByteLimitLabel(maxAssetBytes)} 安全上限，已拒绝解包。`,
+          );
+        }
+        assertCumulativeBudget(entry.name, actualSliceBytes);
         // Zero-copy binary slice straight from the archive Blob — never stringified or parsed!
         assetBlob = file.slice(dataStart, dataEnd, mimeType);
+        if (assetBlob.size > maxAssetBytes) {
+          throw new StorageAdapterError(
+            'FILE_TOO_LARGE',
+            `归档内资产条目 "${entry.name}" 超过 ${formatByteLimitLabel(maxAssetBytes)} 安全上限，已拒绝解包。`,
+          );
+        }
+        assertCumulativeBudget(entry.name, assetBlob.size);
+        totalUncompressedBytes += assetBlob.size;
       } else if (entry.method === ZIP_METHOD_DEFLATE) {
-        const inflated = await inflateRawSlice(file.slice(dataStart, dataEnd));
+        const remainingTotal = Math.max(0, maxTotalBytes - totalUncompressedBytes);
+        const effectiveLimit = Math.min(maxAssetBytes, remainingTotal);
+        const inflated = await inflateRawSlice(file.slice(dataStart, dataEnd), effectiveLimit);
+        assertCumulativeBudget(entry.name, inflated.byteLength);
         assetBlob = new Blob([inflated], { type: mimeType });
+        totalUncompressedBytes += inflated.byteLength;
       } else {
         throw new StorageAdapterError(
           'INVALID_DOCUMENT',
@@ -854,6 +937,17 @@ export async function unpackWorldMapZip(
           throw new StorageAdapterError(
             'INVALID_DOCUMENT',
             `资产条目 "${entry.name}" CRC-32 校验失败，二进制数据可能已损坏。`,
+          );
+        }
+      }
+
+      // Content-address integrity verification: prevent SHA-256 hash poisoning into shared blob pools
+      if (SHA256_HEX_PATTERN.test(hash)) {
+        const actualHash = await computeBlobHash(assetBlob);
+        if (actualHash.toLowerCase() !== hash.toLowerCase()) {
+          throw new StorageAdapterError(
+            'INVALID_DOCUMENT',
+            `资产条目 "${entry.name}" SHA-256 哈希校验失败（内容与文件名哈希不匹配），可能已损坏或存在哈希投毒风险，已拒绝解包。`,
           );
         }
       }

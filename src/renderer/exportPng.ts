@@ -200,6 +200,13 @@ export async function exportToPng(
     ctx.fillRect(0, 0, baseW, baseH);
   }
 
+  const streetLayoutLodZoom =
+    typeof options.lodZoom === 'number' &&
+    Number.isFinite(options.lodZoom) &&
+    options.lodZoom > 0
+      ? options.lodZoom
+      : sourceViewport.scale * Math.max(1, effectiveScale);
+
   // Render full map geometry + settlements + collision-avoided labels + optional dynamic pins
   renderSceneToContext(ctx, scene, activeTheme, {
     visibility,
@@ -208,6 +215,7 @@ export async function exportToPng(
     scaleConfig: doc.coordinateSystem.scale,
     background,
     devicePixelRatio: effectiveScale,
+    streetLayoutLodZoom,
     renderInteractiveOnCanvas: true,
     drawScreenDecorations: false,
     backdropSource: extras.backdropSource ?? null,

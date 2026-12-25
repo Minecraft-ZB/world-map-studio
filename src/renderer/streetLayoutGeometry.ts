@@ -412,6 +412,209 @@ export function pointInRing(pt: Vec2, ring: readonly Vec2[]): boolean {
   return inside;
 }
 
+/**
+ * Casts a ray from `origin` along unit direction `(dirX, dirY)` and returns the smallest
+ * strictly positive distance to any boundary edge of `ring` (or `0` if no hit).
+ */
+export function rayDistanceToRingBoundary(
+  origin: Vec2,
+  dirX: number,
+  dirY: number,
+  ring: readonly Vec2[],
+): number {
+  const n = ring.length;
+  if (n < 3) return 0;
+  const ox0 = origin[0];
+  const oy0 = origin[1];
+  let minT = Infinity;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const ex = b[0] - a[0];
+    const ey = b[1] - a[1];
+    const denom = dirX * ey - dirY * ex;
+    if (Math.abs(denom) < 1e-9) continue;
+    const rx = a[0] - ox0;
+    const ry = a[1] - oy0;
+    const t = (rx * ey - ry * ex) / denom;
+    const u = (rx * dirY - ry * dirX) / denom;
+    if (t > 1e-6 && u >= -1e-6 && u <= 1 + 1e-6 && t < minT) {
+      minT = t;
+    }
+  }
+  return Number.isFinite(minT) ? minT : 0;
+}
+
+/**
+ * Pulls a point strictly inside `ring` along the ray from `center` (preserving `inset` clearance
+ * from the ring boundary). Guarantees zero overhang on rectangles, trapezoids, and chamfered plans.
+ */
+export function clampPointInsideRing(
+  pt: Vec2,
+  center: Vec2,
+  ring: readonly Vec2[],
+  inset = 0.25,
+): Vec2 {
+  const clean = cleanOpenRing(ring);
+  if (clean.length < 3) return [pt[0], pt[1]];
+  const safeInset = Math.max(0.02, inset);
+  const dx = pt[0] - center[0];
+  const dy = pt[1] - center[1];
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-5) {
+    return pointInRing(center, clean) ? [center[0], center[1]] : [pt[0], pt[1]];
+  }
+  if (!pointInRing(center, clean)) {
+    return pointInRing(pt, clean) ? [pt[0], pt[1]] : [clean[0][0], clean[0][1]];
+  }
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const boundaryDist = rayDistanceToRingBoundary(center, ux, uy, clean);
+  if (boundaryDist <= 1e-5) {
+    return [center[0], center[1]];
+  }
+  const maxAllowed = Math.max(0, boundaryDist - safeInset);
+  if (dist <= maxAllowed && pointInRing(pt, clean)) {
+    return [pt[0], pt[1]];
+  }
+  const clamped: Vec2 = [center[0] + ux * maxAllowed, center[1] + uy * maxAllowed];
+  if (pointInRing(clamped, clean)) {
+    return clamped;
+  }
+  // Fallback inward pull if near a grazing vertex
+  const safeDist = Math.max(0, maxAllowed * 0.85);
+  return [center[0] + ux * safeDist, center[1] + uy * safeDist];
+}
+
+/**
+ * Clamps both endpoints of a line segment `[a, b]` strictly inside `ring` (respecting `startInset`
+ * and `endInset`). Returns `null` if the clamped segment degenerates below `minLength`.
+ */
+export function clampSegmentEndpointsInsideRing(
+  a: Vec2,
+  b: Vec2,
+  ring: readonly Vec2[],
+  startInset = 0.25,
+  endInset = 0.25,
+  minLength = 0.25,
+): [Vec2, Vec2] | null {
+  const clean = cleanOpenRing(ring);
+  if (clean.length < 3) return null;
+  const center = computeAreaCentroid(clean);
+  const start = clampPointInsideRing(a, center, clean, startInset);
+  const dx = b[0] - start[0];
+  const dy = b[1] - start[1];
+  const desiredLen = Math.hypot(dx, dy);
+  if (desiredLen < 1e-5) return null;
+
+  const ux = dx / desiredLen;
+  const uy = dy / desiredLen;
+  const maxRayDist = rayDistanceToRingBoundary(start, ux, uy, clean);
+  const allowedLen = Math.max(0, Math.min(desiredLen, maxRayDist - Math.max(0.02, endInset)));
+  if (allowedLen < minLength) return null;
+
+  let end: Vec2 = [start[0] + ux * allowedLen, start[1] + uy * allowedLen];
+  if (!pointInRing(end, clean)) {
+    const shrunkLen = allowedLen * 0.88;
+    if (shrunkLen < minLength) return null;
+    end = [start[0] + ux * shrunkLen, start[1] + uy * shrunkLen];
+    if (!pointInRing(end, clean)) return null;
+  }
+  return [start, end];
+}
+
+export interface RoofTileHatchOptions {
+  /** Optional original unjittered building polygon that hatch lines must also stay strictly inside. */
+  rawPoly?: readonly Vec2[];
+  minRidgeLen: number;
+  stepSpacing: number;
+  maxSteps: number;
+  maxHatchLen: number;
+  ridgeLenFraction: number;
+  minHatchLen?: number;
+}
+
+/**
+ * Generates SE-slope copperplate roof tile hatch segments along `ridge`, clamping every
+ * segment strictly inside `shadedPoly`, `boundPoly`, and optional `rawPoly` (with eave inset)
+ * so narrow, trapezoidal, chamfered, L-shaped, or jittered buildings emit ZERO overhangs.
+ */
+export function computeRoofTileHatchSegments(
+  ridge: readonly [Vec2, Vec2],
+  shadedPoly: readonly Vec2[],
+  boundPoly: readonly Vec2[],
+  options: RoofTileHatchOptions,
+): Array<[Vec2, Vec2]> {
+  const r0 = ridge[0];
+  const r1 = ridge[1];
+  const dx = r1[0] - r0[0];
+  const dy = r1[1] - r0[1];
+  const rLen = Math.hypot(dx, dy);
+  if (rLen < options.minRidgeLen || shadedPoly.length < 3 || boundPoly.length < 3) {
+    return [];
+  }
+
+  const steps = Math.min(
+    options.maxSteps,
+    Math.max(2, Math.floor(rLen / Math.max(0.5, options.stepSpacing))),
+  );
+  const desiredLen = Math.min(options.maxHatchLen, rLen * options.ridgeLenFraction);
+  const minHatchLen = options.minHatchLen ?? 0.2;
+  if (desiredLen < minHatchLen) return [];
+
+  let nx = -dy / rLen;
+  let ny = dx / rLen;
+  const seDot = (nx + ny) * Math.SQRT1_2;
+  if (seDot < -0.04 || (Math.abs(seDot) <= 0.04 && (ny < 0 || (Math.abs(ny) < 1e-4 && nx < 0)))) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const rawPoly = options.rawPoly && options.rawPoly.length >= 3 ? options.rawPoly : null;
+  const probeEps = 1e-3;
+  const segments: Array<[Vec2, Vec2]> = [];
+
+  for (let s = 1; s < steps; s += 1) {
+    const t = s / steps;
+    const ox = r0[0] + dx * t;
+    const oy = r0[1] + dy * t;
+    const origin: Vec2 = [ox, oy];
+    if (!pointInRing(origin, boundPoly)) continue;
+    if (rawPoly && !pointInRing(origin, rawPoly)) continue;
+
+    let dirX = nx;
+    let dirY = ny;
+    let probe: Vec2 = [ox + dirX * probeEps, oy + dirY * probeEps];
+    if (!pointInRing(probe, shadedPoly)) {
+      dirX = -dirX;
+      dirY = -dirY;
+      probe = [ox + dirX * probeEps, oy + dirY * probeEps];
+      if (!pointInRing(probe, shadedPoly)) continue;
+    }
+    if (!pointInRing(probe, boundPoly)) continue;
+    if (rawPoly && !pointInRing(probe, rawPoly)) continue;
+
+    const dShaded = rayDistanceToRingBoundary(probe, dirX, dirY, shadedPoly);
+    const dBound = rayDistanceToRingBoundary(probe, dirX, dirY, boundPoly);
+    const dRaw = rawPoly ? rayDistanceToRingBoundary(probe, dirX, dirY, rawPoly) : dBound;
+    const maxAvail = Math.min(dShaded, dBound, dRaw);
+    if (maxAvail <= minHatchLen) continue;
+
+    const eaveMargin = Math.max(0.08, Math.min(0.24, maxAvail * 0.16));
+    const clampedLen = Math.min(desiredLen, maxAvail - eaveMargin);
+    if (clampedLen < minHatchLen) continue;
+
+    const end: Vec2 = [ox + dirX * clampedLen, oy + dirY * clampedLen];
+    const mid: Vec2 = [ox + dirX * (clampedLen * 0.5), oy + dirY * (clampedLen * 0.5)];
+    if (!pointInRing(end, boundPoly) || !pointInRing(mid, boundPoly)) continue;
+    if (rawPoly && (!pointInRing(end, rawPoly) || !pointInRing(mid, rawPoly))) continue;
+
+    segments.push([origin, end]);
+  }
+
+  return segments;
+}
+
 export interface PitchedRoofPart {
   shadedPoly: Vec2[] | null;
   ridge: [Vec2, Vec2] | null;

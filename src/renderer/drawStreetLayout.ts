@@ -54,6 +54,8 @@ import { estimateTextWidth } from './labels';
 import {
   CLASSICAL_SERIF_FONT,
   blendHexColors,
+  clampPointInsideRing,
+  clampSegmentEndpointsInsideRing,
   computeBridgeDimensions,
   computeBuildingDoorwayTick,
   computeDockedSailboats,
@@ -63,6 +65,7 @@ import {
   computeMonumentalBridgeGeometry,
   computePitchedRoofFacets,
   computeQuayMasonryDetails,
+  computeRoofTileHatchSegments,
   computeSandbarStipples,
   computeTreeCanopyLobes,
   computeWaterRippleSegments,
@@ -306,10 +309,14 @@ interface PreparedStreetBuildings {
   /** Reusable O(1) dedup stamp buffer for spatial-grid queries (zero per-frame Set allocation). */
   visitStamp: Uint32Array;
   stampCounter: number;
-  /** Lazily populated 2.5D two-slope / four-slope pitched roof facets (skipped at LOD 1!). */
+  /** Lazily populated 2.5D two-slope / four-slope pitched roof facets (unjittered LOD 2). */
   facets: Array<PitchedRoofFacetGeometry | null>;
-  /** Lazily populated doorway threshold ticks for LOD 3 street-level detail. */
+  /** Lazily populated 2.5D pitched roof facets aligned directly to `jitteredPolys` (LOD 3). */
+  jitteredFacets: Array<PitchedRoofFacetGeometry | null>;
+  /** Lazily populated doorway threshold ticks (unjittered fallback). */
   doorways: Array<[Vec2, Vec2] | null | undefined>;
+  /** Lazily populated doorway threshold ticks aligned directly to `jitteredPolys` (LOD 3). */
+  jitteredDoorways: Array<[Vec2, Vec2] | null | undefined>;
   roofJitterAmp: number;
   /** Inclusive-start / exclusive-end index ranges per heightTier (1, 2, 3). */
   tierRanges: readonly [readonly [number, number], readonly [number, number], readonly [number, number]];
@@ -688,7 +695,21 @@ function getBuildingJitteredPoly(prepared: PreparedStreetBuildings, idx: number)
   return j;
 }
 
-function getBuildingFacets(prepared: PreparedStreetBuildings, idx: number): PitchedRoofFacetGeometry {
+function getBuildingFacets(
+  prepared: PreparedStreetBuildings,
+  idx: number,
+  useJitter = false,
+): PitchedRoofFacetGeometry {
+  if (useJitter) {
+    let jf = prepared.jitteredFacets[idx];
+    if (!jf) {
+      const b = prepared.buildings[idx];
+      const poly = getBuildingJitteredPoly(prepared, idx);
+      jf = computePitchedRoofFacets(poly, b.ridgeAngle);
+      prepared.jitteredFacets[idx] = jf;
+    }
+    return jf;
+  }
   let f = prepared.facets[idx];
   if (!f) {
     const b = prepared.buildings[idx];
@@ -698,7 +719,21 @@ function getBuildingFacets(prepared: PreparedStreetBuildings, idx: number): Pitc
   return f;
 }
 
-function getBuildingDoorway(prepared: PreparedStreetBuildings, idx: number): [Vec2, Vec2] | null {
+function getBuildingDoorway(
+  prepared: PreparedStreetBuildings,
+  idx: number,
+  useJitter = false,
+): [Vec2, Vec2] | null {
+  if (useJitter) {
+    let jd = prepared.jitteredDoorways[idx];
+    if (jd === undefined) {
+      const b = prepared.buildings[idx];
+      const poly = getBuildingJitteredPoly(prepared, idx);
+      jd = computeBuildingDoorwayTick(poly, b.id || `b_${idx}`);
+      prepared.jitteredDoorways[idx] = jd;
+    }
+    return jd;
+  }
   let d = prepared.doorways[idx];
   if (d === undefined) {
     const b = prepared.buildings[idx];
@@ -787,10 +822,12 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
 
   const bboxes = new Float32Array(total * 4);
   const facets = new Array<PitchedRoofFacetGeometry | null>(total).fill(null);
+  const jitteredFacets = new Array<PitchedRoofFacetGeometry | null>(total).fill(null);
   const jitteredPolys = new Array<Vec2[] | null>(total).fill(null);
   const doorways = new Array<[Vec2, Vec2] | null | undefined>(total);
+  const jitteredDoorways = new Array<[Vec2, Vec2] | null | undefined>(total);
   const roofUnitScale = resolveLayoutUnitScale(layout);
-  const roofJitterAmp = clampVal(0.2 * roofUnitScale, 0.06, 0.24);
+  const roofJitterAmp = clampVal(0.14 * roofUnitScale, 0.05, 0.115);
 
   let allMinX = Infinity;
   let allMinY = Infinity;
@@ -866,7 +903,9 @@ function getPreparedStreetBuildings(layout: StreetLayoutScene): PreparedStreetBu
     visitStamp: new Uint32Array(total),
     stampCounter: 0,
     facets,
+    jitteredFacets,
     doorways,
+    jitteredDoorways,
     roofJitterAmp,
     tierRanges: [
       [t1Start, t1End],
@@ -2943,6 +2982,8 @@ export interface RenderStreetLayoutOptions {
   scaleComp?: number;
   /** Current viewport zoom scale (`0.25`..`24`), used for smart building LOD & crisp vector strokes. */
   viewportScale?: number;
+  /** Optional label-sizing viewport scale override (defaults to `viewportScale`; preserves poster-legible labels on 2x/4x full-map PNG exports). */
+  labelViewportScale?: number;
   paperTile?: HTMLCanvasElement | null;
   background?: 'theme' | 'transparent' | string;
   showGrid?: boolean;
@@ -4790,18 +4831,41 @@ function buildArticulatedLandmarkPlan(
     }
 
     case 'harbor': {
-      // Twin parallel gabled stone waterfront warehouses separated by a cobbled cart alley + crane arm!
+      // Twin parallel gabled stone waterfront warehouses separated by a cobbled cart alley + grounded quay crane!
       gardens.push({ poly: rect(-0.96, -0.18, 0.96, 0.18), kind: 'stone' });
       volumes.push(
         { poly: rect(-0.96, -0.92, 0.94, -0.18), tone: 'main', isPrimary: true, ridgeAngle: angle },
-        { poly: rect(-0.96, 0.18, 0.82, 0.92), tone: 'wing', ridgeAngle: angle },
+        { poly: rect(-0.96, 0.18, 0.72, 0.90), tone: 'wing', ridgeAngle: angle },
       );
-      lines.push({
-        a: toW(0.68 * halfL, 0.62 * halfS),
-        b: toW(1.12 * halfL, 0.96 * halfS),
-        weight: 1.05,
-        color: safeColor(palette.pierStroke, bStroke),
+      const plinthRadius = Math.max(0.85, Math.min(2.2, minSpan * 0.13));
+      const baseInset = Math.max(0.35, plinthRadius * 0.85);
+      const rawCraneBase = toW(0.76 * halfL, 0.54 * halfS);
+      const craneBase = clampPointInsideRing(rawCraneBase, [cx, cy], lm.footprint, baseInset);
+      const rawCraneTip = toW(0.94 * halfL, 0.86 * halfS);
+      const clampedBoom = clampSegmentEndpointsInsideRing(
+        craneBase,
+        rawCraneTip,
+        lm.footprint,
+        baseInset,
+        Math.max(0.18, minSpan * 0.04),
+        0.35,
+      );
+      circles.push({
+        pos: clampedBoom ? clampedBoom[0] : craneBase,
+        r: plinthRadius,
+        fill: domeStone,
+        stroke: bStroke,
+        strokeWeight: 0.72,
+        innerRingFill: lanternStone,
       });
+      if (clampedBoom) {
+        lines.push({
+          a: clampedBoom[0],
+          b: clampedBoom[1],
+          weight: 1.05,
+          color: safeColor(palette.pierStroke, bStroke),
+        });
+      }
       break;
     }
 
@@ -4999,28 +5063,22 @@ function drawArticulatedLandmarkCanvas(
       ctx.fill('nonzero');
     }
 
-    // Subtle sepia roof cross-hatching along SE slope
+    // Subtle sepia roof cross-hatching along SE slope (strictly clamped inside wing polygon)
     if (!vol.isOctagon && facets.ridge && facets.shadedPoly) {
-      const r0 = facets.ridge[0];
-      const r1 = facets.ridge[1];
-      const rdx = r1[0] - r0[0];
-      const rdy = r1[1] - r0[1];
-      const rLen = Math.hypot(rdx, rdy);
-      if (rLen > 3.0) {
-        const steps = Math.min(7, Math.max(2, Math.floor(rLen / 3.8)));
-        const nx = -rdy / rLen;
-        const ny = rdx / rLen;
-        const seSign = nx + ny >= 0 ? 1 : -1;
-        const hLen = Math.min(3.4, rLen * 0.24);
+      const hatchSegs = computeRoofTileHatchSegments(facets.ridge, facets.shadedPoly, vol.poly, {
+        minRidgeLen: 3.0,
+        stepSpacing: 3.8,
+        maxSteps: 7,
+        maxHatchLen: 3.4,
+        ridgeLenFraction: 0.24,
+      });
+      if (hatchSegs.length > 0) {
         ctx.strokeStyle = fineHatch;
         ctx.lineWidth = Math.max(0.18, 0.42 * lmStrokeScale);
         ctx.beginPath();
-        for (let s = 1; s < steps; s += 1) {
-          const t = s / steps;
-          const hx = r0[0] + rdx * t;
-          const hy = r0[1] + rdy * t;
-          ctx.moveTo(hx, hy);
-          ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
+        for (let s = 0; s < hatchSegs.length; s += 1) {
+          ctx.moveTo(hatchSegs[s][0][0], hatchSegs[s][0][1]);
+          ctx.lineTo(hatchSegs[s][1][0], hatchSegs[s][1][1]);
         }
         ctx.stroke();
       }
@@ -5380,8 +5438,14 @@ export function renderStreetLayoutToContext(
     options.viewportScale > 0
       ? options.viewportScale
       : 1;
+  const labelZoom =
+    typeof options.labelViewportScale === 'number' &&
+    Number.isFinite(options.labelViewportScale) &&
+    options.labelViewportScale > 0
+      ? options.labelViewportScale
+      : viewportScale;
   const unitScale = resolveLayoutUnitScale(layout);
-  const labelScaleComp = resolveStreetLabelScaleComp(viewportScale, scaleComp);
+  const labelScaleComp = resolveStreetLabelScaleComp(labelZoom, scaleComp);
   const w = Math.max(1, options.sceneWidth);
   const h = Math.max(1, options.sceneHeight);
   const bg = options.background ?? 'theme';
@@ -6835,7 +6899,7 @@ export function renderStreetLayoutToContext(
             litArr.push(idx);
 
             if (showShadedFacets && shades) {
-              const f = getBuildingFacets(preparedBuildings, idx);
+              const f = getBuildingFacets(preparedBuildings, idx, useJitter);
               if (
                 (f.shadedPoly && f.shadedPoly.length >= 3) ||
                 (f.extraParts && f.extraParts.length > 0)
@@ -6895,7 +6959,7 @@ export function renderStreetLayoutToContext(
               ctx.beginPath();
               let sc = 0;
               for (let k = 0; k < group.length; k += 1) {
-                const fg = getBuildingFacets(preparedBuildings, group[k]);
+                const fg = getBuildingFacets(preparedBuildings, group[k], useJitter);
                 if (fg.shadedPoly && fg.shadedPoly.length >= 3) {
                   tracePoly(ctx, fg.shadedPoly);
                   sc += 1;
@@ -6920,7 +6984,7 @@ export function renderStreetLayoutToContext(
             ctx.globalAlpha = 1;
           }
 
-          // LOD 3 (`zoom >= 3.20`): chunked 4-slope hipped roof corner creases + delicate tile hatch
+          // LOD 3 (`zoom >= 3.20`): chunked 4-slope hipped roof corner creases + strictly polygon-clamped tile hatch
           if (showFullStreetCraft) {
             ctx.strokeStyle =
               isUnderworld || theme.id === 'dark-tactical'
@@ -6930,28 +6994,34 @@ export function renderStreetLayoutToContext(
             ctx.beginPath();
             const hatchMin = 3.2 * Math.max(0.5, unitScale);
             const hatchUs = Math.max(0.5, unitScale);
-            const addRoofHatch = (r: readonly [Vec2, Vec2]): void => {
-              const dx = r[1][0] - r[0][0];
-              const dy = r[1][1] - r[0][1];
-              const rLen = Math.hypot(dx, dy);
-              if (rLen < hatchMin) return;
-              const steps = Math.min(5, Math.max(2, Math.floor(rLen / (4.2 * hatchUs))));
-              const nx = -dy / rLen;
-              const ny = dx / rLen;
-              const seSign = nx + ny >= 0 ? 1 : -1;
-              const hLen = Math.min(2.4 * hatchUs, rLen * 0.22);
-              for (let s = 1; s < steps; s += 1) {
-                const t = s / steps;
-                const hx = r[0][0] + dx * t;
-                const hy = r[0][1] + dy * t;
-                ctx.moveTo(hx, hy);
-                ctx.lineTo(hx + nx * seSign * hLen, hy + ny * seSign * hLen);
+            const addRoofHatch = (
+              r: readonly [Vec2, Vec2],
+              shadedPoly: readonly Vec2[],
+              boundPoly: readonly Vec2[],
+              rawPoly: readonly Vec2[],
+            ): void => {
+              const segs = computeRoofTileHatchSegments(r, shadedPoly, boundPoly, {
+                rawPoly,
+                minRidgeLen: hatchMin,
+                stepSpacing: 4.2 * hatchUs,
+                maxSteps: 5,
+                maxHatchLen: 2.4 * hatchUs,
+                ridgeLenFraction: 0.22,
+              });
+              for (let s = 0; s < segs.length; s += 1) {
+                ctx.moveTo(segs[s][0][0], segs[s][0][1]);
+                ctx.lineTo(segs[s][1][0], segs[s][1][1]);
               }
             };
             let hc = 0;
             for (let k = 0; k < indices.length; k += 1) {
-              const fh = getBuildingFacets(preparedBuildings, indices[k]);
-              if (fh.shadedPoly && fh.ridge) addRoofHatch(fh.ridge);
+              const bIdx = indices[k];
+              const boundPoly = polyAt(bIdx);
+              const rawPoly = buildings[bIdx].polygon;
+              const fh = getBuildingFacets(preparedBuildings, bIdx, useJitter);
+              if (fh.shadedPoly && fh.ridge) {
+                addRoofHatch(fh.ridge, fh.shadedPoly, boundPoly, rawPoly);
+              }
               if (fh.hipLines) {
                 for (let hi = 0; hi < fh.hipLines.length; hi += 1) {
                   const hl = fh.hipLines[hi];
@@ -6962,7 +7032,9 @@ export function renderStreetLayoutToContext(
               if (fh.extraParts) {
                 for (let ep = 0; ep < fh.extraParts.length; ep += 1) {
                   const part = fh.extraParts[ep];
-                  if (part.shadedPoly && part.ridge) addRoofHatch(part.ridge);
+                  if (part.shadedPoly && part.ridge) {
+                    addRoofHatch(part.ridge, part.shadedPoly, boundPoly, rawPoly);
+                  }
                 }
               }
               hc += 1;
@@ -6981,7 +7053,7 @@ export function renderStreetLayoutToContext(
               ctx.beginPath();
               let cc = 0;
               for (let k = 0; k < group.length; k += 1) {
-                const fg = getBuildingFacets(preparedBuildings, group[k]);
+                const fg = getBuildingFacets(preparedBuildings, group[k], useJitter);
                 if (fg.ridge) {
                   ctx.moveTo(fg.ridge[0][0], fg.ridge[0][1]);
                   ctx.lineTo(fg.ridge[1][0], fg.ridge[1][1]);
@@ -7013,7 +7085,7 @@ export function renderStreetLayoutToContext(
             for (let k = 0; k < indices.length; k += 1) {
               const idx = indices[k];
               if (buildings[idx].polygon.length < 5) continue;
-              const sm = getBuildingFacets(preparedBuildings, idx).seams;
+              const sm = getBuildingFacets(preparedBuildings, idx, useJitter).seams;
               if (!sm || sm.length === 0) continue;
               if (!seamStarted) {
                 ctx.strokeStyle =
@@ -7126,7 +7198,7 @@ export function renderStreetLayoutToContext(
             ctx.beginPath();
             let dc = 0;
             for (let k = 0; k < indices.length; k += 1) {
-              const door = getBuildingDoorway(preparedBuildings, indices[k]);
+              const door = getBuildingDoorway(preparedBuildings, indices[k], useJitter);
               if (!door) continue;
               ctx.moveTo(door[0][0], door[0][1]);
               ctx.lineTo(door[1][0], door[1][1]);
@@ -7827,27 +7899,19 @@ function buildArticulatedLandmarkSvg(
       );
     }
     if (!vol.isOctagon && facets.ridge && facets.shadedPoly) {
-      const r0 = facets.ridge[0];
-      const r1 = facets.ridge[1];
-      const rdx = r1[0] - r0[0];
-      const rdy = r1[1] - r0[1];
-      const rLen = Math.hypot(rdx, rdy);
-      if (rLen > 3.0) {
-        const steps = Math.min(7, Math.max(2, Math.floor(rLen / 3.8)));
-        const nx = -rdy / rLen;
-        const ny = rdx / rLen;
-        const seSign = nx + ny >= 0 ? 1 : -1;
-        const hLen = Math.min(3.4, rLen * 0.24);
+      const hatchSegs = computeRoofTileHatchSegments(facets.ridge, facets.shadedPoly, vol.poly, {
+        minRidgeLen: 3.0,
+        stepSpacing: 3.8,
+        maxSteps: 7,
+        maxHatchLen: 3.4,
+        ridgeLenFraction: 0.24,
+      });
+      if (hatchSegs.length > 0) {
         let hD = '';
-        for (let s = 1; s < steps; s += 1) {
-          const t = s / steps;
-          const hx = r0[0] + rdx * t;
-          const hy = r0[1] + rdy * t;
-          hD += `M${fmt(hx)},${fmt(hy)}L${fmt(hx + nx * seSign * hLen)},${fmt(hy + ny * seSign * hLen)}`;
+        for (let s = 0; s < hatchSegs.length; s += 1) {
+          hD += `M${fmt(hatchSegs[s][0][0])},${fmt(hatchSegs[s][0][1])}L${fmt(hatchSegs[s][1][0])},${fmt(hatchSegs[s][1][1])}`;
         }
-        if (hD) {
-          out.push(`<path d="${hD}" fill="none" stroke="${fineHatch}" stroke-width="0.42" stroke-linecap="round"/>`);
-        }
+        out.push(`<path d="${hD}" fill="none" stroke="${fineHatch}" stroke-width="0.42" stroke-linecap="round"/>`);
       }
     }
     if (!vol.isOctagon && facets.hipLines && facets.hipLines.length > 0) {
@@ -8674,7 +8738,7 @@ export function buildStreetLayoutSvg(
         }
       } else {
         const shades = derivePitchedRoofColors(baseRoof, theme.id, palette.isUnderworld);
-        const facets = getBuildingFacets(preparedBuildings, i);
+        const facets = getBuildingFacets(preparedBuildings, i, lod.isStreetLevel);
         pushBucket(litByColor, lod.isStreetLevel ? shades.lit : baseRoof, bD);
 
         if (lod.detailAlpha > 0.04) {
@@ -8714,7 +8778,7 @@ export function buildStreetLayoutSvg(
               }
             }
           }
-          const door = getBuildingDoorway(preparedBuildings, i);
+          const door = getBuildingDoorway(preparedBuildings, i, true);
           if (door) {
             doorParts.push(`M${fmt(door[0][0])},${fmt(door[0][1])}L${fmt(door[1][0])},${fmt(door[1][1])}`);
           }

@@ -61,7 +61,9 @@ import {
 /* -------------------------------------------------------------------------- */
 
 export const AI_VISION_STORAGE_KEY = 'wms.byok.aiVisionConfig.v1';
+export const AI_VISION_SESSION_STORAGE_KEY = 'wms.byok.aiVisionSessionSecret.v1';
 export const AI_VISION_PROFILES_STORAGE_KEY = 'wms.byok.aiVisionProfiles.v1';
+export const AI_VISION_PROFILES_SESSION_STORAGE_KEY = 'wms.byok.aiVisionProfilesSecret.v1';
 export const MAX_SAVED_AI_VISION_PROFILES = 20;
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
@@ -92,6 +94,12 @@ export interface AiVisionProviderConfig {
   apiKey: string;
   model: string;
   concurrency: number;
+  /**
+   * When true, opts in to persisting `apiKey` inside `localStorage` across browser sessions.
+   * Defaults to `false`: API keys stay strictly inside `sessionStorage` (tab-scoped) while
+   * non-secret settings (`provider`, `baseUrl`, `model`, `concurrency`) are stored in `localStorage`.
+   */
+  persistApiKey?: boolean;
 }
 
 export const DEFAULT_AI_VISION_CONFIG: AiVisionProviderConfig = {
@@ -380,24 +388,45 @@ function sanitizeConfigObject(raw: unknown): AiVisionProviderConfig {
   const model = typeof rec.model === 'string' ? rec.model.trim() : defaultModel;
   const concurrency = normalizeConcurrency(rec.concurrency);
 
-  return {
+  const clean: AiVisionProviderConfig = {
     provider,
     baseUrl,
     apiKey,
     model,
     concurrency,
   };
+  if (rec.persistApiKey === true) {
+    clean.persistApiKey = true;
+  }
+  return clean;
 }
 
-function isValidHttpUrl(rawUrl: string): boolean {
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(hostname.trim().toLowerCase());
+}
+
+function validateEndpointUrlSecurity(
+  rawUrl: string,
+  hasApiKey: boolean,
+  label: string,
+  allowEmptyHint = '',
+): string | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    parsed = new URL(trimmed);
   } catch {
-    return false;
+    return `${label}格式无效，请填写以 https://（或本机 http://localhost）开头的完整接口地址${allowEmptyHint}。`;
   }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    return `${label}格式无效，请填写以 https://（或本机 http://localhost）开头的完整接口地址${allowEmptyHint}。`;
+  }
+  if (parsed.protocol === 'http:' && hasApiKey && !isLoopbackHostname(parsed.hostname)) {
+    return `为防止 API Key 明文泄漏，已阻止通过非加密 HTTP 向远端地址（${parsed.hostname}）发送密钥；请改用 https://（仅 localhost / 127.0.0.1 / [::1] 允许明文 http://）。`;
+  }
+  return null;
 }
 
 function validateAiVisionConfig(config: AiVisionProviderConfig | null | undefined): string | null {
@@ -417,11 +446,16 @@ function validateAiVisionConfig(config: AiVisionProviderConfig | null | undefine
   const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
 
   if (provider === 'openai-compatible') {
-    if (!isValidHttpUrl(rawBaseUrl)) {
-      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
-    }
-  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
-    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+    const urlErr = validateEndpointUrlSecurity(rawBaseUrl, true, 'Base URL');
+    if (urlErr) return urlErr;
+  } else if (rawBaseUrl) {
+    const urlErr = validateEndpointUrlSecurity(
+      rawBaseUrl,
+      true,
+      '自定义 Gemini 反代地址',
+      '（或留空使用官方默认地址）',
+    );
+    if (urlErr) return urlErr;
   }
 
   return null;
@@ -529,22 +563,36 @@ function normalizeNameKey(name: string): string {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Isolated Local BYOK Storage (`localStorage` Only)                       */
+/* 3. Isolated Local BYOK Storage (`sessionStorage` Default + Opt-In Local)   */
 /* -------------------------------------------------------------------------- */
+
+function isStorageLike(candidate: unknown): candidate is AiVisionStorageLike {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const rec = candidate as Partial<AiVisionStorageLike>;
+  return (
+    typeof rec.getItem === 'function' &&
+    typeof rec.setItem === 'function' &&
+    typeof rec.removeItem === 'function'
+  );
+}
 
 function resolveBrowserLocalStorage(): AiVisionStorageLike | null {
   try {
     if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
-      const candidate = (globalThis as unknown as { localStorage?: AiVisionStorageLike })
-        .localStorage;
-      if (
-        candidate &&
-        typeof candidate.getItem === 'function' &&
-        typeof candidate.setItem === 'function' &&
-        typeof candidate.removeItem === 'function'
-      ) {
-        return candidate;
-      }
+      const candidate = (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      if (isStorageLike(candidate)) return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveBrowserSessionStorage(): AiVisionStorageLike | null {
+  try {
+    if (typeof globalThis !== 'undefined' && 'sessionStorage' in globalThis) {
+      const candidate = (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      if (isStorageLike(candidate)) return candidate;
     }
   } catch {
     return null;
@@ -553,41 +601,238 @@ function resolveBrowserLocalStorage(): AiVisionStorageLike | null {
 }
 
 /**
- * Loads BYOK vision API config from isolated browser `localStorage` (`AI_VISION_STORAGE_KEY`).
- * Gracefully degrades to `DEFAULT_AI_VISION_CONFIG` in headless / private / restricted environments.
+ * In-memory ephemeral secret store keyed by an injected custom `storage` object when
+ * `sessionStorage` is unavailable (e.g., headless Node unit tests passing a single mock storage).
+ * Keeps plaintext keys out of persisted storage unless `persistApiKey === true`.
  */
-export function loadAiVisionConfig(
-  storage?: AiVisionStorageLike | null,
-): AiVisionProviderConfig {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) {
-    return { ...DEFAULT_AI_VISION_CONFIG };
-  }
-  try {
-    const raw = target.getItem(AI_VISION_STORAGE_KEY);
-    if (!raw) {
-      return { ...DEFAULT_AI_VISION_CONFIG };
+const ephemeralConfigKeyStore = new WeakMap<AiVisionStorageLike, string>();
+const ephemeralProfileKeyStore = new WeakMap<AiVisionStorageLike, Map<string, string>>();
+
+function readSessionApiKey(
+  localTarget: AiVisionStorageLike | null,
+  sessionTarget: AiVisionStorageLike | null,
+): string {
+  if (sessionTarget) {
+    try {
+      const raw = sessionTarget.getItem(AI_VISION_SESSION_STORAGE_KEY);
+      if (raw) {
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).apiKey === 'string') {
+            return ((parsed as Record<string, unknown>).apiKey as string).trim();
+          }
+        } catch {
+          return raw.trim();
+        }
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors
     }
-    const parsed: unknown = JSON.parse(raw);
-    return sanitizeConfigObject(parsed);
-  } catch {
-    return { ...DEFAULT_AI_VISION_CONFIG };
+  }
+  if (localTarget) {
+    return ephemeralConfigKeyStore.get(localTarget) ?? '';
+  }
+  return '';
+}
+
+function writeSessionApiKey(
+  apiKey: string,
+  localTarget: AiVisionStorageLike | null,
+  sessionTarget: AiVisionStorageLike | null,
+): void {
+  const cleanKey = apiKey.trim();
+  if (sessionTarget) {
+    try {
+      if (cleanKey) {
+        sessionTarget.setItem(
+          AI_VISION_SESSION_STORAGE_KEY,
+          JSON.stringify({ apiKey: cleanKey }),
+        );
+      } else {
+        sessionTarget.removeItem(AI_VISION_SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors
+    }
+  }
+  if (localTarget) {
+    if (!sessionTarget && cleanKey) {
+      ephemeralConfigKeyStore.set(localTarget, cleanKey);
+    } else {
+      ephemeralConfigKeyStore.delete(localTarget);
+    }
+  }
+}
+
+function clearSessionApiKey(
+  localTarget: AiVisionStorageLike | null,
+  sessionTarget: AiVisionStorageLike | null,
+): void {
+  if (sessionTarget) {
+    try {
+      sessionTarget.removeItem(AI_VISION_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore restricted sessionStorage errors
+    }
+  }
+  if (localTarget) {
+    ephemeralConfigKeyStore.delete(localTarget);
+  }
+}
+
+function readSessionProfileKeys(
+  localTarget: AiVisionStorageLike | null,
+  sessionTarget: AiVisionStorageLike | null,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (sessionTarget) {
+    try {
+      const raw = sessionTarget.getItem(AI_VISION_PROFILES_SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [id, val] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof val === 'string' && val.trim()) {
+              out.set(id, val.trim());
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors
+    }
+  }
+  if (localTarget && out.size === 0) {
+    const mem = ephemeralProfileKeyStore.get(localTarget);
+    if (mem) {
+      for (const [id, val] of mem.entries()) {
+        out.set(id, val);
+      }
+    }
+  }
+  return out;
+}
+
+function writeSessionProfileKeys(
+  keyMap: Map<string, string>,
+  localTarget: AiVisionStorageLike | null,
+  sessionTarget: AiVisionStorageLike | null,
+): void {
+  if (sessionTarget) {
+    try {
+      if (keyMap.size === 0) {
+        sessionTarget.removeItem(AI_VISION_PROFILES_SESSION_STORAGE_KEY);
+      } else {
+        const obj: Record<string, string> = {};
+        for (const [id, val] of keyMap.entries()) {
+          if (val.trim()) obj[id] = val.trim();
+        }
+        sessionTarget.setItem(AI_VISION_PROFILES_SESSION_STORAGE_KEY, JSON.stringify(obj));
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors
+    }
+  }
+  if (localTarget) {
+    if (!sessionTarget && keyMap.size > 0) {
+      ephemeralProfileKeyStore.set(localTarget, new Map(keyMap));
+    } else {
+      ephemeralProfileKeyStore.delete(localTarget);
+    }
   }
 }
 
 /**
- * Persists BYOK vision API config strictly in isolated `localStorage` (`AI_VISION_STORAGE_KEY`),
- * clamping `concurrency` to `1..3` and degrading gracefully without throwing if storage is unavailable.
+ * Loads BYOK vision API config from isolated browser storage (`AI_VISION_STORAGE_KEY`),
+ * merging the tab-scoped `apiKey` from `sessionStorage` when not opted into persistent storage.
+ * Gracefully degrades to `DEFAULT_AI_VISION_CONFIG` in headless / private / restricted environments.
+ */
+export function loadAiVisionConfig(
+  storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
+): AiVisionProviderConfig {
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+
+  let baseConfig: AiVisionProviderConfig | null = null;
+  if (localTarget) {
+    try {
+      const raw = localTarget.getItem(AI_VISION_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        baseConfig = sanitizeConfigObject(parsed);
+      }
+    } catch {
+      baseConfig = null;
+    }
+  }
+
+  const sessionKey = readSessionApiKey(localTarget, sessionTarget);
+  if (!baseConfig) {
+    if (!sessionKey) {
+      return { ...DEFAULT_AI_VISION_CONFIG };
+    }
+    return { ...DEFAULT_AI_VISION_CONFIG, apiKey: sessionKey };
+  }
+
+  if (!baseConfig.apiKey && sessionKey) {
+    return { ...baseConfig, apiKey: sessionKey };
+  }
+  return baseConfig;
+}
+
+/**
+ * Persists BYOK vision API config strictly in isolated storage (`AI_VISION_STORAGE_KEY`),
+ * clamping `concurrency` to `1..3`.
+ *
+ * Security default (`persistApiKey !== true`):
+ *  - Scrubs `apiKey: ''` before saving non-secret fields to `localStorage`;
+ *  - Stores `apiKey` strictly in `sessionStorage` (or an ephemeral in-memory map when an
+ *    explicit single storage mock is injected without `sessionStorage`).
+ * Opt-in (`persistApiKey === true`):
+ *  - Persists `apiKey` alongside settings in `localStorage`.
  */
 export function saveAiVisionConfig(
   config: AiVisionProviderConfig,
   storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
 ): boolean {
   const sanitized = sanitizeConfigObject(config);
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return false;
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+
+  if (!localTarget) {
+    if (sessionTarget && sanitized.persistApiKey !== true) {
+      writeSessionApiKey(sanitized.apiKey, null, sessionTarget);
+    }
+    return false;
+  }
+
   try {
-    target.setItem(AI_VISION_STORAGE_KEY, JSON.stringify(sanitized));
+    if (sanitized.persistApiKey === true) {
+      localTarget.setItem(AI_VISION_STORAGE_KEY, JSON.stringify(sanitized));
+      clearSessionApiKey(localTarget, sessionTarget);
+    } else {
+      const scrubbed: AiVisionProviderConfig = {
+        provider: sanitized.provider,
+        baseUrl: sanitized.baseUrl,
+        apiKey: '',
+        model: sanitized.model,
+        concurrency: sanitized.concurrency,
+      };
+      localTarget.setItem(AI_VISION_STORAGE_KEY, JSON.stringify(scrubbed));
+      writeSessionApiKey(sanitized.apiKey, localTarget, sessionTarget);
+    }
     return true;
   } catch {
     return false;
@@ -595,13 +840,24 @@ export function saveAiVisionConfig(
 }
 
 /**
- * Clears the stored BYOK vision API config from `localStorage` without throwing in restricted environments.
+ * Clears the stored BYOK vision API config from both `localStorage` and `sessionStorage`
+ * without throwing in restricted environments.
  */
-export function clearAiVisionConfig(storage?: AiVisionStorageLike | null): boolean {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return false;
+export function clearAiVisionConfig(
+  storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
+): boolean {
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+  clearSessionApiKey(localTarget, sessionTarget);
+  if (!localTarget) return false;
   try {
-    target.removeItem(AI_VISION_STORAGE_KEY);
+    localTarget.removeItem(AI_VISION_STORAGE_KEY);
     return true;
   } catch {
     return false;
@@ -627,36 +883,81 @@ function sanitizeSavedProfile(raw: unknown): SavedAiVisionProfile | null {
 function persistSavedProfiles(
   profiles: SavedAiVisionProfile[],
   storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
 ): void {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return;
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+
+  const sessionKeys = new Map<string, string>();
+  const scrubbedProfiles: SavedAiVisionProfile[] = profiles.map((p) => {
+    if (p.config.persistApiKey === true) {
+      return p;
+    }
+    if (p.config.apiKey) {
+      sessionKeys.set(p.id, p.config.apiKey);
+    }
+    return {
+      ...p,
+      config: {
+        provider: p.config.provider,
+        baseUrl: p.config.baseUrl,
+        apiKey: '',
+        model: p.config.model,
+        concurrency: p.config.concurrency,
+      },
+    };
+  });
+
+  writeSessionProfileKeys(sessionKeys, localTarget, sessionTarget);
+
+  if (!localTarget) return;
   try {
-    target.setItem(AI_VISION_PROFILES_STORAGE_KEY, JSON.stringify(profiles));
+    localTarget.setItem(AI_VISION_PROFILES_STORAGE_KEY, JSON.stringify(scrubbedProfiles));
   } catch {
     // Ignore storage quota or restricted environment errors gracefully.
   }
 }
 
 /**
- * Loads user-saved BYOK vision API preset profiles strictly from isolated `localStorage`
- * (`AI_VISION_PROFILES_STORAGE_KEY`). Never written to map documents, ZIP archives, or logs.
+ * Loads user-saved BYOK vision API preset profiles strictly from isolated storage
+ * (`AI_VISION_PROFILES_STORAGE_KEY`), merging tab-scoped session keys when present.
+ * Never written to map documents, ZIP archives, or logs.
  */
 export function loadSavedAiVisionProfiles(
   storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
 ): SavedAiVisionProfile[] {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return [];
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+  if (!localTarget) return [];
   try {
-    const raw = target.getItem(AI_VISION_PROFILES_STORAGE_KEY);
+    const raw = localTarget.getItem(AI_VISION_PROFILES_STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
+    const sessionKeys = readSessionProfileKeys(localTarget, sessionTarget);
     const seenIds = new Set<string>();
     const out: SavedAiVisionProfile[] = [];
     for (const item of parsed) {
       const clean = sanitizeSavedProfile(item);
       if (!clean || seenIds.has(clean.id)) continue;
       seenIds.add(clean.id);
+      if (!clean.config.apiKey) {
+        const sKey = sessionKeys.get(clean.id);
+        if (sKey) {
+          clean.config = { ...clean.config, apiKey: sKey };
+        }
+      }
       out.push(clean);
       if (out.length >= MAX_SAVED_AI_VISION_PROFILES) break;
     }
@@ -667,14 +968,16 @@ export function loadSavedAiVisionProfiles(
 }
 
 /**
- * Saves or updates a named BYOK vision API preset profile in isolated `localStorage`.
+ * Saves or updates a named BYOK vision API preset profile in isolated storage.
+ * Scrubs `apiKey` from `localStorage` into `sessionStorage` unless `config.persistApiKey === true`.
  * Returns the updated profile list sorted by most recently updated first.
  */
 export function saveAiVisionProfile(
   input: { id?: string; name: string; config: AiVisionProviderConfig },
   storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
 ): SavedAiVisionProfile[] {
-  const existing = loadSavedAiVisionProfiles(storage);
+  const existing = loadSavedAiVisionProfiles(storage, sessionStorageOverride);
   const cleanName = input.name.trim().slice(0, 60);
   if (!cleanName) return existing;
 
@@ -699,33 +1002,44 @@ export function saveAiVisionProfile(
 
   const remaining = existing.filter((_, idx) => idx !== matchIdx);
   const nextList = [nextProfile, ...remaining].slice(0, MAX_SAVED_AI_VISION_PROFILES);
-  persistSavedProfiles(nextList, storage);
+  persistSavedProfiles(nextList, storage, sessionStorageOverride);
   return nextList;
 }
 
 /**
- * Deletes a saved BYOK vision API preset profile by ID from isolated `localStorage`.
+ * Deletes a saved BYOK vision API preset profile by ID from isolated storage.
  */
 export function deleteSavedAiVisionProfile(
   profileId: string,
   storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
 ): SavedAiVisionProfile[] {
-  const existing = loadSavedAiVisionProfiles(storage);
+  const existing = loadSavedAiVisionProfiles(storage, sessionStorageOverride);
   const targetId = profileId.trim();
   if (!targetId) return existing;
   const nextList = existing.filter((item) => item.id !== targetId);
-  persistSavedProfiles(nextList, storage);
+  persistSavedProfiles(nextList, storage, sessionStorageOverride);
   return nextList;
 }
 
 /**
- * Clears all saved BYOK vision API preset profiles from `localStorage`.
+ * Clears all saved BYOK vision API preset profiles from `localStorage` and `sessionStorage`.
  */
-export function clearAllSavedAiVisionProfiles(storage?: AiVisionStorageLike | null): boolean {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return false;
+export function clearAllSavedAiVisionProfiles(
+  storage?: AiVisionStorageLike | null,
+  sessionStorageOverride?: AiVisionStorageLike | null,
+): boolean {
+  const localTarget = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const sessionTarget =
+    sessionStorageOverride !== undefined
+      ? sessionStorageOverride
+      : storage === undefined
+        ? resolveBrowserSessionStorage()
+        : null;
+  writeSessionProfileKeys(new Map(), localTarget, sessionTarget);
+  if (!localTarget) return false;
   try {
-    target.removeItem(AI_VISION_PROFILES_STORAGE_KEY);
+    localTarget.removeItem(AI_VISION_PROFILES_STORAGE_KEY);
     return true;
   } catch {
     return false;
@@ -1362,11 +1676,16 @@ function validateModelFetchConfig(config: AiVisionProviderConfig | null | undefi
     config.provider === 'gemini' ? 'gemini' : 'openai-compatible';
   const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
   if (provider === 'openai-compatible') {
-    if (!isValidHttpUrl(rawBaseUrl)) {
-      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
-    }
-  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
-    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+    const urlErr = validateEndpointUrlSecurity(rawBaseUrl, true, 'Base URL');
+    if (urlErr) return urlErr;
+  } else if (rawBaseUrl) {
+    const urlErr = validateEndpointUrlSecurity(
+      rawBaseUrl,
+      true,
+      '自定义 Gemini 反代地址',
+      '（或留空使用官方默认地址）',
+    );
+    if (urlErr) return urlErr;
   }
   return null;
 }
@@ -2886,11 +3205,16 @@ function validateAiTextConfig(config: AiVisionProviderConfig | null | undefined)
   const rawBaseUrl = typeof config.baseUrl === 'string' ? config.baseUrl.trim() : '';
 
   if (provider === 'openai-compatible') {
-    if (!isValidHttpUrl(rawBaseUrl)) {
-      return 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整接口地址。';
-    }
-  } else if (rawBaseUrl && !isValidHttpUrl(rawBaseUrl)) {
-    return '自定义 Gemini 反代地址格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认地址）。';
+    const urlErr = validateEndpointUrlSecurity(rawBaseUrl, true, 'Base URL');
+    if (urlErr) return urlErr;
+  } else if (rawBaseUrl) {
+    const urlErr = validateEndpointUrlSecurity(
+      rawBaseUrl,
+      true,
+      '自定义 Gemini 反代地址',
+      '（或留空使用官方默认地址）',
+    );
+    if (urlErr) return urlErr;
   }
 
   return null;

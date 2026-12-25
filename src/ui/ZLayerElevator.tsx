@@ -60,13 +60,12 @@ const WORLD_ADDABLE_LAYERS: readonly OptionalWorldLayerMeta[] = [
     label: '地下层',
     desc: '可编辑洞穴、地铁或地城空白层',
   },
-  {
-    kind: 'sky',
-    label: '空岛层',
-    desc: '高空浮岛与云海航道画布',
-    badge: '预留',
-  },
 ];
+
+function formatLayerAccessibleName(label: string): string {
+  const trimmed = label.trim();
+  return trimmed.endsWith('层') ? trimmed : `${trimmed}层`;
+}
 
 function renderLayerIcon(kind: ZLayerKind, className = 'h-4 w-4 shrink-0') {
   switch (kind) {
@@ -276,7 +275,7 @@ export function ZLayerElevator({
                   setActiveZLayer(layer.id);
                   setAddMenuOpen(false);
                 }}
-                aria-label={`切换到${layer.label}层`}
+                aria-label={`切换到${formatLayerAccessibleName(layer.label)}`}
                 aria-pressed={active}
                 title={`${layer.label}${active ? '（当前层）' : ''}`}
                 className={`flex h-8 w-8 items-center justify-center rounded-xl transition-colors duration-150 ${
@@ -307,7 +306,7 @@ export function ZLayerElevator({
                 }}
                 aria-label="开启更多立体图层"
                 aria-expanded={addMenuOpen}
-                title="开启海深、地下、空岛或楼层"
+                title="开启海深、地下或楼层"
                 className={`flex h-7 w-7 items-center justify-center rounded-xl transition-colors ${
                   addMenuOpen
                     ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
@@ -499,7 +498,7 @@ export function ZLayerElevator({
 
       {/* ==================== MOBILE SINGLE CIRCULAR LAYER TRIGGER (<768px) ==================== */}
       {!hiddenOnMobile && (
-        <div className="pointer-events-none fixed bottom-[108px] right-2 z-20 flex flex-col items-end gap-1.5 md:hidden">
+        <div className="pointer-events-none fixed bottom-[124px] right-2 z-20 flex flex-col items-end gap-1.5 md:hidden">
           {mobileOpen && (
             <div className="wms-glass-elevated pointer-events-auto flex w-[228px] max-w-[calc(100vw-24px)] flex-col gap-2 rounded-2xl p-3 text-[12px] text-[var(--wms-text)]">
               <div className="flex items-center justify-between border-b border-[var(--wms-border)] pb-1.5">
@@ -564,18 +563,39 @@ export function ZLayerElevator({
                       </button>
                     </>
                   ) : (
-                    disabledWorldTemplates.map((tpl) => (
-                      <button
-                        key={tpl.kind}
-                        type="button"
-                        onClick={() => enableZLayer(tpl.kind, tpl.label)}
-                        aria-label={`开启${tpl.label}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px] hover:bg-[var(--wms-surface-hover)]"
-                      >
-                        <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
-                        {tpl.label}
-                      </button>
-                    ))
+                    <>
+                      {isStreetCityMap && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleAddFloor(nextUpperFloorLabel, false);
+                            setMobileOpen(false);
+                          }}
+                          aria-label={`新增一层 ${nextUpperFloorLabel}（扩为多层城）`}
+                          className="inline-flex w-full items-center justify-between gap-1 rounded-lg border border-[var(--wms-accent)]/45 bg-[var(--wms-accent-soft)]/65 px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--wms-accent)]"
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            <Plus className="h-3.5 w-3.5 shrink-0" />
+                            新增一层（扩为多层城）
+                          </span>
+                          <span className="font-mono text-[11px] font-semibold">
+                            {nextUpperFloorLabel}
+                          </span>
+                        </button>
+                      )}
+                      {disabledWorldTemplates.map((tpl) => (
+                        <button
+                          key={tpl.kind}
+                          type="button"
+                          onClick={() => enableZLayer(tpl.kind, tpl.label)}
+                          aria-label={`开启${tpl.label}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px] hover:bg-[var(--wms-surface-hover)]"
+                        >
+                          <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </>
                   )}
                 </div>
               )}

@@ -211,10 +211,70 @@ const extensionNamespaceKeySchema = z
     '扩展命名空间必须采用反向域名格式（例如 example.lorebook）',
   );
 
-const extensionMapSchema = z.record(
-  extensionNamespaceKeySchema,
-  z.record(z.string(), z.unknown()),
-);
+const wmsGeographyExtensionSchema = z
+  .object({
+    rivers: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            name: z.string().optional(),
+            points: z.array(vec2Schema).min(2),
+            width: finiteNumber.positive().optional(),
+          })
+          .passthrough(),
+      )
+      .optional(),
+    lakes: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            name: z.string().optional(),
+            polygon: z.array(vec2Schema).min(3),
+          })
+          .passthrough(),
+      )
+      .optional(),
+    hasSculptedTerrain: z.boolean().optional(),
+  })
+  .passthrough();
+
+const wmsStreetLayoutSummarySchema = z
+  .object({
+    waterFeatures: z.array(z.unknown()).optional(),
+    streets: z.array(z.unknown()).optional(),
+    blocks: z.array(z.unknown()).optional(),
+    metersPerUnit: finiteNumber.positive().optional(),
+  })
+  .passthrough();
+
+const extensionMapSchema = z
+  .record(extensionNamespaceKeySchema, z.record(z.string(), z.unknown()))
+  .superRefine((extMap, ctx) => {
+    if (Object.prototype.hasOwnProperty.call(extMap, 'wms.geography')) {
+      const res = wmsGeographyExtensionSchema.safeParse(extMap['wms.geography']);
+      if (!res.success) {
+        for (const issue of res.error.issues) {
+          ctx.addIssue({
+            ...issue,
+            path: ['wms.geography', ...issue.path],
+          });
+        }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(extMap, 'wms.streetLayout')) {
+      const res = wmsStreetLayoutSummarySchema.safeParse(extMap['wms.streetLayout']);
+      if (!res.success) {
+        for (const issue of res.error.issues) {
+          ctx.addIssue({
+            ...issue,
+            path: ['wms.streetLayout', ...issue.path],
+          });
+        }
+      }
+    }
+  });
 
 const entitySourceSchema = z.enum(['generated', 'edited', 'manual']);
 const themeIdSchema = z.enum(ALL_THEME_IDS);

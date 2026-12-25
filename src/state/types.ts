@@ -80,6 +80,15 @@ export interface PendingRegenerateState {
   closeDrawerOnSuccess?: boolean;
 }
 
+export interface PendingBackdropReplaceState {
+  file: File;
+  mode: BackdropImportMode;
+  autoSwitchTracing?: boolean;
+  preserveUndo?: boolean;
+  title: string;
+  description: string;
+}
+
 export interface PendingSnapshotSwitchState {
   targetSnapshotId: string;
   targetLabel: string;

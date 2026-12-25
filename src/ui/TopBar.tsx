@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Compass,
   Copy,
   Download,
@@ -88,11 +89,35 @@ export function TopBar({ studio }: TopBarProps) {
 
   const handleCopySeed = () => {
     const seed = doc.generator.seed;
+    const fallbackCopy = (): boolean => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = seed;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(seed).then(
         () => showToast(`已复制世界种子：${seed}`, 'success'),
-        () => showToast(`世界种子：${seed}`, 'info'),
+        () => {
+          if (fallbackCopy()) {
+            showToast(`已复制世界种子：${seed}`, 'success');
+          } else {
+            showToast(`世界种子：${seed}`, 'info');
+          }
+        },
       );
+    } else if (fallbackCopy()) {
+      showToast(`已复制世界种子：${seed}`, 'success');
     } else {
       showToast(`世界种子：${seed}`, 'info');
     }
@@ -350,15 +375,32 @@ export function TopBar({ studio }: TopBarProps) {
           )}
         </button>
 
+        {/* IndexedDB Save Failure High-Contrast Alert & Immediate Backup CTA */}
+        {saveState === 'error' && (
+          <button
+            type="button"
+            role="alert"
+            onClick={() => openImportExport('project')}
+            aria-label="本地自动保存失败，立即导出本地备份"
+            title="浏览器本地自动保存失败（可能配额不足），请立即点击导出 .worldmap.zip / .worldmap.json 备份"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--wms-danger)] px-2.5 text-[12px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="whitespace-nowrap">保存失败 · 立即备份</span>
+          </button>
+        )}
+
         {/* Import / Export */}
         <button
           type="button"
           onClick={() => openImportExport('project')}
           aria-label="导入与导出地图"
           title={
-            saveState === 'saving'
-              ? '正在自动保存草稿 · 点击导入/导出'
-              : '导入或导出工程、WorldLoom 基准底图、PNG、SVG、GeoJSON 与嵌入链接'
+            saveState === 'error'
+              ? '自动保存失败！请立即导出工程备份'
+              : saveState === 'saving'
+                ? '正在自动保存草稿 · 点击导入/导出'
+                : '导入或导出工程、WorldLoom 基准底图、PNG、SVG、GeoJSON 与嵌入链接'
           }
           className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] sm:w-auto sm:px-2.5"
         >

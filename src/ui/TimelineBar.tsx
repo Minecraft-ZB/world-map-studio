@@ -861,7 +861,7 @@ export function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps
                   }
                   aria-label={`覆盖保存当前改动到「${activeSnapshot.label}」`}
                   title={`有未存改动 · 点击覆盖保存到「${activeSnapshot.label}」`}
-                  className="inline-flex h-8 items-center gap-1 rounded-xl border border-amber-500/45 bg-amber-500/15 px-2 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                  className="inline-flex h-8 items-center gap-1 rounded-xl border border-amber-500/45 bg-amber-500/15 px-2 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
                 >
                   <Save className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden xl:inline">更新本章</span>
@@ -911,7 +911,7 @@ export function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps
 
       {/* ==================== MOBILE SINGLE-ROW MINI TIMELINE BAR ==================== */}
       {!hiddenOnMobile && (
-        <div className="pointer-events-none fixed inset-x-2 bottom-[62px] z-20 flex flex-col items-center md:hidden">
+        <div className="pointer-events-none fixed inset-x-2 bottom-[78px] z-20 flex flex-col items-center md:hidden">
           {/* Mobile Quick Create Popover */}
           {popoverMode === 'create' && !isReadOnly && (
             <form

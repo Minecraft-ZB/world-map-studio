@@ -13,7 +13,6 @@
     "overrides",
     "view",
     "layers",
-    "timeline",
     "assets",
     "extensionsUsed",
     "extensions"
@@ -44,8 +43,8 @@
       "type": "object",
       "required": ["width", "height", "origin", "scale", "geoProjection"],
       "properties": {
-        "width": { "type": "number", "exclusiveMinimum": 0, "default": 1600 },
-        "height": { "type": "number", "exclusiveMinimum": 0, "default": 1000 },
+        "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000, "default": 1600 },
+        "height": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000, "default": 1000 },
         "origin": { "const": "top-left" },
         "scale": {
           "type": "object",
@@ -77,7 +76,7 @@
           "required": ["template", "cellCount", "seaLevel", "roughness", "moisture", "realmCount", "settlementDensity"],
           "properties": {
             "template": { "enum": ["single-continent", "archipelago", "shattered", "inland-sea", "blank-ocean"] },
-            "cellCount": { "type": "integer", "minimum": 100, "maximum": 50000 },
+            "cellCount": { "type": "integer", "minimum": 16, "maximum": 50000 },
             "seaLevel": { "type": "number", "minimum": 0, "maximum": 1 },
             "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
             "moisture": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -132,7 +131,7 @@
           "required": ["center", "zoom"],
           "properties": {
             "center": { "$ref": "#/$defs/Vec2" },
-            "zoom": { "type": "number", "exclusiveMinimum": 0 }
+            "zoom": { "type": "number", "exclusiveMinimum": 0, "maximum": 64 }
           }
         },
         "activeZLayerId": { "type": "string", "minLength": 1 },
@@ -210,6 +209,14 @@
     "ExtensionMap": {
       "type": "object",
       "description": "Reverse-DNS extension map supporting camelCase namespaces such as wms.atlas, wms.geography, wms.streetLayout, wms.streetLayoutsByLayer, wms.cityBlueprint, and wms.landmark.",
+      "properties": {
+        "wms.atlas": { "$ref": "#/$defs/WmsAtlasExtension" },
+        "wms.geography": { "$ref": "#/$defs/WmsGeographyExtension" },
+        "wms.streetLayout": { "$ref": "#/$defs/WmsStreetLayoutExtension" },
+        "wms.streetLayoutsByLayer": { "$ref": "#/$defs/WmsStreetLayoutsByLayerExtension" },
+        "wms.cityBlueprint": { "$ref": "#/$defs/WmsCityBlueprintExtension" },
+        "wms.landmark": { "$ref": "#/$defs/WmsLandmarkExtension" }
+      },
       "patternProperties": {
         "^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$": { "type": "object" }
       },
@@ -551,6 +558,102 @@
               "then": { "$ref": "#/$defs/TerrainRecomputeHydrologyMutation" }
             },
             {
+              "if": { "properties": { "type": { "const": "settlement:create" } } },
+              "then": { "$ref": "#/$defs/SettlementCreateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "settlement:update" } } },
+              "then": { "$ref": "#/$defs/SettlementUpdateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "settlement:remove" } } },
+              "then": { "$ref": "#/$defs/SettlementRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:create" } } },
+              "then": { "$ref": "#/$defs/RouteCreateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:update" } } },
+              "then": { "$ref": "#/$defs/RouteUpdateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:remove" } } },
+              "then": { "$ref": "#/$defs/RouteRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:create" } } },
+              "then": { "$ref": "#/$defs/RealmCreateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:update" } } },
+              "then": { "$ref": "#/$defs/RealmUpdateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:merge" } } },
+              "then": { "$ref": "#/$defs/RealmMergeMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:remove" } } },
+              "then": { "$ref": "#/$defs/RealmRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:addPolygon" } } },
+              "then": { "$ref": "#/$defs/RealmAddPolygonMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:clearCustomGeometry" } } },
+              "then": { "$ref": "#/$defs/RealmClearCustomGeometryMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:create" } } },
+              "then": { "$ref": "#/$defs/ProvinceCreateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:update" } } },
+              "then": { "$ref": "#/$defs/ProvinceUpdateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:remove" } } },
+              "then": { "$ref": "#/$defs/ProvinceRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:addPolygon" } } },
+              "then": { "$ref": "#/$defs/ProvinceAddPolygonMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:transferRealm" } } },
+              "then": { "$ref": "#/$defs/ProvinceTransferRealmMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "territory:transfer" } } },
+              "then": { "$ref": "#/$defs/TerritoryTransferMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "region:upsert" } } },
+              "then": { "$ref": "#/$defs/RegionUpsertMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "region:remove" } } },
+              "then": { "$ref": "#/$defs/RegionRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "annotation:upsert" } } },
+              "then": { "$ref": "#/$defs/AnnotationUpsertMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "annotation:remove" } } },
+              "then": { "$ref": "#/$defs/AnnotationRemoveMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "scale:update" } } },
+              "then": { "$ref": "#/$defs/ScaleUpdateMutation" }
+            },
+            {
+              "if": { "properties": { "type": { "const": "meta:update" } } },
+              "then": { "$ref": "#/$defs/MetaUpdateMutation" }
+            },
+            {
               "if": { "properties": { "type": { "const": "geography:add_river" } } },
               "then": { "$ref": "#/$defs/GeographyAddRiverMutation" }
             },
@@ -563,45 +666,8 @@
               "then": { "$ref": "#/$defs/GeographyRemoveMutation" }
             },
             {
-              "if": { "properties": { "type": { "const": "realm:addPolygon" } } },
-              "then": { "$ref": "#/$defs/RealmAddPolygonMutation" }
-            },
-            {
-              "if": { "properties": { "type": { "const": "realm:clearCustomGeometry" } } },
-              "then": { "$ref": "#/$defs/RealmClearCustomGeometryMutation" }
-            },
-            {
-              "if": { "properties": { "type": { "const": "province:addPolygon" } } },
-              "then": { "$ref": "#/$defs/ProvinceAddPolygonMutation" }
-            },
-            {
-              "if": { "properties": { "type": { "const": "province:transferRealm" } } },
-              "then": { "$ref": "#/$defs/ProvinceTransferRealmMutation" }
-            },
-            {
-              "if": { "properties": { "type": { "const": "scale:update" } } },
-              "then": { "$ref": "#/$defs/ScaleUpdateMutation" }
-            },
-            {
-              "if": { "properties": { "type": { "const": "territory:transfer" } } },
-              "then": {
-                "properties": {
-                  "allowAnyCanvas": { "type": "boolean" }
-                }
-              }
-            },
-            {
-              "if": { "properties": { "type": { "const": "realm:create" } } },
-              "then": {
-                "properties": {
-                  "realm": {
-                    "type": "object",
-                    "properties": {
-                      "allowAnyCanvas": { "type": "boolean" }
-                    }
-                  }
-                }
-              }
+              "if": { "properties": { "type": { "const": "world:batch" } } },
+              "then": { "$ref": "#/$defs/WorldBatchMutation" }
             }
           ]
         },
@@ -660,7 +726,276 @@
         },
         "mode": { "enum": ["append", "replace"] },
         "smoothPasses": { "type": "integer", "minimum": 0, "maximum": 6 },
-        "updateSettlements": { "type": "boolean" }
+        "updateSettlements": { "type": "boolean" },
+        "subtractOthers": { "type": "boolean" }
+      }
+    },
+    "SettlementCreateMutation": {
+      "type": "object",
+      "required": ["type", "settlement"],
+      "properties": {
+        "type": { "const": "settlement:create" },
+        "settlement": {
+          "type": "object",
+          "required": ["name", "kind", "position"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "kind": { "enum": ["capital", "city", "town", "village", "fortress", "port", "airport", "ruin", "landmark"] },
+            "status": { "enum": ["thriving", "building", "damaged", "ruined"] },
+            "position": { "$ref": "#/$defs/Vec2" },
+            "realmId": { "type": ["string", "null"] },
+            "importance": { "type": "number", "minimum": 1, "maximum": 5 },
+            "population": { "type": "integer", "minimum": 0 },
+            "summary": { "type": "string" },
+            "source": { "$ref": "#/$defs/EntitySource" },
+            "locked": { "type": "boolean" },
+            "extensions": { "$ref": "#/$defs/ExtensionMap" }
+          }
+        }
+      }
+    },
+    "SettlementUpdateMutation": {
+      "type": "object",
+      "required": ["type", "id", "patch"],
+      "properties": {
+        "type": { "const": "settlement:update" },
+        "id": { "type": "string", "minLength": 1 },
+        "patch": { "type": "object" }
+      }
+    },
+    "SettlementRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "settlement:remove" },
+        "id": { "type": "string", "minLength": 1 },
+        "removeConnectedRoutes": { "type": "boolean" }
+      }
+    },
+    "RouteCreateMutation": {
+      "type": "object",
+      "required": ["type", "route"],
+      "properties": {
+        "type": { "const": "route:create" },
+        "route": {
+          "type": "object",
+          "required": ["name", "kind"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "kind": { "enum": ["road", "railway", "sea_lane", "air_lane"] },
+            "status": { "enum": ["active", "building", "disrupted"] },
+            "fromId": { "type": ["string", "null"] },
+            "toId": { "type": ["string", "null"] },
+            "waypoints": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec2" } },
+            "autoPath": { "type": "boolean" },
+            "summary": { "type": "string" },
+            "source": { "$ref": "#/$defs/EntitySource" },
+            "locked": { "type": "boolean" },
+            "extensions": { "$ref": "#/$defs/ExtensionMap" }
+          }
+        }
+      }
+    },
+    "RouteUpdateMutation": {
+      "type": "object",
+      "required": ["type", "id", "patch"],
+      "properties": {
+        "type": { "const": "route:update" },
+        "id": { "type": "string", "minLength": 1 },
+        "patch": { "type": "object" }
+      }
+    },
+    "RouteRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "route:remove" },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "RealmCreateMutation": {
+      "type": "object",
+      "required": ["type", "realm"],
+      "properties": {
+        "type": { "const": "realm:create" },
+        "realm": {
+          "type": "object",
+          "required": ["name", "type", "color", "labelAnchor"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "type": { "enum": ["empire", "kingdom", "republic", "federation", "city_state", "guild", "order", "tribal", "unclaimed"] },
+            "color": { "$ref": "#/$defs/HexColor" },
+            "borderColor": { "$ref": "#/$defs/HexColor" },
+            "capitalId": { "type": ["string", "null"] },
+            "labelAnchor": { "$ref": "#/$defs/Vec2" },
+            "geometry": {
+              "oneOf": [
+                { "$ref": "#/$defs/PolygonGeometry" },
+                { "$ref": "#/$defs/MultiPolygonGeometry" }
+              ]
+            },
+            "summary": { "type": "string" },
+            "source": { "$ref": "#/$defs/EntitySource" },
+            "locked": { "type": "boolean" },
+            "extensions": { "$ref": "#/$defs/ExtensionMap" },
+            "seedCellIds": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "seedPosition": { "$ref": "#/$defs/Vec2" },
+            "initialRadius": { "type": "number", "exclusiveMinimum": 0 },
+            "allowAnyCanvas": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "RealmUpdateMutation": {
+      "type": "object",
+      "required": ["type", "id", "patch"],
+      "properties": {
+        "type": { "const": "realm:update" },
+        "id": { "type": "string", "minLength": 1 },
+        "patch": { "type": "object" }
+      }
+    },
+    "RealmMergeMutation": {
+      "type": "object",
+      "required": ["type", "sourceRealmId", "targetRealmId"],
+      "properties": {
+        "type": { "const": "realm:merge" },
+        "sourceRealmId": { "type": "string", "minLength": 1 },
+        "targetRealmId": { "type": "string", "minLength": 1 },
+        "newName": { "type": "string", "minLength": 1 },
+        "newColor": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "RealmRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "realm:remove" },
+        "id": { "type": "string", "minLength": 1 },
+        "reassignToRealmId": { "type": ["string", "null"] }
+      }
+    },
+    "ProvinceCreateMutation": {
+      "type": "object",
+      "required": ["type", "province"],
+      "properties": {
+        "type": { "const": "province:create" },
+        "province": {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "realmId": { "type": ["string", "null"] },
+            "color": { "$ref": "#/$defs/HexColor" },
+            "polygons": { "type": "array" },
+            "labelAnchor": { "$ref": "#/$defs/Vec2" },
+            "capitalId": { "type": ["string", "null"] },
+            "notes": { "type": "string" },
+            "source": { "$ref": "#/$defs/EntitySource" },
+            "locked": { "type": "boolean" },
+            "extensions": { "$ref": "#/$defs/ExtensionMap" }
+          }
+        }
+      }
+    },
+    "ProvinceUpdateMutation": {
+      "type": "object",
+      "required": ["type", "id", "patch"],
+      "properties": {
+        "type": { "const": "province:update" },
+        "id": { "type": "string", "minLength": 1 },
+        "patch": { "type": "object" }
+      }
+    },
+    "ProvinceRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "province:remove" },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "TerritoryTransferMutation": {
+      "type": "object",
+      "required": ["type", "targetRealmId"],
+      "properties": {
+        "type": { "const": "territory:transfer" },
+        "targetRealmId": { "type": ["string", "null"] },
+        "fromRealmId": { "type": "string", "minLength": 1 },
+        "center": { "$ref": "#/$defs/Vec2" },
+        "radius": { "type": "number", "exclusiveMinimum": 0 },
+        "cellIds": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "polygon": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/Vec2" } },
+        "updateSettlements": { "type": "boolean" },
+        "allowAnyCanvas": { "type": "boolean" }
+      }
+    },
+    "RegionUpsertMutation": {
+      "type": "object",
+      "required": ["type", "region"],
+      "properties": {
+        "type": { "const": "region:upsert" },
+        "region": { "type": "object" }
+      }
+    },
+    "RegionRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "region:remove" },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AnnotationUpsertMutation": {
+      "type": "object",
+      "required": ["type", "annotation"],
+      "properties": {
+        "type": { "const": "annotation:upsert" },
+        "annotation": { "type": "object" }
+      }
+    },
+    "AnnotationRemoveMutation": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "const": "annotation:remove" },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "MetaUpdateMutation": {
+      "type": "object",
+      "required": ["type", "patch"],
+      "properties": {
+        "type": { "const": "meta:update" },
+        "patch": {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "description": { "type": "string", "maxLength": 4000 },
+            "author": { "type": "string", "maxLength": 200 },
+            "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 } },
+            "license": { "type": "string", "maxLength": 128 }
+          }
+        }
+      }
+    },
+    "WorldBatchMutation": {
+      "type": "object",
+      "required": ["type", "mutations"],
+      "properties": {
+        "type": { "const": "world:batch" },
+        "mutations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": { "type": "object", "required": ["type"] }
+        },
+        "summary": { "type": "string" },
+        "era": { "type": "string" }
       }
     },
     "RealmClearCustomGeometryMutation": {
@@ -850,7 +1185,7 @@
         "height": { "type": "integer", "minimum": 1 },
         "byteSize": { "type": "integer", "minimum": 0 },
         "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
-        "brightness": { "type": "number", "minimum": 0, "maximum": 2 },
+        "brightness": { "type": "number", "minimum": 0, "maximum": 3 },
         "bounds": { "$ref": "#/$defs/BBox" },
         "calibratedUnitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 },
         "tilePyramid": { "$ref": "#/$defs/ImageTilePyramidMeta" },
@@ -863,7 +1198,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "kind": { "enum": ["sky", "surface", "bathymetry", "subterranean", "floor"] },
-        "zIndex": { "type": "integer" },
+        "zIndex": { "type": "number" },
         "label": { "type": "string", "minLength": 1 },
         "enabled": { "type": "boolean" },
         "annotations": { "type": "array", "items": { "$ref": "#/$defs/AnnotationEntity" } },
@@ -884,6 +1219,89 @@
         "position": { "$ref": "#/$defs/Vec2" },
         "kind": { "enum": ["stairs", "cave_mouth", "dive_site", "elevator", "sky_dock", "portal"] },
         "extensions": { "$ref": "#/$defs/ExtensionMap" }
+      }
+    },
+    "WmsAtlasExtension": {
+      "type": "object",
+      "description": "Hierarchical atlas node linkage & boundary anchors metadata (`wms.atlas`).",
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "worldKey": { "type": "string", "minLength": 1 },
+        "parentNodeId": { "type": ["string", "null"] },
+        "boundaryAnchors": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "WmsGeographyExtension": {
+      "type": "object",
+      "description": "User-drawn or worldbook-sculpted custom rivers, lakes, and sculpted-terrain flag (`wms.geography`).",
+      "properties": {
+        "rivers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "points"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string" },
+              "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec2" } },
+              "width": { "type": "number", "exclusiveMinimum": 0 },
+              "source": { "$ref": "#/$defs/EntitySource" }
+            }
+          }
+        },
+        "lakes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "polygon"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string" },
+              "polygon": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/Vec2" } },
+              "source": { "$ref": "#/$defs/EntitySource" }
+            }
+          }
+        },
+        "hasSculptedTerrain": { "type": "boolean" }
+      }
+    },
+    "WmsStreetLayoutExtension": {
+      "type": "object",
+      "description": "Procedural urban street-layout scene payload (`wms.streetLayout`).",
+      "properties": {
+        "settlementKind": { "enum": ["capital", "city", "town", "village", "fortress", "port", "airport", "ruin", "landmark"] },
+        "style": { "enum": ["walled_city", "port_city", "rural_village"] },
+        "metersPerUnit": { "type": "number", "exclusiveMinimum": 0 },
+        "fineBuildingSeed": { "type": "string" },
+        "waterFeatures": { "type": "array", "items": { "type": "object" } },
+        "streets": { "type": "array", "items": { "type": "object" } },
+        "blocks": { "type": "array", "items": { "type": "object" } },
+        "landmarks": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "WmsStreetLayoutsByLayerExtension": {
+      "type": "object",
+      "description": "Multi-tier per-Z-layer urban street-layout map (`wms.streetLayoutsByLayer`).",
+      "additionalProperties": { "$ref": "#/$defs/WmsStreetLayoutExtension" }
+    },
+    "WmsCityBlueprintExtension": {
+      "type": "object",
+      "description": "Authorable RPG city blueprint specification (`wms.cityBlueprint`).",
+      "properties": {
+        "title": { "type": "string" },
+        "stackMode": { "enum": ["single", "tiered_citadel", "stacked_decks"] },
+        "tiers": { "type": "array", "items": { "type": "object" } },
+        "landmarks": { "type": "array", "items": { "type": "object" } },
+        "namedStreets": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "WmsLandmarkExtension": {
+      "type": "object",
+      "description": "Settlement/landmark submap binding metadata (`wms.landmark`).",
+      "properties": {
+        "landmarkId": { "type": "string" },
+        "category": { "type": "string" },
+        "districtName": { "type": "string" }
       }
     }
   }

@@ -10,11 +10,12 @@
  * - FeatureCollection bbox computation
  */
 
-import type { ExportGeoJsonOptions } from './engine-contract';
+import type { ExportGeoJsonOptions, StreetLayoutScene } from './engine-contract';
 import {
   GEO_PROJECTION_BOUNDS,
   type BBox,
   type MapDocumentV1,
+  type MapScaleUnit,
   type Vec2,
 } from './types';
 
@@ -52,17 +53,130 @@ function roundCoord(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
+function clampLon(lon: number): number {
+  if (!Number.isFinite(lon)) return 0;
+  return Math.max(-180, Math.min(180, lon));
+}
+
+function clampLat(lat: number): number {
+  if (!Number.isFinite(lat)) return 0;
+  return Math.max(-90, Math.min(90, lat));
+}
+
+function clampBoundsToWgs84(bounds: BBox): BBox {
+  const west = clampLon(bounds[0]);
+  const south = clampLat(bounds[1]);
+  const east = clampLon(bounds[2]);
+  const north = clampLat(bounds[3]);
+  return [
+    Math.min(west, east),
+    Math.min(south, north),
+    Math.max(west, east),
+    Math.max(south, north),
+  ];
+}
+
+function unitToMeters(unit: MapScaleUnit): number {
+  switch (unit) {
+    case 'm':
+      return 1;
+    case 'km':
+      return 1000;
+    case 'mi':
+      return 1609.344;
+    case 'leagues':
+      return 4828.032;
+  }
+}
+
+function extractActiveStreetLayout(doc: MapDocumentV1): StreetLayoutScene | null {
+  const ext = doc.extensions;
+  if (!ext || typeof ext !== 'object') return null;
+
+  const byLayer = ext['wms.streetLayoutsByLayer'] as
+    | Record<string, StreetLayoutScene>
+    | undefined;
+  const activeLayerId = doc.view?.activeZLayerId;
+  if (byLayer && typeof byLayer === 'object') {
+    if (activeLayerId && byLayer[activeLayerId]?.streets) {
+      return byLayer[activeLayerId];
+    }
+    if (byLayer.surface?.streets) {
+      return byLayer.surface;
+    }
+    const first = Object.values(byLayer).find((v) => v && Array.isArray(v.streets));
+    if (first) return first;
+  }
+
+  const single = ext['wms.streetLayout'] as unknown as StreetLayoutScene | undefined;
+  if (single && typeof single === 'object' && Array.isArray(single.streets)) {
+    return single;
+  }
+  return null;
+}
+
+function isLocalMetricCityDoc(
+  doc: MapDocumentV1,
+  streetLayout: StreetLayoutScene | null,
+): boolean {
+  if (streetLayout) return true;
+  if (
+    doc.scaleKind === 'settlement' ||
+    doc.scaleKind === 'district' ||
+    doc.scaleKind === 'manor' ||
+    doc.scaleKind === 'interior'
+  ) {
+    return true;
+  }
+  return doc.coordinateSystem.scale.units === 'm';
+}
+
+function computeLocalMetricBounds(
+  doc: MapDocumentV1,
+  streetLayout: StreetLayoutScene | null,
+  options?: ExportGeoJsonOptions,
+): BBox {
+  const { width, height, scale } = doc.coordinateSystem;
+  const rawMetersPerUnit =
+    typeof streetLayout?.metersPerUnit === 'number' && streetLayout.metersPerUnit > 0
+      ? streetLayout.metersPerUnit
+      : scale.unitsPerLogicalUnit * unitToMeters(scale.units);
+  // Guard against misconfigured macro values while staying faithful to true local metric span
+  const metersPerUnit = Math.max(0.05, Math.min(500, rawMetersPerUnit));
+  const totalWidthM = Math.max(10, width * metersPerUnit);
+  const totalHeightM = Math.max(10, height * metersPerUnit);
+
+  const anchorLon = clampLon(options?.localAnchorLonLat?.[0] ?? 0);
+  const anchorLat = clampLat(options?.localAnchorLonLat?.[1] ?? 0);
+
+  const metersPerDegLat = 111_320;
+  const cosLat = Math.max(0.15, Math.cos((anchorLat * Math.PI) / 180));
+  const halfLat = Math.min(45, (totalHeightM / metersPerDegLat) * 0.5);
+  const halfLon = Math.min(90, (totalWidthM / (metersPerDegLat * cosLat)) * 0.5);
+
+  return clampBoundsToWgs84([
+    anchorLon - halfLon,
+    anchorLat - halfLat,
+    anchorLon + halfLon,
+    anchorLat + halfLat,
+  ]);
+}
+
 function resolveProjectionBounds(
   doc: MapDocumentV1,
+  streetLayout: StreetLayoutScene | null,
   options?: ExportGeoJsonOptions,
 ): BBox {
   if (options?.bounds) {
-    return options.bounds;
+    return clampBoundsToWgs84(options.bounds);
   }
   if (options?.preset && options.preset !== 'custom') {
-    return GEO_PROJECTION_BOUNDS[options.preset];
+    return clampBoundsToWgs84(GEO_PROJECTION_BOUNDS[options.preset]);
   }
-  return doc.coordinateSystem.geoProjection.bounds;
+  if (isLocalMetricCityDoc(doc, streetLayout)) {
+    return computeLocalMetricBounds(doc, streetLayout, options);
+  }
+  return clampBoundsToWgs84(doc.coordinateSystem.geoProjection.bounds);
 }
 
 function projectPoint(
@@ -72,9 +186,11 @@ function projectPoint(
   bounds: BBox,
 ): GeoJsonPosition {
   const [west, south, east, north] = bounds;
-  const lon = west + (point[0] / width) * (east - west);
-  const lat = north - (point[1] / height) * (north - south);
-  return [roundCoord(lon), roundCoord(lat)];
+  const safeW = width > 0 ? width : 1600;
+  const safeH = height > 0 ? height : 1000;
+  const rawLon = west + (point[0] / safeW) * (east - west);
+  const rawLat = north - (point[1] / safeH) * (north - south);
+  return [roundCoord(clampLon(rawLon)), roundCoord(clampLat(rawLat))];
 }
 
 function pointsEqual(a: GeoJsonPosition, b: GeoJsonPosition): boolean {
@@ -182,7 +298,8 @@ export function exportToGeoJSON(
   options?: ExportGeoJsonOptions,
 ): GeoJsonFeatureCollection {
   const { width, height } = doc.coordinateSystem;
-  const bounds = resolveProjectionBounds(doc, options);
+  const streetLayout = extractActiveStreetLayout(doc);
+  const bounds = resolveProjectionBounds(doc, streetLayout, options);
   const enabledLayers = new Set(options?.layers ?? DEFAULT_LAYERS);
   const includeExtensions = options?.includeExtensions !== false;
 
@@ -441,6 +558,143 @@ export function exportToGeoJSON(
         id: annotation.id,
         geometry,
         properties: props,
+      });
+    }
+  }
+
+  if (streetLayout) {
+    // Export urban street-layout features (water, walls, blocks, streets, landmarks, suburbs)
+    const waterList = Array.isArray(streetLayout.waterFeatures)
+      ? streetLayout.waterFeatures
+      : [];
+    for (let i = 0; i < waterList.length; i += 1) {
+      const wf = waterList[i];
+      if (!wf?.polygon || wf.polygon.length < 3) continue;
+      const rings = projectPolygonRings([wf.polygon], width, height, bounds);
+      if (rings.length === 0) continue;
+      features.push({
+        type: 'Feature',
+        id: wf.id || `street_water_${i}`,
+        geometry: { type: 'Polygon', coordinates: rings },
+        properties: {
+          layer: 'street_water',
+          kind: wf.kind,
+        },
+      });
+    }
+
+    const wallRings =
+      Array.isArray(streetLayout.walls) && streetLayout.walls.length > 0
+        ? streetLayout.walls
+        : streetLayout.wall
+          ? [streetLayout.wall]
+          : [];
+    for (let i = 0; i < wallRings.length; i += 1) {
+      const wall = wallRings[i];
+      if (!wall?.outerRing || wall.outerRing.length < 3) continue;
+      const rings = projectPolygonRings([wall.outerRing], width, height, bounds);
+      if (rings.length === 0) continue;
+      features.push({
+        type: 'Feature',
+        id: `street_wall_${i}`,
+        geometry: { type: 'Polygon', coordinates: rings },
+        properties: {
+          layer: 'street_walls',
+          ringRole: wall.ringRole ?? 'outer',
+          label: wall.label ?? '',
+        },
+      });
+    }
+
+    const blockList = Array.isArray(streetLayout.blocks) ? streetLayout.blocks : [];
+    for (let i = 0; i < blockList.length; i += 1) {
+      const blk = blockList[i];
+      if (!blk?.polygon || blk.polygon.length < 3) continue;
+      const rings = projectPolygonRings([blk.polygon], width, height, bounds);
+      if (rings.length === 0) continue;
+      features.push({
+        type: 'Feature',
+        id: blk.id || `street_block_${i}`,
+        geometry: { type: 'Polygon', coordinates: rings },
+        properties: {
+          layer: 'street_blocks',
+          kind: blk.kind,
+          zoneArchetype: blk.zoneArchetype ?? null,
+          name: blk.name ?? null,
+        },
+      });
+    }
+
+    const streetList = Array.isArray(streetLayout.streets) ? streetLayout.streets : [];
+    for (let i = 0; i < streetList.length; i += 1) {
+      const st = streetList[i];
+      if (!st?.points || st.points.length < 2) continue;
+      features.push({
+        type: 'Feature',
+        id: st.id || `street_road_${i}`,
+        geometry: {
+          type: 'LineString',
+          coordinates: st.points.map((pt) => projectPoint(pt, width, height, bounds)),
+        },
+        properties: {
+          layer: 'street_roads',
+          kind: st.kind,
+          name: st.name ?? '',
+          width: st.width,
+          style: st.style ?? null,
+        },
+      });
+    }
+
+    const landmarkList = Array.isArray(streetLayout.landmarks)
+      ? streetLayout.landmarks
+      : [];
+    for (let i = 0; i < landmarkList.length; i += 1) {
+      const lm = landmarkList[i];
+      if (!lm) continue;
+      let geometry: GeoJsonGeometry;
+      if (Array.isArray(lm.footprint) && lm.footprint.length >= 3) {
+        const rings = projectPolygonRings([lm.footprint], width, height, bounds);
+        geometry =
+          rings.length > 0
+            ? { type: 'Polygon', coordinates: rings }
+            : { type: 'Point', coordinates: projectPoint(lm.position, width, height, bounds) };
+      } else {
+        geometry = {
+          type: 'Point',
+          coordinates: projectPoint(lm.position, width, height, bounds),
+        };
+      }
+      features.push({
+        type: 'Feature',
+        id: lm.id || `street_landmark_${i}`,
+        geometry,
+        properties: {
+          layer: 'street_landmarks',
+          name: lm.name,
+          category: lm.category,
+          size: lm.size,
+          summary: lm.summary ?? null,
+        },
+      });
+    }
+
+    const suburbList = Array.isArray(streetLayout.suburbZones)
+      ? streetLayout.suburbZones
+      : [];
+    for (let i = 0; i < suburbList.length; i += 1) {
+      const sz = suburbList[i];
+      if (!sz?.polygon || sz.polygon.length < 3) continue;
+      const rings = projectPolygonRings([sz.polygon], width, height, bounds);
+      if (rings.length === 0) continue;
+      features.push({
+        type: 'Feature',
+        id: sz.id || `street_suburb_${i}`,
+        geometry: { type: 'Polygon', coordinates: rings },
+        properties: {
+          layer: 'street_suburbs',
+          kind: sz.kind,
+        },
       });
     }
   }

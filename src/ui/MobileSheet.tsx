@@ -7,7 +7,7 @@
  * Notifies parent whenever expanded (`half` / `full`) so mobile TimelineBar & ToolDock hide cleanly.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type TouchEvent as ReactTouchEvent } from 'react';
 import { ChevronUp, History, Layers, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { UseMapStudioReturn } from '../state';
 import { InspectorContent } from './InspectorDrawer';
@@ -26,6 +26,8 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
   const { selection, panelsHidden, mobileSheetRequest } = studio;
   const [snap, setSnap] = useState<SheetSnap>('collapsed');
   const [tab, setTab] = useState<MobileTab>('generate');
+  const touchStartYRef = useRef<number | null>(null);
+  const swipeHandledRef = useRef<boolean>(false);
 
   // Auto-open inspector half-sheet when user taps a map entity on mobile
   useEffect(() => {
@@ -58,9 +60,39 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
   }
 
   const cycleSnap = () => {
+    if (swipeHandledRef.current) {
+      swipeHandledRef.current = false;
+      return;
+    }
     setSnap((prev) =>
       prev === 'collapsed' ? 'half' : prev === 'half' ? 'full' : 'collapsed',
     );
+  };
+
+  const handleTouchStart = (e: ReactTouchEvent<HTMLButtonElement>) => {
+    if (e.touches.length !== 1) return;
+    touchStartYRef.current = e.touches[0].clientY;
+    swipeHandledRef.current = false;
+  };
+
+  const handleTouchEnd = (e: ReactTouchEvent<HTMLButtonElement>) => {
+    const startY = touchStartYRef.current;
+    touchStartYRef.current = null;
+    if (startY === null || e.changedTouches.length === 0) return;
+    const dy = e.changedTouches[0].clientY - startY;
+    if (Math.abs(dy) < 24) return;
+    swipeHandledRef.current = true;
+    if (dy < 0) {
+      // Swipe up -> expand
+      setSnap((prev) =>
+        prev === 'collapsed' ? 'half' : prev === 'half' ? 'full' : 'full',
+      );
+    } else {
+      // Swipe down -> collapse
+      setSnap((prev) =>
+        prev === 'full' ? 'half' : prev === 'half' ? 'collapsed' : 'collapsed',
+      );
+    }
   };
 
   const selectTab = (next: MobileTab) => {
@@ -76,7 +108,7 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
 
   const heightClass =
     snap === 'collapsed'
-      ? 'h-[56px]'
+      ? 'h-[72px]'
       : snap === 'half'
         ? 'h-[52vh]'
         : 'h-[82vh]';
@@ -86,21 +118,23 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
       aria-label="移动端控制抽屉"
       className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex max-w-full flex-col overflow-hidden rounded-t-2xl transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
     >
-      {/* Drag / Snap Handle Bar */}
+      {/* Drag / Snap Handle Bar (>= 32px ergonomic touch hit target + swipe support) */}
       <div className="flex shrink-0 flex-col border-b border-[var(--wms-border)]">
         <button
           type="button"
           onClick={cycleSnap}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
           aria-label={
             snap === 'collapsed'
-              ? '展开底部面板'
+              ? '上滑或点击展开底部面板'
               : snap === 'half'
-                ? '全屏展开底部面板'
-                : '收起底部面板'
+                ? '上滑全屏展开或下滑收起底部面板'
+                : '下滑或点击收起底部面板'
           }
-          className="flex h-3.5 w-full items-center justify-center"
+          className="flex h-8 min-h-[32px] w-full touch-none items-center justify-center"
         >
-          <span className="h-1 w-9 rounded-full bg-[var(--wms-border-strong)]" />
+          <span className="h-1.5 w-11 rounded-full bg-[var(--wms-border-strong)]" />
         </button>
 
         {/* 4 Touch-Friendly Tabs (320px safe) */}

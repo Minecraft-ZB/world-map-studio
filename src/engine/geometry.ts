@@ -152,40 +152,84 @@ export function polygonArea(ring: readonly Vec2[]): number {
 export function polygonCentroid(ring: readonly Vec2[]): Vec2 {
   const n = ring.length;
   if (n === 0) return [0, 0];
-  if (n < 3) {
-    let sx = 0;
-    let sy = 0;
-    for (const p of ring) {
-      sx += p[0];
-      sy += p[1];
+
+  const finite: Vec2[] = [];
+  for (let i = 0; i < n; i++) {
+    const p = ring[i];
+    if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) {
+      finite.push(p);
     }
-    return [sx / n, sy / n];
+  }
+  if (finite.length === 0) return [0, 0];
+
+  // Strip duplicate closing vertex so fallback vertex average is unbiased
+  let openLen = finite.length;
+  if (openLen > 1) {
+    const first = finite[0];
+    const last = finite[openLen - 1];
+    if (Math.abs(first[0] - last[0]) < 1e-9 && Math.abs(first[1] - last[1]) < 1e-9) {
+      openLen -= 1;
+    }
+  }
+
+  let sx = 0;
+  let sy = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < openLen; i++) {
+    const x = finite[i][0];
+    const y = finite[i][1];
+    sx += x;
+    sy += y;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  const fallback: Vec2 = [sx / openLen, sy / openLen];
+
+  if (openLen < 3) {
+    return fallback;
   }
 
   let area2 = 0;
   let cx = 0;
   let cy = 0;
-  for (let i = 0; i < n; i++) {
-    const a = ring[i];
-    const b = ring[(i + 1) % n];
+  for (let i = 0; i < openLen; i++) {
+    const a = finite[i];
+    const b = finite[(i + 1) % openLen];
     const cross = a[0] * b[1] - b[0] * a[1];
     area2 += cross;
     cx += (a[0] + b[0]) * cross;
     cy += (a[1] + b[1]) * cross;
   }
 
-  if (Math.abs(area2) < 1e-8) {
-    let sx = 0;
-    let sy = 0;
-    for (const p of ring) {
-      sx += p[0];
-      sy += p[1];
-    }
-    return [sx / n, sy / n];
+  // Guard against near-zero area cancellation (e.g. symmetric or asymmetric self-intersecting
+  // figure-8 bowties whose shoelace centroid explodes wildly outside the ring bounding box).
+  if (Math.abs(area2) < 1e-5) {
+    return fallback;
   }
 
   const inv = 1 / (3 * area2);
-  return [cx * inv, cy * inv];
+  const rx = cx * inv;
+  const ry = cy * inv;
+  const epsX = Math.max(1e-6, (maxX - minX) * 1e-6);
+  const epsY = Math.max(1e-6, (maxY - minY) * 1e-6);
+
+  if (
+    !Number.isFinite(rx) ||
+    !Number.isFinite(ry) ||
+    rx < minX - epsX ||
+    rx > maxX + epsX ||
+    ry < minY - epsY ||
+    ry > maxY + epsY
+  ) {
+    return fallback;
+  }
+
+  return [rx, ry];
 }
 
 export function computeBBox(points: readonly Vec2[]): BBox {

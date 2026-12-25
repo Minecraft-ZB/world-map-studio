@@ -503,6 +503,46 @@ function buildAtlasSummary(
   };
 }
 
+function collectDocumentBlobHashes(doc: MapDocumentV1 | undefined, target: Set<string>): void {
+  if (!doc || typeof doc !== 'object') return;
+  if (doc.assets && typeof doc.assets === 'object') {
+    for (const record of Object.values(doc.assets)) {
+      if (!record) continue;
+      if (record.hash) target.add(record.hash);
+      if (record.tilePyramid?.overviewHash) {
+        target.add(record.tilePyramid.overviewHash);
+      }
+      if (Array.isArray(record.tilePyramid?.levels)) {
+        for (const lvl of record.tilePyramid.levels) {
+          if (!lvl?.tiles) continue;
+          for (const tileHash of Object.values(lvl.tiles)) {
+            if (tileHash) target.add(tileHash);
+          }
+        }
+      }
+    }
+  }
+  const backdrops = [
+    doc.view?.backdrop ?? null,
+    ...(Array.isArray(doc.zLayers) ? doc.zLayers.map((z) => z.backdrop ?? null) : []),
+  ];
+  for (const bp of backdrops) {
+    if (!bp) continue;
+    if (bp.hash) target.add(bp.hash);
+    if (bp.tilePyramid?.overviewHash) {
+      target.add(bp.tilePyramid.overviewHash);
+    }
+    if (Array.isArray(bp.tilePyramid?.levels)) {
+      for (const lvl of bp.tilePyramid.levels) {
+        if (!lvl?.tiles) continue;
+        for (const tileHash of Object.values(lvl.tiles)) {
+          if (tileHash) target.add(tileHash);
+        }
+      }
+    }
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* IndexedDbStorageAdapter (v2 Three-Store + Binary Pool + Atlas Persistence) */
 /* -------------------------------------------------------------------------- */
@@ -532,6 +572,11 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   private fallbackAdapter: MemoryStorageAdapter | null = null;
   private fallbackBlobStore: MemoryBlobStore | null = null;
   private fallbackAtlases: Map<string, MemoryAtlasFallbackEntry> | null = null;
+  /** Per-atlas dirty-node reference cache so unchanged heavy nodes skip redundant Zod re-validation & deep cloning. */
+  private readonly savedAtlasNodeCache = new Map<
+    string,
+    Map<string, { docRef: MapDocumentV1; updatedAt: string; title: string }>
+  >();
 
   constructor(options: IndexedDbStorageOptions = {}) {
     this.dbName = options.dbName ?? DEFAULT_DB_NAME;
@@ -832,7 +877,8 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       return this.fallbackAdapter!.save(checked.document, options);
     }
 
-    const cleanDoc = cloneDocument(checked.document);
+    // `validateDocument` already produced a freshly sanitized/parsed document — avoid double deep-cloning.
+    const cleanDoc = checked.document;
     const id = cleanDoc.meta.id;
 
     const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
@@ -895,16 +941,23 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   }
 
   async delete(id: string): Promise<void> {
+    this.savedAtlasNodeCache.delete(id);
+
     const db = await this.openDb();
     if (!db) {
       await this.fallbackAdapter!.delete(id);
       this.fallbackAtlases?.delete(id);
+      await this.garbageCollectOrphanBlobsFallback();
       return;
     }
 
-    const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
+    const tx = db.transaction(
+      [NODES_STORE_NAME, SUMMARIES_STORE_NAME, BLOBS_STORE_NAME],
+      'readwrite',
+    );
     const nodesStore = tx.objectStore(NODES_STORE_NAME);
     const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
+    const blobsStore = tx.objectStore(BLOBS_STORE_NAME);
 
     nodesStore.delete(id);
     summariesStore.delete(id);
@@ -919,7 +972,96 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       }
     }
 
+    // Compute referenced blob hashes across all remaining projects and reclaim unreferenced orphan blobs.
+    const remainingNodes = (await requestToPromise(nodesStore.getAll())) as StoredNodeRecord[];
+    const referencedHashes = new Set<string>();
+    for (let i = 0; i < remainingNodes.length; i += 1) {
+      const rec = remainingNodes[i];
+      if (!rec) continue;
+      if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
+        collectDocumentBlobHashes(rec.document, referencedHashes);
+      }
+    }
+
+    const allBlobKeys = await requestToPromise(blobsStore.getAllKeys());
+    for (let i = 0; i < allBlobKeys.length; i += 1) {
+      const hashKey = String(allBlobKeys[i]);
+      if (!referencedHashes.has(hashKey)) {
+        blobsStore.delete(allBlobKeys[i]);
+      }
+    }
+
     await transactionComplete(tx);
+  }
+
+  private async garbageCollectOrphanBlobsFallback(): Promise<string[]> {
+    if (!this.fallbackBlobStore) return [];
+    const referencedHashes = new Set<string>();
+    if (this.fallbackAdapter) {
+      const { items } = await this.fallbackAdapter.list({ limit: 10_000 });
+      for (const item of items) {
+        try {
+          const loaded = await this.fallbackAdapter.load(item.id);
+          collectDocumentBlobHashes(loaded.document, referencedHashes);
+        } catch {
+          // Ignore concurrently removed entries
+        }
+      }
+    }
+    if (this.fallbackAtlases) {
+      for (const atlas of this.fallbackAtlases.values()) {
+        for (const doc of Object.values(atlas.nodes)) {
+          collectDocumentBlobHashes(doc, referencedHashes);
+        }
+      }
+    }
+    const deleted: string[] = [];
+    const allHashes = await this.fallbackBlobStore.listBlobHashes();
+    for (const hash of allHashes) {
+      if (!referencedHashes.has(hash)) {
+        await this.fallbackBlobStore.deleteBlob(hash);
+        deleted.push(hash);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Explicitly scans all persisted documents and atlas nodes and deletes any unreferenced
+   * orphan blobs from the `blobs` object store. Returns the deleted blob hashes.
+   */
+  async garbageCollectOrphanBlobs(): Promise<string[]> {
+    const db = await this.openDb();
+    if (!db) {
+      return this.garbageCollectOrphanBlobsFallback();
+    }
+
+    const tx = db.transaction([NODES_STORE_NAME, BLOBS_STORE_NAME], 'readwrite');
+    const nodesStore = tx.objectStore(NODES_STORE_NAME);
+    const blobsStore = tx.objectStore(BLOBS_STORE_NAME);
+
+    const remainingNodes = (await requestToPromise(nodesStore.getAll())) as StoredNodeRecord[];
+    const referencedHashes = new Set<string>();
+    for (let i = 0; i < remainingNodes.length; i += 1) {
+      const rec = remainingNodes[i];
+      if (!rec) continue;
+      if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
+        collectDocumentBlobHashes(rec.document, referencedHashes);
+      }
+    }
+
+    const deleted: string[] = [];
+    const allBlobKeys = await requestToPromise(blobsStore.getAllKeys());
+    for (let i = 0; i < allBlobKeys.length; i += 1) {
+      const hashKey = String(allBlobKeys[i]);
+      if (!referencedHashes.has(hashKey)) {
+        blobsStore.delete(allBlobKeys[i]);
+        deleted.push(hashKey);
+      }
+    }
+
+    await transactionComplete(tx);
+    return deleted;
   }
 
   /* ---- Atlas Multi-Node Persistence API ---- */
@@ -937,9 +1079,29 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       );
     }
 
-    const cleanManifest = cloneDocument(manifestChecked.manifest);
-    const cleanDocs: Record<string, MapDocumentV1> = {};
-    for (const [nodeId, doc] of Object.entries(docsByNodeId)) {
+    // `validateAtlasManifest` already returns a freshly sanitized manifest — avoid double deep-cloning.
+    const cleanManifest = manifestChecked.manifest;
+    const atlasId = cleanManifest.atlasId;
+    const nodeIds = Object.keys(docsByNodeId);
+    const prevNodeCache = this.savedAtlasNodeCache.get(atlasId);
+
+    const dirtyValidatedDocs: Record<string, MapDocumentV1> = {};
+    const skippedUnchangedNodeIds: string[] = [];
+
+    for (let i = 0; i < nodeIds.length; i += 1) {
+      const nodeId = nodeIds[i];
+      const doc = docsByNodeId[nodeId];
+      const cached = prevNodeCache?.get(nodeId);
+      if (
+        cached !== undefined &&
+        cached.docRef === doc &&
+        cached.updatedAt === doc.meta.updatedAt &&
+        cached.title === doc.meta.title
+      ) {
+        skippedUnchangedNodeIds.push(nodeId);
+        continue;
+      }
+
       const docChecked = validateDocument(doc);
       if (!docChecked.ok) {
         throw new StorageAdapterError(
@@ -948,26 +1110,83 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
           docChecked.errors,
         );
       }
-      cleanDocs[nodeId] = cloneDocument(docChecked.document);
+      // `validateDocument` already produced a freshly sanitized/parsed object — no second deep clone.
+      dirtyValidatedDocs[nodeId] = docChecked.document;
     }
 
-    const nodeIds = Object.keys(cleanDocs);
     const db = await this.openDb();
     if (!db) {
-      const existing = this.fallbackAtlases!.get(cleanManifest.atlasId);
+      const existing = this.fallbackAtlases!.get(atlasId);
+      const mergedNodes: Record<string, MapDocumentV1> = {};
+      for (const nodeId of nodeIds) {
+        if (dirtyValidatedDocs[nodeId]) {
+          mergedNodes[nodeId] = dirtyValidatedDocs[nodeId];
+        } else if (existing?.nodes[nodeId]) {
+          mergedNodes[nodeId] = existing.nodes[nodeId];
+        } else {
+          const docChecked = validateDocument(docsByNodeId[nodeId]);
+          if (!docChecked.ok) {
+            throw new StorageAdapterError(
+              'INVALID_DOCUMENT',
+              `图谱节点 "${nodeId}" 文档校验失败：${docChecked.errors[0]?.message ?? '格式错误'}`,
+              docChecked.errors,
+            );
+          }
+          mergedNodes[nodeId] = docChecked.document;
+        }
+      }
+
       const nextVersion = existing ? existing.version + 1 : 1;
       const revision = `rev_${nextVersion}`;
-      this.fallbackAtlases!.set(cleanManifest.atlasId, {
+      this.fallbackAtlases!.set(atlasId, {
         manifest: cleanManifest,
-        nodes: cleanDocs,
+        nodes: mergedNodes,
         revision,
         version: nextVersion,
       });
+
+      const nextCache = new Map<
+        string,
+        { docRef: MapDocumentV1; updatedAt: string; title: string }
+      >();
+      for (const nodeId of nodeIds) {
+        const doc = docsByNodeId[nodeId];
+        nextCache.set(nodeId, { docRef: doc, updatedAt: doc.meta.updatedAt, title: doc.meta.title });
+      }
+      this.savedAtlasNodeCache.set(atlasId, nextCache);
+
       return {
-        atlasId: cleanManifest.atlasId,
+        atlasId,
         nodeCount: nodeIds.length,
         updatedAt: cleanManifest.updatedAt,
       };
+    }
+
+    // Verify all skipped nodes are still persisted in IndexedDB; if any were externally removed, validate them now.
+    let needFullWrite = false;
+    if (skippedUnchangedNodeIds.length > 0) {
+      const checkTx = db.transaction(NODES_STORE_NAME, 'readonly');
+      const checkStore = checkTx.objectStore(NODES_STORE_NAME);
+      const existingMeta = (await requestToPromise(
+        checkStore.get(atlasManifestKey(atlasId)),
+      )) as StoredAtlasManifestRecord | undefined;
+      const persistedSet = new Set(
+        existingMeta && existingMeta.recordType === 'atlas-manifest' ? existingMeta.nodeIds : [],
+      );
+      for (const skippedId of skippedUnchangedNodeIds) {
+        if (!persistedSet.has(skippedId)) {
+          needFullWrite = true;
+          const docChecked = validateDocument(docsByNodeId[skippedId]);
+          if (!docChecked.ok) {
+            throw new StorageAdapterError(
+              'INVALID_DOCUMENT',
+              `图谱节点 "${skippedId}" 文档校验失败：${docChecked.errors[0]?.message ?? '格式错误'}`,
+              docChecked.errors,
+            );
+          }
+          dirtyValidatedDocs[skippedId] = docChecked.document;
+        }
+      }
     }
 
     const tx = db.transaction([NODES_STORE_NAME, SUMMARIES_STORE_NAME], 'readwrite');
@@ -975,7 +1194,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     const summariesStore = tx.objectStore(SUMMARIES_STORE_NAME);
 
     const existingAtlas = (await requestToPromise(
-      nodesStore.get(atlasManifestKey(cleanManifest.atlasId)),
+      nodesStore.get(atlasManifestKey(atlasId)),
     )) as StoredAtlasManifestRecord | undefined;
 
     // Remove stale node shells that were dropped since the last save
@@ -983,7 +1202,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       const nextNodeIdSet = new Set(nodeIds);
       for (const prevNodeId of existingAtlas.nodeIds) {
         if (!nextNodeIdSet.has(prevNodeId)) {
-          nodesStore.delete(atlasNodeKey(cleanManifest.atlasId, prevNodeId));
+          nodesStore.delete(atlasNodeKey(atlasId, prevNodeId));
         }
       }
     }
@@ -995,9 +1214,9 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     const revision = `rev_${nextVersion}`;
 
     const manifestRecord: StoredAtlasManifestRecord = {
-      id: atlasManifestKey(cleanManifest.atlasId),
+      id: atlasManifestKey(atlasId),
       recordType: 'atlas-manifest',
-      atlasId: cleanManifest.atlasId,
+      atlasId,
       manifest: cleanManifest,
       nodeIds,
       revision,
@@ -1006,12 +1225,15 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     };
     nodesStore.put(manifestRecord);
 
-    for (const nodeId of nodeIds) {
-      const doc = cleanDocs[nodeId];
+    // Write ONLY dirty / newly added nodes (skip unchanged heavy nodes to avoid main-thread stalls)
+    const dirtyIds = Object.keys(dirtyValidatedDocs);
+    for (let i = 0; i < dirtyIds.length; i += 1) {
+      const nodeId = dirtyIds[i];
+      const doc = dirtyValidatedDocs[nodeId];
       const nodeRecord: StoredAtlasNodeRecord = {
-        id: atlasNodeKey(cleanManifest.atlasId, nodeId),
+        id: atlasNodeKey(atlasId, nodeId),
         recordType: 'atlas-node',
-        atlasId: cleanManifest.atlasId,
+        atlasId,
         nodeId,
         document: doc,
         updatedAt: doc.meta.updatedAt,
@@ -1019,22 +1241,36 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       nodesStore.put(nodeRecord);
     }
 
+    const summaryDocsLookup: Record<string, MapDocumentV1> = needFullWrite
+      ? dirtyValidatedDocs
+      : { ...docsByNodeId, ...dirtyValidatedDocs };
+
     const summaryRecord: StoredSummaryRecord = {
-      id: cleanManifest.atlasId,
+      id: atlasId,
       recordType: 'atlas',
-      summary: buildAtlasSummary(cleanManifest, cleanDocs, revision),
+      summary: buildAtlasSummary(cleanManifest, summaryDocsLookup, revision),
       revision,
       version: nextVersion,
       updatedAt: cleanManifest.updatedAt,
-      atlasId: cleanManifest.atlasId,
+      atlasId,
       nodeCount: nodeIds.length,
     };
     summariesStore.put(summaryRecord);
 
     await transactionComplete(tx);
 
+    const nextCache = new Map<
+      string,
+      { docRef: MapDocumentV1; updatedAt: string; title: string }
+    >();
+    for (const nodeId of nodeIds) {
+      const doc = docsByNodeId[nodeId];
+      nextCache.set(nodeId, { docRef: doc, updatedAt: doc.meta.updatedAt, title: doc.meta.title });
+    }
+    this.savedAtlasNodeCache.set(atlasId, nextCache);
+
     return {
-      atlasId: cleanManifest.atlasId,
+      atlasId,
       nodeCount: nodeIds.length,
       updatedAt: cleanManifest.updatedAt,
     };
@@ -1286,6 +1522,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   }
 
   async close(): Promise<void> {
+    this.savedAtlasNodeCache.clear();
     if (!this.dbPromise) {
       return;
     }

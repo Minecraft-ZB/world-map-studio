@@ -57,6 +57,7 @@ import {
 import {
   collectOtherOverworldSettlementNames,
   generateRandomSeed,
+  hasDocumentManualEdits,
   type BackdropImportMode,
   type GenerateDrawerTab,
   type LayersDrawerTab,
@@ -684,7 +685,7 @@ export function GenerateTabContent({
     requestRegenerate,
     rerollStreetLayout,
     openCityBlueprintModal,
-    importBackdropImage,
+    requestReplaceCityBackdrop,
     openScalePopover,
     setGenerateDrawerOpen,
     mountedWorldbook,
@@ -735,6 +736,14 @@ export function GenerateTabContent({
   const [entryTab, setEntryTab] = useState<GenerateDrawerTab>(() =>
     activeBackdrop ? 'backdrop' : 'generate',
   );
+  const prevCityBackdropHashRef = useRef<string | null>(activeBackdrop?.hash ?? null);
+  useEffect(() => {
+    const nextHash = activeBackdrop?.hash ?? null;
+    if (nextHash && nextHash !== prevCityBackdropHashRef.current) {
+      setEntryTab('backdrop');
+    }
+    prevCityBackdropHashRef.current = nextHash;
+  }, [activeBackdrop?.hash]);
   const streetReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const [seedInput, setSeedInput] = useState<string>(doc.generator.seed);
   const [params, setParams] = useState<GeneratorParams>({
@@ -775,7 +784,7 @@ export function GenerateTabContent({
 
   const triggerIfSafeOrDirty = (nextSeed: string, nextParams: GeneratorParams) => {
     if (isReadOnly) return;
-    if (!hasManualEdits) {
+    if (!hasDocumentManualEdits(doc, atlasManifest, nodesById)) {
       requestRegenerate(nextSeed, nextParams);
     }
   };
@@ -840,10 +849,11 @@ export function GenerateTabContent({
           onChange={(e) => {
             const file = e.target.files?.[0];
             if (file && !isReadOnly) {
-              void importBackdropImage(file, {
+              requestReplaceCityBackdrop(file, {
                 mode: 'clean-canvas',
                 autoSwitchTracing: true,
               });
+              setEntryTab('backdrop');
             }
             e.currentTarget.value = '';
           }}
@@ -861,156 +871,216 @@ export function GenerateTabContent({
           }}
         />
 
-        {/* Dedicated Current City Configuration Card */}
-        <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--wms-accent)]/50 bg-[var(--wms-accent-soft)]/55 p-3">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--wms-accent)]">
-                <Building2 className="h-3.5 w-3.5 shrink-0" />
-                <span>当前城池配置</span>
-              </div>
-              <h3 className="m-0 mt-0.5 truncate text-[14.5px] font-semibold text-[var(--wms-text)]">
-                {doc.meta.title}
-              </h3>
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--wms-text-muted)]">
-                {scene.streetLayout && (
-                  <span>{STREET_STYLE_LABELS[scene.streetLayout.style] ?? '自动生成街道图'}</span>
-                )}
-                {scaleSummary && <span>· {scaleSummary}</span>}
-              </div>
-            </div>
-            <span className="max-w-[100px] shrink-0 truncate rounded-md bg-[var(--wms-surface-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--wms-text-muted)]">
-              种子 {doc.generator.seed}
-            </span>
-          </div>
+        {/* Dual-Tab Switcher on City Submaps: City Blueprint vs Image Backdrop / AI Extract */}
+        <div
+          role="tablist"
+          aria-label="选择城池子图配置或图片底图"
+          className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={entryTab === 'generate'}
+            aria-label="城池蓝图与程序化配置"
+            onClick={() => setEntryTab('generate')}
+            className={`inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+              entryTab === 'generate'
+                ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+            }`}
+          >
+            <Building2 className="h-3.5 w-3.5 shrink-0" />
+            城池蓝图配置
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={entryTab === 'backdrop'}
+            aria-label="图片底图调节与 AI 识图"
+            onClick={() => setEntryTab('backdrop')}
+            className={`inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-colors ${
+              entryTab === 'backdrop'
+                ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
+                : 'text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+            底图 / AI识图
+          </button>
+        </div>
 
-          {!isReadOnly && (
-            <div className="flex flex-col gap-1.5">
+        {entryTab === 'backdrop' ? (
+          <>
+            <BackdropImportTabContent studio={studio} />
+            {parentNode && (
               <button
                 type="button"
                 onClick={() => {
                   setGenerateDrawerOpen(false);
-                  openCityBlueprintModal({ mode: 'reshape-current' });
+                  navigateToAtlasNode(parentNode.nodeId);
                 }}
-                aria-label="打开城池蓝图（形态/微地形/城墙/水系/地标）"
-                className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
+                aria-label="返回上级大世界地图"
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
               >
-                <Landmark className="h-4 w-4 shrink-0" />
-                打开城池蓝图（形态/微地形/城墙/水系/地标）
+                <Globe2 className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                返回上级大世界地图（{parentNode.title}）
               </button>
-
-              {scene.streetLayout && (
-                <button
-                  type="button"
-                  onClick={() => rerollStreetLayout()}
-                  aria-label="换个种子重摇布局"
-                  className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-                >
-                  <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-                  换个种子重摇布局
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Mounted Worldbook City Rebuild Card */}
-        {!isReadOnly && (
-          <div className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] p-3">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
-              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              <span>世界书城池设定联动</span>
-            </div>
-            {mountedWorldbook && cityWbQuery ? (
-              <>
-                <div className="rounded-xl border border-[var(--wms-accent)]/30 bg-[var(--wms-accent-soft)]/45 px-2.5 py-2 text-[11.5px]">
-                  <div className="font-medium text-[var(--wms-text)]">
-                    {cityWbQuery.totalMatchedCount > 0
-                      ? `已匹配到 ${cityWbQuery.totalMatchedCount} 条「${cityWbQuery.cityName}」设定`
-                      : `已挂载「${mountedWorldbook.sourceName}」，暂未匹配同名城池条目`}
+            )}
+          </>
+        ) : (
+          <>
+            {/* Dedicated Current City Configuration Card */}
+            <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--wms-accent)]/50 bg-[var(--wms-accent-soft)]/55 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--wms-accent)]">
+                    <Building2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>当前城池配置</span>
                   </div>
-                  {cityWbQuery.totalMatchedCount > 0 && (
-                    <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
-                      {cityWbQuery.districts.length > 0 && (
-                        <span>街区 {cityWbQuery.districts.length}</span>
-                      )}
-                      {cityWbQuery.landmarks.length > 0 && (
-                        <span>地标 {cityWbQuery.landmarks.length}</span>
-                      )}
-                      {cityWbQuery.streets.length > 0 && (
-                        <span>街道 {cityWbQuery.streets.length}</span>
-                      )}
-                    </div>
-                  )}
+                  <h3 className="m-0 mt-0.5 truncate text-[14.5px] font-semibold text-[var(--wms-text)]">
+                    {doc.meta.title}
+                  </h3>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--wms-text-muted)]">
+                    {scene.streetLayout && (
+                      <span>{STREET_STYLE_LABELS[scene.streetLayout.style] ?? '自动生成街道图'}</span>
+                    )}
+                    {scaleSummary && <span>· {scaleSummary}</span>}
+                  </div>
                 </div>
-                {cityWbQuery.totalMatchedCount > 0 && (
+                <span className="max-w-[100px] shrink-0 truncate rounded-md bg-[var(--wms-surface-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--wms-text-muted)]">
+                  种子 {doc.generator.seed}
+                </span>
+              </div>
+
+              {!isReadOnly && (
+                <div className="flex flex-col gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
-                      rebuildCurrentCityFromWorldbook();
+                      setGenerateDrawerOpen(false);
+                      openCityBlueprintModal({ mode: 'reshape-current' });
                     }}
-                    aria-label="用世界书重建当前城池"
-                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
+                    aria-label="打开城池蓝图（形态/微地形/城墙/水系/地标）"
+                    className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
                   >
-                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                    用世界书重建当前城池
+                    <Landmark className="h-4 w-4 shrink-0" />
+                    打开城池蓝图（形态/微地形/城墙/水系/地标）
+                  </button>
+
+                  {scene.streetLayout && (
+                    <button
+                      type="button"
+                      onClick={() => rerollStreetLayout()}
+                      aria-label="换个种子重摇布局"
+                      className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                    >
+                      <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                      换个种子重摇布局
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Mounted Worldbook City Rebuild Card */}
+            {!isReadOnly && (
+              <div className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] p-3">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
+                  <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                  <span>世界书城池设定联动</span>
+                </div>
+                {mountedWorldbook && cityWbQuery ? (
+                  <>
+                    <div className="rounded-xl border border-[var(--wms-accent)]/30 bg-[var(--wms-accent-soft)]/45 px-2.5 py-2 text-[11.5px]">
+                      <div className="font-medium text-[var(--wms-text)]">
+                        {cityWbQuery.totalMatchedCount > 0
+                          ? `已匹配到 ${cityWbQuery.totalMatchedCount} 条「${cityWbQuery.cityName}」设定`
+                          : `已挂载「${mountedWorldbook.sourceName}」，暂未匹配同名城池条目`}
+                      </div>
+                      {cityWbQuery.totalMatchedCount > 0 && (
+                        <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
+                          {cityWbQuery.districts.length > 0 && (
+                            <span>街区 {cityWbQuery.districts.length}</span>
+                          )}
+                          {cityWbQuery.landmarks.length > 0 && (
+                            <span>地标 {cityWbQuery.landmarks.length}</span>
+                          )}
+                          {cityWbQuery.streets.length > 0 && (
+                            <span>街道 {cityWbQuery.streets.length}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {cityWbQuery.totalMatchedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          rebuildCurrentCityFromWorldbook();
+                        }}
+                        aria-label="用世界书重建当前城池"
+                        className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        用世界书重建当前城池
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => cityWbFileInputRef.current?.click()}
+                    aria-label="导入世界书 (.json/.txt)"
+                    className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                  >
+                    <FileUp className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                    导入世界书 (.json/.txt)
                   </button>
                 )}
-              </>
-            ) : (
+              </div>
+            )}
+
+            {/* City Image Backdrop & Scale & Return Actions */}
+            <div className="flex flex-col gap-1.5 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2.5">
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  onClick={() => streetReplaceInputRef.current?.click()}
+                  aria-label="改贴现成城图图片"
+                  className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                  改贴现成城图图片
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => cityWbFileInputRef.current?.click()}
-                aria-label="导入世界书 (.json/.txt)"
+                onClick={() => {
+                  setGenerateDrawerOpen(false);
+                  openScalePopover();
+                }}
+                aria-label="比例尺设置"
                 className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
               >
-                <FileUp className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-                导入世界书 (.json/.txt)
+                <Ruler className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                比例尺设置
               </button>
-            )}
-          </div>
+              {parentNode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGenerateDrawerOpen(false);
+                    navigateToAtlasNode(parentNode.nodeId);
+                  }}
+                  aria-label="返回上级大世界地图"
+                  className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
+                >
+                  <Globe2 className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
+                  返回上级大世界地图（{parentNode.title}）
+                </button>
+              )}
+            </div>
+          </>
         )}
-
-        {/* City Image Backdrop & Scale & Return Actions */}
-        <div className="flex flex-col gap-1.5 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] p-2.5">
-          {!isReadOnly && (
-            <button
-              type="button"
-              onClick={() => streetReplaceInputRef.current?.click()}
-              aria-label="改贴现成城图图片"
-              className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-            >
-              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              改贴现成城图图片
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setGenerateDrawerOpen(false);
-              openScalePopover();
-            }}
-            aria-label="比例尺设置"
-            className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-          >
-            <Ruler className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            比例尺设置
-          </button>
-          {parentNode && (
-            <button
-              type="button"
-              onClick={() => {
-                setGenerateDrawerOpen(false);
-                navigateToAtlasNode(parentNode.nodeId);
-              }}
-              aria-label="返回上级大世界地图"
-              className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
-            >
-              <Globe2 className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              返回上级大世界地图（{parentNode.title}）
-            </button>
-          )}
-        </div>
       </div>
     );
   }
@@ -1027,7 +1097,7 @@ export function GenerateTabContent({
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file && !isReadOnly) {
-            void importBackdropImage(file, {
+            requestReplaceCityBackdrop(file, {
               mode: 'clean-canvas',
               autoSwitchTracing: true,
             });
@@ -2033,8 +2103,8 @@ export function LayersAndSearchContent({
           )}
         </div>
 
-        {/* Category filter chips */}
-        <div className="wms-scroll flex items-center gap-1 overflow-x-auto pb-0.5">
+        {/* Category filter chips (wrap cleanly so no pill label like '区域 3' ever clips) */}
+        <div className="flex flex-wrap items-center gap-1 pb-0.5">
           {(
             [
               { id: 'all', label: '全部' },
@@ -2051,13 +2121,13 @@ export function LayersAndSearchContent({
                 key={tab.id}
                 type="button"
                 onClick={() => setCategory(tab.id)}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                   active
                     ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
                     : 'bg-[var(--wms-surface-hover)]/70 text-[var(--wms-text-muted)] hover:text-[var(--wms-text)]'
                 }`}
               >
-                {tab.label}
+                <span className="whitespace-nowrap">{tab.label}</span>
                 <span className="font-mono opacity-80">{categoryCounts[tab.id]}</span>
               </button>
             );
@@ -2138,7 +2208,7 @@ export function GenerateDrawer({ studio }: LeftPanelProps) {
   return (
     <aside
       aria-label="新建与底图抽屉"
-      className="wms-glass-elevated pointer-events-auto fixed left-4 top-[68px] z-30 hidden max-h-[calc(100vh-148px)] w-[308px] flex-col overflow-hidden rounded-2xl md:flex"
+      className="wms-glass-elevated pointer-events-auto fixed left-[72px] top-[68px] z-30 hidden max-h-[calc(100vh-148px)] w-[308px] flex-col overflow-hidden rounded-2xl md:flex"
     >
       <div className="flex items-center justify-between border-b border-[var(--wms-border)] px-4 py-3">
         <h2 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--wms-text)]">

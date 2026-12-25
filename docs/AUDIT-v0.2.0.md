@@ -2,6 +2,8 @@
 
 > [!IMPORTANT]
 > **公开透明声明**：本报告是对 `v0.2.0`（基线提交 `718ead6`）进行的**零容忍、100% 源码逐行审查 + 大规模随机种子几何实测 + 108 步实机浏览器交互挑刺**的完整公开记录。我们将当前版本存在的所有已知缺陷、非预设“买家秀”落差、边界崩溃隐患与架构技术债毫无保留地公示在此，方便每一位浏览、评估、使用或参与贡献本仓库的开发者第一时间看清真实短板与演进路线。
+>
+> **修复进度同步（2026-12-25 · `v0.2.1` Wave 1 已落地）**：下文中标注 **`[x]`（✅ `v0.2.1` Wave 1 已修复）** 的 **33 项**（含 2 项部分修复）已通过左移 3 门禁、34 套件 371 项单测与 3 席只读审计 + 真机 Chrome MCP 验收；其余 Wave 2 / Wave 3 项保持 `[ ]` 待后续批次攻克。
 
 ---
 
@@ -44,40 +46,40 @@
 ### 域 1：界面设计、多主题视觉与前端状态机（UI / UX / 4 Themes / State）
 
 #### 【P0 致命级】
-- **`[UI-P0-1]` 未改大世界但精修了子地图时，回到大世界触发任意生成参数或随机按钮会“零确认秒删全部子地图且无法撤销”**
+- [x] **`[UI-P0-1]` 未改大世界但精修了子地图时，回到大世界触发任意生成参数或随机按钮会“零确认秒删全部子地图且无法撤销”** *(✅ `v0.2.1` Wave 1 已修复)*
   - **影响**：用户开局不改大世界，直接潜入首都花数小时精修多层王都与跑团地标，随后返回大世界；此时只要误触顶栏随机骰子或拖动左侧任意生成滑杆，系统不弹确认框，直接清空整棵子地图树（`atlasManifest` 与 `nodesById`）及所有子图撤销栈，`Ctrl+Z` 无法恢复。
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L137-L159) `hasDocumentManualEdits` 仅检查当前单节点而漏检已创建的子地图；[src/ui/LeftPanel.tsx](../src/ui/LeftPanel.tsx#L779-L782) 判定无修改直接触发 [src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L6737) `resetAtlasToSingleDoc`。
-- **`[UI-P0-2]` IndexedDB 自动保存超配额失败被静默吞掉，全站无任何错误指示，关闭页面即永久丢档**
+- [x] **`[UI-P0-2]` IndexedDB 自动保存超配额失败被静默吞掉，全站无任何错误指示，关闭页面即永久丢档** *(✅ `v0.2.1` Wave 1 已修复)*
   - **影响**：导入 70MB 大底图并展开多座巨都耗尽浏览器 IndexedDB 配额后，后台自动保存持续失败，但界面无任何红点或弹窗提示。
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L1834-L1840) `.catch(() => setSaveState('error'))` 未触发告警，且 [src/ui/TopBar.tsx](../src/ui/TopBar.tsx#L338-L343) 完全未渲染 `saveState === 'error'` 分支。
-- **`[UI-P0-3]` 全局键盘无条件劫持 `Tab` 键切换沉浸隐藏面板，导致所有弹窗内按 `Tab` 切换表单焦点瘫痪并误关背景 UI**
+- [x] **`[UI-P0-3]` 全局键盘无条件劫持 `Tab` 键切换沉浸隐藏面板，导致所有弹窗内按 `Tab` 切换表单焦点瘫痪并误关背景 UI** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L8063-L8069) 与 [src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L8192-L8197) 仅豁免了 `INPUT / TEXTAREA / SELECT`，未豁免打开的 Modal / Drawer 及 `<button>` 焦点。
 
 #### 【P1 严重级】
-- **`[UI-P1-1]` 非地表 Z 图层（地下层 / 空岛层 / 建筑楼层）未隔离地形与势力画笔（在地下涂画笔会直接涂毁地表大陆与国家版图），且非地表层所画路线成为无法点击选中、无法拖拽拐点、无法删除的“幽灵死路”**
+- [x] **`[UI-P1-1]` 非地表 Z 图层（地下层 / 空岛层 / 建筑楼层）未隔离地形与势力画笔（在地下涂画笔会直接涂毁地表大陆与国家版图），且非地表层所画路线成为无法点击选中、无法拖拽拐点、无法删除的“幽灵死路”** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L1203-L1384)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L1405-L1431)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L1808)。
-- **`[UI-P1-2]` 城市/室内子地图「改贴现成城图」三重缺陷：① 蓝图城池因默认激活层为 `'floor-1f'` 而非 `'surface'`，导致贴图后 1.5 万栋生成房屋未清空、直接叠画在用户手绘城图上；② 快捷街道图贴图无确认直接重置撤销栈；③ 贴图后因 `isCitySubMap` 提前返回，导致透明度、明暗度、移除底图与 AI 识图入口全部消失**
+- [x] **`[UI-P1-2]` 城市/室内子地图「改贴现成城图」三重缺陷：① 蓝图城池因默认激活层为 `'floor-1f'` 而非 `'surface'`，导致贴图后 1.5 万栋生成房屋未清空、直接叠画在用户手绘城图上；② 快捷街道图贴图无确认直接重置撤销栈；③ 贴图后因 `isCitySubMap` 提前返回，导致透明度、明暗度、移除底图与 AI 识图入口全部消失** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L2639-L2642)、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L2971)；[src/ui/LeftPanel.tsx](../src/ui/LeftPanel.tsx#L825-L1007)（致使下方 `L1010-1084` 75 行双 Tab 代码永久不可达）。
-- **`[UI-P1-3]` 多处浮层硬编码像素碰撞遮挡（实机 `1440×900`、`1280×720` 与 `1100×700` 复现）**
+- [x] **`[UI-P1-3]` 多处浮层硬编码像素碰撞遮挡（实机 `1440×900`、`1280×720` 与 `1100×700` 复现）** *(✅ `v0.2.1` Wave 1 已修复)*
   1. 展开左侧「新建 / 底图」抽屉（`z-30`）完全盖死左侧工具条 `ToolDock`（`z-20` 全部按钮被遮挡）：[src/ui/LeftPanel.tsx](../src/ui/LeftPanel.tsx#L2140) vs [src/ui/ToolDock.tsx](../src/ui/ToolDock.tsx#L1158)；
   2. 右侧「图层与搜索」与「属性抽屉」共用 `right-4 top-[68px]` 叠压重影，过滤标签 `区域 3` 被截断成 `区`：[src/ui/LeftPanel.tsx](../src/ui/LeftPanel.tsx#L2185) vs [src/ui/InspectorDrawer.tsx](../src/ui/InspectorDrawer.tsx#L2365)；
   3. 城市右上 `CityZoneLegendPill` 避让宽度少算 `16px`（关闭按钮卡进右侧抽屉背后），且在 `1280×720` 与顶部 `StreetQuickBar` 重叠 `101px`，同时遮挡城北路牌：[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L4110) vs [src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L4392-L4396)；
   4. [src/App.tsx](../src/App.tsx#L100-L110) 传给 [src/ui/ToastBanner.tsx](../src/ui/ToastBanner.tsx#L38) 的 `data-offset-breadcrumb` 无任何 CSS 实现，Toast 与左下比例尺遮挡地图标签及移动端底栏。
-- **`[UI-P1-4]` Tailwind v4 `dark:` 变体未绑定 `data-theme="dark-tactical"`，引发「浅色系统切深色战术主题 → 黑底黑字隐形（对比度 1.3:1）」与「深色系统开羊皮纸/地图册浅色主题 → 白底白字隐形（1.15:1）」双向崩坏**
+- [x] **`[UI-P1-4]` Tailwind v4 `dark:` 变体未绑定 `data-theme="dark-tactical"`，引发「浅色系统切深色战术主题 → 黑底黑字隐形（对比度 1.3:1）」与「深色系统开羊皮纸/地图册浅色主题 → 白底白字隐形（1.15:1）」双向崩坏** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/index.css](../src/index.css#L1)、[src/ui/InspectorDrawer.tsx](../src/ui/InspectorDrawer.tsx#L1322-L1326)、[src/ui/TimelineBar.tsx](../src/ui/TimelineBar.tsx#L861)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L4139)。
-- **`[UI-P1-5]` 底图透明度/比例尺校准/图层开关未受控入栈，按 `Ctrl+Z` 撤销聚落会连坐回滚刚调好的底图校准值与楼层；撤销新建路线/聚落后右侧属性抽屉未同步关闭，残留“该路线已不存在”僵尸面板**
+- [x] **`[UI-P1-5]` 底图透明度/比例尺校准/图层开关未受控入栈，按 `Ctrl+Z` 撤销聚落会连坐回滚刚调好的底图校准值与楼层；撤销新建路线/聚落后右侧属性抽屉未同步关闭，残留“该路线已不存在”僵尸面板** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L2451-L2525)、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L3025-L3078)、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L4101-L4138)。
-- **`[UI-P1-6]` 缩放倍率（Zoom %）双重标准（14K 底图下同一胶囊左显「细部 >200%」、右显「24%」）；从子地图返回大世界强制重置洗掉原放大视角；手机端双指缩放因 `MIN_ZOOM = 0.35` 瞬间暴跳 +80% 且缩不回全景；`clampViewportToScene` 全站 0 调用可拖飞出画布**
+- [x] **`[UI-P1-6]` 缩放倍率（Zoom %）双重标准（14K 底图下同一胶囊左显「细部 >200%」、右显「24%」）；从子地图返回大世界强制重置洗掉原放大视角；手机端双指缩放因 `MIN_ZOOM = 0.35` 瞬间暴跳 +80% 且缩不回全景；`clampViewportToScene` 全站 0 调用可拖飞出画布** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L161)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L2715-L2745)；[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L5605-L5612)；[src/renderer/viewport.ts](../src/renderer/viewport.ts#L487)。
-- **`[UI-P1-7]` 城池地标五处副本分叉（画布改地标名与跑团简介未同步回 `wms.cityBlueprint`，再次点「重塑城池」时手改内容全部蒸发）；画笔涂刷每秒 55 次在主线程全量深比较数千顶点掉帧；70MB 底图异步解码缺少文档代数校验会覆写期间新建的世界**
+- [x] **`[UI-P1-7]` 城池地标五处副本分叉（画布改地标名与跑团简介未同步回 `wms.cityBlueprint`，再次点「重塑城池」时手改内容全部蒸发）；画笔涂刷每秒 55 次在主线程全量深比较数千顶点掉帧；70MB 底图异步解码缺少文档代数校验会覆写期间新建的世界** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L477-L501) vs [src/ui/CityBlueprintModal.tsx](../src/ui/CityBlueprintModal.tsx#L257-L266)；[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L1738)；[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L2960)。
 
 #### 【P2 / P3 级】
-- **`[UI-P2-1]` 地理大区（山脉/林海/荒漠/海域标签）在编辑模式下 100% 只读，无法改名、改类型或删除**：[src/ui/InspectorDrawer.tsx](../src/ui/InspectorDrawer.tsx#L1886-L1919)。
-- **`[UI-P2-2]` 多处破坏性操作缺防呆**：草稿列表垃圾桶零确认直接删掉当前正在编辑的工程（[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L725-L736)）；城池弹窗误点「单层平铺」不可逆抹平已配好的多层地标分配（[src/ui/CityBlueprintModal.tsx](../src/ui/CityBlueprintModal.tsx#L862-L887)）。
-- **`[UI-P2-3]` 「跨网页嵌入」生成的 URL 仅传 `seed` 静默丢失全部手改与底图；HTTP 局域网环境点复制代码无回退零响应；非地表层导出 SVG 漏传当前 Z 图层上下文**：[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L177-L186)、[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L311-L377)。
-- **`[UI-P2-4]` 比例尺弹窗切 `英里/里格` 漏写换算致物理宽度暴增 1.6~5.5 倍；大世界双击未展开子图的城市无响应；移动端漏掉「扩为多层城」入口**：[src/ui/ScaleCalibratePopover.tsx](../src/ui/ScaleCalibratePopover.tsx#L209-L220)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L3162-L3182)、[src/ui/ZLayerElevator.tsx](../src/ui/ZLayerElevator.tsx#L551-L588)。
-- **`[UI-P3-1]` 楼层电梯按钮错别字「层层」；半成品「空岛层（预留）」暴露在主菜单；选 1 层城池时提交按钮仍写「开始生成多层城池」；移动端底栏拖拽条仅 `14px` 高且无滑动手势**：[src/ui/ZLayerElevator.tsx](../src/ui/ZLayerElevator.tsx#L66-L71)、[src/ui/MobileSheet.tsx](../src/ui/MobileSheet.tsx#L96-L135)。
+- [x] **`[UI-P2-1]` 地理大区（山脉/林海/荒漠/海域标签）在编辑模式下 100% 只读，无法改名、改类型或删除** *(✅ `v0.2.1` Wave 1 已修复)*：[src/ui/InspectorDrawer.tsx](../src/ui/InspectorDrawer.tsx#L1886-L1919)。
+- [x] **`[UI-P2-2]` 多处破坏性操作缺防呆** *(✅ `v0.2.1` Wave 1 已修复)*：草稿列表垃圾桶零确认直接删掉当前正在编辑的工程（[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L725-L736)）；城池弹窗误点「单层平铺」不可逆抹平已配好的多层地标分配（[src/ui/CityBlueprintModal.tsx](../src/ui/CityBlueprintModal.tsx#L862-L887)）。
+- [x] **`[UI-P2-3]` 「跨网页嵌入」生成的 URL 仅传 `seed` 静默丢失全部手改与底图；HTTP 局域网环境点复制代码无回退零响应；非地表层导出 SVG 漏传当前 Z 图层上下文** *(✅ `v0.2.1` Wave 1 已修复)*：[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L177-L186)、[src/ui/ImportExportModal.tsx](../src/ui/ImportExportModal.tsx#L311-L377)。
+- [x] **`[UI-P2-4]` 比例尺弹窗切 `英里/里格` 漏写换算致物理宽度暴增 1.6~5.5 倍；大世界双击未展开子图的城市无响应；移动端漏掉「扩为多层城」入口** *(✅ `v0.2.1` Wave 1 已修复)*：[src/ui/ScaleCalibratePopover.tsx](../src/ui/ScaleCalibratePopover.tsx#L209-L220)、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx#L3162-L3182)、[src/ui/ZLayerElevator.tsx](../src/ui/ZLayerElevator.tsx#L551-L588)。
+- [x] **`[UI-P3-1]` 楼层电梯按钮错别字「层层」；半成品「空岛层（预留）」暴露在主菜单；选 1 层城池时提交按钮仍写「开始生成多层城池」；移动端底栏拖拽条仅 `14px` 高且无滑动手势** *(✅ `v0.2.1` Wave 1 已修复)*：[src/ui/ZLayerElevator.tsx](../src/ui/ZLayerElevator.tsx#L66-L71)、[src/ui/MobileSheet.tsx](../src/ui/MobileSheet.tsx#L96-L135)。
 
 ---
 
@@ -102,19 +104,19 @@
 ### 域 3：额外图形拟合（多边形布尔、魔棒套索、底图描图与 AI 切片合并）
 
 #### 【P0 致命级】
-- **`[FIT-P0-1]` 魔棒吸色（`magicWand.ts`）彻底丢弃全部内部孔洞环（`area2 < 0`）：吸取环绕内陆湖或“国中之国”的环形大国时，100% 把内洞填死，并在默认 `subtractOthers` 下把先吸好的内部城邦裁成空集抹除**
+- [x] **`[FIT-P0-1]` 魔棒吸色（`magicWand.ts`）彻底丢弃全部内部孔洞环（`area2 < 0`）：吸取环绕内陆湖或“国中之国”的环形大国时，100% 把内洞填死，并在默认 `subtractOthers` 下把先吸好的内部城邦裁成空集抹除** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/adapters/magicWand.ts](../src/adapters/magicWand.ts#L207-L328)。
-- **`[FIT-P0-2]` 自定义多边形疆域（魔棒 / 套索 / AI 识图）与 Voronoi 格归属割裂：所有自定义疆域在画布上 `100%` 无法点击选中（`hitTest` 只查 `cell.realmId`）；向程序化国家追加套索飞地更直接把该国原 `99,387 sq.u` 主大陆从存档几何中覆写抹除**
+- [x] **`[FIT-P0-2]` 自定义多边形疆域（魔棒 / 套索 / AI 识图）与 Voronoi 格归属割裂：所有自定义疆域在画布上 `100%` 无法点击选中（`hitTest` 只查 `cell.realmId`）；向程序化国家追加套索飞地更直接把该国原 `99,387 sq.u` 主大陆从存档几何中覆写抹除** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/engine/hitTest.ts](../src/engine/hitTest.ts#L328-L337)、[src/engine/mutations.ts](../src/engine/mutations.ts#L1408-L1445)。
-- **`[FIT-P0-3]` 自相交套索（8 字形 / 同向钥匙孔环）未解自交直接入库：对称 8 字静默归零、微偏 8 字致质心 `polygonCentroid` 爆炸至 `[-666433, 166]`、同向钥匙孔内洞被 `nonzero` 环绕数 `+2` 填实**
+- [x] **`[FIT-P0-3]` 自相交套索（8 字形 / 同向钥匙孔环）未解自交直接入库：对称 8 字静默归零、微偏 8 字致质心 `polygonCentroid` 爆炸至 `[-666433, 166]`、同向钥匙孔内洞被 `nonzero` 环绕数 `+2` 填实** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L84-L149)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L950-L956)；[src/engine/geometry.ts](../src/engine/geometry.ts#L159-L196)。
 
 #### 【P1 / P2 级】
-- **`[FIT-P1-1]` `polygonBoolean.ts` 局部 `512px` 栅格化布尔双重退化：① 并集与差集建立不同原点/比例的 `512px` 网格并独立简化，公共国界同时裂出 `95 sq.u` 白缝与 `116 sq.u` 叠色；② 每次局部补涂都把整块大洲重投射到 `512px` 粗网格，实测东岸涂 30 笔后，800u 外从未触碰的西海岸峡湾从 61 顶点坍缩至 27 顶点（漂移 `34.7u`），细地峡被直接剪断**
+- [ ] **`[FIT-P1-1]` `polygonBoolean.ts` 局部 `512px` 栅格化布尔双重退化：① 并集与差集建立不同原点/比例的 `512px` 网格并独立简化，公共国界同时裂出 `95 sq.u` 白缝与 `116 sq.u` 叠色；② 每次局部补涂都把整块大洲重投射到 `512px` 粗网格，实测东岸涂 30 笔后，800u 外从未触碰的西海岸峡湾从 61 顶点坍缩至 27 顶点（漂移 `34.7u`），细地峡被直接剪断**
   - **代码位置**：[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L251-L285)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L575-L637)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L996-L1161)。
-- **`[FIT-P1-2]` AI 视觉 `2×2` / `hd-chunks` 分块拼接四重缺陷：① Step 0 宏观粗框只并集不内修，吞没高清内凹海湾；② 并发乱序咬边使同输入两次识别面积相差 `9,054 sq.u`；③ 跨切片单条公路裂为 3 条重叠路；④ 子块坐标校验误传全图包围盒，局部坐标漏检飞入西北洋**
+- [ ] **`[FIT-P1-2]` AI 视觉 `2×2` / `hd-chunks` 分块拼接四重缺陷：① Step 0 宏观粗框只并集不内修，吞没高清内凹海湾；② 并发乱序咬边使同输入两次识别面积相差 `9,054 sq.u`；③ 跨切片单条公路裂为 3 条重叠路；④ 子块坐标校验误传全图包围盒，局部坐标漏检飞入西北洋**
   - **代码位置**：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L2784)、[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L2833-L2878)；[src/adapters/aiMapExtract.ts](../src/adapters/aiMapExtract.ts#L2235-L2305)、[src/adapters/aiMapExtract.ts](../src/adapters/aiMapExtract.ts#L2606-L2625)。
-- **`[FIT-P2-1]` 超清底图魔棒经历 `14K -> 2560px -> 1024px` 双重双线性降采样，抗锯齿墨线两侧留下宽达 `25u` 国界裂缝或击穿细省界串色**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L3433-L3442)、[src/adapters/magicWand.ts](../src/adapters/magicWand.ts#L535-L580)。
+- [x] **`[FIT-P2-1]` 超清底图魔棒经历 `14K -> 2560px -> 1024px` 双重双线性降采样，抗锯齿墨线两侧留下宽达 `25u` 国界裂缝或击穿细省界串色** *(✅ `v0.2.1` Wave 1 已修复)*：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L3433-L3442)、[src/adapters/magicWand.ts](../src/adapters/magicWand.ts#L535-L580)。
 
 ---
 
@@ -127,7 +129,7 @@
   - **代码位置**：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L62-L104)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L456-L464)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L1166-L1231)、[src/engine/generator.ts](../src/engine/generator.ts#L5673-L5685)。
 - **`[ROUTE-P0-3]` 已展开子地图后回父图新增路线或改河道，子地图 100% 锁死旧快照——甚至点击「换种子重摇 / 重塑城池」也直接深拷贝旧 `boundaryAnchors`，无法同步新路新河**
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L5526-L5616)、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L6038-L6046)。
-- **`[ROUTE-P0-4]` 默认中世纪奇幻世界（`eraPreset: 'fantasy'`）`100%`（32/32 世界共 51 条）穿越生成现代/蒸汽双轨枕木铁道**
+- [x] **`[ROUTE-P0-4]` 默认中世纪奇幻世界（`eraPreset: 'fantasy'`）`100%`（32/32 世界共 51 条）穿越生成现代/蒸汽双轨枕木铁道** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/engine/generator.ts](../src/engine/generator.ts#L3126-L3143) 漏判 `eraPreset`。
 
 #### 【P1 / P2 / P3 级】
@@ -138,7 +140,7 @@
 - **`[ROUTE-P1-5]` 主工作台 `RouteEntity` 缺失 `progress` 施工进度截断；离线运行时先切折线弦再拱起抛物线，使 `50%` 施工中空线半途垂直坠地变双驼峰折线**：[src/bridge/converter.ts](../src/bridge/converter.ts#L911)、[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L775-L777)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L1428)。
 - **`[ROUTE-P2-1]` 路网缺乏 Y 型合流（28 对平行陪跑、93 对荒野擦肩不合流），且公路 `edgeCost` 漏掉 `tundra` 惩罚致极地冻原路网密度达温带草原的 `95.2%`**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L116-L122)。
 - **`[ROUTE-P2-2]` 铁路零转弯半径约束（`7.25%` 拐点 `>45°` 急折），`4.66%` 陆路翻越 `>2000m` 雪岭；现代时代 50% 种子 0 条航空线**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L125-L210)、[src/engine/generator.ts](../src/engine/generator.ts#L2938-L2948)。
-- **`[ROUTE-P3-1]` 跨 `200%` 缩放时 `computeRouteScaleComp` 阶跃突变 `-7.98%` 致全图枕木/虚线闪跳；SVG 导出漏掉海运航珠与空线方向箭头**：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L51-L57)、[src/renderer/exportSvg.ts](../src/renderer/exportSvg.ts#L331-L383)。
+- [x] **`[ROUTE-P3-1]` 跨 `200%` 缩放时 `computeRouteScaleComp` 阶跃突变 `-7.98%` 致全图枕木/虚线闪跳；SVG 导出漏掉海运航珠与空线方向箭头** *(✅ `v0.2.1` Wave 1 已修复)*：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L51-L57)、[src/renderer/exportSvg.ts](../src/renderer/exportSvg.ts#L331-L383)。
 
 ---
 
@@ -170,21 +172,21 @@
 ### 域 6：房屋生成合理性、屋脊毛刺、6 大分区逻辑、3 级 LOD 与 SVG/PNG 导出
 
 #### 【P0 致命级】
-- **`[HOUSE-P0-1]` 城市子图导出 SVG（`exportToSvg`）漏传 `lodZoom` 恒锁死在 `LOD 1`：`100%` 丢失全部 ~1,400 条 L4 细通道，并 `100%` 剥离全部 ~1.6 万栋房屋的屋顶边线、2.5D 阴阳坡面、屋脊线、门洞与石驳岸系船柱，紧贴排屋粘成同色团块**
+- [x] **`[HOUSE-P0-1]` 城市子图导出 SVG（`exportToSvg`）漏传 `lodZoom` 恒锁死在 `LOD 1`：`100%` 丢失全部 ~1,400 条 L4 细通道，并 `100%` 剥离全部 ~1.6 万栋房屋的屋顶边线、2.5D 阴阳坡面、屋脊线、门洞与石驳岸系船柱，紧贴排屋粘成同色团块** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/renderer/exportSvg.ts](../src/renderer/exportSvg.ts#L1378-L1384) -> [src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L7936)。
-- **`[HOUSE-P0-2]` 城市子图默认「全图导出 `2x / 4x` 超清 PNG（`6400×4000px`）」将 `viewport.scale` 锁死为 `1` 且忽略 `devicePixelRatio: 4`，导出的 2560 万像素大图同样死锁在 `LOD 1` 无屋顶线稿与无 L4 细巷状态**
+- [x] **`[HOUSE-P0-2]` 城市子图默认「全图导出 `2x / 4x` 超清 PNG（`6400×4000px`）」将 `viewport.scale` 锁死为 `1` 且忽略 `devicePixelRatio: 4`，导出的 2560 万像素大图同样死锁在 `LOD 1` 无屋顶线稿与无 L4 细巷状态** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/renderer/exportPng.ts](../src/renderer/exportPng.ts#L172-L215) -> [src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L5055-L5067)。
 
 #### 【P1 / P2 级】
-- **`[HOUSE-P1-1]` 屋顶几何越界毛刺：① `harbor` 地标（如水城码头）硬画无底座吊臂斜线刺出东山墙 `20.7米`（视口 ~10px 斜须毛刺）；② 地标与 LOD 3 民居瓦片排线 `hLen` 未夹紧屋面短边半宽，每城稳定有 `51–188` 栋狭长建筑瓦片线刺穿东南屋檐**
+- [x] **`[HOUSE-P1-1]` 屋顶几何越界毛刺：① `harbor` 地标（如水城码头）硬画无底座吊臂斜线刺出东山墙 `20.7米`（视口 ~10px 斜须毛刺）；② 地标与 LOD 3 民居瓦片排线 `hLen` 未夹紧屋面短边半宽，每城稳定有 `51–188` 栋狭长建筑瓦片线刺穿东南屋檐** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L4758-L4766)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L4997)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L6948)。
-- **`[HOUSE-P1-2]` 东方棋盘皇城 `packSiheyuanBlock` 缺乏单栋物理上限，产出 `148` 栋长 `60m–121.7m`、`249` 栋面积 `1,500–4,724.7㎡` 的巨无霸怪兽民宅/工坊；有机城街角 L 型建筑 `packCornerLCompound` 产出 `57` 栋含 `<3.5m`（最窄 `1.53m`）极窄内折碎边的建筑**
+- [ ] **`[HOUSE-P1-2]` 东方棋盘皇城 `packSiheyuanBlock` 缺乏单栋物理上限，产出 `148` 栋长 `60m–121.7m`、`249` 栋面积 `1,500–4,724.7㎡` 的巨无霸怪兽民宅/工坊；有机城街角 L 型建筑 `packCornerLCompound` 产出 `57` 栋含 `<3.5m`（最窄 `1.53m`）极窄内折碎边的建筑**
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L14045-L14135)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L16384-L16422)。
-- **`[HOUSE-P1-3]` 89,688 栋合成房屋中 `98.20%` 为纯 90° 矩形集装箱（弯街折转梯形房为 `0.00%`）；且因窄面宽深进深触发 `ww < dd * 0.92`，使有机城 `63.3%–82.6%` 临街房屋屋脊垂直冲街呈条形码横纹；`600%–2400%` 高倍缩放下无任何瓦垄/庭院/门窗结构增量**
+- [ ] **`[HOUSE-P1-3]` 89,688 栋合成房屋中 `98.20%` 为纯 90° 矩形集装箱（弯街折转梯形房为 `0.00%`）；且因窄面宽深进深触发 `ww < dd * 0.92`，使有机城 `63.3%–82.6%` 临街房屋屋脊垂直冲街呈条形码横纹；`600%–2400%` 高倍缩放下无任何瓦垄/庭院/门窗结构增量**
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L15350)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L15800)；[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts#L575)。
-- **`[HOUSE-P1-4]` 外城墙内 `7.13%–16.48%` 旱地因内城墙 `30m+` 宽禁建带与 BSP 丢弃 `<600㎡` 碎叶沦为裸露米色空地（三重帝都宫城大片留空与外围密屋强烈割裂）；`<55°` 锐角街口尖端留白中位 `20m–31m`（`p90` 达 `44m–56m`）**
+- [ ] **`[HOUSE-P1-4]` 外城墙内 `7.13%–16.48%` 旱地因内城墙 `30m+` 宽禁建带与 BSP 丢弃 `<600㎡` 碎叶沦为裸露米色空地（三重帝都宫城大片留空与外围密屋强烈割裂）；`<55°` 锐角街口尖端留白中位 `20m–31m`（`p90` 达 `44m–56m`）**
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L2835)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6528-L6538)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6715)。
-- **`[HOUSE-P1-5]` 三级 LOD 在 `124% -> 126%` 与 `319% -> 321%` 阶跃闪跳、`dpr=1` 屏幕缓存卡滞至 `158%`、高清瓦片缓存键漏绑 `lod.tier`，且 `LOD 3` 抖动外框与未抖动屋顶阴影坡面脱缝**
+- [x] **`[HOUSE-P1-5]` 三级 LOD 在 `124% -> 126%` 与 `319% -> 321%` 阶跃闪跳、`dpr=1` 屏幕缓存卡滞至 `158%`、高清瓦片缓存键漏绑 `lod.tier`，且 `LOD 3` 抖动外框与未抖动屋顶阴影坡面脱缝** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts#L167-L194)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L6815-L6882)、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L3477-L3614)。
 - **`[HOUSE-P2-1]` 6 大功能分区实为固定极坐标扇形切块（`sectorR` `0.88–0.99`）且不读微地形高程：6 城中有 5 城出现“贫民区占最高山岗、贵族区处最低洼地”的地理倒挂，东方皇城商贸区距主干道反比民居更远**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5116-L5645)。
 - **`[HOUSE-P2-2]` 全部 43 座预设地标 `footprint` 100% 为纯矩形盒并吞并邻块 + 施加 `10.5m–32.1m` 矩形真空隔离带，脱离周边街市肌理**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L7452-L7471)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L8203-L8241)。
@@ -194,36 +196,36 @@
 ### 域 7：系统架构债、存档安全、静态 Schema 撕裂与 WorldLoom 离线运行时脱节
 
 #### 【P0 致命级】
-- **`[ARCH-P0-1]` 地形平滑笔刷 `'smooth'` 使用 `as unknown as` 绕过类型检查，导致桥接导出 `op: undefined` 炸穿 `validateSnapshotAtTick`（整张快照被拒收），本地 AI 简报直接输出 `"附近存在undefined「…」"`**
+- [x] **`[ARCH-P0-1]` 地形平滑笔刷 `'smooth'` 使用 `as unknown as` 绕过类型检查，导致桥接导出 `op: undefined` 炸穿 `validateSnapshotAtTick`（整张快照被拒收），本地 AI 简报直接输出 `"附近存在undefined「…」"`** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/schema/types.ts](../src/schema/types.ts#L464-L471) -> [src/bridge/converter.ts](../src/bridge/converter.ts#L710-L721) -> [src/bridge/briefing.ts](../src/bridge/briefing.ts#L525)。
-- **`[ARCH-P0-2]` WorldLoom 时间轴与盲玩防剧透（`spoilers: false`）四大逻辑崩坏：① 未来 `tick=100` 建国的帝国在 `tick=0` 盲玩时被回退判为 `sovereign` 主权统治（直接剧透）；② 历史已灭亡古国不写入 `baseMap` 导致回放无疆域；③ 删除路线无墓碑增量永远存活；④ 多快照下未存改动导致 `baseMap` 与 `snapshot` 脑裂**
+- [x] **`[ARCH-P0-2]` WorldLoom 时间轴与盲玩防剧透（`spoilers: false`）四大逻辑崩坏：① 未来 `tick=100` 建国的帝国在 `tick=0` 盲玩时被回退判为 `sovereign` 主权统治（直接剧透）；② 历史已灭亡古国不写入 `baseMap` 导致回放无疆域；③ 删除路线无墓碑增量永远存活；④ 多快照下未存改动导致 `baseMap` 与 `snapshot` 脑裂** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/bridge/converter.ts](../src/bridge/converter.ts#L183-L214)、[src/bridge/converter.ts](../src/bridge/converter.ts#L832-L909)；[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L468-L569)；[src/bridge/spoilers.ts](../src/bridge/spoilers.ts#L273)。
-- **`[ARCH-P0-3]` WorldLoom 离线运行时（`RuntimeMapRenderer`）严重落后于主工作台：渲染巨都时漏传 `viewportScale` 永久死锁在 `LOD 1`、未抑制大世界圆点与 `"无主荒原"` 大字致糊满屋顶、缩放锁死 `8x` 且无城市下钻；大世界 `100%` 缺失行省、铜版画浮雕图章、彩色等高线示坡线、非地表 Z 图层，14K 金字塔底图直接白屏；演示页亦存在圆圈贴纸剧变遮挡、标签撞车与暴露 `geometry: null` 调试文案问题**
+- [ ] **`[ARCH-P0-3]` WorldLoom 离线运行时（`RuntimeMapRenderer`）严重落后于主工作台：渲染巨都时漏传 `viewportScale` 永久死锁在 `LOD 1`、未抑制大世界圆点与 `"无主荒原"` 大字致糊满屋顶、缩放锁死 `8x` 且无城市下钻；大世界 `100%` 缺失行省、铜版画浮雕图章、彩色等高线示坡线、非地表 Z 图层，14K 金字塔底图直接白屏；演示页亦存在圆圈贴纸剧变遮挡、标签撞车与暴露 `geometry: null` 调试文案问题**
   - **代码位置**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L2456-L2664)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L3084-L3212)；[src/runtime/mountWorldMap.ts](../src/runtime/mountWorldMap.ts#L1744)；[examples/worldloom-bridge-demo.html](../examples/worldloom-bridge-demo.html)。
-- **`[ARCH-P0-4]` `.worldmap.zip` 存在三重解压炸弹（`assets/*` 解压未传 `maxBytes` 可致主线程 `10GB+` OOM、`STORE` 伪造 `uncompressedSize` 绕过单文件限额、无全包累计解压上限）与共享 IndexedDB Blob 池哈希投毒漏洞（轻信包内文件名不重算 SHA-256 覆写全局 `blobs` 表）**
+- [x] **`[ARCH-P0-4]` `.worldmap.zip` 存在三重解压炸弹（`assets/*` 解压未传 `maxBytes` 可致主线程 `10GB+` OOM、`STORE` 伪造 `uncompressedSize` 绕过单文件限额、无全包累计解压上限）与共享 IndexedDB Blob 池哈希投毒漏洞（轻信包内文件名不重算 SHA-256 覆写全局 `blobs` 表）** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L244-L273)、[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L699-L739)、[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L831-L859)；[src/adapters/localFileStorage.ts](../src/adapters/localFileStorage.ts#L1098-L1103)。
-- **`[ARCH-P0-5]` WorldLoom 图集包导回工作台（`importWorldLoomBundle`）盲目把比例尺乘以 `1000`（`3.2 km` 城市暴增为 `3,200 km`）并拍平多级子图树；标准 `BaseMapDocument` 往返转换要么吞掉宿主新增地点，要么 `100%` 丢光工作台国度/行省/路线/Z层/巨城扩展**
+- [x] **`[ARCH-P0-5]` WorldLoom 图集包导回工作台（`importWorldLoomBundle`）盲目把比例尺乘以 `1000`（`3.2 km` 城市暴增为 `3,200 km`）并拍平多级子图树；标准 `BaseMapDocument` 往返转换要么吞掉宿主新增地点，要么 `100%` 丢光工作台国度/行省/路线/Z层/巨城扩展** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L7356-L7392)；[src/bridge/converter.ts](../src/bridge/converter.ts#L625-L696)。
 
 #### 【P1 / P2 / P3 级】
-- **`[ARCH-P1-1]` 静态 `schemas/map-document.v1.schema.json` 与 `validate.ts` 双向撕裂：4 处过严误杀合法存档，19/29 种 `WorldMutation` 与 `extensions` 零结构校验**：[schemas/map-document.v1.schema.json](../schemas/map-document.v1.schema.json#L18-L114) vs [src/schema/validate.ts](../src/schema/validate.ts#L209-L246)。
-- **`[ARCH-P1-2]` 多节点工程每 `650ms` 自动保存对全部未改动 15MB 巨城节点在主线程重跑 Zod 校验 + 双重深拷贝；删除工程永不回收 IndexedDB `blobs` 表导致百兆孤儿切片泄漏**：[src/adapters/indexedDbStorage.ts](../src/adapters/indexedDbStorage.ts#L893-L971)。
-- **`[ARCH-P1-3]` `geojson.ts` 产出越界非法经纬度（违反 RFC 7946），且将平面米制巨城拉扯横跨地球 120° 经度并丢弃 99.9% 城市内容**：[src/schema/geojson.ts](../src/schema/geojson.ts#L69-L79)、[src/schema/geojson.ts](../src/schema/geojson.ts#L180-L468)。
-- **`[ARCH-P1-4]` 无 React 离线查看器 `world-map-runtime.mjs` 高达 `844 KB`（误打包 `771 KB` 造城引擎、`119 KB` 文本解析器与整套 `zod`）；`src/sdk.ts` 因级联 `import './runtime.css'` 在 Node Headless 环境直接崩溃**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L38)、[src/bridge/map-bridge-contract.ts](../src/bridge/map-bridge-contract.ts#L10)、[src/sdk.ts](../src/sdk.ts#L22)。
-- **`[ARCH-P1-5]` `UndoRedoManager` 对含巨城的 `doc.extensions` 做 50 层深拷贝（单城暴涨 `250–600 MB` 内存），且每次 `Ctrl+Z` 击穿全部 7 个 `WeakMap` 几何缓存**：[src/engine/timeline.ts](../src/engine/timeline.ts#L357-L409)。
-- **`[ARCH-P1-6]` 跨页 `bridgeTransport.ts` 入站 `postMessage` 零校验零消毒；全仓 355 项单测对 React UI / `useMapStudio` 及 Phase 2–17 到 `RuntimeMapRenderer` 的覆盖率为 `0%`**：[src/integration/bridgeTransport.ts](../src/integration/bridgeTransport.ts#L251-L283)、[vitest.config.ts](../vitest.config.ts#L13)。
-- **`[ARCH-P2-1]` BYOK API Key 在 `localStorage` 明文永久驻留（最高 20 套，共享域名下同源可读）且允许明文 `http://` 外发；`/__local_fixtures__/` 同时挂载进 `vite preview` 且同步阻塞读盘**：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L583-L595)、[vite.config.ts](../vite.config.ts#L98-L109)。
-- **`[ARCH-P2-2]` 八大“巨型上帝单文件”技术债**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts)（21,472 行）、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts)（9,240 行）、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts)（8,585 行）、[src/engine/generator.ts](../src/engine/generator.ts)（5,692 行）、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts)（5,245 行）、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx)（4,527 行）、[src/adapters/worldbookGeoIndexer.ts](../src/adapters/worldbookGeoIndexer.ts)（4,230 行）、[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts)（3,763 行）。
-- **`[ARCH-P3-1]` `scripts/check-hygiene.mjs` 漏扫正斜杠绝对路径与 `.html` 内联原生弹窗；`docs/SCHEMA.md` 与 `docs/EMBEDDING.md` 未同步至 `v0.2.0`**：[scripts/check-hygiene.mjs](../scripts/check-hygiene.mjs#L51)。
+- [x] **`[ARCH-P1-1]` 静态 `schemas/map-document.v1.schema.json` 与 `validate.ts` 双向撕裂：4 处过严误杀合法存档，19/29 种 `WorldMutation` 与 `extensions` 零结构校验** *(✅ `v0.2.1` Wave 1 已修复)*：[schemas/map-document.v1.schema.json](../schemas/map-document.v1.schema.json#L18-L114) vs [src/schema/validate.ts](../src/schema/validate.ts#L209-L246)。
+- [x] **`[ARCH-P1-2]` 多节点工程每 `650ms` 自动保存对全部未改动 15MB 巨城节点在主线程重跑 Zod 校验 + 双重深拷贝；删除工程永不回收 IndexedDB `blobs` 表导致百兆孤儿切片泄漏** *(✅ `v0.2.1` Wave 1 已修复)*：[src/adapters/indexedDbStorage.ts](../src/adapters/indexedDbStorage.ts#L893-L971)。
+- [x] **`[ARCH-P1-3]` `geojson.ts` 产出越界非法经纬度（违反 RFC 7946），且将平面米制巨城拉扯横跨地球 120° 经度并丢弃 99.9% 城市内容** *(✅ `v0.2.1` Wave 1 已修复)*：[src/schema/geojson.ts](../src/schema/geojson.ts#L69-L79)、[src/schema/geojson.ts](../src/schema/geojson.ts#L180-L468)。
+- [ ] **`[ARCH-P1-4]` 无 React 离线查看器 `world-map-runtime.mjs` 高达 `844 KB`（误打包 `771 KB` 造城引擎、`119 KB` 文本解析器与整套 `zod`）；`src/sdk.ts` 因级联 `import './runtime.css'` 在 Node Headless 环境直接崩溃**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L38)、[src/bridge/map-bridge-contract.ts](../src/bridge/map-bridge-contract.ts#L10)、[src/sdk.ts](../src/sdk.ts#L22)。
+- [x] **`[ARCH-P1-5]` `UndoRedoManager` 对含巨城的 `doc.extensions` 做 50 层深拷贝（单城暴涨 `250–600 MB` 内存），且每次 `Ctrl+Z` 击穿全部 7 个 `WeakMap` 几何缓存** *(✅ `v0.2.1` Wave 1 已修复)*：[src/engine/timeline.ts](../src/engine/timeline.ts#L357-L409)。
+- [x] **`[ARCH-P1-6]` 跨页 `bridgeTransport.ts` 入站 `postMessage` 零校验零消毒；全仓 355 项单测对 React UI / `useMapStudio` 及 Phase 2–17 到 `RuntimeMapRenderer` 的覆盖率为 `0%`** *(✅ `v0.2.1` Wave 1 已修复 `bridgeTransport.ts` 消毒/校验并新增 16 项 Wave 1 冻结契约；React UI 与 `RuntimeMapRenderer` 专项测试归入 Batch 3)*：[src/integration/bridgeTransport.ts](../src/integration/bridgeTransport.ts#L251-L283)、[vitest.config.ts](../vitest.config.ts#L13)。
+- [x] **`[ARCH-P2-1]` BYOK API Key 在 `localStorage` 明文永久驻留（最高 20 套，共享域名下同源可读）且允许明文 `http://` 外发；`/__local_fixtures__/` 同时挂载进 `vite preview` 且同步阻塞读盘** *(✅ `v0.2.1` Wave 1 已修复)*：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L583-L595)、[vite.config.ts](../vite.config.ts#L98-L109)。
+- [ ] **`[ARCH-P2-2]` 八大“巨型上帝单文件”技术债**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts)（21,472 行）、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts)（9,240 行）、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts)（8,585 行）、[src/engine/generator.ts](../src/engine/generator.ts)（5,692 行）、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts)（5,245 行）、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx)（4,527 行）、[src/adapters/worldbookGeoIndexer.ts](../src/adapters/worldbookGeoIndexer.ts)（4,230 行）、[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts)（3,763 行）。
+- [x] **`[ARCH-P3-1]` `scripts/check-hygiene.mjs` 漏扫正斜杠绝对路径与 `.html` 内联原生弹窗；`docs/SCHEMA.md` 与 `docs/EMBEDDING.md` 未同步至 `v0.2.0`** *(✅ `v0.2.1` Wave 1 已加固 `check-hygiene.mjs` 正斜杠路径与 `.html` 原生弹窗扫描；文档更新归入后续发布批次)*：[scripts/check-hygiene.mjs](../scripts/check-hygiene.mjs#L51)。
 
 ---
 
 ## 四、 分阶段左移修复路线图（Planned Remediation Roadmap）
 
-1. **Batch 1 · 数据安全、存档炸弹与导出/桥接阻断止血（`Local Fix Only`）**：
-   - 修复重置大世界秒删子地图、IndexedDB 存盘失败红灯提示、`Tab` 全局键盘劫持；
-   - 修复 `'smooth'` 笔刷桥接崩溃、`.worldmap.zip` 三重解压炸弹与 SHA-256 验签、WorldLoom 图集导回比例尺 `×1000`；
-   - 修复 SVG / 4x PNG 导出死锁 `LOD 1`、默认奇幻世界生成铁路、自定义多边形国家无法拾取与魔棒丢弃内洞、码头屋顶斜须与瓦片排线穿檐。
+1. [x] **Batch 1 / Wave 1（`v0.2.1` 已完工） · 数据安全、存档炸弹与导出/桥接/UI 阻断止血（`Local Fix Only`）**：
+   - 修复重置大世界秒删子地图、IndexedDB 存盘失败红灯提示、`Tab` 全局键盘劫持、4 套主题对比度、浮层碰撞与非地表层隔离；
+   - 修复 `'smooth'` 笔刷桥接崩溃、`.worldmap.zip` 三重解压炸弹与 SHA-256 验签、WorldLoom 盲玩剧透与图集导回比例尺 `×1000`；
+   - 修复 SVG / `4x` PNG 导出死锁 `LOD 1`、默认奇幻世界生成铁路、自定义多边形国家无法拾取与魔棒丢弃内洞、码头屋顶斜须与瓦片排线穿檐。
 2. **Batch 2 · 跨尺度地理对齐与非预设“买家秀”全聚落重塑（`Staged Refactor`）**：
    - 支持北/东/西/南四向真实海湾、穿城河锚定、无墙城/海港外部主干道连通、跨河大桥与城门 `L1` 主干道汇聚、子图实时同步父图最新 `boundaryAnchors`；
    - 废除 `town / airport / ruin / village` 共用 6 栋棚屋模板，补齐独立小镇（150–500 栋）、有机村落簇、空港跑道航站楼与要塞护城河内堡生成器；

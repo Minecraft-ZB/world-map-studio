@@ -82,6 +82,13 @@ export const WORLD_SCALE_PRESETS: readonly WorldScalePreset[] = [
 
 const ALL_SCALE_UNITS: readonly MapScaleUnit[] = ['m', 'km', 'mi', 'leagues'];
 
+const SCALE_UNIT_TO_KM: Record<MapScaleUnit, number> = {
+  m: 0.001,
+  km: 1,
+  mi: 1.609344,
+  leagues: 4.828032,
+};
+
 function formatNumericValue(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
   if (value >= 1000) return Math.round(value).toLocaleString('zh-CN');
@@ -218,20 +225,19 @@ export function ScaleCalibratePopover({ studio }: ScaleCalibratePopoverProps) {
 
   const handleUnitChange = (nextUnit: MapScaleUnit) => {
     if (nextUnit === unitsDraft) return;
-    // Keep physical width intuitive when toggling between m and km
+    // Preserve physical distance accurately across all unit conversions (m / km / mi / leagues)
     if (isWidthValid) {
-      if (unitsDraft === 'km' && nextUnit === 'm') {
-        setWidthDraft(String(Math.round(parsedWidth * 1000 * 100) / 100));
-      } else if (unitsDraft === 'm' && nextUnit === 'km') {
-        setWidthDraft(String(Math.round((parsedWidth / 1000) * 1000) / 1000));
-      }
+      const widthKm = parsedWidth * SCALE_UNIT_TO_KM[unitsDraft];
+      const converted = widthKm / SCALE_UNIT_TO_KM[nextUnit];
+      const decimals = converted >= 100 ? 1 : converted >= 1 ? 2 : 3;
+      const factor = Math.pow(10, decimals);
+      setWidthDraft(String(Math.round(converted * factor) / factor));
     }
     setUnitsDraft(nextUnit);
   };
 
   const activePresetId = WORLD_SCALE_PRESETS.find((preset) => {
-    const presetMeters =
-      preset.units === 'km' ? preset.totalWidth * 1000 : preset.totalWidth;
+    const presetMeters = preset.totalWidth * SCALE_UNIT_TO_KM[preset.units] * 1000;
     if (currentMetrics.totalWidthMeters <= 0) return false;
     const ratio = currentMetrics.totalWidthMeters / presetMeters;
     return ratio >= 0.94 && ratio <= 1.06;

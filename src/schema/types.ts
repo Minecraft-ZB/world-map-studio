@@ -439,16 +439,16 @@ export interface CustomGeographyExtension {
 /* -------------------------------------------------------------------------- */
 
 export type TerrainModifyCoreMode = 'raise' | 'lower' | 'set_elevation' | 'set_biome';
-export type TerrainModifyMode = TerrainModifyCoreMode | 'smooth';
+export type TerrainSculptOp = TerrainModifyCoreMode | 'smooth';
+export type TerrainModifyMode = TerrainSculptOp;
 
 export interface TerrainModifyMutation {
   type: 'terrain:modify';
   /**
-   * Core bridge-compatible terrain brush modes (`'smooth'` is accepted at runtime by
-   * `validate.ts`, `mutations.ts`, and `createTerrainSmoothMutation` while keeping
-   * frozen `src/bridge/converter.ts` exhaustiveness intact).
+   * Terrain sculpting operation mode, including `'smooth'` Laplacian smoothing,
+   * fully typed across schema, engine, and WorldLoom bridge contracts.
    */
-  mode: TerrainModifyCoreMode;
+  mode: TerrainSculptOp;
   /** Coordinate brush target (resolved against Voronoi mesh by engine). */
   center?: Vec2;
   radius?: number;
@@ -480,7 +480,7 @@ export function createTerrainSmoothMutation(
 ): TerrainModifyMutation {
   return {
     type: 'terrain:modify',
-    mode: 'smooth' as unknown as TerrainModifyCoreMode,
+    mode: 'smooth',
     ...input,
   };
 }

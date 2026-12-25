@@ -55,6 +55,7 @@ import {
   renderStreetLayoutOnionSkinToContext,
   renderStreetLayoutToContext,
 } from './drawStreetLayout';
+import { resolveStreetZoomLod } from './streetLayoutGeometry';
 import {
   collectFarmlandFurrows,
   drawAnnotationMarker,
@@ -119,6 +120,11 @@ export interface CanvasRenderOptions {
   scaleConfig?: MapScaleConfig;
   /** Device pixel ratio (defaults to window.devicePixelRatio or 1). */
   devicePixelRatio?: number;
+  /**
+   * Optional explicit effective LOD zoom for city street layouts (e.g. high-res 2x/4x PNG export
+   * passes `viewport.scale * effectiveExportScale` without altering world-to-canvas transforms).
+   */
+  streetLayoutLodZoom?: number;
   /** Override background: 'theme' (default), 'transparent', or a CSS color string. */
   background?: 'theme' | 'transparent' | string;
   /**
@@ -3165,6 +3171,7 @@ export function renderGeographyBaseToContext(
   landmarkNameOverrides?: ReadonlyMap<string, string>,
   skipCoordinateGrid = false,
   viewportScale = 1,
+  labelViewportScale?: number,
 ): void {
   if (zLayerMode === 'bathymetry') {
     // Dedicated seabed perspective: vivid 5-tier bathymetry ocean + luminous isobaths + seamless abyssal edge fade + muted dark land silhouette
@@ -3199,6 +3206,7 @@ export function renderGeographyBaseToContext(
       sceneHeight: scene.height,
       scaleComp: 1,
       viewportScale,
+      labelViewportScale,
       paperTile,
       background,
       showGrid: visibility.grid,
@@ -3382,6 +3390,7 @@ export class MapCanvasRenderer {
     zLayerMode: 'surface' | 'bathymetry' = 'surface',
     landmarkNameOverrides?: ReadonlyMap<string, string>,
     skipCoordinateGrid = false,
+    viewportScale = 1,
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
@@ -3389,7 +3398,10 @@ export class MapCanvasRenderer {
     const geoMask = computeGeoLayerMask(visibility);
     const geoRev = getGeographyRevision(scene);
     const streetSig = buildStreetCacheSignature(scene, landmarkNameOverrides);
-    const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}|z:${zLayerMode}|ng:${skipCoordinateGrid ? 1 : 0}|st:${streetSig}`;
+    const streetLodKey = scene.streetLayout
+      ? `|lod:${resolveStreetZoomLod(viewportScale).tier}|dpr:${Math.round(dpr * 100)}`
+      : '';
+    const key = `geo:${geoRev}|${theme.id}|${geoMask}|${cacheBucket}|${scene.width}x${scene.height}|${background}|z:${zLayerMode}|ng:${skipCoordinateGrid ? 1 : 0}|st:${streetSig}${streetLodKey}`;
 
     if (this.geoCacheCanvas && this.geoCacheKey === key) {
       return this.geoCacheCanvas;
@@ -3420,6 +3432,7 @@ export class MapCanvasRenderer {
       zLayerMode,
       landmarkNameOverrides,
       skipCoordinateGrid,
+      viewportScale,
     );
 
     this.geoCacheCanvas = canvas;
@@ -3507,7 +3520,10 @@ export class MapCanvasRenderer {
     const clipToLandmasses = shouldClipRealmsToLandmasses(scene, false);
     const streetSig = buildStreetCacheSignature(scene, landmarkNameOverrides);
     const isStreetCity = Boolean(scene.streetLayout);
-    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|ng:${skipCoordinateGrid ? 1 : 0}|clip:${clipToLandmasses ? 1 : 0}|st:${streetSig}`;
+    const streetLodKey = isStreetCity
+      ? `|lod:${resolveStreetZoomLod(viewport.scale).tier}|dpr:${Math.round(dpr * 100)}`
+      : `|dpr:${Math.round(dpr * 100)}`;
+    const baseKey = `det:${geoRev}|${polRev}|${theme.id}|${geoMask}|${realmsFlag}|${background}|z:${zLayerMode}|ng:${skipCoordinateGrid ? 1 : 0}|clip:${clipToLandmasses ? 1 : 0}|st:${streetSig}${streetLodKey}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailCache && this.detailCache.key === baseKey) {
@@ -3680,11 +3696,14 @@ export class MapCanvasRenderer {
     const visibility = mergeVisibility(options.visibility);
     const background = options.background ?? 'theme';
     const lodTier = getZoomLodTier(options.viewport.scale);
+    const streetLod = scene.streetLayout
+      ? resolveStreetZoomLod(options.viewport.scale)
+      : null;
     const isHighZoom =
       options.viewport.scale > ZOOM_LOD_THRESHOLDS.regionMax ||
       (Boolean(scene.streetLayout) &&
-        options.viewport.scale > 1.25 &&
-        options.viewport.scale * dpr > this.computeCacheBucket(scene, dpr) * 1.05);
+        ((streetLod !== null && streetLod.tier >= 2) ||
+          options.viewport.scale * dpr > this.computeCacheBucket(scene, dpr) * 1.05));
     const vectorScaleComp = computeRouteScaleComp(options.viewport.scale);
     const visibleBounds = getVisibleWorldBounds(options.viewport);
     const activeZKind = resolveActiveZLayerKind(options, scene);
@@ -3798,6 +3817,8 @@ export class MapCanvasRenderer {
             background,
             'surface',
             landmarkNameOverrides,
+            false,
+            options.viewport.scale,
           );
           if (cachedFloor) {
             ctx.imageSmoothingEnabled = true;
@@ -4376,6 +4397,7 @@ export class MapCanvasRenderer {
           'surface',
           landmarkNameOverrides,
           !scene.streetLayout,
+          options.viewport.scale,
         );
         if (cachedGeo) {
           ctx.imageSmoothingEnabled = true;
@@ -4766,6 +4788,12 @@ export function renderSceneToContext(
   const paperTile = createProceduralPaperCanvas(theme);
   const scaleComp = computeRouteScaleComp(options.viewport.scale);
   const dpr = options.devicePixelRatio ?? 1;
+  const streetLayoutViewportScale =
+    typeof options.streetLayoutLodZoom === 'number' &&
+    Number.isFinite(options.streetLayoutLodZoom) &&
+    options.streetLayoutLodZoom > 0
+      ? options.streetLayoutLodZoom
+      : options.viewport.scale;
   const activeZKind = resolveActiveZLayerKind(options, scene);
   const activeLayerId = options.activeZLayer?.id ?? scene.activeZLayerId;
   const isFloorWithStreetLayout =
@@ -4808,6 +4836,7 @@ export function renderSceneToContext(
         'surface',
         landmarkNameOverrides,
         false,
+        streetLayoutViewportScale,
         options.viewport.scale,
       );
     } else {
@@ -5056,6 +5085,7 @@ export function renderSceneToContext(
       'surface',
       landmarkNameOverrides,
       false,
+      streetLayoutViewportScale,
       options.viewport.scale,
     );
     if (hasBackdrop && options.backdropSource) {

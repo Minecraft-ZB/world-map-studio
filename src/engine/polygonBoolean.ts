@@ -48,7 +48,7 @@ const DIR_DX = [1, 0, -1, 0] as const;
 const DIR_DY = [0, 1, 0, -1] as const;
 
 /* -------------------------------------------------------------------------- */
-/* 1. Signed Area & Winding Normalization                                     */
+/* 1. Signed Area, Self-Intersection Detection & Winding Normalization        */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -77,12 +77,137 @@ export function signedRingArea(ring: readonly Vec2[]): number {
   return sum * 0.5;
 }
 
-function cleanAndOrientRing(
-  rawRing: readonly Vec2[],
-  expectClockwise: boolean,
-): Vec2[] | null {
+function orient2D(a: Vec2, b: Vec2, c: Vec2): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+function segmentsProperlyCross(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2): boolean {
+  const eps = 1e-6;
+  if (
+    (Math.abs(a1[0] - b1[0]) <= eps && Math.abs(a1[1] - b1[1]) <= eps) ||
+    (Math.abs(a1[0] - b2[0]) <= eps && Math.abs(a1[1] - b2[1]) <= eps) ||
+    (Math.abs(a2[0] - b1[0]) <= eps && Math.abs(a2[1] - b1[1]) <= eps) ||
+    (Math.abs(a2[0] - b2[0]) <= eps && Math.abs(a2[1] - b2[1]) <= eps)
+  ) {
+    return false;
+  }
+
+  const minAx = a1[0] < a2[0] ? a1[0] : a2[0];
+  const maxAx = a1[0] > a2[0] ? a1[0] : a2[0];
+  const minBx = b1[0] < b2[0] ? b1[0] : b2[0];
+  const maxBx = b1[0] > b2[0] ? b1[0] : b2[0];
+  if (maxAx < minBx - eps || maxBx < minAx - eps) return false;
+
+  const minAy = a1[1] < a2[1] ? a1[1] : a2[1];
+  const maxAy = a1[1] > a2[1] ? a1[1] : a2[1];
+  const minBy = b1[1] < b2[1] ? b1[1] : b2[1];
+  const maxBy = b1[1] > b2[1] ? b1[1] : b2[1];
+  if (maxAy < minBy - eps || maxBy < minAy - eps) return false;
+
+  const d1 = orient2D(a1, a2, b1);
+  const d2 = orient2D(a1, a2, b2);
+  const d3 = orient2D(b1, b2, a1);
+  const d4 = orient2D(b1, b2, a2);
+  return (
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+    ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+  );
+}
+
+/**
+ * Checks whether an open ring has any proper edge-to-edge self-crossing.
+ * Uses an O(n log n) min-X sweep for larger rings and direct loop for small rings.
+ */
+function ringHasProperSelfIntersection(open: readonly Vec2[]): boolean {
+  const n = open.length;
+  if (n < 4) return false;
+
+  if (n <= 48) {
+    for (let i = 0; i < n; i += 1) {
+      const a1 = open[i];
+      const a2 = open[(i + 1) % n];
+      for (let j = i + 2; j < n; j += 1) {
+        if (i === 0 && j === n - 1) continue;
+        const b1 = open[j];
+        const b2 = open[(j + 1) % n];
+        if (segmentsProperlyCross(a1, a2, b1, b2)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  const eps = 1e-6;
+  const edges = new Array<{ idx: number; minX: number; maxX: number; minY: number; maxY: number }>(
+    n,
+  );
+  for (let i = 0; i < n; i += 1) {
+    const a = open[i];
+    const b = open[(i + 1) % n];
+    edges[i] = {
+      idx: i,
+      minX: a[0] < b[0] ? a[0] : b[0],
+      maxX: a[0] > b[0] ? a[0] : b[0],
+      minY: a[1] < b[1] ? a[1] : b[1],
+      maxY: a[1] > b[1] ? a[1] : b[1],
+    };
+  }
+  edges.sort((u, v) => u.minX - v.minX);
+
+  for (let i = 0; i < n; i += 1) {
+    const ea = edges[i];
+    const a1 = open[ea.idx];
+    const a2 = open[(ea.idx + 1) % n];
+    for (let j = i + 1; j < n; j += 1) {
+      const eb = edges[j];
+      if (eb.minX > ea.maxX + eps) break;
+      if (eb.maxY < ea.minY - eps || eb.minY > ea.maxY + eps) continue;
+      const diff = Math.abs(ea.idx - eb.idx);
+      if (diff <= 1 || diff === n - 1) continue;
+      const b1 = open[eb.idx];
+      const b2 = open[(eb.idx + 1) % n];
+      if (segmentsProperlyCross(a1, a2, b1, b2)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether an open ring revisits a non-adjacent vertex (e.g. a keyhole bridge or pinch loop).
+ */
+function ringHasDuplicateNonAdjacentVertex(open: readonly Vec2[]): boolean {
+  const n = open.length;
+  if (n < 4) return false;
+
+  const eps = 1e-5;
+  const order = new Array<number>(n);
+  for (let i = 0; i < n; i += 1) order[i] = i;
+  order.sort((a, b) => open[a][0] - open[b][0]);
+
+  for (let i = 0; i < n; i += 1) {
+    const ia = order[i];
+    const pa = open[ia];
+    for (let j = i + 1; j < n; j += 1) {
+      const ib = order[j];
+      const pb = open[ib];
+      if (pb[0] - pa[0] > eps) break;
+      if (Math.abs(pb[1] - pa[1]) <= eps) {
+        const diff = Math.abs(ia - ib);
+        if (diff >= 2 && diff <= n - 2) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function extractCleanOpenRing(rawRing: readonly Vec2[]): Vec2[] {
   if (!Array.isArray(rawRing) || rawRing.length < 3) {
-    return null;
+    return [];
   }
 
   const open: Vec2[] = [];
@@ -114,6 +239,14 @@ function cleanAndOrientRing(
     }
   }
 
+  return open.length >= 3 ? open : [];
+}
+
+function cleanAndOrientRing(
+  rawRing: readonly Vec2[],
+  expectClockwise: boolean,
+): Vec2[] | null {
+  const open = extractCleanOpenRing(rawRing);
   if (open.length < 3) {
     return null;
   }
@@ -131,36 +264,117 @@ function cleanAndOrientRing(
   return open;
 }
 
+function ringNeedsDecomposition(open: readonly Vec2[]): boolean {
+  if (open.length < 4) return false;
+  const area = signedRingArea(open);
+  if (!Number.isFinite(area) || Math.abs(area) <= MIN_RING_AREA_EPS) {
+    return true;
+  }
+  if (ringHasProperSelfIntersection(open)) {
+    return true;
+  }
+  if (ringHasDuplicateNonAdjacentVertex(open)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Normalizes a single polygon (`[outerRing, ...holeRings]`):
- * - Outer ring is strictly CW (`signedRingArea > 0`) and closed;
- * - Hole rings are strictly CCW (`signedRingArea < 0`) and closed;
- * - Degenerate rings are stripped (returns `[]` if the outer ring is degenerate).
+ * Decomposes a single polygon (`[outer, ...holes]`) into one or more strictly simple,
+ * non-self-intersecting, canonically wound polygons (CW outer > 0, CCW holes < 0).
+ * - Simple valid rings take a 100% lossless zero-rasterization fast path.
+ * - Self-intersecting rings (symmetric/asymmetric figure-8 bowties, zero-area cancellations,
+ *   same-winding keyhole rings) are rasterized via parity scanline fill and vectorized into
+ *   clean simple CW outer + CCW hole rings so nonzero Canvas/SVG fills render accurately.
  */
-export function normalizePolygonWinding(
+function normalizePolygonToSimplePolygons(
   polygon: readonly (readonly Vec2[])[],
-): Vec2[][] {
+  options?: PolygonBooleanOptions,
+): Vec2[][][] {
   if (!Array.isArray(polygon) || polygon.length === 0) {
     return [];
   }
 
-  const outer = cleanAndOrientRing(polygon[0], true);
+  const openOuter = extractCleanOpenRing(polygon[0]);
+  if (openOuter.length < 3) {
+    return [];
+  }
+
+  const outerBBox = ringBBox(openOuter);
+  const outerBBoxArea = (outerBBox[2] - outerBBox[0]) * (outerBBox[3] - outerBBox[1]);
+  if (!Number.isFinite(outerBBoxArea) || outerBBoxArea <= MIN_RING_AREA_EPS) {
+    return [];
+  }
+
+  if (ringNeedsDecomposition(openOuter)) {
+    const rawHoles: Vec2[][] = [];
+    for (let h = 1; h < polygon.length; h += 1) {
+      const oh = extractCleanOpenRing(polygon[h]);
+      if (oh.length >= 3) rawHoles.push(oh);
+    }
+    return decomposePolygonWithParity(openOuter, rawHoles, outerBBox, options);
+  }
+
+  const outer = cleanAndOrientRing(openOuter, true);
   if (!outer) {
     return [];
   }
 
   const result: Vec2[][] = [outer];
   for (let h = 1; h < polygon.length; h += 1) {
-    const hole = cleanAndOrientRing(polygon[h], false);
-    if (hole) {
-      result.push(hole);
+    const openHole = extractCleanOpenRing(polygon[h]);
+    if (openHole.length < 3) continue;
+    if (ringNeedsDecomposition(openHole)) {
+      const holeBBox = ringBBox(openHole);
+      const holeBBoxArea = (holeBBox[2] - holeBBox[0]) * (holeBBox[3] - holeBBox[1]);
+      if (!Number.isFinite(holeBBoxArea) || holeBBoxArea <= MIN_RING_AREA_EPS) continue;
+      const holeLobes = decomposePolygonWithParity(openHole, [], holeBBox, options);
+      for (let k = 0; k < holeLobes.length; k += 1) {
+        const ccwHole = cleanAndOrientRing(holeLobes[k][0], false);
+        if (ccwHole) result.push(ccwHole);
+      }
+    } else {
+      const hole = cleanAndOrientRing(openHole, false);
+      if (hole) {
+        result.push(hole);
+      }
     }
   }
-  return result;
+  return [result];
 }
 
 /**
- * Normalizes every polygon in a MultiPolygon array, dropping any degenerate entries.
+ * Normalizes a single polygon (`[outerRing, ...holeRings]`):
+ * - Outer ring is strictly CW (`signedRingArea > 0`) and closed;
+ * - Hole rings are strictly CCW (`signedRingArea < 0`) and closed;
+ * - Self-intersecting inputs decompose safely (returning the largest simple lobe);
+ * - Degenerate rings are stripped (returns `[]` if the outer ring is degenerate).
+ */
+export function normalizePolygonWinding(
+  polygon: readonly (readonly Vec2[])[],
+): Vec2[][] {
+  const simplePolys = normalizePolygonToSimplePolygons(polygon);
+  if (simplePolys.length === 0) {
+    return [];
+  }
+  if (simplePolys.length === 1) {
+    return simplePolys[0];
+  }
+  let best = simplePolys[0];
+  let bestArea = Math.abs(signedRingArea(best[0]));
+  for (let i = 1; i < simplePolys.length; i += 1) {
+    const a = Math.abs(signedRingArea(simplePolys[i][0]));
+    if (a > bestArea) {
+      bestArea = a;
+      best = simplePolys[i];
+    }
+  }
+  return best;
+}
+
+/**
+ * Normalizes every polygon in a MultiPolygon array, decomposing self-intersecting rings
+ * into simple CW/CCW polygons and dropping any degenerate entries.
  */
 export function normalizeMultiPolygonWinding(
   polygons: readonly (readonly (readonly Vec2[])[])[],
@@ -170,9 +384,9 @@ export function normalizeMultiPolygonWinding(
   }
   const result: Vec2[][][] = [];
   for (let i = 0; i < polygons.length; i += 1) {
-    const norm = normalizePolygonWinding(polygons[i]);
-    if (norm.length > 0) {
-      result.push(norm);
+    const norms = normalizePolygonToSimplePolygons(polygons[i]);
+    for (let k = 0; k < norms.length; k += 1) {
+      result.push(norms[k]);
     }
   }
   return result;
@@ -425,6 +639,147 @@ function scanlineFillRingRow(
   return { minPx, maxPx };
 }
 
+function scanlineFillRingRowParity(
+  edges: readonly ScanEdge[],
+  y: number,
+  gridW: number,
+  rowBuf: Uint8Array,
+  fillValue: 0 | 1,
+  crossX: Float64Array,
+): { minPx: number; maxPx: number } {
+  let count = 0;
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i];
+    if (e.minY <= y && e.maxY > y) {
+      crossX[count] = e.x0 + (y - e.y0) * e.invSlope;
+      count += 1;
+    }
+  }
+
+  if (count < 2) {
+    return { minPx: gridW, maxPx: 0 };
+  }
+
+  for (let i = 1; i < count; i += 1) {
+    const x = crossX[i];
+    let j = i - 1;
+    while (j >= 0 && crossX[j] > x) {
+      crossX[j + 1] = crossX[j];
+      j -= 1;
+    }
+    crossX[j + 1] = x;
+  }
+
+  let minPx = gridW;
+  let maxPx = 0;
+
+  for (let k = 0; k + 1 < count; k += 2) {
+    let px0 = Math.ceil(crossX[k] - 0.5);
+    let px1 = Math.ceil(crossX[k + 1] - 0.5);
+    if (px0 < 0) px0 = 0;
+    if (px1 > gridW) px1 = gridW;
+    if (px0 < px1) {
+      if (px0 < minPx) minPx = px0;
+      if (px1 > maxPx) maxPx = px1;
+      for (let px = px0; px < px1; px += 1) {
+        rowBuf[px] = fillValue;
+      }
+    }
+  }
+
+  return { minPx, maxPx };
+}
+
+/**
+ * Rasterizes a self-intersecting / zero-area-cancelled / keyhole polygon onto a tight
+ * local raster grid using parity scanline fill and vectorizes clean simple CW outer rings
+ * with CCW inner holes (never emitting raw self-intersections).
+ */
+function decomposePolygonWithParity(
+  openOuter: readonly Vec2[],
+  openHoles: readonly (readonly Vec2[])[],
+  bbox: BBox,
+  options?: PolygonBooleanOptions,
+): Vec2[][][] {
+  const maxGridDim = Number.isFinite(options?.maxGridDim)
+    ? options!.maxGridDim!
+    : DEFAULT_MAX_GRID_DIM;
+  const simplifyEpsilon = Math.max(
+    0,
+    Number.isFinite(options?.simplifyEpsilon)
+      ? options!.simplifyEpsilon!
+      : DEFAULT_SIMPLIFY_EPSILON,
+  );
+
+  const grid = createLocalRasterGrid(bbox, maxGridDim);
+  if (!grid) return [];
+
+  const outerBuilt = buildRingScanEdges(openOuter, grid);
+  if (!outerBuilt) return [];
+
+  const holeBuiltList: BuiltRingEdges[] = [];
+  let maxEdgeCount = outerBuilt.edges.length;
+  for (let h = 0; h < openHoles.length; h += 1) {
+    const hb = buildRingScanEdges(openHoles[h], grid);
+    if (hb) {
+      holeBuiltList.push(hb);
+      if (hb.edges.length > maxEdgeCount) {
+        maxEdgeCount = hb.edges.length;
+      }
+    }
+  }
+
+  const { gridW, gridH } = grid;
+  const mask = new Uint8Array(gridW * gridH);
+  const rowBuf = new Uint8Array(gridW);
+  const crossX = new Float64Array(Math.max(8, maxEdgeCount));
+
+  for (let py = outerBuilt.minPy; py <= outerBuilt.maxPy; py += 1) {
+    const y = py + 0.5;
+    const span = scanlineFillRingRowParity(
+      outerBuilt.edges,
+      y,
+      gridW,
+      rowBuf,
+      1,
+      crossX,
+    );
+    if (span.minPx >= span.maxPx) continue;
+
+    for (let h = 0; h < holeBuiltList.length; h += 1) {
+      const hb = holeBuiltList[h];
+      if (py >= hb.minPy && py <= hb.maxPy) {
+        scanlineFillRingRowParity(hb.edges, y, gridW, rowBuf, 0, crossX);
+      }
+    }
+
+    const rowOff = py * gridW;
+    for (let px = span.minPx; px < span.maxPx; px += 1) {
+      if (rowBuf[px] !== 0) {
+        mask[rowOff + px] = 1;
+        rowBuf[px] = 0;
+      }
+    }
+  }
+
+  const bboxArea = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]);
+  const explicitMinArea =
+    options?.minArea !== undefined && Number.isFinite(options.minArea)
+      ? Math.max(0, options.minArea)
+      : undefined;
+  const autoMinArea =
+    explicitMinArea ??
+    Math.max(MIN_RING_AREA_EPS, Math.min(DEFAULT_MIN_AREA, bboxArea * 1e-4));
+
+  return extractPolygonsFromMask(
+    mask,
+    grid,
+    simplifyEpsilon,
+    autoMinArea,
+    autoMinArea,
+  );
+}
+
 /**
  * Rasterizes one polygon (`[outer, ...holes]`) into `targetMask` via bitwise OR.
  * Outer ring is filled via nonzero winding; every hole is cut out from the per-row scratch
@@ -626,12 +981,16 @@ function simplifyClosedRing(openRing: readonly Vec2[], epsilon: number): Vec2[] 
     if (Math.abs(simpArea) <= 1e-6 || (simpArea >= 0 ? 1 : -1) !== origSign) {
       return null;
     }
+    if (ringHasProperSelfIntersection(merged)) {
+      return null;
+    }
     return merged;
   };
 
   return (
     attempt(epsilon) ??
     attempt(epsilon * 0.5) ??
+    attempt(epsilon * 0.25) ??
     openRing.map((pt): Vec2 => [pt[0], pt[1]])
   );
 }
@@ -926,14 +1285,23 @@ export function mergeRealmPolygons(
   options?: PolygonBooleanOptions,
 ): Vec2[][][] {
   const normExisting = normalizeMultiPolygonWinding(existingPolygons);
-  const normIncoming = normalizePolygonWinding(incomingPolygon);
+  const normIncomingList = normalizePolygonToSimplePolygons(incomingPolygon, options);
 
-  if (normIncoming.length === 0) {
+  if (normIncomingList.length === 0) {
     return normExisting;
   }
   if (normExisting.length === 0) {
-    return [normIncoming];
+    return normIncomingList;
   }
+  if (normIncomingList.length > 1) {
+    let acc = normExisting;
+    for (let i = 0; i < normIncomingList.length; i += 1) {
+      acc = mergeRealmPolygons(acc, normIncomingList[i], options);
+    }
+    return acc;
+  }
+
+  const normIncoming = normIncomingList[0];
 
   const maxGridDim = Number.isFinite(options?.maxGridDim)
     ? options!.maxGridDim!

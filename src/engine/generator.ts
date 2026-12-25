@@ -3080,9 +3080,20 @@ function generateProceduralCivilization(
       return true;
     };
 
-    // Promote flagship overland capital/city corridors to railways (1 in sparse, 2 in standard, 3 in dense)
-    const targetRailways =
-      roadDensity === 'dense' ? 3 : roadDensity === 'standard' ? 2 : 1;
+    // Promote flagship overland capital/city corridors to railways ONLY in steam/modern/mixed eras
+    // (default / 'fantasy' worlds MUST emit 0 railways!)
+    const activeEraPreset = doc.view.eraPreset ?? 'fantasy';
+    const allowOverworldRailways =
+      activeEraPreset === 'steam' ||
+      activeEraPreset === 'modern' ||
+      activeEraPreset === 'mixed';
+    const targetRailways = !allowOverworldRailways
+      ? 0
+      : roadDensity === 'dense'
+        ? 3
+        : roadDensity === 'standard'
+          ? 2
+          : 1;
     const railCandidates: Array<{ idx: number; score: number }> = [];
     for (let eIdx = 0; eIdx < mstEdges.length; eIdx += 1) {
       const edge = mstEdges[eIdx];

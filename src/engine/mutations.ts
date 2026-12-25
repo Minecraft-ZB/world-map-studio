@@ -78,7 +78,6 @@ import { buildAirLaneArc, findTerrainPath } from './pathfinding';
 import {
   mergeRealmPolygons,
   normalizeMultiPolygonWinding,
-  normalizePolygonWinding,
   subtractRealmOverlap,
 } from './polygonBoolean';
 import { createPrng } from './prng';
@@ -218,6 +217,55 @@ function normalizeCustomPolygonRing(
     return null;
   }
   return closed;
+}
+
+function prepareCustomPolygonsForMutation(
+  rawRing: readonly Vec2[],
+  rawHoles: readonly (readonly Vec2[])[] | undefined,
+  smoothPasses: number,
+  width: number,
+  height: number,
+): Vec2[][][] {
+  const inputPoly: (readonly Vec2[])[] = [rawRing];
+  if (rawHoles && rawHoles.length > 0) {
+    for (let i = 0; i < rawHoles.length; i += 1) {
+      if (rawHoles[i] && rawHoles[i].length >= 3) {
+        inputPoly.push(rawHoles[i]);
+      }
+    }
+  }
+
+  // Decompose self-intersecting / bowtie / keyhole rings into clean simple CW outer + CCW hole
+  // polygons while preserving exact lossless coordinates for valid simple rings.
+  const decomposed = normalizeMultiPolygonWinding([inputPoly]);
+  if (decomposed.length === 0) {
+    return [];
+  }
+
+  const passes =
+    Number.isFinite(smoothPasses) && smoothPasses > 0
+      ? Math.min(6, Math.round(smoothPasses))
+      : 0;
+  if (passes <= 0) {
+    return decomposed;
+  }
+
+  const smoothed: Vec2[][][] = [];
+  for (let p = 0; p < decomposed.length; p += 1) {
+    const poly = decomposed[p];
+    const outer = normalizeCustomPolygonRing(poly[0], passes, width, height, false);
+    if (!outer) continue;
+    const holes: Vec2[][] = [];
+    for (let h = 1; h < poly.length; h += 1) {
+      const hole = normalizeCustomPolygonRing(poly[h], passes, width, height, true);
+      if (hole) holes.push(hole);
+    }
+    const normalized = normalizeMultiPolygonWinding([[outer, ...holes]]);
+    for (let k = 0; k < normalized.length; k += 1) {
+      smoothed.push(normalized[k]);
+    }
+  }
+  return smoothed;
 }
 
 function setRealmExtensionFlag(
@@ -1322,59 +1370,80 @@ function executeSingleMutation(
       const width = doc.coordinateSystem.width;
       const height = doc.coordinateSystem.height;
 
-      const outerRing = normalizeCustomPolygonRing(
+      const newPolygons = prepareCustomPolygonsForMutation(
         mutation.ring,
+        mutation.holes,
         smoothPasses,
         width,
         height,
-        false,
       );
-      if (!outerRing) return;
-
-      const normalizedHoles: Vec2[][] = [];
-      if (mutation.holes && mutation.holes.length > 0) {
-        for (const rawHole of mutation.holes) {
-          const holeRing = normalizeCustomPolygonRing(
-            rawHole,
-            smoothPasses,
-            width,
-            height,
-            true,
-          );
-          if (holeRing) {
-            normalizedHoles.push(holeRing);
-          }
-        }
-      }
-
-      const newPolygon: Vec2[][] = normalizePolygonWinding([
-        outerRing,
-        ...normalizedHoles,
-      ]);
-      if (newPolygon.length === 0) return;
+      if (newPolygons.length === 0) return;
 
       const mode = mutation.mode ?? 'append';
 
       let existingCustomPolys: Vec2[][][] = [];
-      if (mode === 'append') {
-        if (hasCustomRealmGeometry(realm) && realm.geometry) {
+      let voronoiCellIdsToDetach: readonly number[] = [];
+
+      if (hasCustomRealmGeometry(realm) && realm.geometry) {
+        if (mode === 'append') {
           existingCustomPolys = realmGeometryToPolygons(realm.geometry);
-        } else if (realm.source === 'manual' && realm.geometry) {
+        }
+        // Check if this custom realm also has Voronoi cells painted via brush so we avoid
+        // double-rendering or losing them on append/replace.
+        if (Object.keys(doc.overrides.realmCells).length > 0) {
           const currentRendered = ensureScene(ctx).realms.find(
             (r) => r.id === realm.id,
           );
-          if (!currentRendered || currentRendered.cellIds.length === 0) {
-            existingCustomPolys = realmGeometryToPolygons(realm.geometry);
+          if (currentRendered && currentRendered.cellIds.length > 0) {
+            if (mode === 'append') {
+              existingCustomPolys = normalizeMultiPolygonWinding(
+                currentRendered.polygons,
+              );
+            }
+            voronoiCellIdsToDetach = currentRendered.cellIds;
           }
+        }
+      } else {
+        // Non-custom / procedural Voronoi realm: materialize its current rendered Voronoi
+        // territory polygons before appending so adding a small lasso exclave NEVER wipes
+        // out its original mainland, and detach its Voronoi cells to avoid double-rendering.
+        const currentRendered = ensureScene(ctx).realms.find(
+          (r) => r.id === realm.id,
+        );
+        if (currentRendered && currentRendered.cellIds.length > 0) {
+          if (mode === 'append' && currentRendered.polygons.length > 0) {
+            existingCustomPolys = normalizeMultiPolygonWinding(
+              currentRendered.polygons,
+            );
+          }
+          voronoiCellIdsToDetach = currentRendered.cellIds;
+        } else if (mode === 'append' && realm.source === 'manual' && realm.geometry) {
+          existingCustomPolys = realmGeometryToPolygons(realm.geometry);
         }
       }
 
-      const nextPolys: Vec2[][][] =
-        mode === 'replace'
-          ? [newPolygon]
-          : mergeRealmPolygons(existingCustomPolys, newPolygon);
+      let nextPolys: Vec2[][][];
+      if (mode === 'replace') {
+        nextPolys = newPolygons;
+      } else {
+        nextPolys = existingCustomPolys;
+        for (let i = 0; i < newPolygons.length; i += 1) {
+          nextPolys = mergeRealmPolygons(nextPolys, newPolygons[i]);
+        }
+      }
       const nextGeometry = polygonsToRealmGeometry(nextPolys);
       if (!nextGeometry) return;
+
+      if (voronoiCellIdsToDetach.length > 0) {
+        for (let i = 0; i < voronoiCellIdsToDetach.length; i += 1) {
+          doc.overrides.realmCells[String(voronoiCellIdsToDetach[i])] = null;
+        }
+        for (const key of Object.keys(doc.overrides.realmCells)) {
+          if (doc.overrides.realmCells[key] === realm.id) {
+            doc.overrides.realmCells[key] = null;
+          }
+        }
+      }
 
       realm.geometry = nextGeometry;
       realm.source = 'edited';
@@ -1387,10 +1456,11 @@ function executeSingleMutation(
         );
       }
 
-      // Cross-realm de-overlap: subtract newly claimed territory from other unlocked custom-polygon realms
+      // Cross-realm de-overlap: subtract newly claimed territory (respecting holes on every
+      // new polygon so enclaves inside holes are preserved) from other unlocked custom realms
       const subtractOthers = mutation.subtractOthers ?? true;
       if (subtractOthers) {
-        const cutterPolys: Vec2[][][] = [newPolygon];
+        const cutterPolys: Vec2[][][] = newPolygons;
         for (const other of doc.layers.realms) {
           if (other.id === realm.id || other.locked || !other.geometry) {
             continue;
@@ -1447,7 +1517,11 @@ function executeSingleMutation(
       if (mutation.updateSettlements !== false) {
         let settlementsTouched = false;
         for (const settle of doc.layers.settlements) {
-          if (pointInPolygonWithHoles(settle.position, newPolygon)) {
+          if (
+            newPolygons.some((poly) =>
+              pointInPolygonWithHoles(settle.position, poly),
+            )
+          ) {
             const oldRealmId = settle.realmId;
             if (oldRealmId !== realm.id) {
               settle.realmId = realm.id;
@@ -1605,44 +1679,25 @@ function executeSingleMutation(
       const width = doc.coordinateSystem.width;
       const height = doc.coordinateSystem.height;
 
-      const outerRing = normalizeCustomPolygonRing(
+      const newPolygons = prepareCustomPolygonsForMutation(
         mutation.ring,
+        mutation.holes,
         smoothPasses,
         width,
         height,
-        false,
       );
-      if (!outerRing) return;
-
-      const normalizedHoles: Vec2[][] = [];
-      if (mutation.holes && mutation.holes.length > 0) {
-        for (const rawHole of mutation.holes) {
-          const holeRing = normalizeCustomPolygonRing(
-            rawHole,
-            smoothPasses,
-            width,
-            height,
-            true,
-          );
-          if (holeRing) {
-            normalizedHoles.push(holeRing);
-          }
-        }
-      }
-
-      const newPolygon: Vec2[][] = normalizePolygonWinding([
-        outerRing,
-        ...normalizedHoles,
-      ]);
-      if (newPolygon.length === 0) return;
+      if (newPolygons.length === 0) return;
 
       const mode = mutation.mode ?? 'append';
-      const existingPolys =
-        mode === 'append' ? normalizeMultiPolygonWinding(province.polygons) : [];
-      const nextPolys: Vec2[][][] =
-        mode === 'replace'
-          ? [newPolygon]
-          : mergeRealmPolygons(existingPolys, newPolygon);
+      let nextPolys: Vec2[][][];
+      if (mode === 'replace') {
+        nextPolys = newPolygons;
+      } else {
+        nextPolys = normalizeMultiPolygonWinding(province.polygons);
+        for (let i = 0; i < newPolygons.length; i += 1) {
+          nextPolys = mergeRealmPolygons(nextPolys, newPolygons[i]);
+        }
+      }
 
       province.polygons = nextPolys;
       province.source = 'edited';
@@ -1655,7 +1710,7 @@ function executeSingleMutation(
 
       const subtractOthers = mutation.subtractOthers ?? true;
       if (subtractOthers) {
-        const cutterPolys: Vec2[][][] = [newPolygon];
+        const cutterPolys: Vec2[][][] = newPolygons;
         for (const other of provinces) {
           if (other.id === province.id || other.locked || other.polygons.length === 0) {
             continue;

@@ -89,7 +89,10 @@ export function isTerrainMutationActiveAtTick(
   return isItemVisibleAtTick(mutation, currentTick, spoilers);
 }
 
-function cloneFaction(faction: MapFactionInfo): MapFactionInfo {
+function cloneFaction(
+  faction: MapFactionInfo,
+  suppressedFutureRegions?: ReadonlySet<string>,
+): MapFactionInfo {
   const copy: MapFactionInfo = {
     orgId: faction.orgId,
     name: faction.name,
@@ -99,7 +102,12 @@ function cloneFaction(faction: MapFactionInfo): MapFactionInfo {
   if (faction.scaleTier !== undefined) copy.scaleTier = faction.scaleTier;
   if (faction.scaleWeight !== undefined) copy.scaleWeight = faction.scaleWeight;
   if (faction.dissolved !== undefined) copy.dissolved = faction.dissolved;
-  if (faction.territoryIds !== undefined) copy.territoryIds = [...faction.territoryIds];
+  if (faction.territoryIds !== undefined) {
+    copy.territoryIds =
+      suppressedFutureRegions && suppressedFutureRegions.size > 0
+        ? faction.territoryIds.filter((rid) => !suppressedFutureRegions.has(rid))
+        : [...faction.territoryIds];
+  }
   return copy;
 }
 
@@ -267,12 +275,45 @@ export function filterSnapshotForSpoilers(
     }
   }
 
+  // In blind-play mode (`spoilers === false`), prevent future-founded territory baselines
+  // from leaking via `faction.territoryIds` when a region's earliest delta occurs at
+  // `tick > currentTick` and grants ownership to that exact faction.
+  const suppressedFutureRegionsByOrg = new Map<string, Set<string>>();
+  if (!effectiveSpoilers) {
+    const earliestDeltaByRegion = new Map<string, TerritoryControlDelta>();
+    const hasPastOrPresentDelta = new Set<string>();
+    for (let i = 0; i < snapshot.territories.length; i++) {
+      const delta = snapshot.territories[i];
+      if (delta.tick <= currentTick) {
+        hasPastOrPresentDelta.add(delta.regionId);
+        continue;
+      }
+      const prev = earliestDeltaByRegion.get(delta.regionId);
+      if (!prev || delta.tick < prev.tick) {
+        earliestDeltaByRegion.set(delta.regionId, delta);
+      }
+    }
+    for (const [regionId, firstFutureDelta] of earliestDeltaByRegion.entries()) {
+      if (hasPastOrPresentDelta.has(regionId) || firstFutureDelta.orgId === null) {
+        continue;
+      }
+      let set = suppressedFutureRegionsByOrg.get(firstFutureDelta.orgId);
+      if (!set) {
+        set = new Set<string>();
+        suppressedFutureRegionsByOrg.set(firstFutureDelta.orgId, set);
+      }
+      set.add(regionId);
+    }
+  }
+
   const out: WorldMapSnapshotAtTick = {
     tick: currentTick,
     clockTick: snapshot.clockTick,
     mode: snapshot.mode,
     spoilers: effectiveSpoilers,
-    factions: snapshot.factions.map(cloneFaction),
+    factions: snapshot.factions.map((f) =>
+      cloneFaction(f, suppressedFutureRegionsByOrg.get(f.orgId)),
+    ),
     terrainMutations: filteredTerrainMutations,
     territories: filteredTerritories,
     routes: filteredRoutes,

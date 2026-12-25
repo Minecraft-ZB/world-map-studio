@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark-tactical"], [data-theme="dark-tactical"] *));
 
 :root {
   color-scheme: light;
@@ -199,6 +200,40 @@ body,
   .wms-timeline-dot {
     cursor: pointer;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  }
+
+  /* Collision-free Toast positioning: top-center below TopBar / Breadcrumb / StreetQuickBar */
+  .wms-toast {
+    position: fixed;
+    top: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 45;
+    width: max-content;
+    max-width: min(440px, calc(100vw - 24px));
+    transition: top 160ms ease-out;
+  }
+
+  .wms-toast[data-offset-breadcrumb='true'] {
+    top: 102px;
+  }
+
+  .wms-toast[data-offset-quickbar='true'] {
+    top: 142px;
+  }
+
+  @media (min-width: 768px) {
+    .wms-toast {
+      top: 64px;
+    }
+
+    .wms-toast[data-offset-breadcrumb='true'] {
+      top: 112px;
+    }
+
+    .wms-toast[data-offset-quickbar='true'] {
+      top: 152px;
+    }
   }
 }
 

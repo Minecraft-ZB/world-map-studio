@@ -23,6 +23,7 @@ import {
   type WorldMapLayerMask,
   type WorldMapLocationQuery,
 } from '../bridge';
+import { sanitizeUnsafeObject } from '../schema';
 import type { MessageEventLike, MessagePortTarget, WindowLike } from './hostBridge';
 import { isOriginAllowed, parseAllowedOrigins } from './protocol';
 import { normalizeOrigin } from './urlMode';
@@ -94,6 +95,47 @@ export interface BridgePostMessageTransport {
   /** Removes message listener and stops forwarding. */
   destroy(): void;
 }
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isFiniteCoordTuple(value: unknown): value is [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === 'number' &&
+    Number.isFinite(value[0]) &&
+    typeof value[1] === 'number' &&
+    Number.isFinite(value[1])
+  );
+}
+
+const FOCUS_TARGET_STRING_KEYS = [
+  'placeId',
+  'regionId',
+  'orgId',
+  'entityId',
+  'routeId',
+  'pinId',
+  'worldKey',
+] as const;
+
+const LAYER_MASK_KEYS = new Set<keyof WorldMapLayerMask>([
+  'terrain',
+  'terrainMutations',
+  'territories',
+  'routes',
+  'places',
+  'pins',
+  'labels',
+  'grid',
+  'decorations',
+]);
 
 function isBridgeCommandEnvelope(value: unknown): value is BridgeCommandEnvelope {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -194,7 +236,16 @@ export function createBridgePostMessageTransport(
       lockedOrigin = origin;
     }
 
-    const { id, type, payload } = event.data;
+    const { id, type } = event.data;
+    const sanitized = sanitizeUnsafeObject(event.data.payload);
+    if (!isPlainObject(sanitized.value)) {
+      reply(id, type, origin, false, {
+        code: 'INVALID_PAYLOAD',
+        message: 'Bridge command payload must be a plain object.',
+      });
+      return;
+    }
+    const payload = sanitized.value;
     const ctrl = options.controller;
 
     try {
@@ -218,20 +269,71 @@ export function createBridgePostMessageTransport(
             reply(id, type, origin, false, { code: 'INVALID_TICK', message: 'tick must be a finite number.' });
             return;
           }
-          const opts = payload.opts as SetTimeCursorOptions | undefined;
+          let opts: SetTimeCursorOptions | undefined;
+          if (payload.opts !== undefined) {
+            if (!isPlainObject(payload.opts)) {
+              reply(id, type, origin, false, {
+                code: 'INVALID_PAYLOAD',
+                message: 'opts must be a plain object when provided.',
+              });
+              return;
+            }
+            if (
+              (payload.opts.silent !== undefined && typeof payload.opts.silent !== 'boolean') ||
+              (payload.opts.animate !== undefined && typeof payload.opts.animate !== 'boolean')
+            ) {
+              reply(id, type, origin, false, {
+                code: 'INVALID_PAYLOAD',
+                message: 'opts.silent and opts.animate must be booleans when provided.',
+              });
+              return;
+            }
+            opts = {};
+            if (payload.opts.silent !== undefined) opts.silent = payload.opts.silent;
+            if (payload.opts.animate !== undefined) opts.animate = payload.opts.animate;
+          }
           ctrl.setTimeCursor(tick, opts);
           reply(id, type, origin, true, { tick });
           return;
         }
         case 'bridge:focusTarget': {
-          ctrl.focusTarget((payload.target ?? payload) as WorldMapFocusTarget);
+          const rawTarget = payload.target !== undefined ? payload.target : payload;
+          if (!isPlainObject(rawTarget)) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'focusTarget payload must be a plain object.',
+            });
+            return;
+          }
+          const cleanTarget: WorldMapFocusTarget = {};
+          for (const key of FOCUS_TARGET_STRING_KEYS) {
+            if (rawTarget[key] !== undefined) {
+              if (typeof rawTarget[key] !== 'string' || rawTarget[key].trim().length === 0) {
+                reply(id, type, origin, false, {
+                  code: 'INVALID_PAYLOAD',
+                  message: `focusTarget.${key} must be a non-empty string.`,
+                });
+                return;
+              }
+              cleanTarget[key] = rawTarget[key];
+            }
+          }
+          ctrl.focusTarget(cleanTarget);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setHighlightEntities': {
-          const ids = Array.isArray(payload.entityIds)
-            ? payload.entityIds.filter((x): x is string => typeof x === 'string')
-            : [];
+          if (
+            !Array.isArray(payload.entityIds) ||
+            !payload.entityIds.every((x): x is string => typeof x === 'string')
+          ) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'entityIds must be an array of strings.',
+            });
+            return;
+          }
+          const ids = [...payload.entityIds];
           ctrl.setHighlightEntities(ids);
           reply(id, type, origin, true, { count: ids.length });
           return;
@@ -246,28 +348,126 @@ export function createBridgePostMessageTransport(
           return;
         }
         case 'bridge:setLayerVisibility': {
-          ctrl.setLayerVisibility((payload.mask ?? {}) as Partial<WorldMapLayerMask>);
+          if (!isPlainObject(payload.mask)) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'mask must be a plain object of boolean layer flags.',
+            });
+            return;
+          }
+          const cleanMask: Partial<WorldMapLayerMask> = {};
+          for (const [k, v] of Object.entries(payload.mask)) {
+            if (typeof v !== 'boolean') {
+              reply(id, type, origin, false, {
+                code: 'INVALID_PAYLOAD',
+                message: `mask.${k} must be a boolean.`,
+              });
+              return;
+            }
+            if (LAYER_MASK_KEYS.has(k as keyof WorldMapLayerMask)) {
+              cleanMask[k as keyof WorldMapLayerMask] = v;
+            }
+          }
+          ctrl.setLayerVisibility(cleanMask);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setActiveWorld': {
-          if (typeof payload.worldKey === 'string') {
-            ctrl.setActiveWorld?.(payload.worldKey);
+          if (typeof payload.worldKey !== 'string' || payload.worldKey.trim().length === 0) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'worldKey must be a non-empty string.',
+            });
+            return;
           }
+          ctrl.setActiveWorld?.(payload.worldKey);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setBindings': {
-          if (payload.bindings && typeof payload.bindings === 'object') {
-            ctrl.setBindings?.(payload.bindings as MapBindingTable);
+          if (!isPlainObject(payload.bindings)) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'bindings must be a plain object.',
+            });
+            return;
           }
+          const rawBindings = payload.bindings;
+          if (
+            (rawBindings.placeBindings !== undefined && !isPlainObject(rawBindings.placeBindings)) ||
+            (rawBindings.orgBindings !== undefined && !isPlainObject(rawBindings.orgBindings))
+          ) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'bindings.placeBindings and bindings.orgBindings must be plain objects.',
+            });
+            return;
+          }
+          const cleanBindings: MapBindingTable = {
+            placeBindings: (rawBindings.placeBindings ?? {}) as MapBindingTable['placeBindings'],
+            orgBindings: (rawBindings.orgBindings ?? {}) as MapBindingTable['orgBindings'],
+          };
+          ctrl.setBindings?.(cleanBindings);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:describeLocationAtTick': {
+          if (
+            payload.tick !== undefined &&
+            (typeof payload.tick !== 'number' || !Number.isFinite(payload.tick))
+          ) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'tick must be a finite number when provided.',
+            });
+            return;
+          }
           const tick = typeof payload.tick === 'number' ? payload.tick : ctrl.getState?.().tick ?? 0;
-          const query = (payload.query ?? {}) as WorldMapLocationQuery;
-          const summary = ctrl.describeLocationAtTick(tick, query);
+          const rawQuery = payload.query ?? {};
+          if (!isPlainObject(rawQuery)) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_PAYLOAD',
+              message: 'query must be a plain object.',
+            });
+            return;
+          }
+          const cleanQuery: WorldMapLocationQuery = {};
+          if (rawQuery.placeId !== undefined) {
+            if (typeof rawQuery.placeId !== 'string') {
+              reply(id, type, origin, false, { code: 'INVALID_PAYLOAD', message: 'query.placeId must be a string.' });
+              return;
+            }
+            cleanQuery.placeId = rawQuery.placeId;
+          }
+          if (rawQuery.regionId !== undefined) {
+            if (typeof rawQuery.regionId !== 'string') {
+              reply(id, type, origin, false, { code: 'INVALID_PAYLOAD', message: 'query.regionId must be a string.' });
+              return;
+            }
+            cleanQuery.regionId = rawQuery.regionId;
+          }
+          if (rawQuery.worldKey !== undefined) {
+            if (typeof rawQuery.worldKey !== 'string') {
+              reply(id, type, origin, false, { code: 'INVALID_PAYLOAD', message: 'query.worldKey must be a string.' });
+              return;
+            }
+            cleanQuery.worldKey = rawQuery.worldKey;
+          }
+          if (rawQuery.coord !== undefined) {
+            if (!isFiniteCoordTuple(rawQuery.coord)) {
+              reply(id, type, origin, false, { code: 'INVALID_PAYLOAD', message: 'query.coord must be a finite [x, y] tuple.' });
+              return;
+            }
+            cleanQuery.coord = [rawQuery.coord[0], rawQuery.coord[1]];
+          }
+          if (rawQuery.radius !== undefined) {
+            if (typeof rawQuery.radius !== 'number' || !Number.isFinite(rawQuery.radius) || rawQuery.radius <= 0) {
+              reply(id, type, origin, false, { code: 'INVALID_PAYLOAD', message: 'query.radius must be a positive finite number.' });
+              return;
+            }
+            cleanQuery.radius = rawQuery.radius;
+          }
+          const summary = ctrl.describeLocationAtTick(tick, cleanQuery);
           reply(id, type, origin, true, { summary });
           return;
         }

@@ -47,8 +47,8 @@ const BINARY_EXTENSIONS = new Set([
 const CHECKS = [
   {
     id: 'LOCAL_WINDOWS_PATH',
-    description: 'Local Windows drive absolute path',
-    regex: new RegExp('(?:^|[\\s"\'`(,=])([A-Za-z]:\\\\[^\\s"\'`),;]+)', 'g'),
+    description: 'Local Windows drive absolute path (backslash or forward slash)',
+    regex: new RegExp('(?:^|[\\s"\'`(,=])([A-Za-z]:[/\\\\][^\\s"\'`),;]+)', 'g'),
   },
   {
     id: 'LOCAL_UNIX_HOME_PATH',
@@ -100,6 +100,15 @@ const CHECKS = [
       'g',
     ),
   },
+  {
+    id: 'HTML_INLINE_NATIVE_DIALOG',
+    description: 'Inline bare native browser dialog call (alert/confirm/prompt) in HTML',
+    extensions: new Set(['.html', '.htm']),
+    regex: new RegExp(
+      '(?<![.\\w$])(?:' + 'alert' + '|' + 'confirm' + '|' + 'prompt' + ')\\s*\\(',
+      'g',
+    ),
+  },
 ];
 
 function collectFiles(dir, acc = []) {
@@ -126,6 +135,7 @@ function collectFiles(dir, acc = []) {
 
 function scanFile(filePath) {
   const relPath = path.relative(ROOT_DIR, filePath).split(path.sep).join('/');
+  const ext = path.extname(filePath).toLowerCase();
   const content = fs.readFileSync(filePath, 'utf8');
   const lines = content.split(/\r?\n/);
   const findings = [];
@@ -133,6 +143,9 @@ function scanFile(filePath) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     for (const check of CHECKS) {
+      if (check.extensions && !check.extensions.has(ext)) {
+        continue;
+      }
       check.regex.lastIndex = 0;
       let match;
       while ((match = check.regex.exec(line)) !== null) {

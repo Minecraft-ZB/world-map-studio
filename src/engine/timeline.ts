@@ -318,6 +318,18 @@ function cloneViewLight(view: ViewState): ViewState {
   return cloned;
 }
 
+function shallowShareExtensions(
+  extensions: MapDocumentV1['extensions'],
+): MapDocumentV1['extensions'] {
+  const out: MapDocumentV1['extensions'] = {};
+  const keys = Object.keys(extensions);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    out[k] = extensions[k];
+  }
+  return out;
+}
+
 function cloneZLayersLight(
   zLayers: readonly ZLayer[] | undefined,
 ): ZLayer[] | undefined {
@@ -336,7 +348,7 @@ function cloneZLayersLight(
     if (layer.backdrop !== undefined) {
       next.backdrop = shallowCloneBackdropRef(layer.backdrop) ?? undefined;
     }
-    if (layer.extensions !== undefined) next.extensions = deepClone(layer.extensions);
+    if (layer.extensions !== undefined) next.extensions = shallowShareExtensions(layer.extensions);
     return next;
   });
 }
@@ -353,7 +365,10 @@ function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
     layers: deepClone(doc.layers),
     activeSnapshotId: doc.timeline.activeSnapshotId,
     extensionsUsed: [...doc.extensionsUsed],
-    extensions: deepClone(doc.extensions),
+    // Structural sharing: clone ONLY the top-level extensions map container while keeping
+    // untouched extension payload references (`wms.streetLayout`, `wms.geography`, etc.)
+    // identical (`===`) across push/undo/redo so WeakMap caches stay warm and RAM never spikes.
+    extensions: shallowShareExtensions(doc.extensions),
   };
   if (doc.$schema !== undefined) {
     state.$schema = doc.$schema;
@@ -415,7 +430,7 @@ function assembleDocument(
     },
     assets: { ...latestAssets },
     extensionsUsed: [...state.extensionsUsed],
-    extensions: deepClone(state.extensions),
+    extensions: shallowShareExtensions(state.extensions),
   };
   if (state.$schema !== undefined) {
     assembled.$schema = state.$schema;

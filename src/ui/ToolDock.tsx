@@ -1248,15 +1248,23 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
           {CORE_TOOLS.map((tool) => {
             const Icon = tool.icon;
             const active = activeTool === tool.id;
+            const disabledOnNonSurface =
+              studio.activeZLayer.kind !== 'surface' &&
+              (tool.id === 'terrain' || tool.id === 'realm');
             return (
               <button
                 key={tool.id}
                 type="button"
+                disabled={disabledOnNonSurface}
                 onClick={() => setActiveTool(tool.id)}
-                aria-label={`${tool.label} (${tool.shortcut})`}
+                aria-label={`${tool.label} (${tool.shortcut})${disabledOnNonSurface ? '（仅地表层可用）' : ''}`}
                 aria-pressed={active}
-                title={`${tool.label} (${tool.shortcut})`}
-                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors duration-150 ${
+                title={
+                  disabledOnNonSurface
+                    ? `「${studio.activeZLayer.label}」为非地表立体层，${tool.label}仅在地表层可用（防误涂毁图）`
+                    : `${tool.label} (${tool.shortcut})`
+                }
+                className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-35 ${
                   active
                     ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
                     : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
@@ -1321,7 +1329,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
 
       {/* ==================== MOBILE COLLAPSIBLE TOOL ENTRY (ABOVE MINI TIMELINE) ==================== */}
       {!hiddenOnMobile && (
-        <div className="pointer-events-none fixed inset-x-2 bottom-[108px] z-20 flex flex-col items-start gap-1.5 md:hidden">
+        <div className="pointer-events-none fixed inset-x-2 bottom-[124px] z-20 flex flex-col items-start gap-1.5 md:hidden">
           {/* One-time dismissible mobile brush gesture hint */}
           {isBrushTool && !touchBrushHintDismissed && (
             <div className="wms-glass-elevated pointer-events-auto flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-accent)]/45 px-2.5 py-1.5 text-[12px] text-[var(--wms-text)]">
@@ -1353,14 +1361,23 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
                   {CORE_TOOLS.map((tool) => {
                     const Icon = tool.icon;
                     const active = activeTool === tool.id;
+                    const disabledOnNonSurface =
+                      studio.activeZLayer.kind !== 'surface' &&
+                      (tool.id === 'terrain' || tool.id === 'realm');
                     return (
                       <button
                         key={tool.id}
                         type="button"
+                        disabled={disabledOnNonSurface}
                         onClick={() => setActiveTool(tool.id)}
-                        aria-label={tool.label}
+                        aria-label={`${tool.label}${disabledOnNonSurface ? '（仅地表层可用）' : ''}`}
                         aria-pressed={active}
-                        className={`flex h-9 shrink-0 items-center gap-1 rounded-xl px-2 text-[12px] font-medium transition-colors ${
+                        title={
+                          disabledOnNonSurface
+                            ? `「${studio.activeZLayer.label}」为非地表层，${tool.label}仅在地表层可用`
+                            : tool.label
+                        }
+                        className={`flex h-9 shrink-0 items-center gap-1 rounded-xl px-2 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
                           active
                             ? 'bg-[var(--wms-accent)] text-[var(--wms-accent-text)]'
                             : 'text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'

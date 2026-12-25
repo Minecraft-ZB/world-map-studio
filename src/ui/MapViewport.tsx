@@ -109,6 +109,27 @@ interface DragRouteVertexState {
   insertedFromMidpoint: boolean;
   startScreen: Vec2;
   moved: boolean;
+  fromZLayer?: boolean;
+}
+
+function pointToSegmentDistWorld(pt: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-8) return Math.hypot(pt[0] - a[0], pt[1] - a[1]);
+  const t = Math.max(0, Math.min(1, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / lenSq));
+  return Math.hypot(pt[0] - (a[0] + dx * t), pt[1] - (a[1] + dy * t));
+}
+
+function distanceToPolylineWorld(pt: Vec2, pts: readonly Vec2[]): number {
+  if (pts.length === 0) return Infinity;
+  if (pts.length === 1) return Math.hypot(pt[0] - pts[0][0], pt[1] - pts[0][1]);
+  let best = Infinity;
+  for (let i = 1; i < pts.length; i += 1) {
+    const d = pointToSegmentDistWorld(pt, pts[i - 1], pts[i]);
+    if (d < best) best = d;
+  }
+  return best;
 }
 
 const ROUTE_HANDLE_HIT_PX = 12;
@@ -195,7 +216,6 @@ function findNearestRouteHandle(
   return best;
 }
 
-const MIN_ZOOM = 0.35;
 const BASE_MAX_ZOOM = 6;
 const DRAG_THRESHOLD_PX = 5;
 const TERRAIN_BRUSH_THROTTLE_MS = 18;
@@ -658,6 +678,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     peekBackdropTileImage,
     pinVisibleBackdropTiles,
     importBackdropImage,
+    requestReplaceCityBackdrop,
     zLayers,
     activeZLayerId,
     activeZLayer,
@@ -937,6 +958,17 @@ export function MapViewport({ studio }: MapViewportProps) {
       ? window.devicePixelRatio
       : 1;
 
+  const dynamicMinZoom = useMemo(() => {
+    const vw = Math.max(120, viewport.viewportWidth || 1280);
+    const vh = Math.max(120, viewport.viewportHeight || 720);
+    const sw = Math.max(1, scene.width || 1600);
+    const sh = Math.max(1, scene.height || 1000);
+    const fitScale = Math.min((vw - 24) / sw, (vh - 24) / sh);
+    return Math.min(0.25, Math.max(0.08, fitScale * 0.85));
+  }, [scene.height, scene.width, viewport.viewportHeight, viewport.viewportWidth]);
+  const minZoomRef = useRef<number>(dynamicMinZoom);
+  minZoomRef.current = dynamicMinZoom;
+
   const dynamicMaxZoom = useMemo(
     () =>
       computeDynamicMaxZoom(
@@ -952,7 +984,7 @@ export function MapViewport({ studio }: MapViewportProps) {
   const maxZoomRef = useRef<number>(dynamicMaxZoom);
   maxZoomRef.current = dynamicMaxZoom;
 
-  // Non-passive wheel listener for cursor-centered zooming (0.35x .. dynamicMaxZoom up to 16x for 14K maps)
+  // Non-passive wheel listener for cursor-centered zooming (dynamicMinZoom .. dynamicMaxZoom up to 16x+ for 14K maps)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -967,7 +999,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         viewportRef.current,
         localPoint,
         factor,
-        MIN_ZOOM,
+        minZoomRef.current,
         maxZoomRef.current,
       );
       setViewportDirect(next);
@@ -978,21 +1010,21 @@ export function MapViewport({ studio }: MapViewportProps) {
   }, [setViewportDirect]);
 
   // Compute UI-aware safe insets so compass rose & scale bar stay 100% unobstructed
-  // alongside the 48px vertical left ToolDock, bottom-center TimelineBar, and mobile chrome.
+  // alongside the 48px vertical left ToolDock, shifted GenerateDrawer (left-[72px] + 308px), bottom-center TimelineBar, and mobile chrome.
   const canvasSafeInsets = useMemo(() => {
     if (isEmbed || panelsHidden) {
       return { left: 0, bottom: 0, right: 0, top: 0 };
     }
     const vw = viewport.viewportWidth;
     if (vw < 768) {
-      // Mobile: clear collapsed MobileSheet (56px) + Mini TimelineBar (46px) + editor entry/sub-bar
+      // Mobile: clear collapsed MobileSheet (72px) + Mini TimelineBar (46px) + editor entry/sub-bar
       const mobileBottom =
-        mode === 'editor' ? (activeTool === 'select' ? 154 : 212) : 112;
+        mode === 'editor' ? (activeTool === 'select' ? 170 : 228) : 128;
       return { left: 0, bottom: mobileBottom, right: 0, top: 0 };
     }
-    // Desktop: clear narrow 48px vertical left ToolDock (72px) or on-demand GenerateDrawer (320px)
-    const desktopLeft = generateDrawerOpen ? 320 : mode === 'editor' ? 72 : 0;
-    const desktopRight = selection || layersSearchOpen ? 320 : 0;
+    // Desktop: clear narrow 48px vertical left ToolDock (72px) or shifted GenerateDrawer (72 + 308 + 16 = 396px)
+    const desktopLeft = generateDrawerOpen ? 396 : mode === 'editor' ? 72 : 0;
+    const desktopRight = layersSearchOpen ? 348 : selection ? 320 : 0;
     // Lift compass + scale bar neatly above bottom-center TimelineBar on narrower desktop widths
     const desktopBottom = vw < 1280 || generateDrawerOpen ? 72 : 0;
     return { left: desktopLeft, bottom: desktopBottom, right: desktopRight, top: 0 };
@@ -1177,8 +1209,39 @@ export function MapViewport({ studio }: MapViewportProps) {
     [activeZLayer.settlements, scene.streetLayout?.landmarks],
   );
 
+  /**
+   * Finds a route owned by the active non-surface Z-layer (e.g. subterranean / 1F / 2F / B1)
+   * so non-surface routes are 100% selectable, editable, and deletable.
+   */
+  const findHitZLayerRoute = useCallback(
+    (worldPt: Vec2, tolerance: number) => {
+      if (doc.view.layerVisibility.routes === false) return null;
+      const zRoutes = activeZLayer.routes ?? [];
+      if (zRoutes.length === 0) return null;
+
+      let best: (typeof zRoutes)[number] | null = null;
+      let bestDist = Infinity;
+      const hitTol = Math.max(8, tolerance * 1.15);
+
+      for (const r of zRoutes) {
+        if (!r.waypoints || r.waypoints.length < 2) continue;
+        const d = distanceToPolylineWorld(worldPt, r.waypoints);
+        if (d <= hitTol && d < bestDist) {
+          bestDist = d;
+          best = r;
+        }
+      }
+      return best;
+    },
+    [activeZLayer.routes, doc.view.layerVisibility.routes],
+  );
+
   const applyBrushAtWorld = useCallback(
     (worldPt: Vec2, force = false) => {
+      // Strictly isolate non-surface Z-layers from surface terrain & realm paint brushes
+      if (activeZLayer.kind !== 'surface') {
+        return;
+      }
       const now = performance.now();
       const radius =
         activeTool === 'terrain'
@@ -1377,6 +1440,7 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      activeZLayer.kind,
       applyBrushStep,
       createNewProvince,
       doc.generator.params.seaLevel,
@@ -1411,6 +1475,11 @@ export function MapViewport({ studio }: MapViewportProps) {
           );
           if (zAnn) {
             setSelection({ layer: 'annotations', entityId: zAnn.id });
+            return;
+          }
+          const zRoute = findHitZLayerRoute(worldPt, worldTolerance);
+          if (zRoute) {
+            setSelection({ layer: 'routes', entityId: zRoute.id });
             return;
           }
           const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, worldTolerance);
@@ -1468,7 +1537,10 @@ export function MapViewport({ studio }: MapViewportProps) {
           if (createdId) {
             setSelection({ layer: 'settlements', entityId: createdId });
           }
-          showToast(`已在「${activeZLayer.label}」层新建${kindLabel}`, 'success');
+          const layerDisplay = activeZLayer.label.endsWith('层')
+            ? activeZLayer.label
+            : `${activeZLayer.label}层`;
+          showToast(`已在「${layerDisplay}」新建${kindLabel}`, 'success');
           return;
         }
         const nextNum = doc.layers.settlements.length + 1;
@@ -1548,7 +1620,10 @@ export function MapViewport({ studio }: MapViewportProps) {
           if (createdId) {
             setSelection({ layer: 'routes', entityId: createdId });
           }
-          showToast(`已在「${activeZLayer.label}」层修筑「${routeName}」`, 'success');
+          const layerDisplay = activeZLayer.label.endsWith('层')
+            ? activeZLayer.label
+            : `${activeZLayer.label}层`;
+          showToast(`已在「${layerDisplay}」修筑「${routeName}」`, 'success');
           return;
         }
 
@@ -1620,7 +1695,10 @@ export function MapViewport({ studio }: MapViewportProps) {
           if (createdId) {
             setSelection({ layer: 'annotations', entityId: createdId });
           }
-          showToast(`已在「${activeZLayer.label}」层添加标注`, 'success');
+          const layerDisplay = activeZLayer.label.endsWith('层')
+            ? activeZLayer.label
+            : `${activeZLayer.label}层`;
+          showToast(`已在「${layerDisplay}」添加标注`, 'success');
           return;
         }
 
@@ -1650,6 +1728,13 @@ export function MapViewport({ studio }: MapViewportProps) {
         (toolSettings.terrainBrushMode === 'river' ||
           toolSettings.terrainBrushMode === 'lake')
       ) {
+        if (activeZLayer.kind !== 'surface') {
+          showToast(
+            `当前位于「${activeZLayer.label}」，地形与河湖画笔仅在地表层可用`,
+            'warning',
+          );
+          return;
+        }
         const geoPoint: Vec2 = [
           Math.round(clamp(worldPt[0], 0, scene.width) * 10) / 10,
           Math.round(clamp(worldPt[1], 0, scene.height) * 10) / 10,
@@ -1679,6 +1764,13 @@ export function MapViewport({ studio }: MapViewportProps) {
       }
 
       if (activeTool === 'realm') {
+        if (activeZLayer.kind !== 'surface') {
+          showToast(
+            `当前位于「${activeZLayer.label}」，国家与行省疆域画笔仅在地表层可用`,
+            'warning',
+          );
+          return;
+        }
         if (toolSettings.realmToolMode === 'polygon') {
           const polyPoint: Vec2 = [
             Math.round(clamp(worldPt[0], 0, scene.width) * 10) / 10,
@@ -1727,6 +1819,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       doc.layers.routes.length,
       doc.layers.settlements,
       doc.view.layerVisibility,
+      findHitZLayerRoute,
       findHitZLayerSettlement,
       geoDraft,
       mode,
@@ -1812,11 +1905,10 @@ export function MapViewport({ studio }: MapViewportProps) {
         return;
       }
 
-      // Selected route handle drag / midpoint '+' bend insertion (highest edit priority on surface)
+      // Selected route handle drag / midpoint '+' bend insertion (works on BOTH surface and non-surface Z-layers!)
       if (
         mode === 'editor' &&
         !isEmbed &&
-        activeZLayerId === 'surface' &&
         !isForcePan &&
         e.button === 0 &&
         overlayRouteHandlesRef.current &&
@@ -1828,7 +1920,11 @@ export function MapViewport({ studio }: MapViewportProps) {
           ROUTE_HANDLE_HIT_PX,
         );
         if (hitHandle) {
-          const rte = doc.layers.routes.find((r) => r.id === hitHandle.routeId);
+          const isZRoute = activeZLayerId !== 'surface';
+          const candidateRoutes = isZRoute
+            ? (activeZLayer.routes ?? [])
+            : doc.layers.routes;
+          const rte = candidateRoutes.find((r) => r.id === hitHandle.routeId);
           if (rte) {
             if (rte.locked) {
               showToast(`路线「${rte.name}」已锁定，无法拖动拐点`, 'warning');
@@ -1850,6 +1946,7 @@ export function MapViewport({ studio }: MapViewportProps) {
                 insertedFromMidpoint: true,
                 startScreen: screenPt,
                 moved: false,
+                fromZLayer: isZRoute,
               });
               return;
             }
@@ -1862,6 +1959,7 @@ export function MapViewport({ studio }: MapViewportProps) {
                 insertedFromMidpoint: false,
                 startScreen: screenPt,
                 moved: false,
+                fromZLayer: isZRoute,
               });
               return;
             }
@@ -1878,7 +1976,9 @@ export function MapViewport({ studio }: MapViewportProps) {
         (toolSettings.realmToolMode === 'brush' ||
           toolSettings.realmToolMode === 'eraser');
       const isBrushTool =
-        mode === 'editor' && (isTerrainDragBrush || isRealmDragBrush);
+        mode === 'editor' &&
+        activeZLayer.kind === 'surface' &&
+        (isTerrainDragBrush || isRealmDragBrush);
       const canBrushWithPointer =
         isBrushTool &&
         !isForcePan &&
@@ -1967,6 +2067,8 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      activeZLayer.kind,
+      activeZLayer.routes,
       activeZLayerId,
       aiCropMode,
       allOverlays,
@@ -2013,7 +2115,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const ratio = dist / prev.lastDist;
 
         let nextVp = panViewport(viewportRef.current, dx, dy);
-        nextVp = zoomAtPoint(nextVp, mid, ratio, MIN_ZOOM, maxZoomRef.current);
+        nextVp = zoomAtPoint(nextVp, mid, ratio, minZoomRef.current, maxZoomRef.current);
         setViewportDirect(nextVp);
 
         pinchStateRef.current = { lastDist: dist, lastMid: mid };
@@ -2167,8 +2269,13 @@ export function MapViewport({ studio }: MapViewportProps) {
             if (zAnn) {
               nextHover = zAnn.id;
             } else {
-              const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, tol);
-              nextHover = hitStreet ? `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}` : null;
+              const zRoute = findHitZLayerRoute(worldPt, tol);
+              if (zRoute) {
+                nextHover = zRoute.id;
+              } else {
+                const hitStreet = hitTestMonumentalStreet(scene.streetLayout, worldPt, tol);
+                nextHover = hitStreet ? `${MONUMENTAL_STREET_SELECTION_PREFIX}${hitStreet.id}` : null;
+              }
             }
           }
         }
@@ -2313,6 +2420,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       applyBrushAtWorld,
       beginBrushStroke,
       doc.view.layerVisibility,
+      findHitZLayerRoute,
       findHitZLayerSettlement,
       getLocalScreenPoint,
       hoveredEntityId,
@@ -2343,7 +2451,14 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (curRouteDrag && curRouteDrag.pointerId === e.pointerId) {
         setDragRouteVertex(null);
         if (!cancelled && (curRouteDrag.moved || curRouteDrag.insertedFromMidpoint)) {
-          const rte = doc.layers.routes.find((r) => r.id === curRouteDrag.routeId);
+          const isZRoute = curRouteDrag.fromZLayer === true;
+          const candidateRoutes = isZRoute
+            ? (activeZLayer.routes ?? [])
+            : doc.layers.routes;
+          const candidateSettlements = isZRoute
+            ? (activeZLayer.settlements ?? [])
+            : doc.layers.settlements;
+          const rte = candidateRoutes.find((r) => r.id === curRouteDrag.routeId);
           if (rte) {
             const finalWaypoints = curRouteDrag.waypoints.map((p): Vec2 => [p[0], p[1]]);
             const patch: {
@@ -2360,7 +2475,7 @@ export function MapViewport({ studio }: MapViewportProps) {
               let nearestSettleId: string | null = null;
               let nearestSettlePos: Vec2 | null = null;
               let bestD = 18;
-              for (const stl of doc.layers.settlements) {
+              for (const stl of candidateSettlements) {
                 const d = Math.hypot(
                   stl.position[0] - dropPt[0],
                   stl.position[1] - dropPt[1],
@@ -2378,7 +2493,7 @@ export function MapViewport({ studio }: MapViewportProps) {
               } else {
                 const linkedId = isStart ? rte.fromId : rte.toId;
                 if (linkedId) {
-                  const linked = doc.layers.settlements.find((s) => s.id === linkedId);
+                  const linked = candidateSettlements.find((s) => s.id === linkedId);
                   if (
                     linked &&
                     Math.hypot(
@@ -2393,19 +2508,26 @@ export function MapViewport({ studio }: MapViewportProps) {
               }
             }
 
-            runMutation(
-              {
-                type: 'route:update',
-                id: curRouteDrag.routeId,
-                patch,
-              },
-              {
-                actor: 'user',
-                summary: curRouteDrag.insertedFromMidpoint
-                  ? `插入路线「${rte.name}」弯点`
-                  : `调整路线「${rte.name}」拐点`,
-              },
-            );
+            if (isZRoute) {
+              upsertActiveZLayerRoute({
+                ...rte,
+                ...patch,
+              });
+            } else {
+              runMutation(
+                {
+                  type: 'route:update',
+                  id: curRouteDrag.routeId,
+                  patch,
+                },
+                {
+                  actor: 'user',
+                  summary: curRouteDrag.insertedFromMidpoint
+                    ? `插入路线「${rte.name}」弯点`
+                    : `调整路线「${rte.name}」拐点`,
+                },
+              );
+            }
           }
         }
         return;
@@ -2518,6 +2640,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       }
     },
     [
+      activeZLayer.routes,
       activeZLayer.settlements,
       applyBrushAtWorld,
       beginBrushStroke,
@@ -2533,6 +2656,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       setSelection,
       showToast,
       spacePressed,
+      upsertActiveZLayerRoute,
       upsertActiveZLayerSettlement,
     ],
   );
@@ -2701,7 +2825,9 @@ export function MapViewport({ studio }: MapViewportProps) {
         ? `当前原图 100% 物理像素，点击适配全图`
         : `当前原图物理像素 ${zoomPercent}%，点击切换至原图 100%（1:1）`
       : '重置缩放并适配全图 (0)';
-  const zoomLodTier = getZoomLodTier(viewport.scale);
+  const effectiveLodScale =
+    native1to1Scale !== null ? zoomPercent / 100 : viewport.scale;
+  const zoomLodTier = getZoomLodTier(effectiveLodScale);
   const zoomLodLabel = ZOOM_LOD_LABELS_ZH[zoomLodTier];
 
   const isCanvasEmptyOfEntities =
@@ -2911,7 +3037,6 @@ export function MapViewport({ studio }: MapViewportProps) {
       if (
         mode !== 'editor' ||
         isEmbed ||
-        activeZLayerId !== 'surface' ||
         aiCropMode ||
         twoPointCalibration.active
       ) {
@@ -2929,7 +3054,11 @@ export function MapViewport({ studio }: MapViewportProps) {
       );
       if (!hitVertex) return;
 
-      const rte = doc.layers.routes.find((r) => r.id === hitVertex.routeId);
+      const isZRoute = activeZLayerId !== 'surface';
+      const candidateRoutes = isZRoute
+        ? (activeZLayer.routes ?? [])
+        : doc.layers.routes;
+      const rte = candidateRoutes.find((r) => r.id === hitVertex.routeId);
       if (!rte) return;
       if (rte.locked) {
         showToast(`路线「${rte.name}」已锁定，无法删除拐点`, 'warning');
@@ -2945,17 +3074,25 @@ export function MapViewport({ studio }: MapViewportProps) {
       const nextWaypoints = rte.waypoints
         .filter((_, idx) => idx !== hitVertex.index)
         .map((p): Vec2 => [p[0], p[1]]);
-      runMutation(
-        {
-          type: 'route:update',
-          id: rte.id,
-          patch: { waypoints: nextWaypoints },
-        },
-        { actor: 'user', summary: `删除路线「${rte.name}」拐点` },
-      );
+      if (isZRoute) {
+        upsertActiveZLayerRoute({
+          ...rte,
+          waypoints: nextWaypoints,
+        });
+      } else {
+        runMutation(
+          {
+            type: 'route:update',
+            id: rte.id,
+            patch: { waypoints: nextWaypoints },
+          },
+          { actor: 'user', summary: `删除路线「${rte.name}」拐点` },
+        );
+      }
       showToast(`已删除「${rte.name}」拐点（可 Ctrl+Z 撤销）`, 'info');
     },
     [
+      activeZLayer.routes,
       activeZLayerId,
       aiCropMode,
       doc.layers.routes,
@@ -2965,18 +3102,19 @@ export function MapViewport({ studio }: MapViewportProps) {
       runMutation,
       showToast,
       twoPointCalibration.active,
+      upsertActiveZLayerRoute,
     ],
   );
 
   const handleStreetBackdropFile = useCallback(
     (file: File | null | undefined) => {
       if (!file || isEmbed || mode !== 'editor') return;
-      void importBackdropImage(file, {
+      requestReplaceCityBackdrop(file, {
         mode: 'clean-canvas',
         autoSwitchTracing: true,
       });
     },
-    [importBackdropImage, isEmbed, mode],
+    [isEmbed, mode, requestReplaceCityBackdrop],
   );
 
   const topBannerOffsetClass =
@@ -3145,7 +3283,7 @@ export function MapViewport({ studio }: MapViewportProps) {
           enterChildNode(child.nodeId);
           return;
         }
-        if (mode === 'editor' && scene.streetLayout) {
+        if (mode === 'editor') {
           const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
           if (stl) {
             void createAndEnterChildNode(
@@ -3154,11 +3292,16 @@ export function MapViewport({ studio }: MapViewportProps) {
                 layer: 'settlements',
                 position: [stl.position[0], stl.position[1]],
               },
-              {
-                title: `${stl.name}室内平面`,
-                scaleKind: 'interior',
-                generatorId: 'child-skeleton',
-              },
+              scene.streetLayout
+                ? {
+                    title: `${stl.name}室内平面`,
+                    scaleKind: 'interior',
+                    generatorId: 'child-skeleton',
+                  }
+                : {
+                    title: `${stl.name}街道图`,
+                    generatorId: 'settlement-street',
+                  },
             );
           }
         }
@@ -3661,8 +3804,8 @@ export function MapViewport({ studio }: MapViewportProps) {
           </g>
         )}
 
-        {/* 2.6d Selected Route Editable Vertex & Midpoint '+' Handles */}
-        {mode === 'editor' && !isEmbed && activeZLayerId === 'surface' && (
+        {/* 2.6d Selected Route Editable Vertex & Midpoint '+' Handles (surface & non-surface Z-layers) */}
+        {mode === 'editor' && !isEmbed && (
           <g id="wms-ov-route-handles">
             {dragRouteVertex ? (
               <>
@@ -4145,7 +4288,7 @@ export function MapViewport({ studio }: MapViewportProps) {
                 onClick={() => rebuildCurrentCityFromWorldbook()}
                 aria-label="用世界书重建"
                 title={`按世界书「${mountedWorldbook?.sourceName}」匹配的 ${streetWorldbookMatch.totalMatchedCount} 条设定重建当前城池（Ctrl+Z 可撤销）`}
-                className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-700 transition-opacity hover:opacity-90 dark:text-emerald-300"
+                className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-900 transition-opacity hover:opacity-90 dark:text-emerald-200"
               >
                 <BookOpen className="h-3.5 w-3.5 shrink-0" />
                 <span>用世界书重建</span>
@@ -4246,7 +4389,7 @@ export function MapViewport({ studio }: MapViewportProps) {
             atlasBreadcrumb.length > 1
               ? 'top-[96px] left-2 sm:left-4 md:top-[64px]'
               : 'top-[64px] left-2 sm:left-4'
-          } ${generateDrawerOpen ? 'md:left-[332px]' : 'md:left-4'}`}
+          } ${generateDrawerOpen ? 'md:left-[396px]' : 'md:left-4'}`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--wms-text)]">
@@ -4388,15 +4531,26 @@ export function MapViewport({ studio }: MapViewportProps) {
         </div>
       )}
 
-      {/* Tiny Unobtrusive Collapsible 6-Zone City Legend & Hover Readout Pill (top-right, zero ToastBanner collision) */}
+      {/* Tiny Unobtrusive Collapsible 6-Zone City Legend & Hover Readout Pill (top-right, stacks cleanly below StreetQuickBar at <=1280px & keeps 16px right clearance from drawers) */}
       {shouldShowCityZonePill && (
         <div
           role="region"
           aria-label="城市功能分区图例"
           data-testid="city-zone-legend-pill"
           onPointerDown={(e) => e.stopPropagation()}
-          className={`pointer-events-auto absolute z-20 hidden flex-col items-end gap-1.5 transition-[right] duration-150 sm:flex ${topBannerOffsetClass} ${
-            selection !== null || layersSearchOpen ? 'right-3 md:right-[316px]' : 'right-3 md:right-4'
+          className={`pointer-events-auto absolute z-20 hidden flex-col items-end gap-1.5 transition-[right,top] duration-150 sm:flex ${
+            showStreetQuickBar &&
+            (viewport.viewportWidth < 1420 || selection !== null || layersSearchOpen)
+              ? atlasBreadcrumb.length > 1
+                ? 'top-[138px] sm:top-[144px] md:top-[152px]'
+                : 'top-[136px] sm:top-[142px] md:top-[108px]'
+              : topBannerOffsetClass
+          } ${
+            layersSearchOpen
+              ? 'right-3 md:right-[348px]'
+              : selection !== null
+                ? 'right-3 md:right-[320px]'
+                : 'right-3 md:right-4'
           }`}
         >
           <button
@@ -4478,7 +4632,11 @@ export function MapViewport({ studio }: MapViewportProps) {
         >
           <span
             aria-label={`当前缩放级别：${zoomLodLabel}`}
-            title="缩放分级：世界 (<80%) · 区域 (80%-200%) · 细部 (>200%)"
+            title={
+              native1to1Scale !== null
+                ? '原图缩放分级：世界 (<80%) · 区域 (80%-200%) · 细部 (>200%) · 100% = 原图 1:1 物理像素'
+                : '缩放分级：世界 (<80%) · 区域 (80%-200%) · 细部 (>200%)'
+            }
             className="ml-1 shrink-0 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--wms-accent)]"
           >
             {zoomLodLabel}
