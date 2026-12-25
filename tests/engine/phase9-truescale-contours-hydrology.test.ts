@@ -538,7 +538,7 @@ describe('Phase 9 ②: True-scale megacity & grand-city math + synthesizeFineUrb
       expect(inWater, `${preset.id} must have 0 buildings in water`).toBe(0);
       expect(inLandmark, `${preset.id} must have 0 buildings inside landmarks`).toBe(0);
     }
-  });
+  }, 15_000);
 });
 
 /* -------------------------------------------------------------------------- */

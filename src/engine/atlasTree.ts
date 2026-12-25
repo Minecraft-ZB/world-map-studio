@@ -124,6 +124,14 @@ export interface MaterializeChildNodeResult {
   boundaryAnchors: BoundaryAnchor[];
 }
 
+export interface RefreshChildNodeBoundaryAnchorsResult {
+  manifest: AtlasManifest;
+  node: MapNodeStub;
+  document: MapDocumentV1;
+  boundaryAnchors: BoundaryAnchor[];
+  changed: boolean;
+}
+
 export interface ExportAtlasBaseMapsOptions {
   originTick?: number;
   scenesByNodeId?: Record<string, RenderScene> | ReadonlyMap<string, RenderScene>;
@@ -958,7 +966,11 @@ export function materializeChildNode(
   const metersPerUnit =
     explicitMetersPerUnit ??
     (generatorId === SETTLEMENT_STREET_GENERATOR_ID
-      ? getSettlementMetersPerUnit(settlementKind ?? 'city', scaleKind)
+      ? getSettlementMetersPerUnit(
+          settlementKind ?? 'city',
+          scaleKind,
+          resolvedCityBlueprint?.cityScale,
+        )
       : options?.scaleKind
         ? getDefaultMetersPerUnit(scaleKind)
         : stub.metersPerUnit);
@@ -985,6 +997,9 @@ export function materializeChildNode(
     atlasId: workingManifest.atlasId,
     childBounds,
     settlementKind,
+    ...(parentDoc.view.eraPreset !== undefined
+      ? { eraPreset: parentDoc.view.eraPreset }
+      : {}),
     ...(resolvedCityBlueprint !== undefined
       ? { cityBlueprint: resolvedCityBlueprint }
       : {}),
@@ -1043,6 +1058,114 @@ export function materializeChildNode(
     node: updatedStub,
     document: childDoc,
     boundaryAnchors,
+  };
+}
+
+function serializeBoundaryAnchorsForDiff(
+  anchors: readonly BoundaryAnchor[] | undefined,
+): string {
+  if (!anchors || anchors.length === 0) return '[]';
+  return JSON.stringify(
+    anchors.map((a) => ({
+      edge: a.edge,
+      edgeOffset: Math.round(a.edgeOffset * 1000) / 1000,
+      px: Math.round(a.position[0] * 100) / 100,
+      py: Math.round(a.position[1] * 100) / 100,
+      angleRad: Math.round(a.angleRad * 10000) / 10000,
+      kind: a.kind,
+      label: a.label,
+      targetName: a.targetName ?? '',
+      parentRouteId: a.parentRouteId ?? '',
+      parentEntityId: a.parentEntityId ?? '',
+    })),
+  );
+}
+
+/**
+ * Recomputes fresh parent `boundaryAnchors` for an already materialized child atlas node
+ * and immutably synchronizes both `manifest.nodes[childNodeId].boundaryAnchors` and
+ * `childDoc.extensions['wms.atlas'].boundaryAnchors`.
+ */
+export function refreshChildNodeBoundaryAnchors(
+  manifest: AtlasManifest,
+  parentDoc: MapDocumentV1,
+  parentScene: RenderScene | null | undefined,
+  childNodeId: string,
+  childDoc: MapDocumentV1,
+): RefreshChildNodeBoundaryAnchorsResult {
+  const existingNode = manifest.nodes[childNodeId];
+  if (!existingNode) {
+    throw new Error(`Atlas node "${childNodeId}" not found in manifest.`);
+  }
+
+  const existingAtlasExt = (childDoc.extensions?.['wms.atlas'] ?? {}) as Record<
+    string,
+    unknown
+  >;
+  const anchorRef: MapNodeParentAnchorRef | undefined =
+    existingNode.parentAnchorRef ??
+    (existingAtlasExt.parentAnchorRef as MapNodeParentAnchorRef | undefined);
+
+  const childBounds = {
+    width: childDoc.coordinateSystem.width,
+    height: childDoc.coordinateSystem.height,
+  };
+
+  const boundaryAnchors: BoundaryAnchor[] = anchorRef
+    ? computeBoundaryAnchors(parentDoc, parentScene, anchorRef, childBounds)
+    : deepClone(existingNode.boundaryAnchors ?? []);
+
+  const prevStubAnchors = existingNode.boundaryAnchors;
+  const prevDocAnchors = Array.isArray(existingAtlasExt.boundaryAnchors)
+    ? (existingAtlasExt.boundaryAnchors as BoundaryAnchor[])
+    : undefined;
+
+  const freshSig = serializeBoundaryAnchorsForDiff(boundaryAnchors);
+  const changed =
+    freshSig !== serializeBoundaryAnchorsForDiff(prevStubAnchors) ||
+    freshSig !== serializeBoundaryAnchorsForDiff(prevDocAnchors);
+
+  const nextDoc = deepClone(childDoc);
+  const nextAtlasExt: Record<string, unknown> = {
+    ...((nextDoc.extensions?.['wms.atlas'] ?? {}) as Record<string, unknown>),
+    atlasId: manifest.atlasId,
+    nodeId: existingNode.nodeId,
+    worldKey: existingNode.worldKey,
+    parentNodeId: existingNode.parentNodeId,
+    ...(anchorRef ? { parentAnchorRef: deepClone(anchorRef) } : {}),
+    boundaryAnchors: deepClone(boundaryAnchors),
+  };
+  nextDoc.extensions['wms.atlas'] = nextAtlasExt;
+  if (!nextDoc.extensionsUsed.includes('wms.atlas')) {
+    nextDoc.extensionsUsed = [...nextDoc.extensionsUsed, 'wms.atlas'].sort((a, b) =>
+      a.localeCompare(b),
+    );
+  }
+
+  const now = changed
+    ? new Date().toISOString()
+    : (existingNode.updatedAt ?? manifest.updatedAt);
+  const updatedNode: MapNodeStub = {
+    ...existingNode,
+    boundaryAnchors: deepClone(boundaryAnchors),
+    updatedAt: now,
+  };
+
+  const nextManifest: AtlasManifest = {
+    ...manifest,
+    updatedAt: changed ? now : manifest.updatedAt,
+    nodes: {
+      ...manifest.nodes,
+      [childNodeId]: updatedNode,
+    },
+  };
+
+  return {
+    manifest: nextManifest,
+    node: updatedNode,
+    document: nextDoc,
+    boundaryAnchors,
+    changed,
   };
 }
 

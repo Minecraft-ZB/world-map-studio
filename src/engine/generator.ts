@@ -2856,22 +2856,21 @@ function generateProceduralCivilization(
           kind = 'port';
           importance = placedExtra <= Math.ceil(extraTarget * 0.35) ? 4 : 3;
           population = townRng.nextInt(12_000, 48_000);
-        } else if (
-          eraPreset === 'modern' &&
-          placedExtra > 2 &&
-          placedExtra <= Math.ceil(extraTarget * 0.34) &&
-          biome !== 'mountain' &&
-          biome !== 'snow' &&
-          biome !== 'wetland' &&
-          townRng.chance(0.38)
-        ) {
-          kind = 'airport';
-          importance = 4;
-          population = townRng.nextInt(10_000, 32_000);
         } else if (placedExtra <= Math.ceil(extraTarget * 0.25)) {
           kind = 'city';
           importance = 4;
           population = townRng.nextInt(22_000, 75_000);
+        } else if (
+          eraPreset === 'modern' &&
+          placedExtra <= Math.ceil(extraTarget * 0.65) &&
+          biome !== 'mountain' &&
+          biome !== 'snow' &&
+          biome !== 'wetland' &&
+          townRng.chance(0.48)
+        ) {
+          kind = 'airport';
+          importance = 4;
+          population = townRng.nextInt(10_000, 32_000);
         } else if (
           eraPreset !== 'modern' &&
           (cand.border || biome === 'mountain' || biome === 'tundra') &&
@@ -2917,17 +2916,201 @@ function generateProceduralCivilization(
     }
   }
 
+  // Modern-era guarantee: raise airport pairing reliability (>= 2 airports on populated modern maps)
+  if (doc.view.eraPreset === 'modern' && settlements.length >= 4) {
+    const curAirports = settlements.filter((s) => s.kind === 'airport' && s.status !== 'ruined');
+    const desiredMinAirports = Math.min(3, Math.max(2, Math.floor(settlements.length / 5)));
+    if (curAirports.length < desiredMinAirports) {
+      let needed = desiredMinAirports - curAirports.length;
+      const hubs = settlements
+        .filter((s) => s.status !== 'ruined' && (s.kind === 'capital' || s.kind === 'city'))
+        .sort((a, b) => b.importance - a.importance || a.id.localeCompare(b.id));
+      for (let h = 0; h < hubs.length && needed > 0; h += 1) {
+        const hub = hubs[h];
+        if (settlements.some((s) => s.kind === 'airport' && dist(s.position, hub.position) < 110)) {
+          continue;
+        }
+        let bestCell = -1;
+        let bestScore = -Infinity;
+        for (let i = 0; i < n; i += 1) {
+          if (isLand[i] === 0 || usedCells.has(i)) continue;
+          const b = biomes[i];
+          if (b === 'mountain' || b === 'snow' || b === 'wetland') continue;
+          const pt: Vec2 = [mesh.points[i * 2], mesh.points[i * 2 + 1]];
+          const dHub = dist(pt, hub.position);
+          if (dHub < 32 || dHub > 105) continue;
+          if (settlements.some((s) => dist(s.position, pt) < 30)) continue;
+          const sc = 4.0 - Math.abs(dHub - 58) * 0.04 + (b === 'grassland' || b === 'farmland' ? 1.2 : 0);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestCell = i;
+          }
+        }
+        if (bestCell >= 0) {
+          usedCells.add(bestCell);
+          const realmId = cellRealmIds[bestCell];
+          const cultureIdx =
+            realmId !== null ? (realmCultureMap.get(realmId) ?? 0) : townRng.nextInt(0, 5);
+          settlements.push({
+            id: `settle_${settlements.length}`,
+            name: generateSettlementName(
+              nameRng,
+              'airport',
+              cultureIdx,
+              biomes[bestCell],
+              usedNames,
+            ),
+            kind: 'airport',
+            status: 'thriving',
+            position: [mesh.points[bestCell * 2], mesh.points[bestCell * 2 + 1]],
+            realmId,
+            importance: 4,
+            population: townRng.nextInt(12_000, 36_000),
+            source: 'generated',
+          });
+          needed -= 1;
+        }
+      }
+      if (needed > 0) {
+        for (const s of settlements) {
+          if (needed <= 0) break;
+          if (s.kind !== 'town' || s.status === 'ruined') continue;
+          const cid = mesh.findCell(s.position[0], s.position[1]);
+          const b = cid >= 0 ? biomes[cid] : 'grassland';
+          if (b === 'mountain' || b === 'snow' || b === 'wetland') continue;
+          if (settlements.some((o) => o.kind === 'airport' && dist(o.position, s.position) < 95)) {
+            continue;
+          }
+          s.kind = 'airport';
+          s.importance = Math.max(s.importance, 4);
+          needed -= 1;
+        }
+      }
+    }
+  }
+
   // 3. Connect FULL non-ruin settlement network via Terrain-Weighted A* with Planar Crossing Guard
   const routes: RouteEntity[] = [];
   const roadDensity: RoadDensityTier = params.roadDensity ?? 'standard';
+  const customGeoForCiv = extractCustomGeographyFromDoc(doc);
+  const civLandPolys: Vec2[][] = hydro.landmasses
+    .filter((lm) => !lm.isLake && lm.points.length >= 3)
+    .map((lm) => stripClosingDuplicate(lm.points));
+  const civLakePolys: Vec2[][] = [
+    ...hydro.lakes
+      .filter((lk) => lk.points.length >= 3)
+      .map((lk) => stripClosingDuplicate(lk.points)),
+    ...(customGeoForCiv?.lakes ?? [])
+      .filter((lk) => lk.polygon.length >= 3)
+      .map((lk) => stripClosingDuplicate(lk.polygon)),
+  ];
+
+  // Clone land/lake masks when custom lakes exist so we never mutate cached hydro arrays
+  let civIsLand = isLand;
+  let civIsLake = hydro.isLake;
+  let civBiomes: readonly BiomeId[] = biomes;
+  if (customGeoForCiv?.lakes && customGeoForCiv.lakes.length > 0) {
+    civIsLand = new Uint8Array(isLand);
+    civIsLake = new Uint8Array(hydro.isLake);
+    const mutableBiomes = [...biomes];
+    const customLakeRings = customGeoForCiv.lakes
+      .filter((lk) => lk.polygon.length >= 3)
+      .map((lk) => ({
+        ring: stripClosingDuplicate(lk.polygon),
+        bbox: computeBBox(lk.polygon),
+      }));
+    for (let i = 0; i < n; i += 1) {
+      const px = mesh.points[i * 2];
+      const py = mesh.points[i * 2 + 1];
+      for (let l = 0; l < customLakeRings.length; l += 1) {
+        const bb = customLakeRings[l].bbox;
+        if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) continue;
+        if (pointInPolygon([px, py], customLakeRings[l].ring)) {
+          civIsLand[i] = 0;
+          civIsLake[i] = 1;
+          mutableBiomes[i] = 'lake';
+          break;
+        }
+      }
+    }
+    civBiomes = mutableBiomes;
+  }
+
   const terrainForPath: PathfindingTerrain = {
     mesh,
     elevation,
-    isLand,
-    isLake: hydro.isLake,
+    isLand: civIsLand,
+    isLake: civIsLake,
     isShallow: hydro.isShallow,
-    biomes,
+    biomes: civBiomes,
     seaLevel,
+    landPolygons: civLandPolys,
+    lakePolygons: civLakePolys,
+  };
+
+  // Helper: distance from point to nearest smoothed landmass shoreline boundary (AABB-accelerated)
+  const civLandBBoxes = civLandPolys.map((p) => computeBBox(p));
+  const distToNearestCoast = (pt: Vec2): { dist: number; coastPt: Vec2; polyIdx: number } => {
+    let bestD = Infinity;
+    let bestPt: Vec2 = [pt[0], pt[1]];
+    let bestPoly = -1;
+    for (let p = 0; p < civLandPolys.length; p += 1) {
+      const bb = civLandBBoxes[p];
+      const bdx = pt[0] < bb[0] ? bb[0] - pt[0] : pt[0] > bb[2] ? pt[0] - bb[2] : 0;
+      const bdy = pt[1] < bb[1] ? bb[1] - pt[1] : pt[1] > bb[3] ? pt[1] - bb[3] : 0;
+      if (Math.hypot(bdx, bdy) >= bestD) continue;
+      const ring = civLandPolys[p];
+      for (let k = 0; k < ring.length; k += 1) {
+        const a = ring[k];
+        const b = ring[(k + 1) % ring.length];
+        const vx = b[0] - a[0];
+        const vy = b[1] - a[1];
+        const lenSq = vx * vx + vy * vy;
+        let qx = a[0];
+        let qy = a[1];
+        if (lenSq > 1e-12) {
+          const t = clamp(((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / lenSq, 0, 1);
+          qx = a[0] + t * vx;
+          qy = a[1] + t * vy;
+        }
+        const d = Math.hypot(pt[0] - qx, pt[1] - qy);
+        if (d < bestD) {
+          bestD = d;
+          bestPt = [qx, qy];
+          bestPoly = p;
+        }
+      }
+    }
+    return { dist: bestD, coastPt: bestPt, polyIdx: bestPoly };
+  };
+
+  // Helper: snap a coastal port/harbor position authentically near the smoothed shoreline (6..10u inland)
+  // while staying strictly inside its own land Voronoi cell and smoothed landmass polygon.
+  const computeCoastalHarborPosition = (cid: number, fallbackPos: Vec2): Vec2 => {
+    if (civLandPolys.length === 0) return [fallbackPos[0], fallbackPos[1]];
+    const hit = distToNearestCoast(fallbackPos);
+    if (hit.polyIdx < 0 || hit.dist <= 9.5) return [fallbackPos[0], fallbackPos[1]];
+    const poly = civLandPolys[hit.polyIdx];
+    const dx = fallbackPos[0] - hit.coastPt[0];
+    const dy = fallbackPos[1] - hit.coastPt[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) return [fallbackPos[0], fallbackPos[1]];
+    const ux = dx / len;
+    const uy = dy / len;
+    for (const inset of [6.5, 8.5, 11.0, 14.0]) {
+      if (inset >= len) break;
+      const cand: Vec2 = [
+        Math.round((hit.coastPt[0] + ux * inset) * 100) / 100,
+        Math.round((hit.coastPt[1] + uy * inset) * 100) / 100,
+      ];
+      if (
+        mesh.findCell(cand[0], cand[1]) === cid &&
+        pointInPolygon(cand, poly)
+      ) {
+        return cand;
+      }
+    }
+    return [fallbackPos[0], fallbackPos[1]];
   };
 
   const routePairs = new Set<string>();
@@ -2938,7 +3121,7 @@ function generateProceduralCivilization(
   const compQueue = new Int32Array(n);
   let compCounter = 0;
   for (let i = 0; i < n; i += 1) {
-    if (isLand[i] === 0 || landComponentByCell[i] >= 0) continue;
+    if (civIsLand[i] === 0 || landComponentByCell[i] >= 0) continue;
     let qHead = 0;
     let qTail = 0;
     landComponentByCell[i] = compCounter;
@@ -2948,13 +3131,124 @@ function generateProceduralCivilization(
       const nbs = mesh.cellNeighbors[u];
       for (let j = 0; j < nbs.length; j += 1) {
         const nb = nbs[j];
-        if (isLand[nb] === 1 && landComponentByCell[nb] < 0) {
+        if (civIsLand[nb] === 1 && landComponentByCell[nb] < 0) {
           landComponentByCell[nb] = compCounter;
           compQueue[qTail++] = nb;
         }
       }
     }
     compCounter += 1;
+  }
+
+  // Snap existing coastal ports to the authentic coastal rim so sea lanes depart cleanly over water
+  for (let i = 0; i < settlements.length; i += 1) {
+    const s = settlements[i];
+    if (s.kind !== 'port' || s.status === 'ruined') continue;
+    const cid = mesh.findCell(s.position[0], s.position[1]);
+    if (cid >= 0 && isCoastalCell(cid)) {
+      s.position = computeCoastalHarborPosition(cid, s.position);
+    }
+  }
+
+  // Multi-island / archipelago coastal harbor guarantee: ensure every populated island
+  // has a genuine coastal harbor anchor near its shoreline so sea lanes NEVER sail over dry inland terrain!
+  if (compCounter > 1 && settlements.length >= 2) {
+    const compSettlements = new Map<number, SettlementEntity[]>();
+    for (const s of settlements) {
+      if (s.status === 'ruined') continue;
+      const cid = mesh.findCell(s.position[0], s.position[1]);
+      const comp = cid >= 0 ? landComponentByCell[cid] : -1;
+      if (comp < 0) continue;
+      const arr = compSettlements.get(comp);
+      if (arr) arr.push(s);
+      else compSettlements.set(comp, [s]);
+    }
+
+    if (compSettlements.size > 1) {
+      const compCoastalCells = new Map<number, number[]>();
+      for (let i = 0; i < n; i += 1) {
+        const comp = landComponentByCell[i];
+        if (comp < 0 || !compSettlements.has(comp)) continue;
+        if (!isCoastalCell(i)) continue;
+        const arr = compCoastalCells.get(comp);
+        if (arr) arr.push(i);
+        else compCoastalCells.set(comp, [i]);
+      }
+
+      for (const [comp, members] of compSettlements.entries()) {
+        const hasShorePort = members.some((s) => {
+          const cid = mesh.findCell(s.position[0], s.position[1]);
+          return (
+            cid >= 0 &&
+            isCoastalCell(cid) &&
+            distToNearestCoast(s.position).dist <= 12.5
+          );
+        });
+        if (hasShorePort) continue;
+
+        const existingCoastal = members.find((s) => {
+          const cid = mesh.findCell(s.position[0], s.position[1]);
+          return cid >= 0 && isCoastalCell(cid);
+        });
+
+        const coastalCandidates = (compCoastalCells.get(comp) ?? []).filter(
+          (cid) => !usedCells.has(cid),
+        );
+
+        if (coastalCandidates.length > 0) {
+          let bestCell = -1;
+          let bestScore = Infinity;
+          const anchorRef = members[0].position;
+          for (let k = 0; k < coastalCandidates.length; k += 1) {
+            const cid = coastalCandidates[k];
+            const pos: Vec2 = [mesh.points[cid * 2], mesh.points[cid * 2 + 1]];
+            if (settlements.some((s) => dist(s.position, pos) < 22)) continue;
+            const dAnchor = dist(pos, anchorRef);
+            if (dAnchor < bestScore) {
+              bestScore = dAnchor;
+              bestCell = cid;
+            }
+          }
+          if (bestCell >= 0) {
+            usedCells.add(bestCell);
+            const rawPos: Vec2 = [mesh.points[bestCell * 2], mesh.points[bestCell * 2 + 1]];
+            const harborPos = computeCoastalHarborPosition(bestCell, rawPos);
+            const realmId = cellRealmIds[bestCell] ?? members[0].realmId ?? null;
+            const cultureIdx =
+              realmId !== null ? (realmCultureMap.get(realmId) ?? 0) : townRng.nextInt(0, 5);
+            settlements.push({
+              id: `settle_${settlements.length}`,
+              name: generateSettlementName(
+                nameRng,
+                'port',
+                cultureIdx,
+                civBiomes[bestCell],
+                usedNames,
+              ),
+              kind: 'port',
+              status: 'thriving',
+              position: harborPos,
+              realmId,
+              importance: 3,
+              population: townRng.nextInt(6_000, 24_000),
+              source: 'generated',
+            });
+            continue;
+          }
+        }
+
+        // Tiny 1-cell island fallback: nudge its existing coastal settlement to the harbor rim
+        if (existingCoastal) {
+          const cid = mesh.findCell(existingCoastal.position[0], existingCoastal.position[1]);
+          if (cid >= 0) {
+            existingCoastal.position = computeCoastalHarborPosition(
+              cid,
+              existingCoastal.position,
+            );
+          }
+        }
+      }
+    }
   }
 
   // Include ALL non-ruin settlements (capitals, cities, towns, villages, fortresses, ports) — ZERO isolated towns!
@@ -2964,6 +3258,14 @@ function generateProceduralCivilization(
     const nodeLandComp: number[] = activeNodes.map((s) => {
       const cid = mesh.findCell(s.position[0], s.position[1]);
       return cid >= 0 ? landComponentByCell[cid] : -1;
+    });
+    const nodeIsCoastalHarbor: boolean[] = activeNodes.map((s) => {
+      const cid = mesh.findCell(s.position[0], s.position[1]);
+      return (
+        cid >= 0 &&
+        isCoastalCell(cid) &&
+        distToNearestCoast(s.position).dist <= 14.5
+      );
     });
 
     interface WorldRoadCandidate {
@@ -2986,7 +3288,15 @@ function generateProceduralCivilization(
 
         let weightMult = 1.0;
         if (sameRealm) weightMult *= 0.84;
-        if (!sameLandmass) weightMult *= 1.52;
+        if (!sameLandmass) {
+          weightMult *= 1.52;
+          // Strongly prefer coastal harbor-to-harbor sea crossings over inland island settlements
+          if (nodeIsCoastalHarbor[i] && nodeIsCoastalHarbor[j]) {
+            weightMult *= 0.58;
+          } else if (!nodeIsCoastalHarbor[i] || !nodeIsCoastalHarbor[j]) {
+            weightMult *= 2.8;
+          }
+        }
 
         allPairs.push({
           u: i,
@@ -3095,16 +3405,22 @@ function generateProceduralCivilization(
           ? 2
           : 1;
     const railCandidates: Array<{ idx: number; score: number }> = [];
+    const isPrimaryRailHub = (k: SettlementKind): boolean => k === 'capital' || k === 'city';
+    const isSecondaryRailHub = (k: SettlementKind): boolean =>
+      k === 'port' || k === 'airport' || k === 'town';
     for (let eIdx = 0; eIdx < mstEdges.length; eIdx += 1) {
       const edge = mstEdges[eIdx];
       if (!edge.sameLandmass) continue;
       const su = activeNodes[edge.u];
       const sv = activeNodes[edge.v];
-      if (
-        (su.kind === 'capital' || su.kind === 'city') &&
-        (sv.kind === 'capital' || sv.kind === 'city')
+      if (isPrimaryRailHub(su.kind) && isPrimaryRailHub(sv.kind)) {
+        const score = 500 + (su.importance + sv.importance) * 100 - Math.abs(edge.rawDist - 320);
+        railCandidates.push({ idx: eIdx, score });
+      } else if (
+        (isPrimaryRailHub(su.kind) && isSecondaryRailHub(sv.kind)) ||
+        (isSecondaryRailHub(su.kind) && isPrimaryRailHub(sv.kind))
       ) {
-        const score = (su.importance + sv.importance) * 100 - Math.abs(edge.rawDist - 320);
+        const score = 150 + (su.importance + sv.importance) * 80 - Math.abs(edge.rawDist - 260);
         railCandidates.push({ idx: eIdx, score });
       }
     }
@@ -3194,22 +3510,14 @@ function generateProceduralCivilization(
       if (routePairs.has(key)) continue;
 
       if (!edge.sameLandmass) {
-        let seaPath = findTerrainPath(
+        // Strict water-only sea lane: findTerrainPath already runs pullbackAndValidateSeaLane!
+        const seaPath = findTerrainPath(
           terrainForPath,
           from.position,
           to.position,
           'sea_lane',
           { allowFallback: false },
         );
-        if (!seaPath || seaPath.length < 2) {
-          seaPath = findTerrainPath(
-            terrainForPath,
-            from.position,
-            to.position,
-            'sea_lane',
-            { allowFallback: true },
-          );
-        }
         if (seaPath && seaPath.length >= 2) {
           routePairs.add(key);
           routeGuard.addRoute({
@@ -3282,24 +3590,6 @@ function generateProceduralCivilization(
           kind = 'sea_lane';
           waypoints = seaPath;
         }
-      }
-
-      if (!waypoints || waypoints.length < 2) {
-        kind = 'road';
-        waypoints = synthesizeNonCrossingLandPath(
-          terrainForPath,
-          true,
-          routeGuard,
-          from.id,
-          to.id,
-          from.position,
-          to.position,
-          'road',
-          mesh.width,
-          mesh.height,
-          pairHash,
-          { allowWaterFallback: true, settlementPositions: activeNodePositions },
-        );
       }
 
       if (waypoints && waypoints.length >= 2) {
@@ -3375,17 +3665,34 @@ function generateProceduralCivilization(
       }
     }
 
-    // In 'modern' era, connect airports via clean great-circle air lanes
-    if (doc.view.eraPreset === 'modern') {
+    // In 'modern' / 'mixed' era, connect airports via clean great-circle air lanes (high pairing rate)
+    if (doc.view.eraPreset === 'modern' || doc.view.eraPreset === 'mixed') {
       const airports = activeNodes.filter((s) => s.kind === 'airport');
-      for (let a = 0; a < airports.length; a += 1) {
-        for (let b = a + 1; b < airports.length && b <= a + 2; b += 1) {
-          const from = airports[a];
-          const to = airports[b];
+      if (airports.length >= 2) {
+        const airEdges: Array<{ a: SettlementEntity; b: SettlementEntity; d: number }> = [];
+        for (let a = 0; a < airports.length; a += 1) {
+          for (let b = a + 1; b < airports.length; b += 1) {
+            const d = dist(airports[a].position, airports[b].position);
+            if (d >= 90) {
+              airEdges.push({ a: airports[a], b: airports[b], d });
+            }
+          }
+        }
+        airEdges.sort((x, y) => x.d - y.d || x.a.id.localeCompare(y.a.id));
+        const airDeg = new Map<string, number>();
+        const maxAirDeg = doc.view.eraPreset === 'modern' ? 3 : 2;
+        const maxAirTotal = Math.min(10, airports.length * 2);
+        let airCount = 0;
+        for (let i = 0; i < airEdges.length && airCount < maxAirTotal; i += 1) {
+          const { a: from, b: to } = airEdges[i];
           const key = pairKey(from.id, to.id);
           if (routePairs.has(key)) continue;
-          if (dist(from.position, to.position) < 120) continue;
+          if ((airDeg.get(from.id) ?? 0) >= maxAirDeg || (airDeg.get(to.id) ?? 0) >= maxAirDeg) {
+            continue;
+          }
           routePairs.add(key);
+          airDeg.set(from.id, (airDeg.get(from.id) ?? 0) + 1);
+          airDeg.set(to.id, (airDeg.get(to.id) ?? 0) + 1);
           routes.push({
             id: `route_${routes.length}`,
             name: generateRouteName('air_lane', from.name, to.name, routes.length + 1),
@@ -3399,6 +3706,7 @@ function generateProceduralCivilization(
             }),
             source: 'generated',
           });
+          airCount += 1;
         }
       }
     }
@@ -5684,14 +5992,76 @@ export function getPathfindingTerrainForDocument(
   doc: MapDocumentV1,
 ): PathfindingTerrain {
   const hydro = getOrBuildHydrologyStage(doc);
+  const customGeo = extractCustomGeographyFromDoc(doc);
+  const landPolygons = hydro.landmasses
+    .filter((lm) => !lm.isLake && lm.points.length >= 3)
+    .map((lm) => stripClosingDuplicate(lm.points));
+  const lakePolygons: Vec2[][] = hydro.lakes
+    .filter((lk) => lk.points.length >= 3)
+    .map((lk) => stripClosingDuplicate(lk.points));
+
+  let isLand = hydro.isLand;
+  let isLake = hydro.isLake;
+  let biomes: readonly BiomeId[] = hydro.biomes;
+
+  if (customGeo?.lakes && customGeo.lakes.length > 0) {
+    isLand = new Uint8Array(hydro.isLand);
+    isLake = new Uint8Array(hydro.isLake);
+    const mutableBiomes = [...hydro.biomes];
+
+    const customRings: Array<{ ring: Vec2[]; bbox: [number, number, number, number] }> = [];
+    for (let i = 0; i < customGeo.lakes.length; i += 1) {
+      const cl = customGeo.lakes[i];
+      if (!cl.polygon || cl.polygon.length < 3) continue;
+      const open = stripClosingDuplicate(cl.polygon);
+      if (open.length < 3) continue;
+      lakePolygons.push(open);
+      customRings.push({ ring: open, bbox: computeBBox(open) });
+    }
+
+    // Also include rendered smoothed custom lake rings so both raw and rendered rings are respected
+    const renderedCustom = buildRenderedCustomLakes(
+      customGeo.lakes,
+      hydro.mesh.width,
+      hydro.mesh.height,
+      new Set<string>(),
+    );
+    for (let i = 0; i < renderedCustom.length; i += 1) {
+      const open = stripClosingDuplicate(renderedCustom[i].points);
+      if (open.length >= 3) {
+        lakePolygons.push(open);
+        customRings.push({ ring: open, bbox: computeBBox(open) });
+      }
+    }
+
+    const n = hydro.mesh.cellCount;
+    for (let i = 0; i < n; i += 1) {
+      const px = hydro.mesh.points[i * 2];
+      const py = hydro.mesh.points[i * 2 + 1];
+      for (let k = 0; k < customRings.length; k += 1) {
+        const bb = customRings[k].bbox;
+        if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) continue;
+        if (pointInPolygon([px, py], customRings[k].ring)) {
+          isLand[i] = 0;
+          isLake[i] = 1;
+          mutableBiomes[i] = 'lake';
+          break;
+        }
+      }
+    }
+    biomes = mutableBiomes;
+  }
+
   return {
     mesh: hydro.mesh,
     elevation: hydro.elevation,
-    isLand: hydro.isLand,
-    isLake: hydro.isLake,
+    isLand,
+    isLake,
     isShallow: hydro.isShallow,
-    biomes: hydro.biomes,
+    biomes,
     seaLevel: hydro.seaLevel,
+    landPolygons,
+    lakePolygons,
   };
 }
 

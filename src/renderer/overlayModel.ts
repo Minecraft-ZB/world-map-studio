@@ -29,6 +29,7 @@ import {
   type ZLayerKind,
 } from '../schema';
 import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
+import { buildAirLaneGeometry } from './drawRoutes';
 import {
   getSettlementRadius,
   resolveAnnotationBadgeKind,
@@ -63,9 +64,11 @@ export function filterStreetLayoutRoutes(
 
 /**
  * Filters external edge signpost anchors (`boundaryAnchors`) on street-layout cities:
+ *   - Drops all ground-level boundary anchors on non-ground tiers (`tierMeta.zIndex !== 0`,
+ *     e.g. `2F`/`3F` elevated terraces and `B1` underworld) so 1F gate plaques never float in mid-air
  *   - Drops `air_lane` airplane pills over historic copperplate cities
- *   - Drops land `road` / `railway` anchors whose edge point falls inside open harbor/sea water
- *     (preventing road pills like "南门大道" from floating in open ocean!)
+ *   - Drops land `road` / `railway` anchors whose edge point or inward coastal approach falls inside
+ *     open harbor/sea water across ALL 4 cardinal coast directions (north / east / south / west)
  */
 export function filterStreetLayoutBoundaryAnchors(
   anchors: readonly BoundaryAnchor[] | undefined,
@@ -75,6 +78,11 @@ export function filterStreetLayoutBoundaryAnchors(
 ): readonly BoundaryAnchor[] {
   if (!anchors || anchors.length === 0) return [];
   if (!layout) return anchors;
+
+  // Upper terraces (2F/3F) and underground levels (B1) never inherit 1F outer-gate edge plaques
+  if (layout.tierMeta && layout.tierMeta.zIndex !== 0) {
+    return [];
+  }
 
   const harborPolys = (layout.waterFeatures ?? [])
     .filter((wf) => wf.kind === 'harbor' && wf.polygon.length >= 3)
@@ -86,6 +94,9 @@ export function filterStreetLayoutBoundaryAnchors(
     }
     return false;
   };
+
+  const clampX = (v: number): number => Math.max(0, Math.min(sceneWidth, v));
+  const clampY = (v: number): number => Math.max(0, Math.min(sceneHeight, v));
 
   return anchors.filter((anchor) => {
     if (anchor.kind === 'air_lane') return false;
@@ -104,13 +115,19 @@ export function filterStreetLayoutBoundaryAnchors(
           : anchor.edge === 'south'
             ? sceneHeight
             : anchor.edgeOffset * sceneHeight;
-      // Probe slightly inward from the canvas edge to catch harbors touching the shoreline
-      const probeX =
-        anchor.edge === 'west' ? x + 28 : anchor.edge === 'east' ? x - 28 : x;
-      const probeY =
-        anchor.edge === 'north' ? y + 28 : anchor.edge === 'south' ? y - 28 : y;
-      if (isInsideOpenSea([x, y]) || isInsideOpenSea([probeX, probeY])) {
+
+      if (isInsideOpenSea([x, y])) {
         return false;
+      }
+
+      // Probe inward from whichever edge this anchor sits on (N/E/S/W) to catch harbors in any orientation
+      const inDx = anchor.edge === 'west' ? 1 : anchor.edge === 'east' ? -1 : 0;
+      const inDy = anchor.edge === 'north' ? 1 : anchor.edge === 'south' ? -1 : 0;
+      for (const d of [8, 28, 56]) {
+        const probe: Vec2 = [clampX(x + inDx * d), clampY(y + inDy * d)];
+        if (isInsideOpenSea(probe)) {
+          return false;
+        }
       }
     }
     return true;
@@ -483,9 +500,13 @@ export function buildInteractiveOverlayModel(
   const effectiveAnnotations: readonly AnnotationEntity[] = isSurface
     ? scene.annotations
     : state.activeZLayer?.annotations ?? [];
-  const effectiveRoutes: readonly RouteEntity[] = isSurface
+  const rawEffectiveRoutes: readonly RouteEntity[] = isSurface
     ? scene.routes
     : state.activeZLayer?.routes ?? [];
+  const effectiveRoutes: readonly RouteEntity[] = filterStreetLayoutRoutes(
+    rawEffectiveRoutes,
+    hasStreetLayout,
+  );
 
   // 1b. Selected route draggable vertex & midpoint (`+`) handles (high interactive priority, budget-capped)
   if (
@@ -499,6 +520,8 @@ export function buildInteractiveOverlayModel(
     if (selectedRoute && selectedRoute.waypoints && selectedRoute.waypoints.length >= 2) {
       const waypoints = selectedRoute.waypoints;
       const n = waypoints.length;
+      const isAirLane = selectedRoute.kind === 'air_lane';
+      const airLaneGeom = isAirLane && n === 2 ? buildAirLaneGeometry(waypoints) : null;
       const handleBudget = Math.min(
         remainingBudget,
         Math.max(16, Math.floor(budgetCap * 0.42)),
@@ -550,7 +573,40 @@ export function buildInteractiveOverlayModel(
           const segScreenLen = Math.hypot(sb[0] - sa[0], sb[1] - sa[1]);
           if (segScreenLen < 28) continue;
 
-          const worldMid: Vec2 = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+          // Anchor 2-point parabolic air_lane `+` handle directly on the elevated arc apex
+          let worldMid: Vec2 = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+          if (isAirLane) {
+            if (airLaneGeom?.midpoint) {
+              worldMid = [
+                airLaneGeom.midpoint.point[0],
+                airLaneGeom.midpoint.point[1],
+              ];
+            } else if (n > 2) {
+              // If collinear multi-point air lane gets lifted segment-by-segment, anchor on segment arch
+              const start = waypoints[0];
+              const end = waypoints[n - 1];
+              const chordDx = end[0] - start[0];
+              const chordDy = end[1] - start[1];
+              const chordLen = Math.hypot(chordDx, chordDy);
+              let maxDev = 0;
+              if (chordLen > 1e-4) {
+                for (let k = 1; k < n - 1; k += 1) {
+                  const dev =
+                    Math.abs(
+                      (waypoints[k][0] - start[0]) * chordDy -
+                        (waypoints[k][1] - start[1]) * chordDx,
+                    ) / chordLen;
+                  if (dev > maxDev) maxDev = dev;
+                }
+              }
+              if (maxDev < Math.max(4, chordLen * 0.025)) {
+                const segMid = buildAirLaneGeometry([a, b]).midpoint;
+                if (segMid) {
+                  worldMid = [segMid.point[0], segMid.point[1]];
+                }
+              }
+            }
+          }
           const screenMid = worldToScreen(worldMid, viewport);
           if (!isInViewportBounds(screenMid, viewport, 48)) continue;
 

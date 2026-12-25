@@ -1017,23 +1017,23 @@ export function getStreetLayoutPalette(
       stallStroke: '#1a1423',
       buildingShadow: 'rgba(3, 2, 8, 0.68)',
       buildingContactShadow: 'rgba(2, 1, 6, 0.42)',
-      buildingStroke: '#9d8267',
-      buildingRidge: 'rgba(253, 224, 171, 0.36)',
+      buildingStroke: '#7a88a0',
+      buildingRidge: 'rgba(148, 163, 184, 0.28)',
       roofByTier: {
-        1: '#352e42',
-        2: '#463856',
-        3: '#69433d',
+        1: '#2a2e3d',
+        2: '#313649',
+        3: '#3b4258',
       },
-      roofWorkshop: '#3b3747',
-      roofDock: '#2f3e4f',
-      arterialCasing: '#d98a3c',
-      arterialFill: '#453528',
-      streetCasing: '#9c6e3f',
-      streetFill: '#332a29',
-      alleyCasing: '#6e5746',
-      alleyFill: '#27222b',
-      passageCasing: '#5a483b',
-      passageFill: '#231f29',
+      roofWorkshop: '#2d3342',
+      roofDock: '#263445',
+      arterialCasing: '#56c2b4',
+      arterialFill: '#3b4254',
+      streetCasing: '#d6a05c',
+      streetFill: '#343a4b',
+      alleyCasing: '#7e8da6',
+      alleyFill: '#2c3140',
+      passageCasing: '#64748b',
+      passageFill: '#262b38',
       dirtBed: '#382d26',
       dirtVerge: 'rgba(234, 179, 108, 0.48)',
       railBallast: '#272330',
@@ -1067,7 +1067,7 @@ export function getStreetLayoutPalette(
       terraceSlopeHachure: 'rgba(226, 200, 160, 0.26)',
       terraceRimHighlight: '#f5c27a',
       terraceRimShadow: '#0d0a12',
-      torchGlow: 'rgba(251, 176, 64, 0.2)',
+      torchGlow: 'rgba(94, 234, 212, 0.16)',
       landmarkCourtyardFill: '#342c3e',
       landmarkCourtyardStroke: '#d4a36a',
       landmarkLabelFill: '#fef3c7',
@@ -2326,12 +2326,324 @@ function selectWallBastionPoints(
   return towers;
 }
 
+const UNDERWORLD_VAULT_PALETTE = [
+  '#2b3040',
+  '#313748',
+  '#28313e',
+  '#353a4d',
+  '#2c3544',
+  '#33394a',
+] as const;
+
 function resolveBuildingRoofColor(
   building: StreetBuildingFootprint,
   palette: StreetLayoutPalette,
   theme: ThemeTokens,
 ): string {
+  if (palette.isUnderworld) {
+    const tier = building.heightTier ?? 1;
+    if (tier === 3) return '#3b4358';
+    const h = deterministicHash(building.id);
+    return UNDERWORLD_VAULT_PALETTE[h % UNDERWORLD_VAULT_PALETTE.length];
+  }
   return resolveRingAwareRoofColor(building, theme, palette.isUnderworld, palette, safeColor);
+}
+
+function isCitadelPlinthBlock(blk: { id: string }): boolean {
+  return blk.id === 'plaza-citadel-2f-plinth' || blk.id.includes('citadel-2f-plinth');
+}
+
+function isSoftVillageYardBlock(
+  blk: { id: string; kind: StreetBlockKind },
+  layout: Pick<StreetLayoutScene, 'style'>,
+): boolean {
+  return blk.id.startsWith('v-res-') || (layout.style === 'rural_village' && blk.kind === 'residential');
+}
+
+function resolveCitadelPlinthStyle(
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+): {
+  baseFill: string;
+  stepFill: string;
+  shadow: string;
+  outerStroke: string;
+  innerStroke: string;
+  hatchStroke: string;
+  labelFill: string;
+  labelHalo: string;
+} {
+  if (palette.isUnderworld) {
+    return {
+      baseFill: '#333848',
+      stepFill: '#3b4154',
+      shadow: 'rgba(3, 2, 8, 0.65)',
+      outerStroke: '#64748b',
+      innerStroke: '#94a3b8',
+      hatchStroke: 'rgba(148, 163, 184, 0.24)',
+      labelFill: '#cbd5e1',
+      labelHalo: 'rgba(15, 18, 28, 0.88)',
+    };
+  }
+  if (theme.id === 'dark-tactical') {
+    return {
+      baseFill: '#333b4a',
+      stepFill: '#3d4658',
+      shadow: 'rgba(4, 7, 14, 0.56)',
+      outerStroke: '#7f8da3',
+      innerStroke: '#a9b5c8',
+      hatchStroke: 'rgba(196, 178, 142, 0.22)',
+      labelFill: '#e2d7be',
+      labelHalo: 'rgba(16, 22, 32, 0.88)',
+    };
+  }
+  if (theme.id === 'modern-atlas') {
+    return {
+      baseFill: '#cfd6de',
+      stepFill: '#dce2e8',
+      shadow: 'rgba(30, 41, 59, 0.22)',
+      outerStroke: '#64748b',
+      innerStroke: '#94a3b8',
+      hatchStroke: 'rgba(71, 85, 105, 0.22)',
+      labelFill: '#334155',
+      labelHalo: 'rgba(248, 250, 252, 0.88)',
+    };
+  }
+  if (theme.id === 'tracing-overlay') {
+    return {
+      baseFill: '#dde2e8',
+      stepFill: '#e7ebf0',
+      shadow: 'rgba(30, 41, 59, 0.14)',
+      outerStroke: '#64748b',
+      innerStroke: '#94a3b8',
+      hatchStroke: 'rgba(71, 85, 105, 0.2)',
+      labelFill: '#334155',
+      labelHalo: 'rgba(255, 255, 255, 0.9)',
+    };
+  }
+  // Parchment-fantasy: warm carved ashlar limestone terrace foundation (never green park grass)
+  return {
+    baseFill: '#c9beaa',
+    stepFill: '#d6ccb9',
+    shadow: 'rgba(64, 48, 30, 0.28)',
+    outerStroke: '#6e5c45',
+    innerStroke: '#8d7a60',
+    hatchStroke: 'rgba(92, 74, 52, 0.24)',
+    labelFill: '#4a3a28',
+    labelHalo: 'rgba(235, 226, 208, 0.86)',
+  };
+}
+
+function scalePolygonAboutCenter(poly: readonly Vec2[], cx: number, cy: number, scale: number): Vec2[] {
+  const out: Vec2[] = new Array(poly.length);
+  for (let i = 0; i < poly.length; i += 1) {
+    out[i] = [cx + (poly[i][0] - cx) * scale, cy + (poly[i][1] - cy) * scale];
+  }
+  return out;
+}
+
+function computeCitadelPlinthGeometry(
+  polygon: readonly Vec2[],
+  unitScale: number,
+): {
+  centroid: Vec2;
+  minSpan: number;
+  innerStep: Vec2[];
+  capRing: Vec2[];
+  batterTicks: Array<[Vec2, Vec2]>;
+  ashlarCourses: Array<[Vec2, Vec2]>;
+} {
+  const centroid = computePolygonCentroid(polygon);
+  const [minX, minY, maxX, maxY] = computePolygonBounds(polygon);
+  const minSpan = Math.min(maxX - minX, maxY - minY);
+  const innerStep = scalePolygonAboutCenter(polygon, centroid[0], centroid[1], 0.87);
+  const capRing = scalePolygonAboutCenter(polygon, centroid[0], centroid[1], 0.79);
+
+  // Masonry batter / retaining slope hachures along the outer plinth escarpment
+  const batterTicks: Array<[Vec2, Vec2]> = [];
+  const tickStep = Math.max(5.5, 9 * unitScale);
+  const n = polygon.length;
+  for (let i = 0; i < n; i += 1) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % n];
+    const ia = innerStep[i];
+    const ib = innerStep[(i + 1) % n];
+    const edgeLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const steps = Math.max(1, Math.floor(edgeLen / tickStep));
+    for (let s = 1; s <= steps; s += 1) {
+      const t = s / (steps + 1);
+      const ox = a[0] + (b[0] - a[0]) * t;
+      const oy = a[1] + (b[1] - a[1]) * t;
+      const ix = ia[0] + (ib[0] - ia[0]) * t;
+      const iy = ia[1] + (ib[1] - ia[1]) * t;
+      batterTicks.push([
+        [ox, oy],
+        [ox + (ix - ox) * 0.78, oy + (iy - oy) * 0.78],
+      ]);
+    }
+  }
+
+  const ashlarCourses = computeFarmFurrows(innerStep, Math.max(8, 11 * unitScale));
+  return { centroid, minSpan, innerStep, capRing, batterTicks, ashlarCourses };
+}
+
+function drawCitadelPlinthBlockCanvas(
+  ctx: CanvasRenderingContext2D,
+  blk: StreetBlockZone,
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+  unitScale: number,
+  scaleComp: number,
+): void {
+  if (blk.polygon.length < 3) return;
+  const style = resolveCitadelPlinthStyle(palette, theme);
+  const geom = computeCitadelPlinthGeometry(blk.polygon, unitScale);
+  const shX = 3.6 * unitScale;
+  const shY = 4.2 * unitScale;
+
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // 1. Elevated bevel drop shadow
+  ctx.beginPath();
+  tracePolyOffset(ctx, blk.polygon, shX, shY);
+  ctx.fillStyle = style.shadow;
+  ctx.fill('nonzero');
+
+  // 2. Outer stone retaining foundation slab
+  ctx.beginPath();
+  tracePoly(ctx, blk.polygon);
+  ctx.fillStyle = style.baseFill;
+  ctx.fill('nonzero');
+
+  // 3. Retaining wall batter hachure ticks around outer plinth slope
+  if (geom.batterTicks.length > 0) {
+    ctx.strokeStyle = style.hatchStroke;
+    ctx.lineWidth = Math.max(0.42, 0.85 * Math.min(unitScale, scaleComp));
+    ctx.beginPath();
+    for (let i = 0; i < geom.batterTicks.length; i += 1) {
+      const tk = geom.batterTicks[i];
+      ctx.moveTo(tk[0][0], tk[0][1]);
+      ctx.lineTo(tk[1][0], tk[1][1]);
+    }
+    ctx.stroke();
+  }
+
+  // 4. Stepped upper terrace masonry cap
+  ctx.beginPath();
+  tracePoly(ctx, geom.innerStep);
+  ctx.fillStyle = style.stepFill;
+  ctx.fill('nonzero');
+
+  // 5. Delicate carved limestone ashlar course lines clipped cleanly inside upper cap
+  if (geom.ashlarCourses.length > 0) {
+    ctx.strokeStyle = style.hatchStroke;
+    ctx.lineWidth = Math.max(0.32, 0.62 * Math.min(unitScale, scaleComp));
+    ctx.beginPath();
+    for (let i = 0; i < geom.ashlarCourses.length; i += 1) {
+      const seg = geom.ashlarCourses[i];
+      ctx.moveTo(seg[0][0], seg[0][1]);
+      ctx.lineTo(seg[1][0], seg[1][1]);
+    }
+    ctx.stroke();
+  }
+
+  // 6. Crisp stepped inner masonry contour & subtle capstone hairline
+  ctx.beginPath();
+  tracePoly(ctx, geom.innerStep);
+  ctx.strokeStyle = style.innerStroke;
+  ctx.lineWidth = Math.max(0.55, 1.15 * Math.min(unitScale, scaleComp));
+  ctx.stroke();
+
+  ctx.beginPath();
+  tracePoly(ctx, geom.capRing);
+  ctx.strokeStyle = style.innerStroke;
+  ctx.globalAlpha = 0.44;
+  ctx.lineWidth = Math.max(0.35, 0.72 * Math.min(unitScale, scaleComp));
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // 7. Outer carved retaining wall border
+  ctx.beginPath();
+  tracePoly(ctx, blk.polygon);
+  ctx.strokeStyle = style.outerStroke;
+  ctx.lineWidth = Math.max(0.85, 1.75 * Math.min(unitScale, scaleComp));
+  ctx.stroke();
+
+  // 8. Subtle architectural foundation caption
+  if (geom.minSpan >= 28 * unitScale) {
+    const label = (blk.name && blk.name.trim()) || '二层台地石砌基座';
+    const fontSize = clampVal(geom.minSpan * 0.085, 7.5, 11.2);
+    const family = theme.id === 'modern-atlas' ? theme.typography.sansFamily : CLASSICAL_SERIF_FONT;
+    ctx.font = `600 ${fontSize}px ${family}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.strokeStyle = style.labelHalo;
+    ctx.lineWidth = Math.max(2.2, fontSize * 0.32);
+    ctx.globalAlpha = 0.88;
+    ctx.strokeText(label, geom.centroid[0], geom.centroid[1]);
+    ctx.fillStyle = style.labelFill;
+    ctx.fillText(label, geom.centroid[0], geom.centroid[1]);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+function buildCitadelPlinthBlockSvg(
+  blk: StreetBlockZone,
+  palette: StreetLayoutPalette,
+  theme: ThemeTokens,
+  unitScale: number,
+  fmt: (n: number) => string,
+): string {
+  const polyD = polyPathSvg(blk.polygon, fmt);
+  if (!polyD) return '';
+  const style = resolveCitadelPlinthStyle(palette, theme);
+  const geom = computeCitadelPlinthGeometry(blk.polygon, unitScale);
+  const shD = polyPathOffsetSvg(blk.polygon, 3.6 * unitScale, 4.2 * unitScale, fmt);
+  const stepD = polyPathSvg(geom.innerStep, fmt);
+  const capD = polyPathSvg(geom.capRing, fmt);
+  const ticksD = geom.batterTicks
+    .map((tk) => `M${fmt(tk[0][0])},${fmt(tk[0][1])}L${fmt(tk[1][0])},${fmt(tk[1][1])}`)
+    .join('');
+  const coursesD = geom.ashlarCourses
+    .map((seg) => `M${fmt(seg[0][0])},${fmt(seg[0][1])}L${fmt(seg[1][0])},${fmt(seg[1][1])}`)
+    .join('');
+  const label = (blk.name && blk.name.trim()) || '二层台地石砌基座';
+  const family = escapeXmlAttr(
+    theme.id === 'modern-atlas' ? theme.typography.sansFamily : CLASSICAL_SERIF_FONT,
+  );
+  const fontSize = clampVal(geom.minSpan * 0.085, 7.5, 11.2);
+  const labelSvg =
+    geom.minSpan >= 28 * unitScale
+      ? `<text x="${fmt(geom.centroid[0])}" y="${fmt(geom.centroid[1])}" text-anchor="middle" dominant-baseline="central" font-family="${family}" font-size="${fmt(fontSize)}" font-weight="600" fill="${safeColor(style.labelFill, '#4a3a28')}" fill-opacity="0.88" stroke="${safeColor(style.labelHalo, 'rgba(235,226,208,0.86)')}" stroke-width="${fmt(Math.max(2.2, fontSize * 0.32))}" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(label)}</text>`
+      : '';
+
+  return (
+    `<g id="street-block-${sanitizeSvgId(blk.id)}" data-block-kind="${escapeXmlAttr(blk.kind)}" data-block-plinth="true">` +
+    (shD ? `<path d="${shD}" fill="${safeColor(style.shadow, 'rgba(64,48,30,0.28)')}" fill-rule="nonzero"/>` : '') +
+    `<path d="${polyD}" fill="${safeColor(style.baseFill, '#c9beaa')}" fill-rule="nonzero"/>` +
+    (ticksD
+      ? `<path d="${ticksD}" fill="none" stroke="${safeColor(style.hatchStroke, 'rgba(92,74,52,0.24)')}" stroke-width="${fmt(Math.max(0.42, 0.85 * unitScale))}" stroke-linecap="round"/>`
+      : '') +
+    (stepD
+      ? `<path d="${stepD}" fill="${safeColor(style.stepFill, '#d6ccb9')}" fill-rule="nonzero"/>`
+      : '') +
+    (coursesD
+      ? `<path d="${coursesD}" fill="none" stroke="${safeColor(style.hatchStroke, 'rgba(92,74,52,0.24)')}" stroke-width="${fmt(Math.max(0.32, 0.62 * unitScale))}" stroke-linecap="round"/>`
+      : '') +
+    (stepD
+      ? `<path d="${stepD}" fill="none" stroke="${safeColor(style.innerStroke, '#8d7a60')}" stroke-width="${fmt(Math.max(0.55, 1.15 * unitScale))}" stroke-linejoin="round"/>`
+      : '') +
+    (capD
+      ? `<path d="${capD}" fill="none" stroke="${safeColor(style.innerStroke, '#8d7a60')}" stroke-opacity="0.44" stroke-width="${fmt(Math.max(0.35, 0.72 * unitScale))}" stroke-linejoin="round"/>`
+      : '') +
+    `<path d="${polyD}" fill="none" stroke="${safeColor(style.outerStroke, '#6e5c45')}" stroke-width="${fmt(Math.max(0.85, 1.75 * unitScale))}" stroke-linejoin="round"/>` +
+    labelSvg +
+    `</g>`
+  );
 }
 
 function resolveBuildingShadowOffset(
@@ -2376,17 +2688,22 @@ function isPointNearClip(pt: Vec2, clip: BBox, pad: number): boolean {
 function resolveMoatRings(
   wall: StreetWallRing,
   unitScale = 1,
-): { outer: Vec2[]; inner: Vec2[] } | null {
+): { outer: Vec2[]; inner: Vec2[] | null } | null {
   if (!wall.hasMoat) return null;
+  const hasExplicitOuter = Boolean(wall.moatOuterRing && wall.moatOuterRing.length >= 3);
+  const hasExplicitInner = Boolean(wall.moatInnerRing && wall.moatInnerRing.length >= 3);
+  // Closed C-shaped water-band moat (e.g. coastal fortress hugging landward bastion wall without spanning open bay)
+  if (hasExplicitOuter && !hasExplicitInner) {
+    const outer = orientRingForNonZero(wall.moatOuterRing!, true);
+    return outer.length >= 3 ? { outer, inner: null } : null;
+  }
   const thickness = Math.max(1.8 * unitScale + 1.1, wall.thickness || 7);
-  const rawOuter =
-    wall.moatOuterRing && wall.moatOuterRing.length >= 3
-      ? wall.moatOuterRing
-      : expandRingOutward(wall.outerRing, thickness * 0.85 + 15 * unitScale);
-  const rawInner =
-    wall.moatInnerRing && wall.moatInnerRing.length >= 3
-      ? wall.moatInnerRing
-      : expandRingOutward(wall.outerRing, thickness * 0.7);
+  const rawOuter = hasExplicitOuter
+    ? wall.moatOuterRing!
+    : expandRingOutward(wall.outerRing, thickness * 0.85 + 15 * unitScale);
+  const rawInner = hasExplicitInner
+    ? wall.moatInnerRing!
+    : expandRingOutward(wall.outerRing, thickness * 0.7);
   const outer = orientRingForNonZero(rawOuter, true);
   const inner = orientRingForNonZero(rawInner, false);
   if (outer.length < 3 || inner.length < 3) return null;
@@ -2585,7 +2902,15 @@ function resolveLandmarkColors(
   const rawAccent = safeColor(lm.accentColor, base.accent);
   const rawRoof = safeColor(lm.roofColor, base.roof);
 
-  if (palette.isUnderworld || theme.isDark) {
+  if (palette.isUnderworld) {
+    return {
+      roof: blendHexColors(base.roof, '#2e3547', 0.74),
+      wingRoof: blendHexColors(base.wingRoof, '#272e3e', 0.78),
+      accent: '#8fa3be',
+      courtyard: palette.landmarkCourtyardFill,
+    };
+  }
+  if (theme.isDark) {
     return {
       roof: blendHexColors(base.roof, '#3b414c', 0.45),
       wingRoof: blendHexColors(base.wingRoof, '#333944', 0.48),
@@ -3146,11 +3471,17 @@ function drawMoatRingCanvas(
   if (!moat) return;
   const wobbleAmp = clampVal(0.45 * unitScale, 0.2, 0.55);
   const outerJ = jitterClosedRing(moat.outer, `moat_o_${wall.outerRing.length}`, wobbleAmp, 16);
-  const innerJ = jitterClosedRing(moat.inner, `moat_i_${wall.outerRing.length}`, wobbleAmp, 16);
-  // Preserve winding strictly for `'nonzero'` annular fill (CW outer + CCW inner hole)
+  // Preserve winding strictly for `'nonzero'` fill (single closed C-ribbon or CW outer + CCW inner hole)
   const outer = orientRingForNonZero(outerJ, true);
-  const inner = orientRingForNonZero(innerJ, false);
-  if (outer.length < 3 || inner.length < 3) return;
+  const inner = moat.inner
+    ? orientRingForNonZero(jitterClosedRing(moat.inner, `moat_i_${wall.outerRing.length}`, wobbleAmp, 16), false)
+    : null;
+  if (outer.length < 3 || (inner !== null && inner.length < 3)) return;
+
+  const traceMoatContour = (): void => {
+    tracePoly(ctx, outer);
+    if (inner) tracePoly(ctx, inner);
+  };
 
   ctx.save();
   ctx.lineJoin = 'round';
@@ -3164,19 +3495,17 @@ function drawMoatRingCanvas(
   ctx.globalAlpha = 0.45;
   ctx.stroke();
 
-  // Strictly `'nonzero'` annular moat water fill (CW outer + CCW inner hole)
+  // Strictly `'nonzero'` moat water fill (CW outer + optional CCW inner hole)
   ctx.globalAlpha = 1;
   ctx.beginPath();
-  tracePoly(ctx, outer);
-  tracePoly(ctx, inner);
+  traceMoatContour();
   ctx.fillStyle = palette.moatFill;
   ctx.fill('nonzero');
 
   // Clipped copperplate bank watercolor darkening + parallel contour ripple hatching inside the moat!
   ctx.save();
   ctx.beginPath();
-  tracePoly(ctx, outer);
-  tracePoly(ctx, inner);
+  traceMoatContour();
   ctx.clip('nonzero');
 
   // Bank watercolor darkening wash
@@ -3184,11 +3513,10 @@ function drawMoatRingCanvas(
   ctx.globalAlpha = 0.22;
   ctx.lineWidth = Math.max(2.6, 8.2 * unitScale);
   ctx.beginPath();
-  tracePoly(ctx, outer);
-  tracePoly(ctx, inner);
+  traceMoatContour();
   ctx.stroke();
 
-  // Fine parallel copperplate wave/ripple contour lines running along both moat walls
+  // Fine parallel copperplate wave/ripple contour lines running along moat banks
   ctx.strokeStyle = palette.moatShimmer;
   const rippleLW = Math.max(0.32, 0.85 * Math.min(unitScale, scaleComp));
   const rippleOffsets = [2.8, 6.2, 9.8];
@@ -3201,8 +3529,7 @@ function drawMoatRingCanvas(
     ]);
     ctx.lineDashOffset = ri * 5.2 * unitScale;
     ctx.beginPath();
-    tracePoly(ctx, outer);
-    tracePoly(ctx, inner);
+    traceMoatContour();
     ctx.stroke();
     // Draw at offset width band
     ctx.lineWidth = Math.max(0.35, rippleOffsets[ri] * unitScale);
@@ -3216,26 +3543,43 @@ function drawMoatRingCanvas(
   ctx.strokeStyle = palette.moatStroke;
   ctx.lineWidth = Math.max(0.45, 1.3 * Math.min(unitScale, scaleComp));
   ctx.beginPath();
-  tracePoly(ctx, outer);
-  tracePoly(ctx, inner);
+  traceMoatContour();
   ctx.stroke();
 
   ctx.restore();
 }
 
+function pointInClosedRing(pt: Vec2, ring: readonly Vec2[]): boolean {
+  const n = ring.length;
+  if (n < 3) return false;
+  const px = pt[0];
+  const py = pt[1];
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 /**
- * Finds the exact positive ray intersection distance from `origin` along unit direction
- * `(dx, dy)` to any edge of closed `ring` (returns `null` if no forward hit).
+ * Finds all distinct positive ray intersection distances from `origin` along unit direction
+ * `(dx, dy)` to edges of closed `ring`, sorted ascending.
  */
-function rayDistanceToClosedRing(
+function rayAllDistancesToClosedRing(
   origin: Vec2,
   dx: number,
   dy: number,
   ring: readonly Vec2[],
-): number | null {
+): number[] {
   const n = ring.length;
-  if (n < 3) return null;
-  let best: number | null = null;
+  if (n < 3) return [];
+  const hits: number[] = [];
   for (let i = 0; i < n; i += 1) {
     const a = ring[i];
     const b = ring[(i + 1) % n];
@@ -3248,15 +3592,38 @@ function rayDistanceToClosedRing(
     const t = (qpx * sy - qpy * sx) / denom;
     const u = (qpx * dy - qpy * dx) / denom;
     if (t > 0.25 && u >= -1e-4 && u <= 1 + 1e-4) {
-      if (best === null || t < best) best = t;
+      hits.push(t);
     }
   }
-  return best;
+  if (hits.length <= 1) return hits;
+  hits.sort((u, v) => u - v);
+  const deduped: number[] = [hits[0]];
+  for (let i = 1; i < hits.length; i += 1) {
+    if (hits[i] - deduped[deduped.length - 1] > 0.5) {
+      deduped.push(hits[i]);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Finds the exact positive ray intersection distance from `origin` along unit direction
+ * `(dx, dy)` to any edge of closed `ring` (returns `null` if no forward hit).
+ */
+function rayDistanceToClosedRing(
+  origin: Vec2,
+  dx: number,
+  dy: number,
+  ring: readonly Vec2[],
+): number | null {
+  const hits = rayAllDistancesToClosedRing(origin, dx, dy, ring);
+  return hits.length > 0 ? hits[0] : null;
 }
 
 /**
  * Computes exact moat gate causeway geometry spanning 100% of `moatInnerRing -> moatOuterRing`
- * (with clean bank landings on both ends) so ZERO bare road or rail ever hangs over the moat!
+ * (or entering/exiting a closed C-shaped ribbon moat) with clean bank landings on both ends.
+ * Returns `null` for harbor gates or gates facing open bay water where no moat ribbon exists.
  */
 function computeMoatCausewaySpan(
   wall: StreetWallRing,
@@ -3265,29 +3632,60 @@ function computeMoatCausewaySpan(
   wcy: number,
   thickness: number,
   unitScale: number,
-): { outSign: 1 | -1; startX: number; endX: number; spanLen: number; halfW: number } {
+): { outSign: 1 | -1; startX: number; endX: number; spanLen: number; halfW: number } | null {
+  if (gate.kind === 'harbor_gate') return null;
+  const moat = resolveMoatRings(wall, unitScale);
+  if (!moat) return null;
+
   const [gx, gy] = gate.position;
   const cosA = Math.cos(gate.angle);
   const sinA = Math.sin(gate.angle);
-  const dot = cosA * (gx - wcx) + sinA * (gy - wcy);
-  const outSign: 1 | -1 = dot >= 0 ? 1 : -1;
+  const probeDist = Math.max(4, thickness);
+  const plusInside = pointInClosedRing([gx + cosA * probeDist, gy + sinA * probeDist], wall.outerRing);
+  const minusInside = pointInClosedRing([gx - cosA * probeDist, gy - sinA * probeDist], wall.outerRing);
+  let outSign: 1 | -1;
+  if (plusInside !== minusInside) {
+    outSign = plusInside ? -1 : 1;
+  } else {
+    const dot = cosA * (gx - wcx) + sinA * (gy - wcy);
+    outSign = dot >= 0 ? 1 : -1;
+  }
   const dirX = cosA * outSign;
   const dirY = sinA * outSign;
 
-  const moat = resolveMoatRings(wall, unitScale);
-  const hitInner = moat ? rayDistanceToClosedRing(gate.position, dirX, dirY, moat.inner) : null;
-  const hitOuter = moat ? rayDistanceToClosedRing(gate.position, dirX, dirY, moat.outer) : null;
+  let dInner: number;
+  let dOuter: number;
 
-  const fallbackInner = Math.max(thickness * 0.45, 2.2);
-  const fallbackOuter = Math.max(
-    fallbackInner + Math.max(12, 18 * unitScale),
-    thickness * 0.85 + 17.5,
-  );
-  const dInner = hitInner !== null && hitInner < 60 ? hitInner : fallbackInner;
-  const dOuter =
-    hitOuter !== null && hitOuter > dInner + 1.5 && hitOuter < 90
-      ? hitOuter
-      : Math.max(dInner + 12, fallbackOuter);
+  if (!moat.inner) {
+    // Closed C-shaped ribbon moat: raycast entry + exit across `moat.outer` only;
+    // skip gates on the open bay / harbor side where the ribbon terminates.
+    const hits = rayAllDistancesToClosedRing(gate.position, dirX, dirY, moat.outer);
+    const gateInsideRibbon = pointInClosedRing(gate.position, moat.outer);
+    if (gateInsideRibbon) {
+      if (hits.length < 1 || hits[0] <= 1.5 || hits[0] >= 70) return null;
+      dInner = 0.5;
+      dOuter = hits[0];
+    } else {
+      if (hits.length < 2 || hits[0] >= 55 || hits[1] <= hits[0] + 1.5 || hits[1] >= 95 || hits[1] - hits[0] >= 65) {
+        return null;
+      }
+      dInner = hits[0];
+      dOuter = hits[1];
+    }
+  } else {
+    const hitInner = rayDistanceToClosedRing(gate.position, dirX, dirY, moat.inner);
+    const hitOuter = rayDistanceToClosedRing(gate.position, dirX, dirY, moat.outer);
+    const fallbackInner = Math.max(thickness * 0.45, 2.2);
+    const fallbackOuter = Math.max(
+      fallbackInner + Math.max(12, 18 * unitScale),
+      thickness * 0.85 + 17.5,
+    );
+    dInner = hitInner !== null && hitInner < 60 ? hitInner : fallbackInner;
+    dOuter =
+      hitOuter !== null && hitOuter > dInner + 1.5 && hitOuter < 90
+        ? hitOuter
+        : Math.max(dInner + 12, fallbackOuter);
+  }
 
   const innerLanding = Math.max(0.8, thickness * 0.35);
   const outerLanding = Math.max(2.0, 2.8 * Math.max(0.55, unitScale));
@@ -3318,7 +3716,7 @@ function drawMoatGateCausewayCanvas(
   for (let i = 0; i < wall.gates.length; i += 1) {
     const gate = wall.gates[i];
     const [gx, gy] = gate.position;
-    const { startX, endX, spanLen, halfW } = computeMoatCausewaySpan(
+    const span = computeMoatCausewaySpan(
       wall,
       gate,
       wcx,
@@ -3326,6 +3724,8 @@ function drawMoatGateCausewayCanvas(
       thickness,
       unitScale,
     );
+    if (!span) continue;
+    const { startX, endX, spanLen, halfW } = span;
     const shX = 1.6 * unitScale;
     const shY = 2.0 * unitScale;
 
@@ -5896,6 +6296,8 @@ export function renderStreetLayoutToContext(
 
     const visibleBlocks: StreetBlockZone[] = [];
     const fillBuckets = new Map<string, StreetBlockZone[]>();
+    const softVillageYardBuckets = new Map<string, StreetBlockZone[]>();
+    const plinthBlocks: StreetBlockZone[] = [];
     const strokeBlocks: StreetBlockZone[] = [];
     const isTracingBlock = theme.id === 'tracing-overlay';
 
@@ -5912,7 +6314,21 @@ export function renderStreetLayoutToContext(
         }
       }
       const blk = urbanBlocks[i];
+      if (isCitadelPlinthBlock(blk)) {
+        plinthBlocks.push(blk);
+        continue;
+      }
       visibleBlocks.push(blk);
+      if (isSoftVillageYardBlock(blk, layout)) {
+        const softFill = blendHexColors(resolveZoneBlockFill(blk, palette, theme), palette.ground, 0.72);
+        let grp = softVillageYardBuckets.get(softFill);
+        if (!grp) {
+          grp = [];
+          softVillageYardBuckets.set(softFill, grp);
+        }
+        grp.push(blk);
+        continue;
+      }
       const fillCol = resolveZoneBlockFill(blk, palette, theme);
       let grp = fillBuckets.get(fillCol);
       if (!grp) {
@@ -5925,7 +6341,7 @@ export function renderStreetLayoutToContext(
       }
     }
 
-    if (visibleBlocks.length > 0) {
+    if (visibleBlocks.length > 0 || plinthBlocks.length > 0) {
       ctx.save();
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
@@ -5947,6 +6363,27 @@ export function renderStreetLayoutToContext(
         if (fc > 0) ctx.fill('nonzero');
       }
 
+      // Ultra-soft translucent village hamlet yards (blended seamlessly into clearing earth, zero box borders)
+      if (softVillageYardBuckets.size > 0) {
+        ctx.globalAlpha = 0.3;
+        for (const [softCol, grp] of softVillageYardBuckets.entries()) {
+          ctx.fillStyle = softCol;
+          ctx.beginPath();
+          let sc = 0;
+          for (let k = 0; k < grp.length; k += 1) {
+            tracePoly(ctx, grp[k].polygon);
+            sc += 1;
+            if (sc >= CANVAS_PATH_CHUNK) {
+              ctx.fill('nonzero');
+              ctx.beginPath();
+              sc = 0;
+            }
+          }
+          if (sc > 0) ctx.fill('nonzero');
+        }
+        ctx.globalAlpha = 1;
+      }
+
       if (strokeBlocks.length > 0) {
         ctx.strokeStyle = palette.blockStroke;
         ctx.lineWidth = blockStrokeW;
@@ -5962,6 +6399,10 @@ export function renderStreetLayoutToContext(
           }
         }
         if (sc > 0) ctx.stroke();
+      }
+
+      for (let i = 0; i < plinthBlocks.length; i += 1) {
+        drawCitadelPlinthBlockCanvas(ctx, plinthBlocks[i], palette, theme, unitScale, scaleComp);
       }
 
       for (let i = 0; i < visibleBlocks.length; i += 1) {
@@ -6520,15 +6961,16 @@ export function renderStreetLayoutToContext(
     const streetCasingW = Math.max(0.42, 2.1 * unitScale);
     const arterialCasingW = Math.max(0.62, 2.9 * unitScale);
 
-    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`), smooth fade at LOD 2, crisp at LOD 3!
-    if (!lod.isMacroOverview && lod.passageAlpha > 0.01) {
+    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`) on surface cities,
+    // kept visible on subterranean B1 underworld so carved tunnel networks read cleanly at overview!
+    if ((!lod.isMacroOverview && lod.passageAlpha > 0.01) || (isUnderworld && passages.pts.length > 0)) {
       drawPreparedCasedTier(
         passages,
         palette.passageCasing,
         palette.passageFill,
         passageCasingW,
         false,
-        lod.passageAlpha,
+        lod.isMacroOverview ? 0.78 : lod.passageAlpha,
       );
     }
     drawPreparedCasedTier(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW, false);
@@ -6619,11 +7061,13 @@ export function renderStreetLayoutToContext(
           }
         }
 
-        // Only `tracing-overlay` keeps a whisper-thin technical line at overview zoom
-        if (isTracingTheme) {
+        // Only `tracing-overlay` (whisper-thin technical line) or B1 underworld (crisp carved vault walls) outlines at overview zoom
+        if (isTracingTheme || isUnderworld) {
           ctx.strokeStyle = palette.buildingStroke;
-          ctx.globalAlpha = 0.22;
-          ctx.lineWidth = Math.max(0.16, 0.24 * unitScale);
+          ctx.globalAlpha = isUnderworld ? 0.72 : 0.22;
+          ctx.lineWidth = isUnderworld
+            ? Math.max(0.45, 0.72 * Math.min(unitScale, scaleComp))
+            : Math.max(0.16, 0.24 * unitScale);
           for (let g = 0; g < fillChunks.length; g += 1) {
             const chunks = fillChunks[g].chunks;
             for (let ci = 0; ci < chunks.length; ci += 1) {
@@ -6699,11 +7143,13 @@ export function renderStreetLayoutToContext(
           if (fc > 0) ctx.fill('nonzero');
         }
 
-        // Only `tracing-overlay` keeps a whisper-thin technical line at overview zoom
-        if (isTracingTheme) {
+        // Only `tracing-overlay` (whisper-thin technical line) or B1 underworld (crisp carved vault walls) outlines at overview zoom
+        if (isTracingTheme || isUnderworld) {
           ctx.strokeStyle = palette.buildingStroke;
-          ctx.globalAlpha = 0.22;
-          ctx.lineWidth = Math.max(0.16, 0.24 * unitScale);
+          ctx.globalAlpha = isUnderworld ? 0.72 : 0.22;
+          ctx.lineWidth = isUnderworld
+            ? Math.max(0.45, 0.72 * Math.min(unitScale, scaleComp))
+            : Math.max(0.16, 0.24 * unitScale);
           ctx.beginPath();
           let trc = 0;
           for (let i = 0; i < buildings.length; i += 1) {
@@ -6868,7 +7314,8 @@ export function renderStreetLayoutToContext(
         }
 
         const ridgeW = clampVal(0.62 / viewportScale, 0.026, 0.34);
-        const showShadedFacets = lod.detailAlpha > 0.04;
+        // Subterranean B1 chambers use flat vaulted stone masonry (zero surface pitched gable slopes or ridges!)
+        const showShadedFacets = !isUnderworld && lod.detailAlpha > 0.04;
         const showFullStreetCraft = lod.isStreetLevel;
         const { colorTable, colorIdByBldg } = themeCache;
 
@@ -6921,9 +7368,11 @@ export function renderStreetLayoutToContext(
               }
             }
 
-            const strokeColor =
-              (theme.id === 'dark-tactical' || isUnderworld) &&
-              (tierNum === 3 || b.ringRole === 'palace')
+            const strokeColor = isUnderworld
+              ? tierNum === 3
+                ? '#9eb2cc'
+                : palette.buildingStroke
+              : theme.id === 'dark-tactical' && (tierNum === 3 || b.ringRole === 'palace')
                 ? '#c8a86b'
                 : palette.buildingStroke;
             let stArr = strokeGroups.get(strokeColor);
@@ -6985,7 +7434,8 @@ export function renderStreetLayoutToContext(
           }
 
           // LOD 3 (`zoom >= 3.20`): chunked 4-slope hipped roof corner creases + strictly polygon-clamped tile hatch
-          if (showFullStreetCraft) {
+          // (Suppressed on subterranean B1 chambers — drawn as flat vaulted stone recesses instead!)
+          if (showFullStreetCraft && !isUnderworld) {
             ctx.strokeStyle =
               isUnderworld || theme.id === 'dark-tactical'
                 ? 'rgba(12, 10, 18, 0.32)'
@@ -7146,8 +7596,26 @@ export function renderStreetLayoutToContext(
           }
           ctx.globalAlpha = 1;
 
-          // LOD 3 (`zoom >= 3.20`): chunked sunlit NW eave highlight + crisp doorway threshold ticks!
-          if (showFullStreetCraft && indices.length <= 2800) {
+          // LOD 3 (`zoom >= 3.20`): vaulted subterranean stone recess on B1, OR sunlit NW eave highlight + doorway ticks on surface!
+          if (showFullStreetCraft && isUnderworld && indices.length <= 2800) {
+            ctx.strokeStyle = palette.buildingRidge;
+            ctx.lineWidth = Math.max(0.025, outlineW * 0.72);
+            ctx.beginPath();
+            let vc = 0;
+            for (let k = 0; k < indices.length; k += 1) {
+              const ring = polyAt(indices[k]);
+              if (ring.length < 3) continue;
+              const [rcx, rcy] = computePolygonCentroid(ring);
+              tracePoly(ctx, scalePolygonAboutCenter(ring, rcx, rcy, 0.78));
+              vc += 1;
+              if (vc >= CANVAS_PATH_CHUNK) {
+                ctx.stroke();
+                ctx.beginPath();
+                vc = 0;
+              }
+            }
+            if (vc > 0) ctx.stroke();
+          } else if (showFullStreetCraft && indices.length <= 2800) {
             const rimInset = outlineW * 1.2;
             ctx.strokeStyle =
               isUnderworld || theme.id === 'dark-tactical'
@@ -7556,8 +8024,37 @@ export function drawStreetLayoutBoundaryAnchors(
     },
   );
 
-  for (let i = 0; i < plaques.length; i += 1) {
-    const p = plaques[i];
+  // Clear floating top toolbar + atlas breadcrumb strip at default fit zoom (~85–95%)
+  // without mutating underlying doc anchor geometry or invading the central city fabric.
+  const minVisualTopY0 = Math.min(
+    sceneHeight * 0.22,
+    Math.max(118, 118 / Math.min(1, safeScale)),
+  );
+  const adjustedPlaques = plaques.map((p) => {
+    if (p.y0 < minVisualTopY0) {
+      const dy = minVisualTopY0 - p.y0;
+      return { ...p, y0: minVisualTopY0, cy: p.cy + dy };
+    }
+    return p;
+  });
+  const plaqueGap = 4 * inv;
+  for (let i = 0; i < adjustedPlaques.length; i += 1) {
+    let cur = adjustedPlaques[i];
+    for (let j = 0; j < i; j += 1) {
+      const prev = adjustedPlaques[j];
+      const overlapX = cur.x0 < prev.x0 + prev.pillW + plaqueGap && cur.x0 + cur.pillW + plaqueGap > prev.x0;
+      const overlapY = cur.y0 < prev.y0 + prev.pillH + plaqueGap && cur.y0 + cur.pillH + plaqueGap > prev.y0;
+      if (overlapX && overlapY) {
+        const nextY0 = Math.min(sceneHeight - cur.pillH - 8 * inv, prev.y0 + prev.pillH + plaqueGap);
+        const dy = nextY0 - cur.y0;
+        cur = { ...cur, y0: nextY0, cy: cur.cy + dy };
+        adjustedPlaques[i] = cur;
+      }
+    }
+  }
+
+  for (let i = 0; i < adjustedPlaques.length; i += 1) {
+    const p = adjustedPlaques[i];
 
     // Delicate parchment plaque with sepia border (never modern plastic pill!)
     ctx.fillStyle = pillBg;
@@ -8202,10 +8699,26 @@ export function buildStreetLayoutSvg(
   const urbanBlocks = layout.blocks.filter((b) => b.kind !== 'farm');
   if (urbanBlocks.length > 0) {
     const blockItems: string[] = [];
+    const plinthItems: string[] = [];
     for (let i = 0; i < urbanBlocks.length; i += 1) {
       const blk = urbanBlocks[i];
+      if (isCitadelPlinthBlock(blk)) {
+        const plinthSvg = buildCitadelPlinthBlockSvg(blk, palette, theme, unitScale, fmt);
+        if (plinthSvg) plinthItems.push(plinthSvg);
+        continue;
+      }
       const polyD = polyPathSvg(blk.polygon, fmt);
       if (!polyD) continue;
+      if (isSoftVillageYardBlock(blk, layout)) {
+        const softFill = safeColor(
+          blendHexColors(resolveZoneBlockFill(blk, palette, theme), palette.ground, 0.72),
+          '#e2d7be',
+        );
+        blockItems.push(
+          `<path id="street-block-${sanitizeSvgId(blk.id)}" data-block-kind="${escapeXmlAttr(blk.kind)}" d="${polyD}" fill="${softFill}" fill-opacity="0.3" stroke="none" stroke-linejoin="round"/>`,
+        );
+        continue;
+      }
       const fill = safeColor(resolveZoneBlockFill(blk, palette, theme), '#e6d9be');
       const zoneAttr = blk.zoneArchetype ? ` data-zone-archetype="${escapeXmlAttr(blk.zoneArchetype)}"` : '';
       const blkStrokeAttr =
@@ -8257,12 +8770,12 @@ export function buildStreetLayoutSvg(
         }
       }
     }
-    if (blockItems.length > 0) {
-      parts.push(`<g id="street-blocks">${blockItems.join('')}</g>`);
+    if (blockItems.length > 0 || plinthItems.length > 0) {
+      parts.push(`<g id="street-blocks">${blockItems.join('')}${plinthItems.join('')}</g>`);
     }
   }
 
-  // 3. Fortification moats (strictly `fill-rule="nonzero"`, CW outer + CCW inner hole!) + copperplate water hatching
+  // 3. Fortification moats (strictly `fill-rule="nonzero"`, single C-ribbon OR CW outer + CCW inner hole!) + copperplate water hatching
   const moatItems: string[] = [];
   const moatDefs: string[] = [];
   for (let wi = 0; wi < wallRings.length; wi += 1) {
@@ -8270,23 +8783,27 @@ export function buildStreetLayoutSvg(
     if (!moat) continue;
     const wobbleAmp = clampVal(0.45 * unitScale, 0.2, 0.55);
     const outerJ = orientRingForNonZero(jitterClosedRing(moat.outer, `moat_o_${wallRings[wi].outerRing.length}`, wobbleAmp, 16), true);
-    const innerJ = orientRingForNonZero(jitterClosedRing(moat.inner, `moat_i_${wallRings[wi].outerRing.length}`, wobbleAmp, 16), false);
     const outerD = polyPathSvg(outerJ, fmt);
-    const innerD = polyPathSvg(innerJ, fmt);
-    if (!outerD || !innerD) continue;
+    if (!outerD) continue;
+    const innerJ = moat.inner
+      ? orientRingForNonZero(jitterClosedRing(moat.inner, `moat_i_${wallRings[wi].outerRing.length}`, wobbleAmp, 16), false)
+      : null;
+    const innerD = innerJ ? polyPathSvg(innerJ, fmt) : '';
+    if (moat.inner && !innerD) continue;
+    const combinedD = innerD ? `${outerD}${innerD}` : outerD;
     const clipId = `wms-clip-moat-${wi}`;
-    moatDefs.push(`<clipPath id="${clipId}"><path d="${outerD}${innerD}" clip-rule="nonzero"/></clipPath>`);
+    moatDefs.push(`<clipPath id="${clipId}"><path d="${combinedD}" clip-rule="nonzero"/></clipPath>`);
     const mStroke = safeColor(palette.moatStroke, '#3c555e');
     const mShimmer = safeColor(palette.moatShimmer, 'rgba(42,66,76,0.36)');
     moatItems.push(
       `<path d="${outerD}" fill="none" stroke="${safeColor(palette.moatShallow, '#a4bec3')}" stroke-opacity="0.45" stroke-width="${fmt(Math.max(1.4, 4.2 * unitScale))}" stroke-linejoin="round"/>`,
-      `<path d="${outerD}${innerD}" fill="${safeColor(palette.moatFill, '#88a6ae')}" fill-rule="nonzero"/>`,
+      `<path d="${combinedD}" fill="${safeColor(palette.moatFill, '#88a6ae')}" fill-rule="nonzero"/>`,
       `<g clip-path="url(#${clipId})">` +
-        `<path d="${outerD}${innerD}" fill="none" stroke="${mStroke}" stroke-opacity="0.22" stroke-width="${fmt(Math.max(2.6, 8.2 * unitScale))}" stroke-linejoin="round"/>` +
-        `<path d="${outerD}${innerD}" fill="none" stroke="${mShimmer}" stroke-opacity="0.54" stroke-width="${fmt(Math.max(0.32, 0.85 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 11 * unitScale))} ${fmt(Math.max(2.8, 5.5 * unitScale))}" stroke-linecap="round"/>` +
-        `<path d="${outerD}${innerD}" fill="none" stroke="${mShimmer}" stroke-opacity="0.34" stroke-width="${fmt(Math.max(0.35, 6.2 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 15 * unitScale))} ${fmt(Math.max(2.8, 8.5 * unitScale))}" stroke-linecap="round"/>` +
+        `<path d="${combinedD}" fill="none" stroke="${mStroke}" stroke-opacity="0.22" stroke-width="${fmt(Math.max(2.6, 8.2 * unitScale))}" stroke-linejoin="round"/>` +
+        `<path d="${combinedD}" fill="none" stroke="${mShimmer}" stroke-opacity="0.54" stroke-width="${fmt(Math.max(0.32, 0.85 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 11 * unitScale))} ${fmt(Math.max(2.8, 5.5 * unitScale))}" stroke-linecap="round"/>` +
+        `<path d="${combinedD}" fill="none" stroke="${mShimmer}" stroke-opacity="0.34" stroke-width="${fmt(Math.max(0.35, 6.2 * unitScale))}" stroke-dasharray="${fmt(Math.max(4, 15 * unitScale))} ${fmt(Math.max(2.8, 8.5 * unitScale))}" stroke-linecap="round"/>` +
         `</g>`,
-      `<path d="${outerD}${innerD}" fill="none" stroke="${mStroke}" stroke-width="${fmt(Math.max(0.45, 1.3 * unitScale))}" stroke-linejoin="round"/>`,
+      `<path d="${combinedD}" fill="none" stroke="${mStroke}" stroke-width="${fmt(Math.max(0.45, 1.3 * unitScale))}" stroke-linejoin="round"/>`,
     );
   }
   if (moatItems.length > 0) {
@@ -8531,6 +9048,7 @@ export function buildStreetLayoutSvg(
       casingDelta: number,
       alpha = 1,
       kindAttr?: string,
+      isPrimaryCorridor = false,
     ): void => {
       const count = tier.pts.length;
       if (count === 0 || alpha <= 0.005) return;
@@ -8552,6 +9070,16 @@ export function buildStreetLayoutSvg(
       const safeFill = safeColor(fill, '#f7efdd');
       const opAttr = alpha < 0.999 ? ` stroke-opacity="${fmt(alpha)}"` : '';
       const dataKind = kindAttr ? ` data-street-kind="${escapeXmlAttr(kindAttr)}"` : '';
+      if (palette.isUnderworld && isPrimaryCorridor) {
+        const glowCol = safeColor(palette.torchGlow, 'rgba(94,234,212,0.16)');
+        const glowExtra = Math.max(4, 10 * unitScale);
+        for (const bucket of byWidth.values()) {
+          const avgW = bucket.wSum / bucket.n;
+          streetItems.push(
+            `<path${dataKind} d="${bucket.d}" fill="none" stroke="${glowCol}"${opAttr} stroke-width="${fmt(avgW + glowExtra)}" stroke-linecap="butt" stroke-linejoin="round"/>`,
+          );
+        }
+      }
       for (const bucket of byWidth.values()) {
         const avgW = bucket.wSum / bucket.n;
         streetItems.push(
@@ -8574,20 +9102,21 @@ export function buildStreetLayoutSvg(
         ? Math.max(0.2, 1.05 * unitScale)
         : Math.max(0.28, 1.45 * unitScale);
 
-    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`), smooth fade at LOD 2, crisp at LOD 3!
-    if (!lod.isMacroOverview && lod.passageAlpha > 0.01) {
+    // L4 pedestrian passages: strictly suppressed at LOD 1 (`< 1.25`) on surface cities,
+    // kept visible on subterranean B1 underworld so carved tunnel networks read cleanly at overview!
+    if ((!lod.isMacroOverview && lod.passageAlpha > 0.01) || (palette.isUnderworld && passages.pts.length > 0)) {
       pushPreparedCasedTierSvg(
         passages,
         palette.passageCasing,
         palette.passageFill,
         passageCasingW,
-        lod.passageAlpha,
+        lod.isMacroOverview ? 0.78 : lod.passageAlpha,
         'passage',
       );
     }
     pushPreparedCasedTierSvg(alleys, palette.alleyCasing, palette.alleyFill, alleyCasingW);
-    pushPreparedCasedTierSvg(streets, palette.streetCasing, palette.streetFill, Math.max(0.42, 2.1 * unitScale));
-    pushPreparedCasedTierSvg(arterials, palette.arterialCasing, palette.arterialFill, Math.max(0.62, 2.9 * unitScale));
+    pushPreparedCasedTierSvg(streets, palette.streetCasing, palette.streetFill, Math.max(0.42, 2.1 * unitScale), 1, undefined, true);
+    pushPreparedCasedTierSvg(arterials, palette.arterialCasing, palette.arterialFill, Math.max(0.62, 2.9 * unitScale), 1, undefined, true);
 
     if (groundAvenues.pts.length > 0) {
       pushPreparedCasedTierSvg(
@@ -8668,7 +9197,7 @@ export function buildStreetLayoutSvg(
     const shY = 2.0 * unitScale;
     for (const gate of wall.gates) {
       const [gx, gy] = gate.position;
-      const { startX, endX, spanLen, halfW } = computeMoatCausewaySpan(
+      const span = computeMoatCausewaySpan(
         wall,
         gate,
         wcx,
@@ -8676,6 +9205,8 @@ export function buildStreetLayoutSvg(
         thickness,
         unitScale,
       );
+      if (!span) continue;
+      const { startX, endX, spanLen, halfW } = span;
       const deg = (gate.angle * 180) / Math.PI;
       bridgeItems.push(
         `<g data-moat-bridge="true" transform="translate(${fmt(gx)},${fmt(gy)}) rotate(${fmt(deg)})">` +
@@ -8705,6 +9236,7 @@ export function buildStreetLayoutSvg(
     const hipParts: string[] = [];
     const seamParts: string[] = [];
     const doorParts: string[] = [];
+    const vaultBevelParts: string[] = [];
     const isTracingTheme = theme.id === 'tracing-overlay' && !palette.isUnderworld;
 
     const pushBucket = (map: Map<string, string[]>, key: string, seg: string): void => {
@@ -8731,11 +9263,30 @@ export function buildStreetLayoutSvg(
       const baseRoof = safeColor(colorTable[colorIdByBldg[i]], '#b38c6e');
 
       if (lod.isMacroOverview) {
-        // LOD 1: silky borderless warm architectural massing
+        // LOD 1: silky borderless warm architectural massing on surface, crisp basalt stone walls on B1
         pushBucket(litByColor, baseRoof, bD);
-        if (isTracingTheme) {
+        if (palette.isUnderworld) {
+          pushBucket(
+            strokeByStyle,
+            `${safeColor(palette.buildingStroke, '#7a88a0')}|${fmt(Math.max(0.45, 0.72 * unitScale))}|0.72`,
+            bD,
+          );
+        } else if (isTracingTheme) {
           pushBucket(strokeByStyle, `${safeColor(palette.buildingStroke, '#334155')}|0.22|0.22`, bD);
         }
+      } else if (palette.isUnderworld) {
+        // Subterranean B1 chambers: flat vaulted basalt stone masonry (zero surface pitched roofs/ridges/doorways!)
+        pushBucket(litByColor, baseRoof, bD);
+        if (lod.isStreetLevel && poly.length >= 3) {
+          const [rcx, rcy] = computePolygonCentroid(poly);
+          const insetD = polyPathSvg(scalePolygonAboutCenter(poly, rcx, rcy, 0.78), fmt);
+          if (insetD) vaultBevelParts.push(insetD);
+        }
+        const stroke = safeColor(tier === 3 ? '#9eb2cc' : palette.buildingStroke, '#7a88a0');
+        const zoomRef = Math.max(1.25, options.lodZoom ?? 2);
+        const sw = fmt(clampVal((lod.isStreetLevel ? 0.72 : 0.45) / zoomRef, 0.04, 0.34));
+        const op = fmt(lod.isStreetLevel ? 0.84 : 0.72 * lod.hairlineAlpha);
+        pushBucket(strokeByStyle, `${stroke}|${sw}|${op}`, bD);
       } else {
         const shades = derivePitchedRoofColors(baseRoof, theme.id, palette.isUnderworld);
         const facets = getBuildingFacets(preparedBuildings, i, lod.isStreetLevel);
@@ -8791,8 +9342,7 @@ export function buildStreetLayoutSvg(
         }
 
         const stroke = safeColor(
-          (theme.id === 'dark-tactical' || palette.isUnderworld) &&
-            (tier === 3 || b.ringRole === 'palace')
+          theme.id === 'dark-tactical' && (tier === 3 || b.ringRole === 'palace')
             ? '#c8a86b'
             : palette.buildingStroke,
           '#5c4530',
@@ -8846,6 +9396,11 @@ export function buildStreetLayoutSvg(
       const [strokeColor, sw, op] = styleKey.split('|');
       bldgParts.push(
         `<path d="${paths.join('')}" fill="none" stroke="${strokeColor}" stroke-opacity="${op}" stroke-width="${sw}" stroke-linejoin="round"/>`,
+      );
+    }
+    if (vaultBevelParts.length > 0) {
+      bldgParts.push(
+        `<path data-vault-bevel="true" d="${vaultBevelParts.join('')}" fill="none" stroke="${safeColor(palette.buildingRidge, 'rgba(148,163,184,0.28)')}" stroke-width="${fmt(Math.max(0.06, 0.18 * unitScale))}" stroke-linejoin="round"/>`,
       );
     }
     if (doorParts.length > 0) {

@@ -15,6 +15,7 @@ import {
   getDefaultMetersPerUnit,
   type BackdropImageConfig,
   type BoundaryAnchor,
+  type EraPresetId,
   type MapNodeParentAnchorRef,
   type MapScaleKind,
   type ZLayerKind,
@@ -58,6 +59,8 @@ export interface MapGeneratorContext {
   childBounds?: { width: number; height: number };
   /** Parent settlement kind used by `'settlement-street'` to choose walled_city / port_city / rural_village. */
   settlementKind?: SettlementKind;
+  /** Optional parent world era preset (e.g. `'fantasy' | 'steam' | 'modern' | 'mixed'`) controlling vertical link style & city details. */
+  eraPreset?: EraPresetId;
   /** Optional multi-tier city blueprint controlling vertical tiers, RPG landmarks, and named streets. */
   cityBlueprint?: CityBlueprintSpec;
 }

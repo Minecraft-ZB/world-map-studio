@@ -369,6 +369,17 @@ export interface CityTierSpec {
   description?: string;
 }
 
+export type CityCompassHint =
+  | 'north'
+  | 'south'
+  | 'east'
+  | 'west'
+  | 'northeast'
+  | 'northwest'
+  | 'southeast'
+  | 'southwest'
+  | 'center';
+
 export interface CityLandmarkSpec {
   id: string;
   name: string;
@@ -377,6 +388,7 @@ export interface CityLandmarkSpec {
   size?: CityLandmarkSize;
   districtHint?: CityLandmarkDistrictHint;
   ringHint?: CityLandmarkRingHint;
+  compassHint?: CityCompassHint;
   summary?: string;
 }
 

@@ -21,6 +21,17 @@ import {
   pointInPolygonWithHoles,
   polygonArea,
 } from './geometry';
+import {
+  computeAirLaneArcPolyline,
+  smoothCentripetalPolyline,
+} from './pathfinding';
+
+export interface ExtendedHitTestOptions extends HitTestOptions {
+  /** Optional current viewport scale so world-tier hidden roads / feeder air lanes never ghost-hit. */
+  viewportScale?: number;
+  selectedEntityId?: string | null;
+  highlightedEntityIds?: ReadonlySet<string>;
+}
 
 function findRegionAnchorHit(
   regions: readonly RegionEntity[],
@@ -99,7 +110,7 @@ export function hitTest(
   worldPoint: Vec2,
   tolerance = 14,
   overlays: readonly TransientOverlayPin[] = [],
-  options?: HitTestOptions,
+  options?: ExtendedHitTestOptions,
 ): HitTestResult {
   const safeTolerance = Math.max(2, Number.isFinite(tolerance) ? tolerance : 14);
   const [wx, wy] = worldPoint;
@@ -224,15 +235,62 @@ export function hitTest(
     }
   }
 
-  // 4. Routes (exact point-to-polyline segment distance)
+  // 4. Routes (true parabolic air_lane arc + centripetal spline distance; ignores hidden routes)
   if (allowRoutes && scene.routes.length > 0) {
     const routeTol = Math.max(6, safeTolerance * 0.7);
+    const hasStreetLayout = Boolean(scene.streetLayout);
+    const isWorldLod =
+      options?.viewportScale !== undefined &&
+      Number.isFinite(options.viewportScale) &&
+      options.viewportScale < 0.8;
+
+    let hubIds: Set<string> | null = null;
+    if (isWorldLod && scene.settlements.length > 0) {
+      hubIds = new Set<string>();
+      for (let i = 0; i < scene.settlements.length; i += 1) {
+        const s = scene.settlements[i];
+        if (s.kind === 'capital' || s.kind === 'airport' || s.kind === 'city') {
+          hubIds.add(s.id);
+        }
+      }
+    }
+
     let bestId: string | null = null;
     let bestDist = Infinity;
     for (let i = 0; i < scene.routes.length; i++) {
       const route = scene.routes[i];
       if (route.waypoints.length < 2) continue;
-      const d = distanceToPolyline(pt, route.waypoints);
+
+      // Hidden submap routes (non-manual routes & air_lanes on street-layout cities) never ghost-hit
+      if (hasStreetLayout && (route.source !== 'manual' || route.kind === 'air_lane')) {
+        continue;
+      }
+
+      // Hidden low-zoom world-tier land roads & non-hub feeder air lanes never ghost-hit
+      if (isWorldLod) {
+        const isBoosted =
+          options?.selectedEntityId === route.id ||
+          Boolean(options?.highlightedEntityIds?.has(route.id));
+        if (!isBoosted) {
+          if (route.kind === 'road') continue;
+          if (route.kind === 'air_lane' && hubIds && hubIds.size > 0) {
+            const hasEndpointRef = Boolean(route.fromId || route.toId);
+            if (hasEndpointRef) {
+              const fromIsHub = !route.fromId || hubIds.has(route.fromId);
+              const toIsHub = !route.toId || hubIds.has(route.toId);
+              if (!fromIsHub || !toIsHub) continue;
+            }
+          }
+        }
+      }
+
+      const curvePoints =
+        route.kind === 'air_lane'
+          ? computeAirLaneArcPolyline(route.waypoints)
+          : route.waypoints.length > 2
+            ? smoothCentripetalPolyline(route.waypoints, 4)
+            : route.waypoints;
+      const d = distanceToPolyline(pt, curvePoints);
       if (d <= routeTol && d < bestDist) {
         bestDist = d;
         bestId = route.id;

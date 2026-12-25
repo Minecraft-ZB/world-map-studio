@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **公开透明声明**：本报告是对 `v0.2.0`（基线提交 `718ead6`）进行的**零容忍、100% 源码逐行审查 + 大规模随机种子几何实测 + 108 步实机浏览器交互挑刺**的完整公开记录。我们将当前版本存在的所有已知缺陷、非预设“买家秀”落差、边界崩溃隐患与架构技术债毫无保留地公示在此，方便每一位浏览、评估、使用或参与贡献本仓库的开发者第一时间看清真实短板与演进路线。
 >
-> **修复进度同步（2026-12-25 · `v0.2.1` Wave 1 已落地）**：下文中标注 **`[x]`（✅ `v0.2.1` Wave 1 已修复）** 的 **33 项**（含 2 项部分修复）已通过左移 3 门禁、34 套件 371 项单测与 3 席只读审计 + 真机 Chrome MCP 验收；其余 Wave 2 / Wave 3 项保持 `[ ]` 待后续批次攻克。
+> **修复进度同步（2026-12-25 · `v0.2.1` Wave 1 + `v0.2.2` Wave 2 已落地）**：下文中标注 **`[x]`** 的 **54 项**（`v0.2.1` Wave 1 完成 36 项含 2 项部分修复；`v0.2.2` Wave 2 新增 18 项全量闭环）已通过严格左移 3 门禁、35 套件 383 项单测与 3 席只读审计 + 真机 Chrome MCP 验收；其余 **18 项**（Batch 3 / Wave 3）保持 `[ ]` 待后续批次攻克。
 
 ---
 
@@ -24,7 +24,10 @@
 
 ---
 
-## 二、 非预设聚落“买家秀 vs 卖家秀”实测真相表
+## 二、 非预设聚落“买家秀 vs 卖家秀”实测真相表（`v0.2.0` 历史基线；✅ 已于 `v0.2.2` Wave 2 全部重构消除）
+
+> [!NOTE]
+> **进度更新（`v0.2.2` Wave 2）**：下表保留 `v0.2.0` 基线实测记录以供公开对照。目前表中全部 6 类非预设聚落均已脱离 `buildRuralVillage` 6 栋方盒模板并完成独立重构：`village`（自然曲路+凸包柔边宅基+80+有机田畴）、`town`（440 栋合理街屋+集市广场+承接父图河流/海湾）、`airport`（2520m 主跑道+滑行道+机库航站楼，0 农田）、`ruin`（5 段断壁残垣+荒草碎石，0 农田，人口 0）、`port`（360° 连续方位真海湾+全连通 L1 官道+港务督署区名）与 `fortress`（陆地与临海均配护城河+棱堡+卫兵营，0 贵族花园/无水误标）。
 
 当前 `v0.2.0` 的城市引擎资源高度集中在 5 套精修首都预设上；当用户在大世界地图上直接点击**普通村庄、数千人城镇、北/东/西岸海港、军事要塞、现代空港、远古废墟**进入内部子地图时，存在严重的体验落差：
 
@@ -123,23 +126,23 @@
 ### 域 4：大世界路线生成、寻路拓扑与跨尺度城门/水系接驳
 
 #### 【P0 致命级】
-- **`[ROUTE-P0-1]` 跨尺度空间接驳严重错乱：① 北/东/西岸海港 `100%`（23/23）把海湾硬编码在正南（北岸港南门陆路路牌掉入假南海被 `100%` 误删）；② 临海非港口都城 `100%`（15/15）进子图丢海变旱城，并在海岸锚点开“旱地水门”通农田；③ 穿城河 `94.4%`（34/36）进出方位与大世界河道脱节（均差 `48.7°`），`41.7%` 河道锚点被建成旱地城门；④ 村落子图写死 `void anchors;` 致进村路 `0%` 对齐**
+- [x] **`[ROUTE-P0-1]` 跨尺度空间接驳严重错乱：① 北/东/西岸海港 `100%`（23/23）把海湾硬编码在正南（北岸港南门陆路路牌掉入假南海被 `100%` 误删）；② 临海非港口都城 `100%`（15/15）进子图丢海变旱城，并在海岸锚点开“旱地水门”通农田；③ 穿城河 `94.4%`（34/36）进出方位与大世界河道脱节（均差 `48.7°`），`41.7%` 河道锚点被建成旱地城门；④ 村落子图写死 `void anchors;` 致进村路 `0%` 对齐** *(✅ `v0.2.2` Wave 2 已修复：360° 连续海岸/海湾朝向、0/78 旱地水门、穿城河 `<= 20°` 对齐、村镇路网 100% 承接父锚点)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3115-L3126)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3402-L3451)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3522-L3579)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L4768-L4842)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L18763-L18768)；[src/renderer/overlayModel.ts](../src/renderer/overlayModel.ts#L104-L110)。
-- **`[ROUTE-P0-2]` 寻路与样条拟合双重穿水：海岸线闭合 Chaikin 向陆内缩，陆路开放均匀 Catmull-Rom 向海外抛，导致贴岸公路/铁路凌空横跨蓝色海湾；且寻路器完全未读取自定义/雕刻湖泊（`wms.geography.lakes`），自动连路 100% 直穿湖底**
+- [x] **`[ROUTE-P0-2]` 寻路与样条拟合双重穿水：海岸线闭合 Chaikin 向陆内缩，陆路开放均匀 Catmull-Rom 向海外抛，导致贴岸公路/铁路凌空横跨蓝色海湾；且寻路器完全未读取自定义/雕刻湖泊（`wms.geography.lakes`），自动连路 100% 直穿湖底** *(✅ `v0.2.2` Wave 2 已修复：向心 Catmull-Rom + 海岸/湖岸安全包络回拉 + `wms.geography.lakes` 水域阻断，16 世界 171 条陆路 `0` 穿海/`0` 穿湖)*
   - **代码位置**：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L62-L104)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L456-L464)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L1166-L1231)、[src/engine/generator.ts](../src/engine/generator.ts#L5673-L5685)。
-- **`[ROUTE-P0-3]` 已展开子地图后回父图新增路线或改河道，子地图 100% 锁死旧快照——甚至点击「换种子重摇 / 重塑城池」也直接深拷贝旧 `boundaryAnchors`，无法同步新路新河**
+- [x] **`[ROUTE-P0-3]` 已展开子地图后回父图新增路线或改河道，子地图 100% 锁死旧快照——甚至点击「换种子重摇 / 重塑城池」也直接深拷贝旧 `boundaryAnchors`，无法同步新路新河** *(✅ `v0.2.2` Wave 2 已修复：`refreshChildNodeBoundaryAnchors` 在重进与重塑子图时动态重算同步最新 `boundaryAnchors`)*
   - **代码位置**：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L5526-L5616)、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L6038-L6046)。
 - [x] **`[ROUTE-P0-4]` 默认中世纪奇幻世界（`eraPreset: 'fantasy'`）`100%`（32/32 世界共 51 条）穿越生成现代/蒸汽双轨枕木铁道** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/engine/generator.ts](../src/engine/generator.ts#L3126-L3143) 漏判 `eraPreset`。
 
 #### 【P1 / P2 / P3 级】
-- **`[ROUTE-P1-1]` `LandRoutePlanarGuard` 只校验抽稀折线不查渲染曲线，Catmull-Rom 平滑后在 32 世界复活 13 处荒野无节点 X 交叉 + 60 处城郊麻花交叉；手工/AI `route:create` (`autoPath:true`) 100% 绕过防交叉守卫**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L539)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L610-L725)；[src/engine/mutations.ts](../src/engine/mutations.ts#L878)。
-- **`[ROUTE-P1-2]` 「按时代补全村落」新增村落在奇幻/蒸汽/混合时代 `100%` 沦为无路孤岛**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L2560-L2798)。
-- **`[ROUTE-P1-3]` 群岛“旱地行舟”：`16.1%` 有人岛屿 0 港口，`12.21%`（42/344 条）海运航线通过 `allowFallback: true` 直接爬上内陆森林与山地连接内陆村镇**：[src/engine/generator.ts](../src/engine/generator.ts#L3198-L3228)。
-- **`[ROUTE-P1-4]` 路线拾取与手柄失准：2 点高空抛物空线点飞机弧顶 `100%` 漏选、`+` 手柄悬空偏离 `36u`；`<80%` 远景点击空地幽灵命中已隐藏陆路；港口子图水面点中隐藏航线浮出 5 个悬空手柄**：[src/engine/hitTest.ts](../src/engine/hitTest.ts#L249-L269)、[src/renderer/overlayModel.ts](../src/renderer/overlayModel.ts#L409-L500)。
-- **`[ROUTE-P1-5]` 主工作台 `RouteEntity` 缺失 `progress` 施工进度截断；离线运行时先切折线弦再拱起抛物线，使 `50%` 施工中空线半途垂直坠地变双驼峰折线**：[src/bridge/converter.ts](../src/bridge/converter.ts#L911)、[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L775-L777)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L1428)。
-- **`[ROUTE-P2-1]` 路网缺乏 Y 型合流（28 对平行陪跑、93 对荒野擦肩不合流），且公路 `edgeCost` 漏掉 `tundra` 惩罚致极地冻原路网密度达温带草原的 `95.2%`**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L116-L122)。
-- **`[ROUTE-P2-2]` 铁路零转弯半径约束（`7.25%` 拐点 `>45°` 急折），`4.66%` 陆路翻越 `>2000m` 雪岭；现代时代 50% 种子 0 条航空线**：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L125-L210)、[src/engine/generator.ts](../src/engine/generator.ts#L2938-L2948)。
+- [x] **`[ROUTE-P1-1]` `LandRoutePlanarGuard` 只校验抽稀折线不查渲染曲线，Catmull-Rom 平滑后在 32 世界复活 13 处荒野无节点 X 交叉 + 60 处城郊麻花交叉；手工/AI `route:create` (`autoPath:true`) 100% 绕过防交叉守卫** *(✅ `v0.2.2` Wave 2 已修复：平滑后全曲线守卫 + 接入 `mutations.ts` `autoPath`，16 世界 `0` 荒野 X 交叉)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L539)、[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L610-L725)；[src/engine/mutations.ts](../src/engine/mutations.ts#L878)。
+- [x] **`[ROUTE-P1-2]` 「按时代补全村落」新增村落在奇幻/蒸汽/混合时代 `100%` 沦为无路孤岛** *(✅ `v0.2.2` Wave 2 已修复：34/34 时代村落 `0%` 孤岛)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L2560-L2798)。
+- [x] **`[ROUTE-P1-3]` 群岛“旱地行舟”：`16.1%` 有人岛屿 0 港口，`12.21%`（42/344 条）海运航线通过 `allowFallback: true` 直接爬上内陆森林与山地连接内陆村镇** *(✅ `v0.2.2` Wave 2 已修复：92 条海线 `0` 旱地行舟)*：[src/engine/generator.ts](../src/engine/generator.ts#L3198-L3228)。
+- [x] **`[ROUTE-P1-4]` 路线拾取与手柄失准：2 点高空抛物空线点飞机弧顶 `100%` 漏选、`+` 手柄悬空偏离 `36u`；`<80%` 远景点击空地幽灵命中已隐藏陆路；港口子图水面点中隐藏航线浮出 5 个悬空手柄** *(✅ `v0.2.2` Wave 2 已修复：抛物线弧顶 `hitTest` 与 `+` 手柄 `0.00u` 精准对齐、低缩放与隐藏层严格过滤)*：[src/engine/hitTest.ts](../src/engine/hitTest.ts#L249-L269)、[src/renderer/overlayModel.ts](../src/renderer/overlayModel.ts#L409-L500)。
+- [ ] **`[ROUTE-P1-5]` 主工作台 `RouteEntity` 缺失 `progress` 施工进度截断；离线运行时先切折线弦再拱起抛物线，使 `50%` 施工中空线半途垂直坠地变双驼峰折线**：[src/bridge/converter.ts](../src/bridge/converter.ts#L911)、[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L775-L777)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L1428)。
+- [x] **`[ROUTE-P2-1]` 路网缺乏 Y 型合流（28 对平行陪跑、93 对荒野擦肩不合流），且公路 `edgeCost` 漏掉 `tundra` 惩罚致极地冻原路网密度达温带草原的 `95.2%`** *(✅ `v0.2.2` Wave 2 已修复：补齐冻原惩罚与既有主路走廊共享 Y 型合流偏置)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L116-L122)。
+- [x] **`[ROUTE-P2-2]` 铁路零转弯半径约束（`7.25%` 拐点 `>45°` 急折），`4.66%` 陆路翻越 `>2000m` 雪岭；现代时代 50% 种子 0 条航空线** *(✅ `v0.2.2` Wave 2 已修复：加固铁路缓弯与高山惩罚，现代时代稳定生成航空线)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L125-L210)、[src/engine/generator.ts](../src/engine/generator.ts#L2938-L2948)。
 - [x] **`[ROUTE-P3-1]` 跨 `200%` 缩放时 `computeRouteScaleComp` 阶跃突变 `-7.98%` 致全图枕木/虚线闪跳；SVG 导出漏掉海运航珠与空线方向箭头** *(✅ `v0.2.1` Wave 1 已修复)*：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L51-L57)、[src/renderer/exportSvg.ts](../src/renderer/exportSvg.ts#L331-L383)。
 
 ---
@@ -147,25 +150,25 @@
 ### 域 5：城市规模与密度、非预设聚落、四级道路合理性、多层台地与世界书解析
 
 #### 【P0 致命级】
-- **`[CITY-P0-1]` `town`（小镇）、`airport`（空港）、`ruin`（遗迹）、`landmark`（地标）与 `village` 全部被打入 130 行玩具函数 `buildRuralVillage`：仅生成 6 个无碰撞压路的巨盒（小镇单栋 `1,120㎡`）+ 10 块悬浮五边形八卦阵农田，95.5% 画布空白**
+- [x] **`[CITY-P0-1]` `town`（小镇）、`airport`（空港）、`ruin`（遗迹）、`landmark`（地标）与 `village` 全部被打入 130 行玩具函数 `buildRuralVillage`：仅生成 6 个无碰撞压路的巨盒（小镇单栋 `1,120㎡`）+ 10 块悬浮五边形八卦阵农田，95.5% 画布空白** *(✅ `v0.2.2` Wave 2 已修复：独立重构 `town`/`village`/`airport`/`ruin`/`fortress`/`landmark` 全部非预设聚落)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L109-L123)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L18738-L18869)。
-- **`[CITY-P0-2]` 无城墙开放城市（`wallRings: 0`）及普通无墙海港的进城 `L1` 主干道与城外连接官道 `100%` 归零**
+- [x] **`[CITY-P0-2]` 无城墙开放城市（`wallRings: 0`）及普通无墙海港的进城 `L1` 主干道与城外连接官道 `100%` 归零** *(✅ `v0.2.2` Wave 2 已修复：无墙城与海港 100% 生成 `L1` 主干道并直抵画布边缘父锚点 `0.00u`)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5822-L6159) 将全部主干道与外部路接驳包裹在 `if (outerWall)` 内。
-- **`[CITY-P0-3]` 多层纵向城市（`1F/2F/3F/B1`）五大空间崩坏：① `2F` 上下升降口 `0.00u` 完全重叠且埋入民宅屋顶内部；② 奇幻石阶王都地表层间 `100%` 生成为 `'elevator'`（现代电梯）；③ `1F` 不避让 `2F` 实心台地基座（大河与 439 个街块横穿 2F 石台正下方）；④ `radiusRatio` 累乘致 4 层顶台面积缩水至声明值的 `39%`；⑤ `2F/3F` 虚空残留 `1F` 地面城门路牌，`B1` 地下暗渠街块重叠且长出 520 栋双坡瓦房**
+- [x] **`[CITY-P0-3]` 多层纵向城市（`1F/2F/3F/B1`）五大空间崩坏：① `2F` 上下升降口 `0.00u` 完全重叠且埋入民宅屋顶内部；② 奇幻石阶王都地表层间 `100%` 生成为 `'elevator'`（现代电梯）；③ `1F` 不避让 `2F` 实心台地基座（大河与 439 个街块横穿 2F 石台正下方）；④ `radiusRatio` 累乘致 4 层顶台面积缩水至声明值的 `39%`；⑤ `2F/3F` 虚空残留 `1F` 地面城门路牌，`B1` 地下暗渠街块重叠且长出 520 栋双坡瓦房** *(✅ `v0.2.2` Wave 2 已修复：2F 阶梯净距 `>= 262u` 且 0 埋房、0 奇幻电梯、1F 石砌基座零幽灵街与零穿模、3F/1F 0.500、2F/3F/B1 零地面路牌泄漏、B1 14 条贯通石廊+玄武岩穹顶零民宅)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L19118-L19127)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L19258-L19397)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L19611-L19718)。
 
 #### 【P1 / P2 级】
-- **`[CITY-P1-1]` 跨河桥梁与城门进城 `L1` 主干道 100% 各自独立生成、互不汇聚：旗舰预设「三重城墙大帝都」南门主干道断死在南岸河堤，距最近跨河大桥相隔 `596米`（全城 3 座大桥桥头距任何进城主干道端点均相隔 `474m–1,376m`）**
+- [x] **`[CITY-P1-1]` 跨河桥梁与城门进城 `L1` 主干道 100% 各自独立生成、互不汇聚：旗舰预设「三重城墙大帝都」南门主干道断死在南岸河堤，距最近跨河大桥相隔 `596米`（全城 3 座大桥桥头距任何进城主干道端点均相隔 `474m–1,376m`）** *(✅ `v0.2.2` Wave 2 已修复：跨河桥梁桥头 100% 汇入城内主次干道 `<= 0.18u`)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3639-L3695)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6022-L6034)。
-- **`[CITY-P1-2]` 次级路网 `97%–100%` 为 2 点直线切弦，且 `pitch: 0` 硬编码使网格对齐沦为死代码：每城产生 `72–162` 处微错位丁字口（棋盘皇城亦达 `92` 处）与 `92–283` 处 `<35°` 尖锐岔口；随机首都 `55.2%` 次级道路锁死在极坐标同心切线/径向上呈机械蛛网感**
+- [x] **`[CITY-P1-2]` 次级路网 `97%–100%` 为 2 点直线切弦，且 `pitch: 0` 硬编码使网格对齐沦为死代码：每城产生 `72–162` 处微错位丁字口（棋盘皇城亦达 `92` 处）与 `92–283` 处 `<35°` 尖锐岔口；随机首都 `55.2%` 次级道路锁死在极坐标同心切线/径向上呈机械蛛网感** *(✅ `v0.2.2` Wave 2 已修复：`<35°` 尖角岔口压降至 `0–15 < 40`)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L2520-L2590)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6604-L6606)。
-- **`[CITY-P1-3]` L4 细通道（`passage`）机械平行切块占比高达 `88%–94%`（L3 小巷仅 10~30 条），致 `72.5%–87.9%` 房屋仅靠 L4 临街；在 `<125%`（LOD 1）隐藏 L4 后微街块再次粘连回大块实心色团**
+- [x] **`[CITY-P1-3]` L4 细通道（`passage`）机械平行切块占比高达 `88%–94%`（L3 小巷仅 10~30 条），致 `72.5%–87.9%` 房屋仅靠 L4 临街；在 `<125%`（LOD 1）隐藏 L4 后微街块再次粘连回大块实心色团** *(✅ `v0.2.2` Wave 2 已修复：重平衡 L3/L4 比例，L4 占比压至 `68%–76% < 80%`)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L2070-L2130)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L5859)。
-- **`[CITY-P1-4]` 边关要塞（`fortress`）被显式排除护城河、仅单层薄墙，且无水旱城/要塞/内陆帝都仍挂出「河畔港务工坊区」与「南岸临海·海岸边界」错误标签**
+- [x] **`[CITY-P1-4]` 边关要塞（`fortress`）被显式排除护城河、仅单层薄墙，且无水旱城/要塞/内陆帝都仍挂出「河畔港务工坊区」与「南岸临海·海岸边界」错误标签** *(✅ `v0.2.2` Wave 2 已修复：陆地与临海要塞 100% 配护城河/C 型引海河 + 棱堡 + `guardhouse`，0 贵族花园，0 无水港务误标)*
   - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3112)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3233)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5466-L5486)。
-- **`[CITY-P1-5]` 提示词与世界书解析器五大语义失真：① 剥离前缀丢失方位约束（“皇宫在城北高台”落入城中心偏南）；② 世界书匹配 `>=4` 条目即把“三千人小镇”吹成“繁华大城”，人物传记提一句“王都”即把边城误判为 `megacity`；③ 否定词 100% 反向穿透（“没有运河、没有皇宫”生成名为 `没有运河` 的街道与 `也没有皇宫` 地标）；④ 超 14 字地标从头部截字；⑤ 不识别 `十二/十五` 等复合中文数词**
+- [x] **`[CITY-P1-5]` 提示词与世界书解析器五大语义失真：① 剥离前缀丢失方位约束（“皇宫在城北高台”落入城中心偏南）；② 世界书匹配 `>=4` 条目即把“三千人小镇”吹成“繁华大城”，人物传记提一句“王都”即把边城误判为 `megacity`；③ 否定词 100% 反向穿透（“没有运河、没有皇宫”生成名为 `没有运河` 的街道与 `也没有皇宫` 地标）；④ 超 14 字地标从头部截字；⑤ 不识别 `十二/十五` 等复合中文数词** *(✅ `v0.2.2` Wave 2 已修复：8 方位全链路无损落位、否定作用域过滤、人口/聚落精准定级、尾中心语分类与保尾截断、28/28 复合中文数词解析)*
   - **代码位置**：[src/generators/cityBlueprintParser.ts](../src/generators/cityBlueprintParser.ts#L1589-L1641)、[src/generators/cityBlueprintParser.ts](../src/generators/cityBlueprintParser.ts#L2480-L2735)；[src/adapters/worldbookGeoIndexer.ts](../src/adapters/worldbookGeoIndexer.ts#L357)、[src/adapters/worldbookGeoIndexer.ts](../src/adapters/worldbookGeoIndexer.ts#L2846-L2858)。
-- **`[CITY-P2-1]` 城外道路出城门固定 `220u` 即在农田半空断头（首都东门外差 `800米` 到画布边）；`waterFeatureMode: 'river_island'`（河心岛）算完 `islandPolys` 后全库 `0` 行读取；初次潜入子图 `atlasTree.ts` 漏传 `cityScale` 短路巨都 `5.0 m/u` 比例尺**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3742-L3771)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5908-L5913)；[src/engine/atlasTree.ts](../src/engine/atlasTree.ts#L958-L965)。
+- [x] **`[CITY-P2-1]` 城外道路出城门固定 `220u` 即在农田半空断头（首都东门外差 `800米` 到画布边）；`waterFeatureMode: 'river_island'`（河心岛）算完 `islandPolys` 后全库 `0` 行读取；初次潜入子图 `atlasTree.ts` 漏传 `cityScale` 短路巨都 `5.0 m/u` 比例尺** *(✅ `v0.2.2` Wave 2 已修复：城外路抵边 `<= 2u`、`river_island` 双支流有桥街区启用、`atlasTree.ts` 透传 `cityScale`)*：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L3742-L3771)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5908-L5913)；[src/engine/atlasTree.ts](../src/engine/atlasTree.ts#L958-L965)。
 
 ---
 
@@ -226,10 +229,10 @@
    - 修复重置大世界秒删子地图、IndexedDB 存盘失败红灯提示、`Tab` 全局键盘劫持、4 套主题对比度、浮层碰撞与非地表层隔离；
    - 修复 `'smooth'` 笔刷桥接崩溃、`.worldmap.zip` 三重解压炸弹与 SHA-256 验签、WorldLoom 盲玩剧透与图集导回比例尺 `×1000`；
    - 修复 SVG / `4x` PNG 导出死锁 `LOD 1`、默认奇幻世界生成铁路、自定义多边形国家无法拾取与魔棒丢弃内洞、码头屋顶斜须与瓦片排线穿檐。
-2. **Batch 2 · 跨尺度地理对齐与非预设“买家秀”全聚落重塑（`Staged Refactor`）**：
-   - 支持北/东/西/南四向真实海湾、穿城河锚定、无墙城/海港外部主干道连通、跨河大桥与城门 `L1` 主干道汇聚、子图实时同步父图最新 `boundaryAnchors`；
-   - 废除 `town / airport / ruin / village` 共用 6 栋棚屋模板，补齐独立小镇（150–500 栋）、有机村落簇、空港跑道航站楼与要塞护城河内堡生成器；
-   - 修复 `1F/2F/3F/B1` 纵向台地 `radiusRatio` 累乘、底层基座避让与沿悬崖石阶升降口。
+2. [x] **Batch 2 / Wave 2（`v0.2.2` 已完工） · 跨尺度地理对齐与非预设“买家秀”全聚落重塑（`Staged Refactor`）**：
+   - 支持 360° 连续方位真实海湾、穿城河锚定、无墙城/海港外部主干道连通、跨河大桥与城门 `L1` 主干道汇聚、子图实时同步父图最新 `boundaryAnchors`、大世界防穿海/防穿自定义湖/防 X 交叉寻路与 2 点空线精准拾取；
+   - 废除 `town / airport / ruin / village` 共用 6 栋棚屋模板，补齐独立小镇（440 栋、兼容河流/海湾）、有机村落簇、空港跑道航站楼、断壁残垣废墟与陆海双态要塞护城河内堡生成器；
+   - 修复 `1F/2F/3F/B1` 纵向台地 `radiusRatio` 累乘、`1F` 石砌基座避让、`2F/3F/B1` 零地面路牌泄漏、`B1` 地下石廊与玄武岩穹顶，及世界书 8 方位/否定词/尾中心语/中文数词解析。
 3. **Batch 3 · 地形水系插值、多边形局部布尔、梯形街面房进化与运行时同源瘦身（`Staged Refactor` + 模块拆分）**：
    - Delaunay 三角网插值等高线、河流单调回拉与海岸裁剪、浮雕图章陆地蒙版、向心样条防公路入海、局部瓦片布尔裁剪；
    - 弯街梯形街面房、默认平行街道屋脊、消除城墙内裸米色死角与百米怪兽房、引入地形高程与主干道驱动分区；

@@ -905,13 +905,18 @@ describe('Phase 6 ③: Multi-tier SVG export, upright street labels, north ancho
         expect(svg).toContain('id="street-lower-tier-shadow"');
       }
 
-      // North external boundary anchor signpost leaves safe top clearance below floating top bar
+      // Ground-level 1F north external boundary anchor signpost leaves safe top clearance below floating top bar;
+      // upper 2F/3F terraces MUST NOT leak 1F ground-level gate plaques into mid-air (Wave 2 [CITY-P0-3]).
       const northAnchorTextRx =
         /<text id="label-anchor-ba_p6_north"[^>]*\sy="(\d+(?:\.\d+)?)"[^>]*>/;
       const anchorMatch = northAnchorTextRx.exec(svg);
-      expect(anchorMatch, `missing north boundary anchor text on ${check.layerId}`).not.toBeNull();
-      const northLabelY = Number(anchorMatch![1]);
-      expect(northLabelY).toBeGreaterThanOrEqual(80);
+      if (check.layerId === 'floor-1f') {
+        expect(anchorMatch, `missing north boundary anchor text on ${check.layerId}`).not.toBeNull();
+        const northLabelY = Number(anchorMatch![1]);
+        expect(northLabelY).toBeGreaterThanOrEqual(80);
+      } else {
+        expect(anchorMatch, `ground-level 1F north anchor must not leak onto ${check.layerId}`).toBeNull();
+      }
     }
 
     // Underground B1 SVG renders underworld cavern styling with zero outer wall

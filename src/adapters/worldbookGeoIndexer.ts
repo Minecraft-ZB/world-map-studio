@@ -29,10 +29,19 @@ import type {
   SculptBiomeZone,
   SculptElevationAnchor,
 } from '../engine';
-import { inferUrbanZoneArchetype } from '../generators/cityBlueprintParser';
+import {
+  extractCompassHint,
+  extractPopulationCount,
+  inferUrbanZoneArchetype,
+  maskNegatedClauses,
+  parseChineseNumeral,
+  smartTruncateLandmarkName,
+  stripPeripheralCityReferences,
+} from '../generators/cityBlueprintParser';
 import type {
   BBox,
   BiomeId,
+  CityCompassHint,
   CityLandmarkCategory,
   CityLandmarkRingHint,
   CityMorphology,
@@ -169,6 +178,7 @@ export interface WorldbookCityLandmarkHint {
   name: string;
   category: CityLandmarkCategory;
   ringHint?: CityLandmarkRingHint;
+  compassHint?: CityCompassHint;
   summary?: string;
   sourceEntryUid?: string;
 }
@@ -406,6 +416,77 @@ const GENERIC_NON_PLACE_WORDS = new Set([
   '系统',
   '规则',
 ]);
+
+/**
+ * Trailing head-noun rules checked FIRST on landmark names so compound names such as
+ * `"帝国皇家奥术炼金术师协会中央秘银大图书馆"` classify strictly by their facility head noun
+ * (`library`) rather than an earlier institutional modifier (`炼金` -> `alchemy_guild`).
+ */
+const LANDMARK_HEAD_SUFFIX_RULES: ReadonlyArray<{
+  category: CityLandmarkCategory;
+  re: RegExp;
+}> = [
+  {
+    category: 'library',
+    re: /(?:大图书馆|图书馆|档案馆|藏书阁|藏书楼|藏书馆|文献馆|书院|文库|博物院|博物馆|\blibrary|\barchive|\bmuseum)$/i,
+  },
+  {
+    category: 'alchemy_guild',
+    re: /(?:炼金术师公会|炼金师公会|炼金术公会|炼金公会|炼金工坊|炼金坊|炼金行|炼金塔|魔药工坊|药剂公会|秘药坊|秘药所|蒸馏塔|\balchemy\s*guild|\balchemist)$/i,
+  },
+  {
+    category: 'adventurer_guild',
+    re: /(?:冒险者公会|冒险家公会|冒险公会|佣兵公会|猎手公会|委托大厅|冒险大厅|冒险者行会|\badventurer\s*guild)$/i,
+  },
+  {
+    category: 'black_market',
+    re: /(?:黑市|暗市|地下市场|地下交易所|盗贼公会|刺客公会|暗影帮|地下帮|\bblack\s*market)$/i,
+  },
+  {
+    category: 'palace',
+    re: /(?:大议会厅|议会大厅|议会厅|市政大厅|市政厅|议政厅|议政宫|议政殿|总督府|总督宫|城主府|元老院|紫宸殿|太极殿|金銮殿|王宫|皇宫|帝宫|宫殿|大殿|正殿|王堡|内堡|主堡|城堡|\bpalace|\bcitadel|\bcastle|\bcapitol)$/i,
+  },
+  {
+    category: 'cathedral',
+    re: /(?:大教堂|大神殿|大圣堂|修道院|礼拜堂|圣殿|神殿|神庙|教堂|祭坛|圣堂|清真寺|寺院|\bcathedral|\btemple|\bshrine|\babbey)$/i,
+  },
+  {
+    category: 'academy',
+    re: /(?:魔法学院|奥术学院|蒸汽学院|皇家学院|学院|大学|学宫|法师塔|魔导塔|观星塔|星象塔|研究院|研究所|讲堂|学府|\bacademy|\buniversity|\bcollege|\bmage\s*tower)$/i,
+  },
+  {
+    category: 'harbor',
+    re: /(?:海港码头|港湾码头|货运码头|货栈码头|总码头|总港|码头|海港|港湾|船坞|造船厂|港务局|泊位|灯塔|渡口|\bharbor|\bharbour|\bdock|\bwharf|\bport)$/i,
+  },
+  {
+    category: 'station',
+    re: /(?:火车总站|铁路总站|火车站|列车站|蒸汽车站|枢纽站|轨道站|飞艇港|飞艇站|飞艇空港|航站楼|空港|车站|站台|机场|\bstation|\bterminal|\bairship)$/i,
+  },
+  {
+    category: 'market',
+    re: /(?:总商会|大商会|商会|大集市|大市场|大商市|集市|市场|市集|交易所|商馆|拍卖行|钱庄|银行|货栈|商行|百货行|\bmarket|\bbazaar|\bexchange|\bguildhall|\bbank)$/i,
+  },
+  {
+    category: 'smith',
+    re: /(?:铁匠铺|铁匠坊|锻造坊|锻造所|锻造厂|铁工坊|齿轮工坊|机械工坊|蒸汽工坊|工坊|熔炉|铸造厂|兵刃铺|武器店|护甲店|机械厂|工厂|车间|\bsmith|\bforge|\bfoundry|\bworkshop)$/i,
+  },
+  {
+    category: 'inn',
+    re: /(?:大客栈|大旅店|大饭店|旅店|客栈|旅馆|旅社|驿站|驿馆|宿驿|饭店|宾馆|\binn|\bhostel|\bhotel)$/i,
+  },
+  {
+    category: 'tavern',
+    re: /(?:老酒馆|酒馆|酒吧|酒肆|酒楼|酒家|茶馆|茶楼|酒坊|\btavern|\bpub|\bbar)$/i,
+  },
+  {
+    category: 'guardhouse',
+    re: /(?:卫戍营|卫戍所|卫兵所|城防营|守备营|警备所|治安所|巡检署|大兵营|兵营|军营|卫所|警局|瞭望哨|瞭望塔|哨塔|岗哨|监狱|地牢|\bbarracks|\bguardhouse|\bprison|\bgarrison)$/i,
+  },
+  {
+    category: 'hospital',
+    re: /(?:圣疗医院署|太医院署|医院署|医馆|医院|救济院|诊疗所|诊所|药堂|药铺|圣疗院|医署|\bhospital|\bclinic|\binfirmary)$/i,
+  },
+];
 
 const LANDMARK_CATEGORY_RULES: ReadonlyArray<{
   category: CityLandmarkCategory;
@@ -2036,12 +2117,33 @@ function stripRelationalReferencesForCategory(content: string): string {
     );
 }
 
+function stripNeighborLandmarkClausesForCompass(content: string): string {
+  return content
+    .replace(
+      /(?:连接|连通|衔接|通往|直通|通向|紧邻|毗邻|邻近|临近|跨过|横跨|俯瞰|遥望|远眺|面对|面向|对面是|对面为|隔壁是|隔壁为|旁边是|旁为|紧挨着?|背靠|面临|依傍|隔河相望|正对)[^。；;！？!?\r\n，,]{0,40}/g,
+      ' ',
+    )
+    .replace(
+      /(?:位于|坐落于|建于)(?!(?:全城|城[东西南北]|内城|外城|中城|宫城|东北|西北|东南|西南))[^。；;！？!?\r\n，,]{0,20}(?:旁|对面|隔壁|附近|以东|以西|以南|以北|脚下|之下|之上)/g,
+      ' ',
+    )
+    .replace(
+      /\b(?:connects?|connecting|connected\s+to|links?|linking|leading\s+to|adjacent\s+to|next\s+to|beside|overlooks?|overlooking|facing|opposite|across\s+from)\b[^.;!?\r\n,]{0,44}/gi,
+      ' ',
+    );
+}
+
 function inferLandmarkCategory(name: string, content: string): CityLandmarkCategory {
-  for (const rule of LANDMARK_CATEGORY_RULES) {
-    if (rule.re.test(name)) return rule.category;
+  const cleanName = name.trim().replace(/[（(][^()（）]*[）)]$/, '').trim();
+  // Priority 1: trailing facility head noun wins over mid-string institutional modifiers
+  for (const rule of LANDMARK_HEAD_SUFFIX_RULES) {
+    if (rule.re.test(cleanName)) return rule.category;
   }
-  // Anti-bleeding guard: strip relational phrases mentioning neighboring landmarks
-  // before scanning entry body text for category cues.
+  // Priority 2: broader substring match on the landmark name itself
+  for (const rule of LANDMARK_CATEGORY_RULES) {
+    if (rule.re.test(cleanName)) return rule.category;
+  }
+  // Priority 3: anti-bleeding guard before scanning entry body text for category cues
   const sanitizedContent = stripRelationalReferencesForCategory(content.slice(0, 320));
   for (const rule of LANDMARK_CATEGORY_RULES) {
     if (rule.re.test(sanitizedContent)) return rule.category;
@@ -2756,6 +2858,8 @@ export function queryWorldbookForCity(
   const combinedCorpus = matchedEntries
     .map((e) => `${e.cleanTitle}\n${e.content.slice(0, 12_000)}`)
     .join('\n');
+  const { positiveText: positiveCorpus, negatedSpans: corpusNegatedSpans } =
+    maskNegatedClauses(combinedCorpus);
 
   const isInlandNoSea =
     /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i.test(
@@ -2763,63 +2867,79 @@ export function queryWorldbookForCity(
     );
   const hasTerraceClue =
     /(?:台地|高地|阶梯|层台|台城|坡地|依山而建|高低错落|高差|起伏|丘陵|highland|terrace|hilltop|tiered)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     );
   const hasAqueductOrBridgeClue =
     /(?:绕经|引水渠|水渠|拱桥|石桥|跨河|渡口|支流|运河|河道|河畔|河岸|aqueduct|canal|arch\s*bridge)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     );
 
-  const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(combinedCorpus);
-  const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(combinedCorpus);
+  const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(positiveCorpus);
+  const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(positiveCorpus);
   const hasInnerRing = /(?:内环|内城|核心环|宫城|皇城|第三环|inner\s*(?:ring|wall)|palace\s*wall)/i.test(
-    combinedCorpus,
+    positiveCorpus,
   );
 
   let suggestedWallRings: CityWallRingCount | undefined;
-  if (
-    /(?:三重城墙|三环|三层城墙|三道城墙|外郭.*内城.*宫城|外环.*中环.*内环)/i.test(combinedCorpus) ||
-    (hasOuterRing && hasMidRing && hasInnerRing)
-  ) {
-    suggestedWallRings = 3;
-  } else if (
-    /(?:双重城墙|双环|两重城墙|两道城墙|外城.*内城)/i.test(combinedCorpus) ||
-    (hasOuterRing && hasInnerRing)
-  ) {
-    suggestedWallRings = 2;
-  } else if (/(?:无城墙|不设城墙|开放式城市|open\s*city)/i.test(combinedCorpus)) {
-    suggestedWallRings = 0;
-  } else if (/(?:城墙|城门|瓮城|城垣|石墙|city\s*wall)/i.test(combinedCorpus)) {
-    suggestedWallRings = 1;
+  const explicitWallRingMatch =
+    /([一二两双三四五六七八九十\d]+)\s*(?:重|道|环|圈|层)\s*(?:同心)?\s*(?:城墙|城郭|环墙|石墙)/.exec(
+      positiveCorpus,
+    );
+  if (explicitWallRingMatch) {
+    const rawTok = explicitWallRingMatch[1].trim();
+    const parsedRings = rawTok === '双' ? 2 : parseChineseNumeral(rawTok);
+    if (parsedRings !== undefined && parsedRings >= 1) {
+      suggestedWallRings = Math.min(3, Math.max(1, Math.round(parsedRings))) as CityWallRingCount;
+    }
+  }
+  if (suggestedWallRings === undefined) {
+    if (
+      /(?:三重城墙|三环|三层城墙|三道城墙|外郭.*内城.*宫城|外环.*中环.*内环)/i.test(positiveCorpus) ||
+      (hasOuterRing && hasMidRing && hasInnerRing)
+    ) {
+      suggestedWallRings = 3;
+    } else if (
+      /(?:双重城墙|双环|两重城墙|两道城墙|外城.*内城)/i.test(positiveCorpus) ||
+      (hasOuterRing && hasInnerRing)
+    ) {
+      suggestedWallRings = 2;
+    } else if (/(?:无城墙|没有城墙|不设城墙|并无城墙|未建城墙|开放式城市|open\s*city)/i.test(combinedCorpus)) {
+      suggestedWallRings = 0;
+    } else if (/(?:城墙|城门|瓮城|城垣|石墙|city\s*wall)/i.test(positiveCorpus)) {
+      suggestedWallRings = 1;
+    }
   }
 
   let suggestedWaterMode: CityWaterFeatureMode | undefined;
-  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(combinedCorpus)) {
+  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'canal_network';
-  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(combinedCorpus)) {
+  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'river_island';
   } else if (
     !isInlandNoSea &&
     /(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     )
   ) {
     suggestedWaterMode = 'coastal_harbor';
   } else if (
     hasAqueductOrBridgeClue ||
     /(?:穿城河|穿城大河|横贯.*河|流经.*城|跨河大桥|河畔|河岸|运河|码头|river|canal)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     )
   ) {
     suggestedWaterMode = 'through_river';
-  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(combinedCorpus)) {
+  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'moat_ring';
-  } else if (isInlandNoSea) {
+  } else if (
+    isInlandNoSea ||
+    corpusNegatedSpans.some((sp) => /(?:运河|河流|大河|河道|水系|护城河|canal|river)/i.test(sp))
+  ) {
     suggestedWaterMode = 'none';
   }
 
   let suggestedMorphology: CityMorphology | undefined;
-  if (/(?:棋盘|坊市|中轴对称|东西二市|方正城垣|imperial\s*grid)/i.test(combinedCorpus)) {
+  if (/(?:棋盘|坊市|中轴对称|东西二市|方正城垣|imperial\s*grid)/i.test(positiveCorpus)) {
     suggestedMorphology = 'imperial_grid';
   } else if (suggestedWaterMode === 'canal_network' || suggestedWaterMode === 'river_island') {
     suggestedMorphology = 'canal_venice';
@@ -2830,22 +2950,6 @@ export function queryWorldbookForCity(
   } else if (suggestedWallRings !== undefined && suggestedWallRings >= 1) {
     suggestedMorphology = 'organic_medieval';
   }
-
-  const suggestedCityScale: CityScaleTier =
-    totalMatchedCount >= 10 ||
-    /(?:巨都|帝都|大帝都|首都|王都|大都会|百万人口|超大城市|megacity)/i.test(combinedCorpus)
-      ? 'megacity'
-      : totalMatchedCount >= 4 || /(?:大城|重镇|首府|都市|grand\s*city)/i.test(combinedCorpus)
-        ? 'grand_city'
-        : 'town';
-
-  const suggestedProsperity: CityProsperityTier =
-    totalMatchedCount >= 12 ||
-    /(?:寸土寸金|繁华极盛|百万|商业总汇|世界中心|metropolis)/i.test(combinedCorpus)
-      ? 'metropolis'
-      : totalMatchedCount >= 4 || /(?:繁华|商贸|集市|热闹|商队|bustling)/i.test(combinedCorpus)
-        ? 'bustling'
-        : 'quiet';
 
   // Extract distinct districts, streets, and landmarks (with strict noise exclusion & verbose prefix cleaning)
   const districts: string[] = [];
@@ -2964,7 +3068,17 @@ export function queryWorldbookForCity(
   const addLandmark = (lm: WorldbookCityLandmarkHint) => {
     // Reject corrupted names with unmatched or literal bracket artifacts (e.g. "[px")
     if (/[[\]【】]/.test(lm.name)) return;
-    const cleanedName = cleanCityFeatureName(lm.name, {
+    // Prefer an explicit non-'center' directional cue in summary over an institutional "中央" ('center') in lm.name
+    const nameCompass = extractCompassHint(lm.name);
+    const summaryCompass = extractCompassHint(
+      stripNeighborLandmarkClausesForCompass(lm.summary ?? ''),
+    );
+    const detectedCompass =
+      lm.compassHint ??
+      (nameCompass && nameCompass !== 'center'
+        ? nameCompass
+        : summaryCompass ?? nameCompass);
+    let cleanedName = cleanCityFeatureName(lm.name, {
       cityNames: allCityPrefixVariants,
       parentPolity: inferredParentPolity,
       mode: 'landmark',
@@ -2987,6 +3101,10 @@ export function queryWorldbookForCity(
       /(?:官署|衙署|府|院|馆|阁|堂|殿|宫|楼|塔|坊|铺|站|营|署|所|市|行|庄|堡|祠|庙|寺|场|栈|厅|司|局|库|仓|门|关|台|苑|园|窑|厂|炉|港|坞|陵|墓|坛|祠)$/.test(
         cleanedName,
       );
+    // Smart semantic truncation for overly long authentic building names (never left-chop proper heads)
+    if (cleanedName.length > 14 && (hasPhysicalBuildingSuffix || lm.category !== 'custom')) {
+      cleanedName = smartTruncateLandmarkName(cleanedName, 14);
+    }
     if (
       cleanedName.length < 2 ||
       cleanedName.length > 14 ||
@@ -3004,6 +3122,7 @@ export function queryWorldbookForCity(
     landmarks.push({
       ...lm,
       name: cleanedName,
+      ...(detectedCompass ? { compassHint: detectedCompass } : {}),
     });
   };
 
@@ -3406,10 +3525,11 @@ export function queryWorldbookForCity(
         for (const rawItem of items) {
           if (landmarks.length >= 48) break;
           const cleanItem = sanitizeShortLandmarkToken(rawItem);
-          if (cleanItem.length < 2 || cleanItem.length > 16) continue;
+          if (cleanItem.length < 2 || cleanItem.length > 28) continue;
           if (/[[\]【】]/.test(cleanItem)) continue;
           if (isCityNoiseTitle(cleanItem)) continue;
           if (LINEAR_WONDER_SUFFIX_RE.test(cleanItem)) {
+            if (cleanItem.length > 16) continue;
             const itemEndpoints = extractStreetEndpointsFromText(rawItem);
             const itemDesc =
               /[（(]([^()（）]{3,140})[）)]/.exec(rawItem)?.[1]?.trim() ??
@@ -3422,8 +3542,9 @@ export function queryWorldbookForCity(
             });
             continue;
           }
-          if (cleanItem.length > 12) continue;
           const cat = inferLandmarkCategory(cleanItem, rawItem);
+          const hasHeadFacilityNoun = LANDMARK_HEAD_SUFFIX_RULES.some((r) => r.re.test(cleanItem));
+          if (cleanItem.length > 12 && !hasHeadFacilityNoun) continue;
           const itemRing =
             inferDistrictRingFromSemantics(cleanItem, rawItem) ??
             currentDistrictRing ??
@@ -3520,13 +3641,14 @@ export function queryWorldbookForCity(
       }
     }
 
-    // Scan entry text for named streets
+    // Scan entry text for named streets (negation-masked so "没有运河" never leaks as a street)
     if (streets.length < 28) {
+      const positiveEntryContent = maskNegatedClauses(entry.content).positiveText;
       let m: RegExpExecArray | null;
       STREET_NAME_EXTRACT_RE.lastIndex = 0;
-      while ((m = STREET_NAME_EXTRACT_RE.exec(entry.content)) !== null) {
+      while ((m = STREET_NAME_EXTRACT_RE.exec(positiveEntryContent)) !== null) {
         const snippet =
-          entry.content
+          positiveEntryContent
             .slice(m.index, m.index + m[0].length + 72)
             .split(/[。；;\r\n]/)[0] ?? '';
         const endpoints = extractStreetEndpointsFromText(snippet);
@@ -3538,6 +3660,124 @@ export function queryWorldbookForCity(
         if (streets.length >= 28) break;
       }
     }
+  }
+
+  // Classify target cityScale & prosperity strictly from primary target settlement descriptions
+  // (explicit population > explicit target settlement-kind head nouns > structural urban rings/districts).
+  // Never inflate a 3,000-pop frontier town merely because >= 4 landmark entries matched or an NPC
+  // biography mentions "年轻时曾游历王都" / "来自帝国首都"!
+  const primaryEntries = matchedEntries.filter((e) => {
+    const ct = stripCityMapSuffixes(e.cleanTitle) || e.cleanTitle;
+    const ctl = ct.toLowerCase();
+    const isDirectOverview = queryTargets.some((t) => {
+      const idx = ctl.indexOf(t.lower);
+      if (idx < 0) return false;
+      const tail = ctl.slice(idx + t.lower.length).trim();
+      return (
+        tail.length === 0 ||
+        /^[\s\-—–·：:/／]*(?:总览|概览|概要|全景|简介|布局|结构|城防|规划|城区|全貌|概况|介绍|完整设定|设定|overview|guide|layout)/i.test(
+          tail,
+        ) ||
+        (e.bucket === 'cities' && !/^[\s]*[-—–·：:/／]/.test(tail))
+      );
+    });
+    return isDirectOverview;
+  });
+  const scaleSourceEntries = primaryEntries.length > 0 ? primaryEntries : [matchedEntries[0]];
+  const targetAnchor = index.anchors.find((a) => targetKeySet.has(normalizeNameKey(a.name)));
+  const primaryRawText = [
+    ...scaleSourceEntries.map((e) => `${e.cleanTitle}\n${e.content.slice(0, 4000)}`),
+    targetAnchor ? `${targetAnchor.name} ${targetAnchor.rawCategory ?? ''} ${targetAnchor.summary ?? ''}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const primaryScaleText = stripPeripheralCityReferences(
+    maskNegatedClauses(primaryRawText).positiveText,
+  );
+
+  // Extract explicit population from primary target text first; fallback to target-anchored sentences
+  let targetPopulation = extractPopulationCount(primaryScaleText);
+  if (targetPopulation === undefined) {
+    const anchoredPopLines: string[] = [];
+    for (const e of matchedEntries) {
+      if (scaleSourceEntries.includes(e)) continue;
+      for (const line of e.content.split(/[。；;\r\n]+/)) {
+        if (
+          /(?:常住人口|总人口|全城人口|全镇人口|全村人口)/.test(line) ||
+          queryTargets.some((t) => line.toLowerCase().includes(t.lower))
+        ) {
+          anchoredPopLines.push(line);
+        }
+      }
+    }
+    if (anchoredPopLines.length > 0) {
+      targetPopulation = extractPopulationCount(
+        stripPeripheralCityReferences(maskNegatedClauses(anchoredPopLines.join('\n')).positiveText),
+      );
+    }
+  }
+
+  const SMALL_SETTLEMENT_HEAD_RE =
+    /(?:边陲小镇|边境小镇|山谷小镇|海滨小镇|贸易小镇|贸易镇|小渔村|渔村|山村|小村|村落|村庄|小镇|集镇|市镇|矿镇|驿镇|村镇|小城|县城|镇子|small\s*town|frontier\s*town|village|hamlet)/i;
+  const MEGACITY_HEAD_RE =
+    /(?:百万人口|巨都|巨型大都|巨型都市|帝都|大帝都|帝国首都|王国首都|首都|王都|国都|大都会|超大城市|超级都市|巨城|megacity|imperial\s*capital)/i;
+  const GRAND_CITY_HEAD_RE =
+    /(?:大城|重镇|首府|港都|大都|都城|皇城|都市|grand\s*city)/i;
+
+  const hasSmallSettlementHead = SMALL_SETTLEMENT_HEAD_RE.test(primaryScaleText);
+  const hasMegacityHead = MEGACITY_HEAD_RE.test(primaryScaleText);
+  const hasGrandCityHead = GRAND_CITY_HEAD_RE.test(primaryScaleText);
+
+  let suggestedCityScale: CityScaleTier;
+  if (targetPopulation !== undefined) {
+    if (targetPopulation >= 150_000) {
+      suggestedCityScale = 'megacity';
+    } else if (targetPopulation >= 15_000) {
+      suggestedCityScale = 'grand_city';
+    } else {
+      suggestedCityScale = 'town';
+    }
+  } else if (hasSmallSettlementHead && !hasMegacityHead) {
+    suggestedCityScale = 'town';
+  } else if (
+    (targetAnchor?.kind === 'town' || targetAnchor?.kind === 'village') &&
+    !hasMegacityHead
+  ) {
+    suggestedCityScale = 'town';
+  } else if (hasMegacityHead || targetAnchor?.kind === 'capital') {
+    suggestedCityScale = 'megacity';
+  } else if (hasGrandCityHead) {
+    suggestedCityScale = 'grand_city';
+  } else if (/(?:镇|村)$/.test(targetClean) && !/重镇$/.test(targetClean)) {
+    suggestedCityScale = 'town';
+  } else if (
+    suggestedWallRings === 3 ||
+    (districts.length >= 6 && (suggestedWallRings ?? 0) >= 2)
+  ) {
+    suggestedCityScale = 'megacity';
+  } else if (districts.length >= 2 || suggestedWallRings === 2) {
+    suggestedCityScale = 'grand_city';
+  } else {
+    suggestedCityScale = 'town';
+  }
+
+  let suggestedProsperity: CityProsperityTier;
+  if (suggestedCityScale === 'town') {
+    suggestedProsperity = /(?:繁华|商贸|集市|热闹|商队|贸易|bustling)/i.test(primaryScaleText)
+      ? 'bustling'
+      : 'quiet';
+  } else if (
+    suggestedCityScale === 'megacity' ||
+    /(?:寸土寸金|繁华极盛|百万|商业总汇|世界中心|metropolis)/i.test(primaryScaleText)
+  ) {
+    suggestedProsperity = 'metropolis';
+  } else if (
+    /(?:繁华|商贸|集市|热闹|商队|bustling)/i.test(primaryScaleText) ||
+    districts.length >= 3
+  ) {
+    suggestedProsperity = 'bustling';
+  } else {
+    suggestedProsperity = 'quiet';
   }
 
   // Build compact aggregatedText up to ~12,000 chars across ALL matched entries (up to maxEntries)
@@ -3599,7 +3839,8 @@ export function queryWorldbookForCity(
   const morphZh = suggestedMorphology === 'imperial_grid' ? '棋盘坊市格局' : '';
 
   const introPieces = [scaleZh, morphZh, wallZh, waterZh].filter(Boolean);
-  promptSegments.push(`${targetClean}是一座${introPieces.join('、')}的城市。`);
+  const introHeadNoun = suggestedCityScale === 'town' ? '市镇' : '城市';
+  promptSegments.push(`${targetClean}是一座${introPieces.join('、')}的${introHeadNoun}。`);
   if (isInlandNoSea) {
     promptSegments.push('内陆无海。');
   }
@@ -3672,14 +3913,29 @@ export function queryWorldbookForCity(
     },
   };
 
+  const COMPASS_PROMPT_PREFIX_ZH: Partial<Record<CityCompassHint, string>> = {
+    north: '城北的',
+    south: '城南的',
+    east: '城东的',
+    west: '城西的',
+    northeast: '城东北的',
+    northwest: '城西北的',
+    southeast: '城东南的',
+    southwest: '城西南的',
+  };
+
   const formatLandmarkToken = (lm: WorldbookCityLandmarkHint): string => {
     const baseName = lm.name.trim();
-    if (lm.category === 'custom') return baseName;
+    const compassPrefix =
+      lm.compassHint && lm.compassHint !== 'center'
+        ? (COMPASS_PROMPT_PREFIX_ZH[lm.compassHint] ?? '')
+        : '';
+    if (lm.category === 'custom') return `${compassPrefix}${baseName}`;
     const rule = parserKeywordCheck[lm.category];
-    if (rule.re.test(baseName)) return baseName;
+    if (rule.re.test(baseName)) return `${compassPrefix}${baseName}`;
     const maxBaseLen = Math.max(2, 14 - rule.cue.length);
     const trimmedBase = baseName.length > maxBaseLen ? baseName.slice(0, maxBaseLen) : baseName;
-    return `${trimmedBase}${rule.cue}`;
+    return `${compassPrefix}${trimmedBase}${rule.cue}`;
   };
 
   // Group landmarks by ringHint. Emit `general` FIRST (with `：` colon) BEFORE any ring clauses

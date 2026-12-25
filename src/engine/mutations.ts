@@ -74,7 +74,12 @@ import {
   stripClosingDuplicate,
 } from './geometry';
 import { createSimplex2D, fbm2D, type SimplexNoise2D } from './noise';
-import { buildAirLaneArc, findTerrainPath } from './pathfinding';
+import {
+  LandRoutePlanarGuard,
+  buildAirLaneArc,
+  findTerrainPath,
+  synthesizeNonCrossingLandPath,
+} from './pathfinding';
 import {
   mergeRealmPolygons,
   normalizeMultiPolygonWinding,
@@ -923,17 +928,89 @@ function executeSingleMutation(
 
       if (shouldAutoPath && fromSettle && toSettle) {
         const terrain = getPathfindingTerrainForDocument(doc);
-        const computed = findTerrainPath(
-          terrain,
-          fromSettle.position,
-          toSettle.position,
-          input.kind,
-          { allowFallback: true },
-        );
-        waypoints = computed ?? [
-          [fromSettle.position[0], fromSettle.position[1]],
-          [toSettle.position[0], toSettle.position[1]],
-        ];
+        if (input.kind === 'road' || input.kind === 'railway') {
+          const guard = new LandRoutePlanarGuard();
+          for (const existingRoute of doc.layers.routes) {
+            if (existingRoute.id === id || existingRoute.waypoints.length < 2) continue;
+            guard.addRoute({
+              fromId: existingRoute.fromId ?? null,
+              toId: existingRoute.toId ?? null,
+              startPos: existingRoute.waypoints[0],
+              endPos: existingRoute.waypoints[existingRoute.waypoints.length - 1],
+              waypoints: existingRoute.waypoints,
+              kind: existingRoute.kind,
+            });
+          }
+
+          let landCount = 0;
+          for (let i = 0; i < terrain.isLand.length; i += 1) {
+            if (terrain.isLand[i] === 1) landCount += 1;
+          }
+          const customGeo = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+            | CustomGeographyExtension
+            | undefined;
+          const hasUsableLand =
+            (!doc.view.backdrop && landCount > 20) ||
+            (customGeo?.hasSculptedTerrain === true && landCount > 20);
+          const pairHash =
+            (fromSettle.id.length * 73856093) ^ (toSettle.id.length * 19349663) ^ id.length;
+
+          let computed = synthesizeNonCrossingLandPath(
+            terrain,
+            hasUsableLand,
+            guard,
+            input.fromId ?? null,
+            input.toId ?? null,
+            fromSettle.position,
+            toSettle.position,
+            input.kind,
+            doc.coordinateSystem.width,
+            doc.coordinateSystem.height,
+            pairHash,
+            { allowWaterFallback: false },
+          );
+          if (!computed || computed.length < 2) {
+            computed = synthesizeNonCrossingLandPath(
+              terrain,
+              hasUsableLand,
+              guard,
+              input.fromId ?? null,
+              input.toId ?? null,
+              fromSettle.position,
+              toSettle.position,
+              input.kind,
+              doc.coordinateSystem.width,
+              doc.coordinateSystem.height,
+              pairHash,
+              { allowWaterFallback: true },
+            );
+          }
+          if (!computed || computed.length < 2) {
+            computed = findTerrainPath(
+              terrain,
+              fromSettle.position,
+              toSettle.position,
+              input.kind,
+              { allowFallback: true },
+            );
+          }
+          waypoints = computed ?? [
+            [fromSettle.position[0], fromSettle.position[1]],
+            [toSettle.position[0], toSettle.position[1]],
+          ];
+        } else {
+          const computed = findTerrainPath(
+            terrain,
+            fromSettle.position,
+            toSettle.position,
+            input.kind,
+            { allowFallback: true },
+          );
+          waypoints = computed ?? [
+            [fromSettle.position[0], fromSettle.position[1]],
+            [toSettle.position[0], toSettle.position[1]],
+          ];
+        }
       } else if (input.waypoints && input.waypoints.length >= 2) {
         waypoints = input.waypoints.map((p): Vec2 => [p[0], p[1]]);
       } else if (fromSettle && toSettle) {

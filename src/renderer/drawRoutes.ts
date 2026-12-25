@@ -59,8 +59,10 @@ export function computeRouteScaleComp(viewportScale: number): number {
 }
 
 /**
- * Smooths a polyline via gentle centripetal-like Catmull-Rom subdivision while
- * preserving exact endpoints. Returns original points when fewer than 3 vertices exist.
+ * Smooths a polyline via true centripetal Catmull-Rom (`alpha = 0.5`) Barry-Goldman
+ * subdivision with reflected natural endpoints, eliminating uniform-spline overshoot
+ * into bays/lakes and preventing cusps or self-intersections while preserving exact
+ * control vertices and endpoints.
  */
 export function smoothRoutePolyline(
   points: readonly Vec2[],
@@ -70,43 +72,95 @@ export function smoothRoutePolyline(
     return points.map((p) => [p[0], p[1]] as Vec2);
   }
 
-  const out: Vec2[] = [[points[0][0], points[0][1]]];
-  const n = points.length;
+  // Deduplicate consecutive coincident points while preserving exact first & last vertex
+  const clean: Vec2[] = [[points[0][0], points[0][1]]];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = clean[clean.length - 1];
+    const cur = points[i];
+    if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) > 1e-6) {
+      clean.push([cur[0], cur[1]]);
+    }
+  }
+  const origLast = points[points.length - 1];
+  if (clean.length === 1) {
+    return [
+      [points[0][0], points[0][1]],
+      [origLast[0], origLast[1]],
+    ];
+  }
+  clean[clean.length - 1] = [origLast[0], origLast[1]];
+  if (clean.length <= 2) {
+    return clean;
+  }
+
+  const out: Vec2[] = [[clean[0][0], clean[0][1]]];
+  const n = clean.length;
   const steps = Math.max(2, Math.min(8, subdivisions));
+  const EPS_DT = 1e-4;
+
+  const knotStep = (a: Vec2, b: Vec2): number => {
+    const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    // alpha = 0.5 => |b - a|^0.5 = sqrt(d)
+    return Math.max(EPS_DT, Math.sqrt(d));
+  };
 
   for (let i = 0; i < n - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[Math.min(n - 1, i + 2)];
+    const p1 = clean[i];
+    const p2 = clean[i + 1];
+    // Natural reflected phantom endpoints avoid zero-length end intervals & overshoot
+    const p0: Vec2 =
+      i > 0
+        ? clean[i - 1]
+        : [2 * p1[0] - p2[0], 2 * p1[1] - p2[1]];
+    const p3: Vec2 =
+      i + 2 < n
+        ? clean[i + 2]
+        : [2 * p2[0] - p1[0], 2 * p2[1] - p1[1]];
+
+    const t0 = 0;
+    const t1 = t0 + knotStep(p0, p1);
+    const t2 = t1 + knotStep(p1, p2);
+    const t3 = t2 + knotStep(p2, p3);
+
+    const inv10 = 1 / (t1 - t0);
+    const inv21 = 1 / (t2 - t1);
+    const inv32 = 1 / (t3 - t2);
+    const inv20 = 1 / (t2 - t0);
+    const inv31 = 1 / (t3 - t1);
 
     for (let s = 1; s <= steps; s += 1) {
-      const t = s / steps;
-      const t2 = t * t;
-      const t3 = t2 * t;
+      if (s === steps) {
+        out.push([p2[0], p2[1]]);
+        continue;
+      }
+      const t = t1 + (t2 - t1) * (s / steps);
 
-      const x =
-        0.5 *
-        (2 * p1[0] +
-          (-p0[0] + p2[0]) * t +
-          (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
-          (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
-      const y =
-        0.5 *
-        (2 * p1[1] +
-          (-p0[1] + p2[1]) * t +
-          (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
-          (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+      const a1x = ((t1 - t) * p0[0] + (t - t0) * p1[0]) * inv10;
+      const a1y = ((t1 - t) * p0[1] + (t - t0) * p1[1]) * inv10;
 
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        out.push([x, y]);
+      const a2x = ((t2 - t) * p1[0] + (t - t1) * p2[0]) * inv21;
+      const a2y = ((t2 - t) * p1[1] + (t - t1) * p2[1]) * inv21;
+
+      const a3x = ((t3 - t) * p2[0] + (t - t2) * p3[0]) * inv32;
+      const a3y = ((t3 - t) * p2[1] + (t - t2) * p3[1]) * inv32;
+
+      const b1x = ((t2 - t) * a1x + (t - t0) * a2x) * inv20;
+      const b1y = ((t2 - t) * a1y + (t - t0) * a2y) * inv20;
+
+      const b2x = ((t3 - t) * a2x + (t - t1) * a3x) * inv31;
+      const b2y = ((t3 - t) * a2y + (t - t1) * a3y) * inv31;
+
+      const cx = ((t2 - t) * b1x + (t - t1) * b2x) * inv21;
+      const cy = ((t2 - t) * b1y + (t - t1) * b2y) * inv21;
+
+      if (Number.isFinite(cx) && Number.isFinite(cy)) {
+        out.push([cx, cy]);
       }
     }
   }
 
   // Ensure exact terminal vertex
-  const last = points[n - 1];
-  out[out.length - 1] = [last[0], last[1]];
+  out[out.length - 1] = [origLast[0], origLast[1]];
   return out;
 }
 

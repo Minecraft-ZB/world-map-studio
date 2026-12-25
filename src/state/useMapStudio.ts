@@ -67,6 +67,7 @@ import {
   STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   applyMutation,
   buildRenderScene,
+  computeBoundaryAnchors,
   createAtlasManifest,
   createSnapshot,
   createUndoManager,
@@ -91,6 +92,7 @@ import {
   type PreferredRoadPair,
   type UndoRedoManager,
 } from '../engine';
+import { refreshChildNodeBoundaryAnchors } from '../engine/atlasTree';
 import {
   ALL_WMS_COMMAND_TYPES,
   applyUrlLayerVisibility,
@@ -1046,6 +1048,7 @@ export function buildCityBlueprintFromWorldbookQuery(
       size: meta?.defaultSize ?? 'medium',
       districtHint: meta?.defaultDistrict,
       ...(lm.ringHint ? { ringHint: lm.ringHint } : {}),
+      ...(lm.compassHint ? { compassHint: lm.compassHint } : {}),
       summary: lm.summary ?? meta?.defaultSummary,
     });
   }
@@ -6059,6 +6062,7 @@ export function useMapStudio(): UseMapStudioReturn {
         center: [currentVpState.center[0], currentVpState.center[1]],
         zoom: currentVpState.zoom,
       });
+      const prevActiveId = activeNodeIdRef.current;
       const savedCurrentDoc: MapDocumentV1 = {
         ...docRef.current,
         view: {
@@ -6068,12 +6072,47 @@ export function useMapStudio(): UseMapStudioReturn {
       };
       const updatedNodes: Record<string, MapDocumentV1> = {
         ...nodesByIdRef.current,
-        [activeNodeIdRef.current]: savedCurrentDoc,
+        [prevActiveId]: savedCurrentDoc,
       };
+
+      let effectiveTargetDoc = targetDoc;
+      let workingManifest = atlasManifestRef.current;
+      let refreshedAnchorCount = 0;
+      let anchorsSynced = false;
+
+      // Dynamically sync child boundaryAnchors when re-entering an already materialized child submap
+      const targetStub = workingManifest.nodes[nodeId];
+      if (targetStub?.parentNodeId && targetStub.parentAnchorRef) {
+        const parentDoc =
+          targetStub.parentNodeId === prevActiveId
+            ? savedCurrentDoc
+            : updatedNodes[targetStub.parentNodeId];
+        if (parentDoc) {
+          const parentScene =
+            targetStub.parentNodeId === prevActiveId
+              ? sceneRef.current
+              : buildRenderScene(parentDoc);
+          const refreshed = refreshChildNodeBoundaryAnchors(
+            workingManifest,
+            parentDoc,
+            parentScene,
+            nodeId,
+            targetDoc,
+          );
+          if (refreshed.changed) {
+            workingManifest = refreshed.manifest;
+            effectiveTargetDoc = refreshed.document;
+            updatedNodes[nodeId] = effectiveTargetDoc;
+            refreshedAnchorCount = refreshed.boundaryAnchors.length;
+            anchorsSynced = true;
+          }
+        }
+      }
+
       nodesByIdRef.current = updatedNodes;
 
       const updatedManifest: AtlasManifest = {
-        ...atlasManifestRef.current,
+        ...workingManifest,
         activeNodeId: nodeId,
         updatedAt: new Date().toISOString(),
       };
@@ -6082,20 +6121,22 @@ export function useMapStudio(): UseMapStudioReturn {
 
       let nodeUndo = undoManagersByNodeRef.current.get(nodeId);
       if (!nodeUndo) {
-        nodeUndo = createUndoManager(targetDoc, 50);
+        nodeUndo = createUndoManager(effectiveTargetDoc, 50);
         undoManagersByNodeRef.current.set(nodeId, nodeUndo);
+      } else if (anchorsSynced) {
+        nodeUndo.push(effectiveTargetDoc);
       }
       undoManagerRef.current = nodeUndo;
 
-      const nextScene = buildRenderScene(targetDoc);
-      docRef.current = targetDoc;
+      const nextScene = buildRenderScene(effectiveTargetDoc);
+      docRef.current = effectiveTargetDoc;
       sceneRef.current = nextScene;
       revisionRef.current += 1;
 
       setAtlasManifest(updatedManifest);
       setNodesById(updatedNodes);
       setActiveNodeId(nodeId);
-      setDocument(targetDoc);
+      setDocument(effectiveTargetDoc);
       setScene(nextScene);
       setRevision(revisionRef.current);
       setSelection(null);
@@ -6122,7 +6163,7 @@ export function useMapStudio(): UseMapStudioReturn {
       clearLiveBackdropReference();
       setBackdropImportState({ stage: 'idle', percent: 0 });
       syncUndoFlags();
-      syncRealmBrushDefault(targetDoc);
+      syncRealmBrushDefault(effectiveTargetDoc);
 
       // Restore remembered viewport center/zoom (e.g. parent overworld zoom) or fit on first visit
       const vp = viewportRef.current;
@@ -6136,8 +6177,8 @@ export function useMapStudio(): UseMapStudioReturn {
       ) {
         const vw = Math.max(120, vp.viewportWidth || 1280);
         const vh = Math.max(120, vp.viewportHeight || 720);
-        const targetLayer = resolveActiveZLayer(targetDoc);
-        const targetBd = resolveActiveBackdrop(targetDoc, targetLayer);
+        const targetLayer = resolveActiveZLayer(effectiveTargetDoc);
+        const targetBd = resolveActiveBackdrop(effectiveTargetDoc, targetLayer);
         const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
         const maxZ = computeDynamicMaxZoom(
           nextScene.width,
@@ -6171,8 +6212,14 @@ export function useMapStudio(): UseMapStudioReturn {
         );
         animateViewportTo(fitted, true);
       }
-      hydrateBackdropForDoc(targetDoc);
-      scheduleAutoSave(targetDoc);
+      hydrateBackdropForDoc(effectiveTargetDoc);
+      scheduleAutoSave(effectiveTargetDoc);
+      if (anchorsSynced && targetStub) {
+        showToast(
+          `父级路网/水系已变更，已同步「${targetStub.title}」的 ${refreshedAnchorCount} 处外部路口（点击「重塑城池 / 换种子重摇」可按新路口重排城门）`,
+          'info',
+        );
+      }
     },
     [
       animateViewportTo,
@@ -6603,12 +6650,28 @@ export function useMapStudio(): UseMapStudioReturn {
       const atlasExt = prevTargetDoc.extensions['wms.atlas'] as
         | { boundaryAnchors?: typeof sceneRef.current.boundaryAnchors }
         | undefined;
-      const boundaryAnchors = deepClone(
-        (isActiveTarget ? sceneRef.current.boundaryAnchors : undefined) ??
-          targetStub?.boundaryAnchors ??
-          atlasExt?.boundaryAnchors ??
-          [],
-      );
+      // ALWAYS recompute fresh boundaryAnchors from current parent map on reshape/reroll
+      // rather than deep-cloning potentially stale old anchors!
+      const childBounds = {
+        width: prevTargetDoc.coordinateSystem.width,
+        height: prevTargetDoc.coordinateSystem.height,
+      };
+      const boundaryAnchors =
+        parentDoc && targetStub?.parentAnchorRef
+          ? computeBoundaryAnchors(
+              parentDoc,
+              targetStub.parentNodeId === activeNodeIdRef.current
+                ? sceneRef.current
+                : buildRenderScene(parentDoc),
+              targetStub.parentAnchorRef,
+              childBounds,
+            )
+          : deepClone(
+              (isActiveTarget ? sceneRef.current.boundaryAnchors : undefined) ??
+                targetStub?.boundaryAnchors ??
+                atlasExt?.boundaryAnchors ??
+                [],
+            );
 
       const savedBlueprint = prevTargetDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
         | unknown
@@ -6623,9 +6686,10 @@ export function useMapStudio(): UseMapStudioReturn {
           : undefined;
 
       const nextSeed = opts.seed?.trim() || generateRandomSeed();
+      const effectiveEraPreset = parentDoc?.view.eraPreset ?? prevTargetDoc.view.eraPreset;
       const resolvedTheme = resolveProceduralCityTheme(
         prevTargetDoc.view.themeId,
-        parentDoc?.view.eraPreset ?? prevTargetDoc.view.eraPreset,
+        effectiveEraPreset,
       );
       const resolvedTitle =
         opts.blueprint?.title?.trim() || prevTargetDoc.meta.title;
@@ -6642,11 +6706,9 @@ export function useMapStudio(): UseMapStudioReturn {
         worldKey: targetStub?.worldKey ?? 'main',
         atlasId: curManifest.atlasId,
         settlementKind,
+        ...(effectiveEraPreset !== undefined ? { eraPreset: effectiveEraPreset } : {}),
         ...(effectiveBlueprint ? { cityBlueprint: effectiveBlueprint } : {}),
-        childBounds: {
-          width: prevTargetDoc.coordinateSystem.width,
-          height: prevTargetDoc.coordinateSystem.height,
-        },
+        childBounds,
       });
 
       // Preserve document ID, eraPreset & atlas linkage losslessly

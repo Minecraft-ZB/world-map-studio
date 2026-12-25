@@ -30,6 +30,7 @@ import {
   pointInPolygon,
   pointInPolygonWithHoles,
   pointToSegmentDistance,
+  stripClosingDuplicate,
 } from './geometry';
 import { MinHeap } from './heap';
 import { generateRouteName, generateSettlementName } from './names';
@@ -43,6 +44,16 @@ export interface PathfindingTerrain {
   isShallow: Uint8Array;
   biomes: readonly BiomeId[];
   seaLevel: number;
+  /** Optional smoothed landmass coastline polygons (open rings) for bay-cut & sea-lane guards. */
+  landPolygons?: readonly Vec2[][];
+  /** Optional procedural + custom lake polygons (open rings) for strict lake avoidance. */
+  lakePolygons?: readonly Vec2[][];
+}
+
+export interface ForbiddenRouteCorridor {
+  smoothed: readonly Vec2[];
+  bbox: BBox;
+  sharedAnchors: readonly Vec2[];
 }
 
 export interface FindTerrainPathOptions {
@@ -51,6 +62,1172 @@ export interface FindTerrainPathOptions {
   avoidCells?: ReadonlySet<number>;
   /** Extra distance multiplier added when stepping onto an avoided cell (default 35). */
   avoidPenalty?: number;
+  /** When true, cells in `avoidCells` are strictly impassable (Infinity) in strict pass. */
+  hardAvoidCells?: boolean;
+  /** Optional existing route corridors whose interior segments Voronoi edges may not cross. */
+  forbiddenRoutes?: readonly ForbiddenRouteCorridor[];
+  /** Optional O(1) spatial-grid edge crossing predicate used during A* expansion. */
+  forbiddenEdgeCheck?: (a: Vec2, b: Vec2, checkTargetProximityPt?: Vec2) => boolean;
+  /** Optional set of Voronoi cells along/adjacent to existing trunks for gentle Y-merging reuse discount. */
+  preferredCorridorCells?: ReadonlySet<number>;
+  /** Cost multiplier (< 1) applied on `preferredCorridorCells` (default 0.80). */
+  corridorDiscount?: number;
+  /** Skip Chaikin smoothing (useful when retrying around tight crossing/coastal corridors). */
+  skipChaikin?: boolean;
+}
+
+/**
+ * Pure engine-side centripetal Catmull-Rom (`alpha = 0.5`) matching `smoothRoutePolyline`
+ * in `src/renderer/drawRoutes.ts` bit-for-bit, keeping zero cross-layer imports.
+ */
+export function smoothCentripetalPolyline(
+  points: readonly Vec2[],
+  subdivisions = 4,
+): Vec2[] {
+  if (points.length <= 2) {
+    return points.map((p) => [p[0], p[1]] as Vec2);
+  }
+
+  const clean: Vec2[] = [[points[0][0], points[0][1]]];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = clean[clean.length - 1];
+    const cur = points[i];
+    if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) > 1e-6) {
+      clean.push([cur[0], cur[1]]);
+    }
+  }
+  const origLast = points[points.length - 1];
+  if (clean.length === 1) {
+    return [
+      [points[0][0], points[0][1]],
+      [origLast[0], origLast[1]],
+    ];
+  }
+  clean[clean.length - 1] = [origLast[0], origLast[1]];
+  if (clean.length <= 2) {
+    return clean;
+  }
+
+  const out: Vec2[] = [[clean[0][0], clean[0][1]]];
+  const n = clean.length;
+  const steps = Math.max(2, Math.min(8, subdivisions));
+  const EPS_DT = 1e-4;
+
+  const knotStep = (a: Vec2, b: Vec2): number =>
+    Math.max(EPS_DT, Math.sqrt(Math.hypot(b[0] - a[0], b[1] - a[1])));
+
+  for (let i = 0; i < n - 1; i += 1) {
+    const p1 = clean[i];
+    const p2 = clean[i + 1];
+    const p0: Vec2 =
+      i > 0 ? clean[i - 1] : [2 * p1[0] - p2[0], 2 * p1[1] - p2[1]];
+    const p3: Vec2 =
+      i + 2 < n ? clean[i + 2] : [2 * p2[0] - p1[0], 2 * p2[1] - p1[1]];
+
+    const t0 = 0;
+    const t1 = t0 + knotStep(p0, p1);
+    const t2 = t1 + knotStep(p1, p2);
+    const t3 = t2 + knotStep(p2, p3);
+
+    const inv10 = 1 / (t1 - t0);
+    const inv21 = 1 / (t2 - t1);
+    const inv32 = 1 / (t3 - t2);
+    const inv20 = 1 / (t2 - t0);
+    const inv31 = 1 / (t3 - t1);
+
+    for (let s = 1; s <= steps; s += 1) {
+      if (s === steps) {
+        out.push([p2[0], p2[1]]);
+        continue;
+      }
+      const t = t1 + (t2 - t1) * (s / steps);
+
+      const a1x = ((t1 - t) * p0[0] + (t - t0) * p1[0]) * inv10;
+      const a1y = ((t1 - t) * p0[1] + (t - t0) * p1[1]) * inv10;
+      const a2x = ((t2 - t) * p1[0] + (t - t1) * p2[0]) * inv21;
+      const a2y = ((t2 - t) * p1[1] + (t - t1) * p2[1]) * inv21;
+      const a3x = ((t3 - t) * p2[0] + (t - t2) * p3[0]) * inv32;
+      const a3y = ((t3 - t) * p2[1] + (t - t2) * p3[1]) * inv32;
+
+      const b1x = ((t2 - t) * a1x + (t - t0) * a2x) * inv20;
+      const b1y = ((t2 - t) * a1y + (t - t0) * a2y) * inv20;
+      const b2x = ((t3 - t) * a2x + (t - t1) * a3x) * inv31;
+      const b2y = ((t3 - t) * a2y + (t - t1) * a3y) * inv31;
+
+      const cx = ((t2 - t) * b1x + (t - t1) * b2x) * inv21;
+      const cy = ((t2 - t) * b1y + (t - t1) * b2y) * inv21;
+
+      if (Number.isFinite(cx) && Number.isFinite(cy)) {
+        out.push([cx, cy]);
+      }
+    }
+  }
+
+  out[out.length - 1] = [origLast[0], origLast[1]];
+  return out;
+}
+
+/**
+ * Computes the exact elevated parabolic air-lane arc polyline matching
+ * `buildAirLaneGeometry(waypoints).airArc` in `src/renderer/drawRoutes.ts`.
+ */
+export function computeAirLaneArcPolyline(waypoints: readonly Vec2[]): Vec2[] {
+  if (waypoints.length < 2) {
+    return waypoints.map((p) => [p[0], p[1]] as Vec2);
+  }
+  const start = waypoints[0];
+  const end = waypoints[waypoints.length - 1];
+  const chordDx = end[0] - start[0];
+  const chordDy = end[1] - start[1];
+  const chordLen = Math.hypot(chordDx, chordDy);
+
+  let maxDeviation = 0;
+  if (waypoints.length > 2 && chordLen > 1e-4) {
+    for (let i = 1; i < waypoints.length - 1; i += 1) {
+      const px = waypoints[i][0] - start[0];
+      const py = waypoints[i][1] - start[1];
+      const cross = Math.abs(px * chordDy - py * chordDx) / chordLen;
+      if (cross > maxDeviation) maxDeviation = cross;
+    }
+  }
+
+  if (waypoints.length === 2 || maxDeviation < Math.max(4, chordLen * 0.025)) {
+    const airArc: Vec2[] = [];
+    for (let i = 0; i < waypoints.length - 1; i += 1) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const lift = Math.min(72, Math.max(16, segLen * 0.17));
+      const mx = (a[0] + b[0]) * 0.5;
+      const my = (a[1] + b[1]) * 0.5 - lift;
+      const steps = 14;
+      for (let s = 0; s < steps; s += 1) {
+        const t = s / steps;
+        const omt = 1 - t;
+        airArc.push([
+          omt * omt * a[0] + 2 * omt * t * mx + t * t * b[0],
+          omt * omt * a[1] + 2 * omt * t * my + t * t * b[1],
+        ]);
+      }
+    }
+    airArc.push([end[0], end[1]]);
+    return airArc;
+  }
+
+  return smoothCentripetalPolyline(waypoints, 4);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Coastal & Lakeshore Polygon Envelope Helpers                               */
+/* -------------------------------------------------------------------------- */
+
+function openPolygonRing(ring: readonly Vec2[]): Vec2[] {
+  return stripClosingDuplicate(ring);
+}
+
+function pointInBBox(pt: Vec2, bb: BBox, pad = 0): boolean {
+  return (
+    pt[0] >= bb[0] - pad &&
+    pt[0] <= bb[2] + pad &&
+    pt[1] >= bb[1] - pad &&
+    pt[1] <= bb[3] + pad
+  );
+}
+
+function closestPointOnPolygonBoundary(
+  pt: Vec2,
+  ring: readonly Vec2[],
+): { point: Vec2; dist: number; edgeA: Vec2; edgeB: Vec2 } {
+  let bestDist = Infinity;
+  let bestPt: Vec2 = [pt[0], pt[1]];
+  let bestA: Vec2 = ring[0] ?? [pt[0], pt[1]];
+  let bestB: Vec2 = ring[1] ?? bestA;
+  const n = ring.length;
+
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const vx = b[0] - a[0];
+    const vy = b[1] - a[1];
+    const lenSq = vx * vx + vy * vy;
+    let qx = a[0];
+    let qy = a[1];
+    if (lenSq > 1e-12) {
+      const t = clamp(((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / lenSq, 0, 1);
+      qx = a[0] + t * vx;
+      qy = a[1] + t * vy;
+    }
+    const d = Math.hypot(pt[0] - qx, pt[1] - qy);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPt = [qx, qy];
+      bestA = a;
+      bestB = b;
+    }
+  }
+
+  return { point: bestPt, dist: bestDist, edgeA: bestA, edgeB: bestB };
+}
+
+function isPointInAnyPolygon(
+  pt: Vec2,
+  polys: readonly Vec2[][],
+  bboxes: readonly BBox[],
+): number {
+  for (let i = 0; i < polys.length; i += 1) {
+    if (!pointInBBox(pt, bboxes[i])) continue;
+    if (pointInPolygon(pt, polys[i])) return i;
+  }
+  return -1;
+}
+
+function minBoundaryDistanceToPolygons(
+  pt: Vec2,
+  polys: readonly Vec2[][],
+  bboxes: readonly BBox[],
+): { polyIdx: number; dist: number; point: Vec2; edgeA: Vec2; edgeB: Vec2 } {
+  let bestPolyIdx = -1;
+  let bestDist = Infinity;
+  let bestPt: Vec2 = [pt[0], pt[1]];
+  let bestA: Vec2 = [pt[0], pt[1]];
+  let bestB: Vec2 = [pt[0], pt[1]];
+
+  for (let i = 0; i < polys.length; i += 1) {
+    const bb = bboxes[i];
+    const dx = pt[0] < bb[0] ? bb[0] - pt[0] : pt[0] > bb[2] ? pt[0] - bb[2] : 0;
+    const dy = pt[1] < bb[1] ? bb[1] - pt[1] : pt[1] > bb[3] ? pt[1] - bb[3] : 0;
+    if (Math.hypot(dx, dy) >= bestDist) continue;
+    const hit = closestPointOnPolygonBoundary(pt, polys[i]);
+    if (hit.dist < bestDist) {
+      bestDist = hit.dist;
+      bestPolyIdx = i;
+      bestPt = hit.point;
+      bestA = hit.edgeA;
+      bestB = hit.edgeB;
+    }
+  }
+  return { polyIdx: bestPolyIdx, dist: bestDist, point: bestPt, edgeA: bestA, edgeB: bestB };
+}
+
+function segmentEntersAnyPolygon(
+  a: Vec2,
+  b: Vec2,
+  polys: readonly Vec2[][],
+  bboxes: readonly BBox[],
+): boolean {
+  const segMinX = a[0] < b[0] ? a[0] : b[0];
+  const segMaxX = a[0] > b[0] ? a[0] : b[0];
+  const segMinY = a[1] < b[1] ? a[1] : b[1];
+  const segMaxY = a[1] > b[1] ? a[1] : b[1];
+
+  for (let p = 0; p < polys.length; p += 1) {
+    const bb = bboxes[p];
+    if (segMaxX < bb[0] || segMinX > bb[2] || segMaxY < bb[1] || segMinY > bb[3]) {
+      continue;
+    }
+    const poly = polys[p];
+    for (const t of [0.25, 0.5, 0.75]) {
+      const mx = a[0] + (b[0] - a[0]) * t;
+      const my = a[1] + (b[1] - a[1]) * t;
+      if (pointInPolygon([mx, my], poly)) return true;
+    }
+    const n = poly.length;
+    for (let i = 0; i < n; i += 1) {
+      if (segmentsStrictlyIntersect(a, b, poly[i], poly[(i + 1) % n])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function samplePolylineFixedStep(
+  pts: readonly Vec2[],
+  stepUnits: number,
+  endpointTrimUnits: number,
+): Array<{ point: Vec2; along: number }> {
+  let total = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    total += dist(pts[i - 1], pts[i]);
+  }
+  if (total <= endpointTrimUnits * 2 + 1) return [];
+
+  const samples: Array<{ point: Vec2; along: number }> = [];
+  let acc = 0;
+  let nextTarget = endpointTrimUnits;
+  const maxTarget = total - endpointTrimUnits;
+
+  for (let i = 1; i < pts.length; i += 1) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const segLen = dist(a, b);
+    if (segLen < 1e-6) continue;
+    while (nextTarget <= acc + segLen && nextTarget <= maxTarget) {
+      const t = (nextTarget - acc) / segLen;
+      samples.push({
+        point: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        along: nextTarget,
+      });
+      nextTarget += stepUnits;
+    }
+    acc += segLen;
+  }
+  return samples;
+}
+
+function computePolygonCentroidApprox(ring: readonly Vec2[]): Vec2 {
+  if (ring.length === 0) return [0, 0];
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < ring.length; i += 1) {
+    sx += ring[i][0];
+    sy += ring[i][1];
+  }
+  return [sx / ring.length, sy / ring.length];
+}
+
+function pullPointToSafeLand(
+  pt: Vec2,
+  violation: { kind: 'lake'; polyIdx: number } | { kind: 'ocean' },
+  terrain: PathfindingTerrain,
+  landPolys: readonly Vec2[][],
+  landBBoxes: readonly BBox[],
+  lakePolys: readonly Vec2[][],
+  lakeBBoxes: readonly BBox[],
+): Vec2 | null {
+  const w = terrain.mesh.width;
+  const h = terrain.mesh.height;
+
+  const isSafe = (cand: Vec2, requireLakeMargin = 3.0): boolean => {
+    if (cand[0] < 2 || cand[0] > w - 2 || cand[1] < 2 || cand[1] > h - 2) {
+      return false;
+    }
+    if (lakePolys.length > 0) {
+      if (isPointInAnyPolygon(cand, lakePolys, lakeBBoxes) >= 0) return false;
+      if (requireLakeMargin > 0) {
+        const lakeHit = minBoundaryDistanceToPolygons(cand, lakePolys, lakeBBoxes);
+        if (lakeHit.dist < requireLakeMargin) return false;
+      }
+    }
+    if (landPolys.length > 0) {
+      if (isPointInAnyPolygon(cand, landPolys, landBBoxes) < 0) return false;
+    }
+    return true;
+  };
+
+  if (violation.kind === 'lake') {
+    const poly = lakePolys[violation.polyIdx];
+    const hit = closestPointOnPolygonBoundary(pt, poly);
+    const ex = hit.edgeB[0] - hit.edgeA[0];
+    const ey = hit.edgeB[1] - hit.edgeA[1];
+    const eLen = Math.hypot(ex, ey);
+    const dirs: Vec2[] = [];
+    if (eLen > 1e-5) {
+      const n1: Vec2 = [-ey / eLen, ex / eLen];
+      const n2: Vec2 = [ey / eLen, -ex / eLen];
+      if (!pointInPolygon([hit.point[0] + n1[0] * 2, hit.point[1] + n1[1] * 2], poly)) {
+        dirs.push(n1);
+      }
+      if (!pointInPolygon([hit.point[0] + n2[0] * 2, hit.point[1] + n2[1] * 2], poly)) {
+        dirs.push(n2);
+      }
+    }
+    const c = computePolygonCentroidApprox(poly);
+    const rx = hit.point[0] - c[0];
+    const ry = hit.point[1] - c[1];
+    const rLen = Math.hypot(rx, ry);
+    if (rLen > 1e-4) dirs.push([rx / rLen, ry / rLen]);
+
+    for (const dir of dirs) {
+      for (const offset of [7, 13, 21, 32, 46]) {
+        const cand: Vec2 = [
+          clamp(hit.point[0] + dir[0] * offset, 3, w - 3),
+          clamp(hit.point[1] + dir[1] * offset, 3, h - 3),
+        ];
+        if (isSafe(cand, 3.0)) return cand;
+      }
+    }
+    for (const dir of dirs) {
+      for (const offset of [4, 10, 18, 28]) {
+        const cand: Vec2 = [
+          clamp(hit.point[0] + dir[0] * offset, 3, w - 3),
+          clamp(hit.point[1] + dir[1] * offset, 3, h - 3),
+        ];
+        if (isSafe(cand, 0)) return cand;
+      }
+    }
+  } else {
+    // Ocean / bay dip: pull perpendicularly inward into nearest landmass polygon
+    const hit = minBoundaryDistanceToPolygons(pt, landPolys, landBBoxes);
+    if (hit.polyIdx >= 0) {
+      const poly = landPolys[hit.polyIdx];
+      const ex = hit.edgeB[0] - hit.edgeA[0];
+      const ey = hit.edgeB[1] - hit.edgeA[1];
+      const eLen = Math.hypot(ex, ey);
+      const dirs: Vec2[] = [];
+      if (eLen > 1e-5) {
+        const n1: Vec2 = [-ey / eLen, ex / eLen];
+        const n2: Vec2 = [ey / eLen, -ex / eLen];
+        if (pointInPolygon([hit.point[0] + n1[0] * 2.5, hit.point[1] + n1[1] * 2.5], poly)) {
+          dirs.push(n1);
+        }
+        if (pointInPolygon([hit.point[0] + n2[0] * 2.5, hit.point[1] + n2[1] * 2.5], poly)) {
+          dirs.push(n2);
+        }
+      }
+      const dx = hit.point[0] - pt[0];
+      const dy = hit.point[1] - pt[1];
+      const dLen = Math.hypot(dx, dy);
+      if (dLen > 1e-4) dirs.push([dx / dLen, dy / dLen]);
+
+      for (const dir of dirs) {
+        for (const offset of [6, 12, 20, 30, 42]) {
+          const cand: Vec2 = [
+            clamp(hit.point[0] + dir[0] * offset, 3, w - 3),
+            clamp(hit.point[1] + dir[1] * offset, 3, h - 3),
+          ];
+          if (isSafe(cand, 2.0)) return cand;
+        }
+      }
+      for (const dir of dirs) {
+        for (const offset of [3, 8, 15]) {
+          const cand: Vec2 = [
+            clamp(hit.point[0] + dir[0] * offset, 3, w - 3),
+            clamp(hit.point[1] + dir[1] * offset, 3, h - 3),
+          ];
+          if (isSafe(cand, 0)) return cand;
+        }
+      }
+    }
+  }
+
+  // Fallback: nearest safe land Voronoi cell center within 2 hops
+  const nearCid = terrain.mesh.findCell(pt[0], pt[1]);
+  if (nearCid >= 0) {
+    const visited = new Set<number>([nearCid]);
+    let frontier = [nearCid];
+    let bestCand: Vec2 | null = null;
+    let bestD = Infinity;
+    for (let hop = 0; hop <= 2 && frontier.length > 0; hop += 1) {
+      const nextFrontier: number[] = [];
+      for (const cid of frontier) {
+        if (terrain.isLand[cid] === 1 && terrain.isLake[cid] === 0) {
+          const cand: Vec2 = [terrain.mesh.points[cid * 2], terrain.mesh.points[cid * 2 + 1]];
+          if (isSafe(cand, 0)) {
+            const d = dist(pt, cand);
+            if (d < bestD) {
+              bestD = d;
+              bestCand = cand;
+            }
+          }
+        }
+        for (const nb of terrain.mesh.cellNeighbors[cid]) {
+          if (!visited.has(nb)) {
+            visited.add(nb);
+            nextFrontier.push(nb);
+          }
+        }
+      }
+      if (bestCand) return bestCand;
+      frontier = nextFrontier;
+    }
+  }
+  return null;
+}
+
+function pullPointToOpenSea(
+  pt: Vec2,
+  polyIdx: number,
+  terrain: PathfindingTerrain,
+  landPolys: readonly Vec2[][],
+  landBBoxes: readonly BBox[],
+): Vec2 | null {
+  const w = terrain.mesh.width;
+  const h = terrain.mesh.height;
+  const poly = landPolys[polyIdx];
+  const hit = closestPointOnPolygonBoundary(pt, poly);
+
+  const isOceanSafe = (cand: Vec2): boolean => {
+    if (cand[0] < 2 || cand[0] > w - 2 || cand[1] < 2 || cand[1] > h - 2) return false;
+    if (isPointInAnyPolygon(cand, landPolys, landBBoxes) >= 0) return false;
+    return true;
+  };
+
+  const ex = hit.edgeB[0] - hit.edgeA[0];
+  const ey = hit.edgeB[1] - hit.edgeA[1];
+  const eLen = Math.hypot(ex, ey);
+  const dirs: Vec2[] = [];
+  if (eLen > 1e-5) {
+    const n1: Vec2 = [-ey / eLen, ex / eLen];
+    const n2: Vec2 = [ey / eLen, -ex / eLen];
+    if (!pointInPolygon([hit.point[0] + n1[0] * 2.5, hit.point[1] + n1[1] * 2.5], poly)) {
+      dirs.push(n1);
+    }
+    if (!pointInPolygon([hit.point[0] + n2[0] * 2.5, hit.point[1] + n2[1] * 2.5], poly)) {
+      dirs.push(n2);
+    }
+  }
+  const dx = hit.point[0] - pt[0];
+  const dy = hit.point[1] - pt[1];
+  const dLen = Math.hypot(dx, dy);
+  if (dLen > 1e-4) dirs.push([dx / dLen, dy / dLen]);
+
+  for (const dir of dirs) {
+    for (const offset of [8, 16, 26, 38, 52]) {
+      const cand: Vec2 = [
+        clamp(hit.point[0] + dir[0] * offset, 3, w - 3),
+        clamp(hit.point[1] + dir[1] * offset, 3, h - 3),
+      ];
+      if (isOceanSafe(cand)) return cand;
+    }
+  }
+
+  // Fallback: nearest ocean Voronoi cell center
+  const nearCid = terrain.mesh.findCell(pt[0], pt[1]);
+  if (nearCid >= 0) {
+    const visited = new Set<number>([nearCid]);
+    let frontier = [nearCid];
+    let bestCand: Vec2 | null = null;
+    let bestD = Infinity;
+    for (let hop = 0; hop <= 2 && frontier.length > 0; hop += 1) {
+      const nextFrontier: number[] = [];
+      for (const cid of frontier) {
+        if (terrain.isLand[cid] === 0 && terrain.isLake[cid] === 0) {
+          const cand: Vec2 = [terrain.mesh.points[cid * 2], terrain.mesh.points[cid * 2 + 1]];
+          if (isOceanSafe(cand)) {
+            const d = dist(pt, cand);
+            if (d < bestD) {
+              bestD = d;
+              bestCand = cand;
+            }
+          }
+        }
+        for (const nb of terrain.mesh.cellNeighbors[cid]) {
+          if (!visited.has(nb)) {
+            visited.add(nb);
+            nextFrontier.push(nb);
+          }
+        }
+      }
+      if (bestCand) return bestCand;
+      frontier = nextFrontier;
+    }
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* WeakMap-Cached Per-Terrain Spatial Acceleration Masks & Polygon Grids      */
+/* -------------------------------------------------------------------------- */
+
+interface IndexedPolyEdge {
+  readonly ax: number;
+  readonly ay: number;
+  readonly bx: number;
+  readonly by: number;
+}
+
+interface IndexedPolygon {
+  readonly ring: readonly Vec2[];
+  readonly bbox: BBox;
+  readonly yMin: number;
+  readonly yRows: ReadonlyArray<readonly IndexedPolyEdge[]>;
+}
+
+interface CoastGridEdge {
+  readonly polyIdx: number;
+  readonly a: Vec2;
+  readonly b: Vec2;
+}
+
+const POLY_Y_STRIP = 32;
+const COAST_GRID_CELL = 64;
+
+function buildIndexedPolygon(ring: readonly Vec2[]): IndexedPolygon {
+  const bbox = computeBBox(ring);
+  const yMin = bbox[1];
+  const rowCount = Math.max(1, Math.floor((bbox[3] - yMin) / POLY_Y_STRIP) + 1);
+  const yRows: IndexedPolyEdge[][] = Array.from({ length: rowCount }, () => []);
+  const n = ring.length;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    if (a[1] === b[1]) continue;
+    const edge: IndexedPolyEdge = { ax: a[0], ay: a[1], bx: b[0], by: b[1] };
+    const r0 = Math.max(0, Math.floor((Math.min(a[1], b[1]) - yMin) / POLY_Y_STRIP));
+    const r1 = Math.min(rowCount - 1, Math.floor((Math.max(a[1], b[1]) - yMin) / POLY_Y_STRIP));
+    for (let r = r0; r <= r1; r += 1) {
+      yRows[r].push(edge);
+    }
+  }
+  return { ring, bbox, yMin, yRows };
+}
+
+function pointInIndexedPolygon(pt: Vec2, ip: IndexedPolygon): boolean {
+  const px = pt[0];
+  const py = pt[1];
+  const bb = ip.bbox;
+  if (px < bb[0] || px > bb[2] || py < bb[1] || py > bb[3]) return false;
+  const rowIdx = Math.floor((py - ip.yMin) / POLY_Y_STRIP);
+  if (rowIdx < 0 || rowIdx >= ip.yRows.length) return false;
+  const row = ip.yRows[rowIdx];
+  let inside = false;
+  for (let i = 0; i < row.length; i += 1) {
+    const e = row[i];
+    if (
+      (e.ay > py) !== (e.by > py) &&
+      px < ((e.bx - e.ax) * (py - e.ay)) / (e.by - e.ay) + e.ax
+    ) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function pointInAnyIndexedPolygon(
+  pt: Vec2,
+  polys: readonly IndexedPolygon[],
+): number {
+  for (let i = 0; i < polys.length; i += 1) {
+    if (pointInIndexedPolygon(pt, polys[i])) return i;
+  }
+  return -1;
+}
+
+function coastGridKey(gx: number, gy: number): number {
+  return (gx + 2048) * 8192 + (gy + 2048);
+}
+
+function buildPolygonEdgeGrid(
+  polys: readonly Vec2[][],
+): Map<number, CoastGridEdge[]> {
+  const grid = new Map<number, CoastGridEdge[]>();
+  for (let p = 0; p < polys.length; p += 1) {
+    const ring = polys[p];
+    const n = ring.length;
+    for (let i = 0; i < n; i += 1) {
+      const a = ring[i];
+      const b = ring[(i + 1) % n];
+      const entry: CoastGridEdge = { polyIdx: p, a, b };
+      const gx0 = Math.floor(Math.min(a[0], b[0]) / COAST_GRID_CELL);
+      const gx1 = Math.floor(Math.max(a[0], b[0]) / COAST_GRID_CELL);
+      const gy0 = Math.floor(Math.min(a[1], b[1]) / COAST_GRID_CELL);
+      const gy1 = Math.floor(Math.max(a[1], b[1]) / COAST_GRID_CELL);
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const k = coastGridKey(gx, gy);
+          const bucket = grid.get(k);
+          if (bucket) bucket.push(entry);
+          else grid.set(k, [entry]);
+        }
+      }
+    }
+  }
+  return grid;
+}
+
+function isBoundaryWithinRadius(
+  pt: Vec2,
+  grid: ReadonlyMap<number, CoastGridEdge[]>,
+  maxDist: number,
+  polyIdxFilter = -1,
+): boolean {
+  const px = pt[0];
+  const py = pt[1];
+  const maxDistSq = maxDist * maxDist;
+  const gx0 = Math.floor((px - maxDist) / COAST_GRID_CELL);
+  const gx1 = Math.floor((px + maxDist) / COAST_GRID_CELL);
+  const gy0 = Math.floor((py - maxDist) / COAST_GRID_CELL);
+  const gy1 = Math.floor((py + maxDist) / COAST_GRID_CELL);
+
+  for (let gx = gx0; gx <= gx1; gx += 1) {
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      const bucket = grid.get(coastGridKey(gx, gy));
+      if (!bucket) continue;
+      for (let k = 0; k < bucket.length; k += 1) {
+        const e = bucket[k];
+        if (polyIdxFilter >= 0 && e.polyIdx !== polyIdxFilter) continue;
+        const a = e.a;
+        const b = e.b;
+        const vx = b[0] - a[0];
+        const vy = b[1] - a[1];
+        const lenSq = vx * vx + vy * vy;
+        let qx = a[0];
+        let qy = a[1];
+        if (lenSq > 1e-12) {
+          const t = clamp(((px - a[0]) * vx + (py - a[1]) * vy) / lenSq, 0, 1);
+          qx = a[0] + t * vx;
+          qy = a[1] + t * vy;
+        }
+        const dx = px - qx;
+        const dy = py - qy;
+        if (dx * dx + dy * dy <= maxDistSq) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+interface TerrainSpatialCache {
+  readonly landPolys: readonly Vec2[][];
+  readonly landBBoxes: readonly BBox[];
+  readonly indexedLandPolys: readonly IndexedPolygon[];
+  readonly landEdgeGrid: Map<number, CoastGridEdge[]>;
+  readonly lakePolys: readonly Vec2[][];
+  readonly lakeBBoxes: readonly BBox[];
+  readonly indexedLakePolys: readonly IndexedPolygon[];
+  readonly coastalLandMask: Uint8Array;
+  readonly isSafeInteriorLandCell: Uint8Array;
+  readonly coastalOceanMask: Uint8Array;
+  readonly isDeepOpenOceanCell: Uint8Array;
+  /** Memoized per-Voronoi-edge (lo*65536+hi) bay/lake/headland clearance flags. */
+  readonly landEdgeBayCutCache: Map<number, boolean>;
+  readonly landEdgeLakeCutCache: Map<number, boolean>;
+  readonly seaEdgeHeadlandCutCache: Map<number, boolean>;
+}
+
+const terrainSpatialCacheMap = new WeakMap<PathfindingTerrain, TerrainSpatialCache>();
+
+function getTerrainSpatialCache(terrain: PathfindingTerrain): TerrainSpatialCache {
+  const existing = terrainSpatialCacheMap.get(terrain);
+  if (existing) return existing;
+
+  const { mesh, isLand, isLake } = terrain;
+  const n = mesh.cellCount;
+  const landPolys = terrain.landPolygons ?? [];
+  const lakePolys = terrain.lakePolygons ?? [];
+  const indexedLandPolys = landPolys.map((p) => buildIndexedPolygon(p));
+  const indexedLakePolys = lakePolys.map((p) => buildIndexedPolygon(p));
+  const landBBoxes = indexedLandPolys.map((ip) => ip.bbox);
+  const lakeBBoxes = indexedLakePolys.map((ip) => ip.bbox);
+  const landEdgeGrid = buildPolygonEdgeGrid(landPolys);
+
+  const coastalLandMask = new Uint8Array(n);
+  const isSafeInteriorLandCell = new Uint8Array(n);
+  const coastalOceanMask = new Uint8Array(n);
+  const isDeepOpenOceanCell = new Uint8Array(n);
+
+  const hasLakes = lakeBBoxes.length > 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const nbs = mesh.cellNeighbors[i];
+    if (isLand[i] === 1 && isLake[i] === 0) {
+      let touchesNonLand = false;
+      for (let j = 0; j < nbs.length; j += 1) {
+        const nb = nbs[j];
+        if (isLand[nb] === 0 || isLake[nb] === 1) {
+          touchesNonLand = true;
+          break;
+        }
+      }
+      if (touchesNonLand) {
+        coastalLandMask[i] = 1;
+      } else {
+        // Interior land cell surrounded on all sides by dry land: O(1) safe unless its cell bbox overlaps a lake bbox
+        let nearLake = false;
+        if (hasLakes) {
+          const cPoly = mesh.cellPolygons[i];
+          if (cPoly && cPoly.length > 0) {
+            const cbb = computeBBox(cPoly);
+            for (let l = 0; l < lakeBBoxes.length; l += 1) {
+              const lb = lakeBBoxes[l];
+              if (
+                cbb[2] + 2 >= lb[0] &&
+                cbb[0] - 2 <= lb[2] &&
+                cbb[3] + 2 >= lb[1] &&
+                cbb[1] - 2 <= lb[3]
+              ) {
+                nearLake = true;
+                break;
+              }
+            }
+          } else {
+            nearLake = true;
+          }
+        }
+        if (!nearLake) {
+          isSafeInteriorLandCell[i] = 1;
+        }
+      }
+    } else if (isLand[i] === 0 && isLake[i] === 0) {
+      let touchesLand = false;
+      for (let j = 0; j < nbs.length; j += 1) {
+        const nb = nbs[j];
+        if (isLand[nb] === 1 || isLake[nb] === 1) {
+          touchesLand = true;
+          break;
+        }
+      }
+      if (touchesLand) {
+        coastalOceanMask[i] = 1;
+      } else {
+        isDeepOpenOceanCell[i] = 1;
+      }
+    }
+  }
+
+  const built: TerrainSpatialCache = {
+    landPolys,
+    landBBoxes,
+    indexedLandPolys,
+    landEdgeGrid,
+    lakePolys,
+    lakeBBoxes,
+    indexedLakePolys,
+    coastalLandMask,
+    isSafeInteriorLandCell,
+    coastalOceanMask,
+    isDeepOpenOceanCell,
+    landEdgeBayCutCache: new Map<number, boolean>(),
+    landEdgeLakeCutCache: new Map<number, boolean>(),
+    seaEdgeHeadlandCutCache: new Map<number, boolean>(),
+  };
+  terrainSpatialCacheMap.set(terrain, built);
+  return built;
+}
+
+/**
+ * Verifies and pulls back any post-smooth (`smoothCentripetalPolyline`) overland
+ * route samples that dip into open ocean/bays or custom/procedural lakes.
+ */
+export function pullbackOverlandWaypoints(
+  waypoints: readonly Vec2[],
+  terrain: PathfindingTerrain,
+): { waypoints: Vec2[]; violations: number } {
+  const spatial = getTerrainSpatialCache(terrain);
+  const {
+    landPolys,
+    landBBoxes,
+    indexedLandPolys,
+    landEdgeGrid,
+    lakePolys,
+    lakeBBoxes,
+    indexedLakePolys,
+    isSafeInteriorLandCell,
+  } = spatial;
+  if (waypoints.length < 2 || (landPolys.length === 0 && lakePolys.length === 0)) {
+    return {
+      waypoints: waypoints.map((p) => [p[0], p[1]] as Vec2),
+      violations: 0,
+    };
+  }
+
+  const mesh = terrain.mesh;
+  let lastCellHint = -1;
+
+  const checkPoint = (
+    pt: Vec2,
+    oceanTol = 0.65,
+  ): { kind: 'lake'; polyIdx: number } | { kind: 'ocean' } | null => {
+    // O(1) interior dry-land short-circuit: surrounded by land cells & outside all lake AABBs
+    const cid = mesh.findCell(pt[0], pt[1], lastCellHint >= 0 ? lastCellHint : undefined);
+    if (cid >= 0) {
+      lastCellHint = cid;
+      if (isSafeInteriorLandCell[cid] === 1) {
+        return null;
+      }
+    }
+    if (indexedLakePolys.length > 0) {
+      const lkIdx = pointInAnyIndexedPolygon(pt, indexedLakePolys);
+      if (lkIdx >= 0) return { kind: 'lake', polyIdx: lkIdx };
+    }
+    if (indexedLandPolys.length > 0) {
+      if (pointInAnyIndexedPolygon(pt, indexedLandPolys) < 0) {
+        if (!isBoundaryWithinRadius(pt, landEdgeGrid, oceanTol)) {
+          return { kind: 'ocean' };
+        }
+      }
+    }
+    return null;
+  };
+
+  let pts: Vec2[] = waypoints.map((p) => [p[0], p[1]] as Vec2);
+  const startPos = pts[0];
+  const endPos = pts[pts.length - 1];
+
+  const countViolations = (candidate: readonly Vec2[]): number => {
+    const sm = smoothCentripetalPolyline(candidate, 4);
+    const samples = samplePolylineFixedStep(sm, 4, 7);
+    let count = 0;
+    for (let i = 0; i < samples.length; i += 1) {
+      if (checkPoint(samples[i].point, 0.75) !== null) count += 1;
+    }
+    return count;
+  };
+
+  for (let iter = 0; iter < 8; iter += 1) {
+    // Pass A: Pull any violating interior control vertices straight onto safe dry land
+    for (let k = 1; k < pts.length - 1; k += 1) {
+      const v = checkPoint(pts[k], 0.25);
+      if (v !== null) {
+        const pulled = pullPointToSafeLand(
+          pts[k],
+          v,
+          terrain,
+          landPolys,
+          landBBoxes,
+          lakePolys,
+          lakeBBoxes,
+        );
+        if (pulled) pts[k] = pulled;
+      }
+    }
+
+    // Pass B: Inspect dense samples of the ACTUAL smoothed rendered spline
+    const sm = smoothCentripetalPolyline(pts, 4);
+    const samples = samplePolylineFixedStep(sm, 4, 7);
+
+    // Map each violating sample to its nearest control segment [i, i+1]
+    const segWorst = new Map<
+      number,
+      { pt: Vec2; violation: { kind: 'lake'; polyIdx: number } | { kind: 'ocean' }; severity: number }
+    >();
+
+    for (let s = 0; s < samples.length; s += 1) {
+      const sp = samples[s].point;
+      if (dist(sp, startPos) < 7.5 || dist(sp, endPos) < 7.5) continue;
+      const v = checkPoint(sp, 0.65);
+      if (v === null) continue;
+
+      let bestSeg = 0;
+      let bestSegDist = Infinity;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const d = pointToSegmentDistance(sp, pts[i], pts[i + 1]);
+        if (d < bestSegDist) {
+          bestSegDist = d;
+          bestSeg = i;
+        }
+      }
+
+      const severity =
+        v.kind === 'lake'
+          ? 100 + closestPointOnPolygonBoundary(sp, lakePolys[v.polyIdx]).dist
+          : minBoundaryDistanceToPolygons(sp, landPolys, landBBoxes).dist;
+
+      const prev = segWorst.get(bestSeg);
+      if (!prev || severity > prev.severity) {
+        segWorst.set(bestSeg, { pt: sp, violation: v, severity });
+      }
+    }
+
+    if (segWorst.size === 0) {
+      return { waypoints: pts, violations: 0 };
+    }
+
+    // Rebuild polyline inserting pulled-back landward anchor points on offending segments
+    const nextPts: Vec2[] = [pts[0]];
+    let changed = false;
+
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const bad = segWorst.get(i);
+      if (bad && nextPts.length < 180) {
+        const safe = pullPointToSafeLand(
+          bad.pt,
+          bad.violation,
+          terrain,
+          landPolys,
+          landBBoxes,
+          lakePolys,
+          lakeBBoxes,
+        );
+        if (safe) {
+          const prevKept = nextPts[nextPts.length - 1];
+          const nextCtrl = pts[i + 1];
+          if (dist(safe, prevKept) >= 3.5 && dist(safe, nextCtrl) >= 3.5) {
+            nextPts.push(safe);
+            changed = true;
+          } else if (i > 0 && dist(safe, prevKept) < 3.5) {
+            // Nudge interior control point slightly further inland
+            nextPts[nextPts.length - 1] = safe;
+            changed = true;
+          } else if (i + 1 < pts.length - 1 && dist(safe, nextCtrl) < 3.5) {
+            pts[i + 1] = safe;
+            changed = true;
+          }
+        }
+      }
+      nextPts.push(pts[i + 1]);
+    }
+
+    pts = nextPts;
+    if (!changed) break;
+  }
+
+  return { waypoints: pts, violations: countViolations(pts) };
+}
+
+/**
+ * Checks whether a smoothed overland polyline has zero bay/ocean cuts and zero custom-lake hits.
+ */
+export function hasOverlandWaterViolation(
+  waypoints: readonly Vec2[],
+  terrain: PathfindingTerrain,
+): boolean {
+  const spatial = getTerrainSpatialCache(terrain);
+  const {
+    indexedLandPolys,
+    landEdgeGrid,
+    indexedLakePolys,
+    isSafeInteriorLandCell,
+  } = spatial;
+  if (waypoints.length < 2 || (indexedLandPolys.length === 0 && indexedLakePolys.length === 0)) {
+    return false;
+  }
+  const mesh = terrain.mesh;
+  let hint = -1;
+  const sm = smoothCentripetalPolyline(waypoints, 4);
+  const samples = samplePolylineFixedStep(sm, 5, 7.5);
+  for (let i = 0; i < samples.length; i += 1) {
+    const pt = samples[i].point;
+    const cid = mesh.findCell(pt[0], pt[1], hint >= 0 ? hint : undefined);
+    if (cid >= 0) {
+      hint = cid;
+      if (isSafeInteriorLandCell[cid] === 1) continue;
+    }
+    if (indexedLakePolys.length > 0 && pointInAnyIndexedPolygon(pt, indexedLakePolys) >= 0) {
+      return true;
+    }
+    if (indexedLandPolys.length > 0 && pointInAnyIndexedPolygon(pt, indexedLandPolys) < 0) {
+      if (!isBoundaryWithinRadius(pt, landEdgeGrid, 0.85)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Ensures a `'sea_lane'` exits coastal ports cleanly into open water and pulls back any
+ * post-smooth interior bends that graze dry inland terrain (`> 4u` inland).
+ * Returns `null` if the sea lane cannot avoid sailing across dry inland terrain.
+ */
+export function pullbackAndValidateSeaLane(
+  waypoints: readonly Vec2[],
+  terrain: PathfindingTerrain,
+): Vec2[] | null {
+  const spatial = getTerrainSpatialCache(terrain);
+  const {
+    landPolys,
+    landBBoxes,
+    indexedLandPolys,
+    landEdgeGrid,
+    isDeepOpenOceanCell,
+  } = spatial;
+  if (waypoints.length < 2 || landPolys.length === 0) {
+    return waypoints.map((p) => [p[0], p[1]] as Vec2);
+  }
+
+  let pts: Vec2[] = waypoints.map((p) => [p[0], p[1]] as Vec2);
+  let hint = -1;
+
+  // 1. Insert immediate perpendicular harbor-mouth exit / arrival waypoints when endpoints sit on land
+  const startPolyIdx = pointInAnyIndexedPolygon(pts[0], indexedLandPolys);
+  if (startPolyIdx >= 0) {
+    const exitPt = pullPointToOpenSea(pts[0], startPolyIdx, terrain, landPolys, landBBoxes);
+    if (exitPt && dist(pts[0], exitPt) >= 2.5 && dist(exitPt, pts[1]) >= 4) {
+      pts.splice(1, 0, exitPt);
+    }
+  }
+  const lastIdx = pts.length - 1;
+  const endPolyIdx = pointInAnyIndexedPolygon(pts[lastIdx], indexedLandPolys);
+  if (endPolyIdx >= 0) {
+    const arrivePt = pullPointToOpenSea(pts[lastIdx], endPolyIdx, terrain, landPolys, landBBoxes);
+    if (
+      arrivePt &&
+      dist(pts[lastIdx], arrivePt) >= 2.5 &&
+      dist(arrivePt, pts[lastIdx - 1]) >= 4
+    ) {
+      pts.splice(lastIdx, 0, arrivePt);
+    }
+  }
+
+  const findDeepLandViolation = (pt: Vec2, maxDepth: number): number => {
+    const cid = terrain.mesh.findCell(pt[0], pt[1], hint >= 0 ? hint : undefined);
+    if (cid >= 0) {
+      hint = cid;
+      if (isDeepOpenOceanCell[cid] === 1 || terrain.isLand[cid] === 0) return -1;
+    }
+    const pIdx = pointInAnyIndexedPolygon(pt, indexedLandPolys);
+    if (pIdx < 0) return -1;
+    return isBoundaryWithinRadius(pt, landEdgeGrid, maxDepth, pIdx) ? -1 : pIdx;
+  };
+
+  // 2. Iteratively push any land-clipping interior vertices and smoothed curve bends out to sea
+  for (let iter = 0; iter < 8; iter += 1) {
+    for (let k = 1; k < pts.length - 1; k += 1) {
+      const pIdx = pointInAnyIndexedPolygon(pts[k], indexedLandPolys);
+      if (pIdx >= 0) {
+        const pushed = pullPointToOpenSea(pts[k], pIdx, terrain, landPolys, landBBoxes);
+        if (pushed) pts[k] = pushed;
+      }
+    }
+
+    const sm = smoothCentripetalPolyline(pts, 4);
+    const samples = samplePolylineFixedStep(sm, 6, 18);
+    const segWorst = new Map<number, { pt: Vec2; polyIdx: number; depth: number }>();
+
+    for (let s = 0; s < samples.length; s += 1) {
+      const sp = samples[s].point;
+      const pIdx = findDeepLandViolation(sp, 3.8);
+      if (pIdx < 0) continue;
+      const depth = closestPointOnPolygonBoundary(sp, landPolys[pIdx]).dist;
+
+      let bestSeg = 0;
+      let bestSegDist = Infinity;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const d = pointToSegmentDistance(sp, pts[i], pts[i + 1]);
+        if (d < bestSegDist) {
+          bestSegDist = d;
+          bestSeg = i;
+        }
+      }
+
+      const prev = segWorst.get(bestSeg);
+      if (!prev || depth > prev.depth) {
+        segWorst.set(bestSeg, { pt: sp, polyIdx: pIdx, depth });
+      }
+    }
+
+    if (segWorst.size === 0) break;
+
+    const nextPts: Vec2[] = [pts[0]];
+    let changed = false;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const bad = segWorst.get(i);
+      if (bad && nextPts.length < 160) {
+        const seaPt = pullPointToOpenSea(bad.pt, bad.polyIdx, terrain, landPolys, landBBoxes);
+        if (seaPt) {
+          const prevKept = nextPts[nextPts.length - 1];
+          const nextCtrl = pts[i + 1];
+          if (dist(seaPt, prevKept) >= 3.5 && dist(seaPt, nextCtrl) >= 3.5) {
+            nextPts.push(seaPt);
+            changed = true;
+          }
+        }
+      }
+      nextPts.push(pts[i + 1]);
+    }
+    pts = nextPts;
+    if (!changed) break;
+  }
+
+  // 3. Final hard verification gate: ZERO interior samples > 5.0u inland
+  const finalSm = smoothCentripetalPolyline(pts, 4);
+  for (const [step, trim, depthLimit] of [
+    [10, 22, 5.5],
+    [6, 20, 5.2],
+  ] as const) {
+    const checkSamples = samplePolylineFixedStep(finalSm, step, trim);
+    for (let i = 0; i < checkSamples.length; i += 1) {
+      if (findDeepLandViolation(checkSamples[i].point, depthLimit) >= 0) {
+        return null;
+      }
+    }
+  }
+
+  return pts;
 }
 
 function edgeCost(
@@ -61,6 +1238,9 @@ function edgeCost(
   allowFallbackCrossing: boolean,
   avoidCells?: ReadonlySet<number>,
   avoidPenalty = 35,
+  hardAvoidCells = false,
+  preferredCorridorCells?: ReadonlySet<number>,
+  corridorDiscount = 0.8,
 ): number {
   const { mesh, elevation, isLand, isLake, isShallow, biomes, seaLevel } = terrain;
   const ax = mesh.points[fromCell * 2];
@@ -74,7 +1254,11 @@ function edgeCost(
   const toShallow = isShallow[toCell] === 1;
   const slope = Math.abs(elevation[toCell] - elevation[fromCell]);
   const biome = biomes[toCell];
-  const extraAvoid = avoidCells && avoidCells.has(toCell) ? avoidPenalty : 0;
+  const isAvoided = avoidCells !== undefined && avoidCells.has(toCell);
+  if (isAvoided && hardAvoidCells && !allowFallbackCrossing) {
+    return Infinity;
+  }
+  const extraAvoid = isAvoided ? avoidPenalty : 0;
 
   if (kind === 'air_lane') {
     return d;
@@ -93,41 +1277,100 @@ function edgeCost(
 
   const aboveSea =
     seaLevel < 0.99 ? Math.max(0, (elevation[toCell] - seaLevel) / (1 - seaLevel)) : 0;
+  const corridorMult =
+    !isAvoided && preferredCorridorCells !== undefined && preferredCorridorCells.has(toCell)
+      ? clamp(corridorDiscount, 0.72, 1.0)
+      : 1.0;
 
   if (kind === 'railway') {
-    if (!toLand) {
+    if (!toLand || toLake) {
       // Railways strongly avoid water crossings except short bridges/ferries when forced
       if (toShallow || toLake) {
         return allowFallbackCrossing ? d * (16 + extraAvoid) : Infinity;
       }
       return allowFallbackCrossing ? d * (32 + extraAvoid) : Infinity;
     }
-    // Railways strongly avoid steep grades and mountain/snow ridges, favoring flat valleys & farmland
-    let mult = 1.0 + slope * 34 + slope * slope * 220;
-    if (biome === 'snow' || aboveSea > 0.72) mult += 10.5;
-    else if (biome === 'mountain' || aboveSea > 0.54) mult += 7.8;
-    else if (biome === 'wetland') mult += 2.8;
-    else if (biome === 'desert' || biome === 'tundra') mult += 1.5;
+    // Railways strongly avoid steep grades, permafrost tundra & > 2000m alpine ridges (aboveSea > 0.57)
+    let mult = 1.0 + slope * 38 + slope * slope * 250;
+    if (aboveSea > 0.45) {
+      mult += (aboveSea - 0.45) * 14;
+    }
+    if (biome === 'snow' || aboveSea > 0.72) mult += 16.0;
+    else if (biome === 'mountain' || aboveSea > 0.57) mult += 11.5;
+    else if (biome === 'tundra') mult += 4.2;
+    else if (biome === 'wetland') mult += 3.0;
+    else if (biome === 'desert') mult += 1.6;
     else if (biome === 'farmland' || biome === 'grassland') mult *= 0.92;
-    return d * (mult + extraAvoid);
+    return d * (mult * corridorMult + extraAvoid);
   }
 
   // Default: 'road'
-  if (!toLand) {
+  if (!toLand || toLake) {
     if (toShallow || toLake) {
       return allowFallbackCrossing ? d * (12 + extraAvoid) : Infinity;
     }
     return allowFallbackCrossing ? d * (26 + extraAvoid) : Infinity;
   }
 
-  // Roads curve naturally around mountain peaks & steep slopes, preferring valleys/plains/farmland
+  // Roads curve naturally around mountain peaks, steep slopes & permafrost tundra, favoring valleys/plains/farmland
   let mult = 1.0 + slope * 22 + slope * slope * 150;
-  if (biome === 'snow' || aboveSea > 0.74) mult += 7.5;
-  else if (biome === 'mountain' || aboveSea > 0.56) mult += 5.0;
-  else if (biome === 'wetland') mult += 2.1;
+  if (biome === 'snow' || aboveSea > 0.74) mult += 7.8;
+  else if (biome === 'mountain' || aboveSea > 0.56) mult += 5.2;
+  else if (biome === 'tundra') mult += 3.6;
+  else if (biome === 'wetland') mult += 2.2;
   else if (biome === 'desert' || biome === 'tropical_forest') mult += 1.4;
   else if (biome === 'farmland' || biome === 'grassland') mult *= 0.94;
-  return d * (mult + extraAvoid);
+  return d * (mult * corridorMult + extraAvoid);
+}
+
+function edgeCrossesForbiddenRoutes(
+  a: Vec2,
+  b: Vec2,
+  forbiddenRoutes: readonly ForbiddenRouteCorridor[],
+  checkTargetProximityPt?: Vec2,
+): boolean {
+  const minX = (a[0] < b[0] ? a[0] : b[0]) - 8;
+  const maxX = (a[0] > b[0] ? a[0] : b[0]) + 8;
+  const minY = (a[1] < b[1] ? a[1] : b[1]) - 8;
+  const maxY = (a[1] > b[1] ? a[1] : b[1]) + 8;
+
+  for (let r = 0; r < forbiddenRoutes.length; r += 1) {
+    const fr = forbiddenRoutes[r];
+    if (
+      maxX < fr.bbox[0] ||
+      minX > fr.bbox[2] ||
+      maxY < fr.bbox[1] ||
+      minY > fr.bbox[3]
+    ) {
+      continue;
+    }
+    const wps = fr.smoothed;
+    for (let k = 1; k < wps.length; k += 1) {
+      const s1 = wps[k - 1];
+      const s2 = wps[k];
+      if (segmentsStrictlyIntersect(a, b, s1, s2)) {
+        const ix = segmentIntersectionPoint(a, b, s1, s2);
+        if (
+          !ix ||
+          !fr.sharedAnchors.some((sh) => dist(ix, sh) <= SHARED_ENDPOINT_EXEMPT_RADIUS - 1)
+        ) {
+          return true;
+        }
+      }
+      if (checkTargetProximityPt) {
+        const d = pointToSegmentDistance(checkTargetProximityPt, s1, s2);
+        if (
+          d <= 7.0 &&
+          !fr.sharedAnchors.some(
+            (sh) => dist(checkTargetProximityPt, sh) <= SHARED_ENDPOINT_EXEMPT_RADIUS + 4,
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function runAStar(
@@ -136,10 +1379,19 @@ function runAStar(
   goalCell: number,
   kind: RouteKind,
   allowFallbackCrossing: boolean,
-  avoidCells?: ReadonlySet<number>,
-  avoidPenalty = 35,
+  options?: {
+    avoidCells?: ReadonlySet<number>;
+    avoidPenalty?: number;
+    hardAvoidCells?: boolean;
+    forbiddenRoutes?: readonly ForbiddenRouteCorridor[];
+    forbiddenEdgeCheck?: (a: Vec2, b: Vec2, checkTargetProximityPt?: Vec2) => boolean;
+    preferredCorridorCells?: ReadonlySet<number>;
+    corridorDiscount?: number;
+    fromPos?: Vec2;
+    toPos?: Vec2;
+  },
 ): number[] | null {
-  const { mesh } = terrain;
+  const { mesh, isLake } = terrain;
   const n = mesh.cellCount;
   if (startCell < 0 || startCell >= n || goalCell < 0 || goalCell >= n) {
     return null;
@@ -147,6 +1399,35 @@ function runAStar(
   if (startCell === goalCell) {
     return [startCell];
   }
+
+  const avoidCells = options?.avoidCells;
+  const avoidPenalty = options?.avoidPenalty ?? 35;
+  const hardAvoidCells = options?.hardAvoidCells === true;
+  const forbiddenRoutes = options?.forbiddenRoutes;
+  const forbiddenEdgeCheck = options?.forbiddenEdgeCheck;
+  const preferredCorridorCells = options?.preferredCorridorCells;
+  const corridorDiscount = options?.corridorDiscount ?? 0.8;
+  const fromPos: Vec2 = options?.fromPos ?? [mesh.points[startCell * 2], mesh.points[startCell * 2 + 1]];
+  const toPos: Vec2 = options?.toPos ?? [mesh.points[goalCell * 2], mesh.points[goalCell * 2 + 1]];
+
+  // Reuse WeakMap-cached polygon BBoxes, indexed Y-strip polygons, coastline grids, and memoized edge clearance tables
+  const spatial = getTerrainSpatialCache(terrain);
+  const {
+    landPolys,
+    indexedLandPolys,
+    landEdgeGrid,
+    lakePolys,
+    lakeBBoxes,
+    coastalLandMask,
+    coastalOceanMask,
+    landEdgeBayCutCache,
+    landEdgeLakeCutCache,
+    seaEdgeHeadlandCutCache,
+  } = spatial;
+  const isOverlandKind = kind === 'road' || kind === 'railway';
+  const checkLandEdges = !allowFallbackCrossing && isOverlandKind && landPolys.length > 0;
+  const checkLakeEdges = !allowFallbackCrossing && isOverlandKind && lakePolys.length > 0;
+  const checkSeaEdges = !allowFallbackCrossing && kind === 'sea_lane' && landPolys.length > 0;
 
   const gx = mesh.points[goalCell * 2];
   const gy = mesh.points[goalCell * 2 + 1];
@@ -160,8 +1441,13 @@ function runAStar(
   const h0 = Math.hypot(mesh.points[startCell * 2] - gx, mesh.points[startCell * 2 + 1] - gy);
   heap.push(startCell, h0);
 
-  // Admissible heuristic scale (strictly below minimum land/sea edge multiplier)
-  const heuristicScale = kind === 'sea_lane' ? 0.88 : 0.9;
+  // Admissible heuristic scale strictly below minimum possible edge multiplier (including corridor discount)
+  const heuristicScale =
+    kind === 'sea_lane'
+      ? 0.88
+      : preferredCorridorCells && preferredCorridorCells.size > 0
+        ? Math.min(0.86, clamp(corridorDiscount, 0.72, 1.0) * 0.88)
+        : 0.88;
 
   while (heap.size > 0) {
     const curr = heap.pop();
@@ -181,18 +1467,31 @@ function runAStar(
 
     const neighbors = mesh.cellNeighbors[curr];
     const baseG = gScore[curr];
+    const currPt: Vec2 = [mesh.points[curr * 2], mesh.points[curr * 2 + 1]];
+    const prevCell = cameFrom[curr];
+    let prevDx = 0;
+    let prevDy = 0;
+    let prevLen = 0;
+    if (kind === 'railway' && prevCell >= 0) {
+      prevDx = currPt[0] - mesh.points[prevCell * 2];
+      prevDy = currPt[1] - mesh.points[prevCell * 2 + 1];
+      prevLen = Math.hypot(prevDx, prevDy);
+    }
 
     for (let i = 0; i < neighbors.length; i++) {
       const nb = neighbors[i];
       if (closed[nb] === 1) continue;
 
-      // Always permit stepping directly into the destination cell (e.g. a coastal port for sea_lane)
       const isGoal = nb === goalCell;
-      const step = isGoal
-        ? Math.hypot(
-            mesh.points[nb * 2] - mesh.points[curr * 2],
-            mesh.points[nb * 2 + 1] - mesh.points[curr * 2 + 1],
-          )
+
+      // 1. Cheap O(1) terrain passability & cost check FIRST (rejects ocean/land/lake & worse gScore in ~5ns!)
+      if (!allowFallbackCrossing && isOverlandKind && !isGoal && isLake[nb] === 1) {
+        continue;
+      }
+
+      const nbPt: Vec2 = [mesh.points[nb * 2], mesh.points[nb * 2 + 1]];
+      let step = isGoal
+        ? Math.hypot(nbPt[0] - currPt[0], nbPt[1] - currPt[1])
         : edgeCost(
             terrain,
             curr,
@@ -201,19 +1500,156 @@ function runAStar(
             allowFallbackCrossing,
             avoidCells,
             avoidPenalty,
+            hardAvoidCells,
+            preferredCorridorCells,
+            corridorDiscount,
           );
 
       if (!Number.isFinite(step)) continue;
 
-      const tentativeG = baseG + step;
-      if (tentativeG < gScore[nb]) {
-        cameFrom[nb] = curr;
-        gScore[nb] = tentativeG;
-        const h =
-          Math.hypot(mesh.points[nb * 2] - gx, mesh.points[nb * 2 + 1] - gy) *
-          heuristicScale;
-        heap.push(nb, tentativeG + h);
+      // Railway turn-angle smoothing penalty (discourages sharp rail zigzags, favors gentle sweeping curves)
+      if (kind === 'railway' && prevLen > 1e-4) {
+        const nx = nbPt[0] - currPt[0];
+        const ny = nbPt[1] - currPt[1];
+        const nLen = Math.hypot(nx, ny);
+        if (nLen > 1e-4) {
+          const cosTheta = clamp((prevDx * nx + prevDy * ny) / (prevLen * nLen), -1, 1);
+          if (cosTheta < 0.88) {
+            const turnFactor = cosTheta < 0.5 ? 4.2 : 2.3;
+            step += nLen * (1 - cosTheta) * turnFactor;
+          }
+        }
       }
+
+      const tentativeG = baseG + step;
+      if (tentativeG >= gScore[nb]) continue;
+
+      // 2. Strict geometric guards ONLY for edges that actually improve gScore[nb]!
+      if (isOverlandKind) {
+        if (forbiddenEdgeCheck) {
+          const segA = curr === startCell ? fromPos : currPt;
+          const segB = isGoal ? toPos : nbPt;
+          if (forbiddenEdgeCheck(segA, segB, isGoal ? undefined : nbPt)) {
+            continue;
+          }
+        } else if (forbiddenRoutes && forbiddenRoutes.length > 0) {
+          const segA = curr === startCell ? fromPos : currPt;
+          const segB = isGoal ? toPos : nbPt;
+          if (
+            edgeCrossesForbiddenRoutes(
+              segA,
+              segB,
+              forbiddenRoutes,
+              isGoal ? undefined : nbPt,
+            )
+          ) {
+            continue;
+          }
+        }
+      }
+
+      const isInteriorVoronoiEdge = curr !== startCell && !isGoal;
+      const edgeCacheKey =
+        curr < nb ? curr * 65536 + nb : nb * 65536 + curr;
+
+      // Strict custom/procedural lake edge guard (memoized per Voronoi edge!)
+      if (checkLakeEdges) {
+        if (isInteriorVoronoiEdge) {
+          let cutsLake = landEdgeLakeCutCache.get(edgeCacheKey);
+          if (cutsLake === undefined) {
+            cutsLake = segmentEntersAnyPolygon(currPt, nbPt, lakePolys, lakeBBoxes);
+            landEdgeLakeCutCache.set(edgeCacheKey, cutsLake);
+          }
+          if (cutsLake) continue;
+        } else {
+          const segA = curr === startCell ? fromPos : currPt;
+          const segB = isGoal ? toPos : nbPt;
+          if (segmentEntersAnyPolygon(segA, segB, lakePolys, lakeBBoxes)) {
+            continue;
+          }
+        }
+      }
+
+      // Strict coastal bay-cutting guard: only coast-to-coast land edges can bridge an ocean bay (memoized!)
+      if (
+        checkLandEdges &&
+        coastalLandMask[curr] === 1 &&
+        coastalLandMask[nb] === 1
+      ) {
+        if (isInteriorVoronoiEdge) {
+          let cutsBay = landEdgeBayCutCache.get(edgeCacheKey);
+          if (cutsBay === undefined) {
+            cutsBay = false;
+            for (const t of [0.25, 0.5, 0.75]) {
+              const sample: Vec2 = [
+                currPt[0] + (nbPt[0] - currPt[0]) * t,
+                currPt[1] + (nbPt[1] - currPt[1]) * t,
+              ];
+              if (
+                pointInAnyIndexedPolygon(sample, indexedLandPolys) < 0 &&
+                !isBoundaryWithinRadius(sample, landEdgeGrid, 1.0)
+              ) {
+                cutsBay = true;
+                break;
+              }
+            }
+            landEdgeBayCutCache.set(edgeCacheKey, cutsBay);
+          }
+          if (cutsBay) continue;
+        } else {
+          const segA = curr === startCell ? fromPos : currPt;
+          const segB = isGoal ? toPos : nbPt;
+          let cutsBay = false;
+          for (const t of [0.25, 0.5, 0.75]) {
+            const sample: Vec2 = [
+              segA[0] + (segB[0] - segA[0]) * t,
+              segA[1] + (segB[1] - segA[1]) * t,
+            ];
+            if (dist(sample, fromPos) <= 8 || dist(sample, toPos) <= 8) continue;
+            if (
+              pointInAnyIndexedPolygon(sample, indexedLandPolys) < 0 &&
+              !isBoundaryWithinRadius(sample, landEdgeGrid, 1.0)
+            ) {
+              cutsBay = true;
+              break;
+            }
+          }
+          if (cutsBay) continue;
+        }
+      }
+
+      // Strict headland/island cutting guard for ocean sea lanes: only coast-to-coast ocean edges (memoized!)
+      if (
+        checkSeaEdges &&
+        isInteriorVoronoiEdge &&
+        coastalOceanMask[curr] === 1 &&
+        coastalOceanMask[nb] === 1
+      ) {
+        let cutsHeadland = seaEdgeHeadlandCutCache.get(edgeCacheKey);
+        if (cutsHeadland === undefined) {
+          cutsHeadland = false;
+          for (const t of [0.25, 0.5, 0.75]) {
+            const sample: Vec2 = [
+              currPt[0] + (nbPt[0] - currPt[0]) * t,
+              currPt[1] + (nbPt[1] - currPt[1]) * t,
+            ];
+            const pIdx = pointInAnyIndexedPolygon(sample, indexedLandPolys);
+            if (pIdx >= 0 && !isBoundaryWithinRadius(sample, landEdgeGrid, 3.5, pIdx)) {
+              cutsHeadland = true;
+              break;
+            }
+          }
+          seaEdgeHeadlandCutCache.set(edgeCacheKey, cutsHeadland);
+        }
+        if (cutsHeadland) continue;
+      }
+
+      cameFrom[nb] = curr;
+      gScore[nb] = tentativeG;
+      const h =
+        Math.hypot(nbPt[0] - gx, nbPt[1] - gy) *
+        heuristicScale;
+      heap.push(nb, tentativeG + h);
     }
   }
 
@@ -313,8 +1749,17 @@ export function findTerrainPath(
 ): Vec2[] | null {
   const { mesh } = terrain;
   const allowFallback = options?.allowFallback !== false;
-  const avoidCells = options?.avoidCells;
-  const avoidPenalty = options?.avoidPenalty ?? 35;
+  const astarOpts = {
+    avoidCells: options?.avoidCells,
+    avoidPenalty: options?.avoidPenalty ?? 35,
+    hardAvoidCells: options?.hardAvoidCells,
+    forbiddenRoutes: options?.forbiddenRoutes,
+    forbiddenEdgeCheck: options?.forbiddenEdgeCheck,
+    preferredCorridorCells: options?.preferredCorridorCells,
+    corridorDiscount: options?.corridorDiscount,
+    fromPos,
+    toPos,
+  };
 
   if (kind === 'air_lane') {
     return buildAirLaneArc(fromPos, toPos, {
@@ -336,25 +1781,11 @@ export function findTerrainPath(
   }
 
   // First try strict medium-appropriate path (land-only for road/railway, water-only for sea_lane)
-  let cellPath = runAStar(
-    terrain,
-    startCell,
-    goalCell,
-    kind,
-    false,
-    avoidCells,
-    avoidPenalty,
-  );
+  let cellPath = runAStar(terrain, startCell, goalCell, kind, false, astarOpts);
+  let usedFallback = false;
   if (!cellPath && allowFallback) {
-    cellPath = runAStar(
-      terrain,
-      startCell,
-      goalCell,
-      kind,
-      true,
-      avoidCells,
-      avoidPenalty,
-    );
+    cellPath = runAStar(terrain, startCell, goalCell, kind, true, astarOpts);
+    usedFallback = true;
   }
 
   if (!cellPath || cellPath.length === 0) {
@@ -373,12 +1804,57 @@ export function findTerrainPath(
   }
   rawPoints.push([toPos[0], toPos[1]]);
 
-  if (rawPoints.length <= 2) {
-    return rawPoints;
+  let candidate: Vec2[];
+  if (rawPoints.length <= 2 || options?.skipChaikin) {
+    candidate = rawPoints;
+  } else {
+    const smoothed = chaikinSmoothOpen(rawPoints, 1, mesh.width, mesh.height);
+    candidate = decimateWaypoints(smoothed, 10);
   }
 
-  const smoothed = chaikinSmoothOpen(rawPoints, 1, mesh.width, mesh.height);
-  return decimateWaypoints(smoothed, 10);
+  // Enforce coastal & lakeshore envelope pullback on overland routes so rendered centripetal
+  // Catmull-Rom curves never dip into ocean bays or custom/procedural lakes.
+  if (
+    (kind === 'road' || kind === 'railway') &&
+    !usedFallback &&
+    ((terrain.landPolygons && terrain.landPolygons.length > 0) ||
+      (terrain.lakePolygons && terrain.lakePolygons.length > 0))
+  ) {
+    const pulled = pullbackOverlandWaypoints(candidate, terrain);
+    if (pulled.violations === 0) {
+      return pulled.waypoints;
+    }
+    // Retry pullback on un-smoothed Voronoi cell centers if Chaikin/decimation caused bay cut
+    const pulledRaw = pullbackOverlandWaypoints(rawPoints, terrain);
+    if (pulledRaw.violations <= pulled.violations) {
+      candidate = pulledRaw.waypoints;
+      if (pulledRaw.violations > 0 && !allowFallback) {
+        return null;
+      }
+    } else {
+      candidate = pulled.waypoints;
+      if (pulled.violations > 0 && !allowFallback) {
+        return null;
+      }
+    }
+  } else if (
+    kind === 'sea_lane' &&
+    !usedFallback &&
+    terrain.landPolygons &&
+    terrain.landPolygons.length > 0
+  ) {
+    const validatedSea = pullbackAndValidateSeaLane(candidate, terrain);
+    if (validatedSea) {
+      return validatedSea;
+    }
+    const validatedRawSea = pullbackAndValidateSeaLane(rawPoints, terrain);
+    if (validatedRawSea) {
+      return validatedRawSea;
+    }
+    return allowFallback ? candidate : null;
+  }
+
+  return candidate;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -546,18 +2022,46 @@ export interface StoredLandRouteRecord {
   startPos: Vec2;
   endPos: Vec2;
   waypoints: Vec2[];
+  smoothedWaypoints: Vec2[];
   bbox: BBox;
   kind: RouteKind;
 }
 
+function mergeBBoxes(a: BBox, b: BBox): BBox {
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
+}
+
+const GUARD_GRID_CELL = 64;
+
+interface GuardGridSegment {
+  readonly routeIdx: number;
+  readonly a: Vec2;
+  readonly b: Vec2;
+}
+
+function guardGridKey(gx: number, gy: number): number {
+  return (gx + 2048) * 8192 + (gy + 2048);
+}
+
 /**
- * Full-polyline segment-by-segment anti-crossing guard & parallel corridor deduplicator.
- * Shared by both `planSmartRoadNetwork` (`pathfinding.ts`) and procedural generation (`generator.ts`).
+ * Full-polyline post-smooth segment-by-segment anti-crossing guard & parallel corridor deduplicator,
+ * accelerated by a 64u integer-keyed spatial segment hash grid and incremental trunk cell cache.
+ * Shared by `planSmartRoadNetwork` (`pathfinding.ts`), procedural generation (`generator.ts`),
+ * and user `route:create` (`mutations.ts`).
  */
 export class LandRoutePlanarGuard {
   private readonly landRoutes: StoredLandRouteRecord[] = [];
   private readonly allCorridorRoutes: StoredLandRouteRecord[] = [];
   private readonly chords: Array<[Vec2, Vec2]> = [];
+  private readonly segGrid = new Map<number, GuardGridSegment[]>();
+  private trunkCachedMesh: MeshData | null = null;
+  private trunkCachedRouteCount = 0;
+  private trunkNeighborCells = new Set<number>();
 
   addChord(a: Vec2, b: Vec2): void {
     if (!pointsNearlyEqual(a, b, 1e-6)) {
@@ -565,17 +2069,203 @@ export class LandRoutePlanarGuard {
     }
   }
 
-  addRoute(record: Omit<StoredLandRouteRecord, 'bbox'> & { bbox?: BBox }): void {
+  addRoute(
+    record: Omit<StoredLandRouteRecord, 'bbox' | 'smoothedWaypoints'> & {
+      bbox?: BBox;
+      smoothedWaypoints?: Vec2[];
+    },
+  ): void {
     if (record.waypoints.length < 2) return;
+    const smoothedWaypoints =
+      record.smoothedWaypoints ?? smoothCentripetalPolyline(record.waypoints, 4);
+    const rawBBox = record.bbox ?? computeBBox(record.waypoints);
+    const smBBox = computeBBox(smoothedWaypoints);
     const full: StoredLandRouteRecord = {
       ...record,
-      bbox: record.bbox ?? computeBBox(record.waypoints),
+      smoothedWaypoints,
+      bbox: mergeBBoxes(rawBBox, smBBox),
     };
     this.allCorridorRoutes.push(full);
     if (full.kind === 'road' || full.kind === 'railway') {
+      const routeIdx = this.landRoutes.length;
       this.landRoutes.push(full);
       this.addChord(full.startPos, full.endPos);
+
+      // Index every post-smooth segment into the 64u spatial hash grid
+      const swps = full.smoothedWaypoints;
+      for (let i = 1; i < swps.length; i += 1) {
+        const a = swps[i - 1];
+        const b = swps[i];
+        const entry: GuardGridSegment = { routeIdx, a, b };
+        const gx0 = Math.floor(Math.min(a[0], b[0]) / GUARD_GRID_CELL);
+        const gx1 = Math.floor(Math.max(a[0], b[0]) / GUARD_GRID_CELL);
+        const gy0 = Math.floor(Math.min(a[1], b[1]) / GUARD_GRID_CELL);
+        const gy1 = Math.floor(Math.max(a[1], b[1]) / GUARD_GRID_CELL);
+        for (let gx = gx0; gx <= gx1; gx += 1) {
+          for (let gy = gy0; gy <= gy1; gy += 1) {
+            const k = guardGridKey(gx, gy);
+            const bucket = this.segGrid.get(k);
+            if (bucket) bucket.push(entry);
+            else this.segGrid.set(k, [entry]);
+          }
+        }
+      }
     }
+  }
+
+  /**
+   * Builds an O(1)-grid-accelerated A* edge-crossing predicate for `(fromId, toId, startPos, endPos)`.
+   */
+  createEdgeCrossingPredicate(
+    fromId: string | null,
+    toId: string | null,
+    startPos: Vec2,
+    endPos: Vec2,
+  ): ((a: Vec2, b: Vec2, checkTargetProximityPt?: Vec2) => boolean) | undefined {
+    if (this.landRoutes.length === 0) return undefined;
+
+    // Precompute per-route shared anchors ONCE for this A* search
+    const sharedByRoute: Vec2[][] = new Array(this.landRoutes.length);
+    for (let i = 0; i < this.landRoutes.length; i += 1) {
+      const stored = this.landRoutes[i];
+      const anchors: Vec2[] = [];
+      const bStart = stored.smoothedWaypoints[0] ?? stored.startPos;
+      const bEnd =
+        stored.smoothedWaypoints[stored.smoothedWaypoints.length - 1] ?? stored.endPos;
+      if (
+        (fromId !== null && (fromId === stored.fromId || fromId === stored.toId)) ||
+        dist(startPos, bStart) <= ENDPOINT_MATCH_TOL ||
+        dist(startPos, bEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        anchors.push(startPos);
+      }
+      if (
+        (toId !== null && (toId === stored.fromId || toId === stored.toId)) ||
+        dist(endPos, bStart) <= ENDPOINT_MATCH_TOL ||
+        dist(endPos, bEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        anchors.push(endPos);
+      }
+      sharedByRoute[i] = anchors;
+    }
+
+    const exemptR = SHARED_ENDPOINT_EXEMPT_RADIUS - 1;
+    const proxExemptR = SHARED_ENDPOINT_EXEMPT_RADIUS + 4;
+    const grid = this.segGrid;
+
+    return (a: Vec2, b: Vec2, checkTargetProximityPt?: Vec2): boolean => {
+      const pad = checkTargetProximityPt ? 8 : 0;
+      const gx0 = Math.floor((Math.min(a[0], b[0]) - pad) / GUARD_GRID_CELL);
+      const gx1 = Math.floor((Math.max(a[0], b[0]) + pad) / GUARD_GRID_CELL);
+      const gy0 = Math.floor((Math.min(a[1], b[1]) - pad) / GUARD_GRID_CELL);
+      const gy1 = Math.floor((Math.max(a[1], b[1]) + pad) / GUARD_GRID_CELL);
+
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const bucket = grid.get(guardGridKey(gx, gy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k += 1) {
+            const seg = bucket[k];
+            const anchors = sharedByRoute[seg.routeIdx];
+            if (segmentsStrictlyIntersect(a, b, seg.a, seg.b)) {
+              const ix = segmentIntersectionPoint(a, b, seg.a, seg.b);
+              if (
+                !ix ||
+                (anchors.length === 0 ||
+                  !anchors.some((sh) => dist(ix, sh) <= exemptR))
+              ) {
+                return true;
+              }
+            }
+            if (checkTargetProximityPt) {
+              const px = checkTargetProximityPt[0];
+              const py = checkTargetProximityPt[1];
+              const sx0 = seg.a[0] < seg.b[0] ? seg.a[0] : seg.b[0];
+              const sx1 = seg.a[0] > seg.b[0] ? seg.a[0] : seg.b[0];
+              const sy0 = seg.a[1] < seg.b[1] ? seg.a[1] : seg.b[1];
+              const sy1 = seg.a[1] > seg.b[1] ? seg.a[1] : seg.b[1];
+              if (px >= sx0 - 7 && px <= sx1 + 7 && py >= sy0 - 7 && py <= sy1 + 7) {
+                const d = pointToSegmentDistance(checkTargetProximityPt, seg.a, seg.b);
+                if (
+                  d <= 7.0 &&
+                  (anchors.length === 0 ||
+                    !anchors.some((sh) => dist(checkTargetProximityPt, sh) <= proxExemptR))
+                ) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+  }
+
+  /**
+   * Builds `ForbiddenRouteCorridor[]` for A* edge-crossing rejection relative to `(fromId, toId, startPos, endPos)`.
+   */
+  getForbiddenCorridors(
+    fromId: string | null,
+    toId: string | null,
+    startPos: Vec2,
+    endPos: Vec2,
+  ): ForbiddenRouteCorridor[] {
+    const out: ForbiddenRouteCorridor[] = [];
+    for (let i = 0; i < this.landRoutes.length; i += 1) {
+      const stored = this.landRoutes[i];
+      const sharedAnchors: Vec2[] = [];
+      const aStart = stored.smoothedWaypoints[0] ?? stored.startPos;
+      const aEnd =
+        stored.smoothedWaypoints[stored.smoothedWaypoints.length - 1] ?? stored.endPos;
+      if (
+        (fromId !== null && (fromId === stored.fromId || fromId === stored.toId)) ||
+        dist(startPos, aStart) <= ENDPOINT_MATCH_TOL ||
+        dist(startPos, aEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        sharedAnchors.push(startPos);
+      }
+      if (
+        (toId !== null && (toId === stored.fromId || toId === stored.toId)) ||
+        dist(endPos, aStart) <= ENDPOINT_MATCH_TOL ||
+        dist(endPos, aEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        sharedAnchors.push(endPos);
+      }
+      out.push({
+        smoothed: stored.smoothedWaypoints,
+        bbox: stored.bbox,
+        sharedAnchors,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Incrementally maintains the set of Voronoi cells adjacent to existing trunk corridors
+   * to gently attract Y-merging approaches with O(1) amortized cost per route.
+   */
+  collectTrunkCorridorNeighborCells(mesh: MeshData): ReadonlySet<number> {
+    if (this.trunkCachedMesh !== mesh) {
+      this.trunkCachedMesh = mesh;
+      this.trunkCachedRouteCount = 0;
+      this.trunkNeighborCells = new Set<number>();
+    }
+    let hint = -1;
+    for (let r = this.trunkCachedRouteCount; r < this.landRoutes.length; r += 1) {
+      const wps = this.landRoutes[r].waypoints;
+      for (let i = 0; i < wps.length; i += 1) {
+        const cid = mesh.findCell(wps[i][0], wps[i][1], hint >= 0 ? hint : undefined);
+        if (cid < 0) continue;
+        hint = cid;
+        const nbs = mesh.cellNeighbors[cid];
+        for (let k = 0; k < nbs.length; k += 1) {
+          this.trunkNeighborCells.add(nbs[k]);
+        }
+      }
+    }
+    this.trunkCachedRouteCount = this.landRoutes.length;
+    return this.trunkNeighborCells;
   }
 
   chordCrossesAny(startPos: Vec2, endPos: Vec2): boolean {
@@ -589,9 +2279,10 @@ export class LandRoutePlanarGuard {
   }
 
   /**
-   * Checks every polyline segment of a candidate land route against all stored land route
-   * polylines. Intersections occurring within `<= 24` logical units of a shared endpoint
-   * settlement/village are cleanly exempted; any interior X-crossing in open terrain is returned.
+   * Checks every rendered post-smooth (`smoothCentripetalPolyline`) segment of a candidate land route
+   * against all stored land routes' post-smooth polylines using the 64u spatial segment hash grid.
+   * Intersections occurring within `<= 23.5` logical units of a shared endpoint settlement are exempted;
+   * any interior X-crossing is returned.
    */
   findCrossedLandRoutes(
     waypoints: readonly Vec2[],
@@ -599,100 +2290,89 @@ export class LandRoutePlanarGuard {
     toId: string | null,
     startPos: Vec2,
     endPos: Vec2,
-    settlementPositions?: readonly Vec2[],
+    _settlementPositions?: readonly Vec2[],
   ): StoredLandRouteRecord[] {
     if (waypoints.length < 2 || this.landRoutes.length === 0) {
       return [];
     }
-    const candBBox = computeBBox(waypoints);
-    const crossed: StoredLandRouteRecord[] = [];
+    const candSmoothed = smoothCentripetalPolyline(waypoints, 4);
+    const candStart = candSmoothed[0] ?? startPos;
+    const candEnd = candSmoothed[candSmoothed.length - 1] ?? endPos;
+    const safeExemptR = SHARED_ENDPOINT_EXEMPT_RADIUS - 0.5;
 
-    for (let rIdx = 0; rIdx < this.landRoutes.length; rIdx += 1) {
+    const crossedIndices = new Set<number>();
+    const sharedAnchorsCache = new Map<number, Vec2[]>();
+
+    const getSharedAnchors = (rIdx: number): Vec2[] => {
+      let cached = sharedAnchorsCache.get(rIdx);
+      if (cached) return cached;
       const stored = this.landRoutes[rIdx];
-      if (!bboxesIntersectWithPad(candBBox, stored.bbox, 1e-3)) continue;
-
-      // Determine shared endpoint anchors between candidate and stored route
-      const sharedAnchors: Vec2[] = [];
-      const sharesStartWithStoredStart =
-        (fromId !== null && fromId === stored.fromId) ||
-        dist(startPos, stored.startPos) <= ENDPOINT_MATCH_TOL;
-      const sharesStartWithStoredEnd =
-        (fromId !== null && fromId === stored.toId) ||
-        dist(startPos, stored.endPos) <= ENDPOINT_MATCH_TOL;
-      const sharesEndWithStoredStart =
-        (toId !== null && toId === stored.fromId) ||
-        dist(endPos, stored.startPos) <= ENDPOINT_MATCH_TOL;
-      const sharesEndWithStoredEnd =
-        (toId !== null && toId === stored.toId) ||
-        dist(endPos, stored.endPos) <= ENDPOINT_MATCH_TOL;
-
-      if (sharesStartWithStoredStart) {
-        sharedAnchors.push(startPos, stored.startPos);
+      const swps = stored.smoothedWaypoints;
+      const bStart = swps[0] ?? stored.startPos;
+      const bEnd = swps[swps.length - 1] ?? stored.endPos;
+      cached = [];
+      if (
+        (fromId !== null && (fromId === stored.fromId || fromId === stored.toId)) ||
+        dist(candStart, bStart) <= ENDPOINT_MATCH_TOL ||
+        dist(candStart, bEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        cached.push(candStart);
       }
-      if (sharesStartWithStoredEnd) {
-        sharedAnchors.push(startPos, stored.endPos);
+      if (
+        (toId !== null && (toId === stored.fromId || toId === stored.toId)) ||
+        dist(candEnd, bStart) <= ENDPOINT_MATCH_TOL ||
+        dist(candEnd, bEnd) <= ENDPOINT_MATCH_TOL
+      ) {
+        cached.push(candEnd);
       }
-      if (sharesEndWithStoredStart) {
-        sharedAnchors.push(endPos, stored.startPos);
-      }
-      if (sharesEndWithStoredEnd) {
-        sharedAnchors.push(endPos, stored.endPos);
-      }
+      sharedAnchorsCache.set(rIdx, cached);
+      return cached;
+    };
 
-      let foundOpenCrossing = false;
-      const swps = stored.waypoints;
+    const grid = this.segGrid;
+    for (let i = 0; i < candSmoothed.length - 1; i += 1) {
+      const a1 = candSmoothed[i];
+      const a2 = candSmoothed[i + 1];
+      const gx0 = Math.floor(Math.min(a1[0], a2[0]) / GUARD_GRID_CELL);
+      const gx1 = Math.floor(Math.max(a1[0], a2[0]) / GUARD_GRID_CELL);
+      const gy0 = Math.floor(Math.min(a1[1], a2[1]) / GUARD_GRID_CELL);
+      const gy1 = Math.floor(Math.max(a1[1], a2[1]) / GUARD_GRID_CELL);
 
-      for (let i = 0; i < waypoints.length - 1 && !foundOpenCrossing; i += 1) {
-        const a1 = waypoints[i];
-        const a2 = waypoints[i + 1];
-        for (let j = 0; j < swps.length - 1; j += 1) {
-          const b1 = swps[j];
-          const b2 = swps[j + 1];
-          if (!segmentsStrictlyIntersect(a1, a2, b1, b2)) continue;
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const bucket = grid.get(guardGridKey(gx, gy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k += 1) {
+            const seg = bucket[k];
+            if (crossedIndices.has(seg.routeIdx)) continue;
+            if (!segmentsStrictlyIntersect(a1, a2, seg.a, seg.b)) continue;
 
-          const ix = segmentIntersectionPoint(a1, a2, b1, b2);
-          if (!ix) {
-            foundOpenCrossing = true;
-            break;
-          }
-
-          let exempt = false;
-          for (let k = 0; k < sharedAnchors.length; k += 1) {
-            if (dist(ix, sharedAnchors[k]) <= SHARED_ENDPOINT_EXEMPT_RADIUS) {
-              exempt = true;
-              break;
+            const ix = segmentIntersectionPoint(a1, a2, seg.a, seg.b);
+            if (!ix) {
+              crossedIndices.add(seg.routeIdx);
+              continue;
             }
-          }
-
-          // Also exempt intersections right on a known shared settlement hub that both routes touch
-          if (!exempt && settlementPositions) {
-            for (let s = 0; s < settlementPositions.length; s += 1) {
-              const sp = settlementPositions[s];
-              if (
-                dist(ix, sp) <= SHARED_ENDPOINT_EXEMPT_RADIUS &&
-                (dist(sp, startPos) <= ENDPOINT_MATCH_TOL ||
-                  dist(sp, endPos) <= ENDPOINT_MATCH_TOL) &&
-                (dist(sp, stored.startPos) <= ENDPOINT_MATCH_TOL ||
-                  dist(sp, stored.endPos) <= ENDPOINT_MATCH_TOL)
-              ) {
+            const shared = getSharedAnchors(seg.routeIdx);
+            let exempt = false;
+            for (let m = 0; m < shared.length; m += 1) {
+              if (dist(ix, shared[m]) <= safeExemptR) {
                 exempt = true;
                 break;
               }
             }
-          }
-
-          if (!exempt) {
-            foundOpenCrossing = true;
-            break;
+            if (!exempt) {
+              crossedIndices.add(seg.routeIdx);
+            }
           }
         }
       }
-
-      if (foundOpenCrossing) {
-        crossed.push(stored);
-      }
     }
 
+    if (crossedIndices.size === 0) return [];
+    const crossed: StoredLandRouteRecord[] = [];
+    for (const rIdx of crossedIndices) {
+      crossed.push(this.landRoutes[rIdx]);
+    }
     return crossed;
   }
 
@@ -812,8 +2492,9 @@ function collectAvoidCellsForCrossedRoutes(
 
 /**
  * Synthesizes a land route polyline (`'road'` or `'railway'`) that strictly avoids
- * open-terrain X-crossings against all routes already stored in `guard`.
- * Returns `null` if no crossing-free land polyline can be constructed.
+ * post-smooth open-terrain X-crossings against all routes already stored in `guard`
+ * and strictly avoids ocean bays & custom/procedural lakes when `!allowWaterFallback`.
+ * Returns `null` if no crossing-free & water-safe land polyline can be constructed.
  */
 export function synthesizeNonCrossingLandPath(
   terrain: PathfindingTerrain,
@@ -833,7 +2514,6 @@ export function synthesizeNonCrossingLandPath(
   const settlementPositions = options?.settlementPositions;
 
   if (!hasUsableLandTerrain) {
-    // Try primary gentle curve, opposite bend, and near-straight 3-point curve
     const candidates: Vec2[][] = [
       buildGentleBackdropWaypoints(fromPos, toPos, width, height, pairHash, false),
       buildGentleBackdropWaypoints(fromPos, toPos, width, height, pairHash ^ 1, false),
@@ -855,15 +2535,22 @@ export function synthesizeNonCrossingLandPath(
     return null;
   }
 
-  let primary = findTerrainPath(terrain, fromPos, toPos, kind, { allowFallback: false });
+  const preferredCorridorCells = guard.collectTrunkCorridorNeighborCells(terrain.mesh);
+
+  // Pass 1 (Fast Path): Terrain A* with cached Y-merge attraction and NO inner-loop edge crossing scans.
+  // ~90% of MST/Gabriel pairs are already crossing-free; `findCrossedLandRoutes` verifies via 64u spatial grid!
+  let primary = findTerrainPath(terrain, fromPos, toPos, kind, {
+    allowFallback: false,
+    preferredCorridorCells,
+    corridorDiscount: 0.82,
+  });
   if ((!primary || primary.length < 2) && allowFallback) {
-    primary = findTerrainPath(terrain, fromPos, toPos, kind, { allowFallback: true });
-  }
-  if (!primary || primary.length < 2) {
-    return null;
+    primary = findTerrainPath(terrain, fromPos, toPos, kind, {
+      allowFallback: true,
+    });
   }
 
-  if (primary.length === 2) {
+  if (primary && primary.length === 2) {
     const gentle = buildGentleBackdropWaypoints(
       fromPos,
       toPos,
@@ -872,68 +2559,134 @@ export function synthesizeNonCrossingLandPath(
       pairHash,
       false,
     );
+    const pulledGentle = pullbackOverlandWaypoints(gentle, terrain);
     if (
-      guard.findCrossedLandRoutes(gentle, fromId, toId, fromPos, toPos, settlementPositions)
-        .length === 0
+      pulledGentle.violations === 0 &&
+      guard.findCrossedLandRoutes(
+        pulledGentle.waypoints,
+        fromId,
+        toId,
+        fromPos,
+        toPos,
+        settlementPositions,
+      ).length === 0
     ) {
-      return gentle;
+      return pulledGentle.waypoints;
     }
   }
 
-  let crossed = guard.findCrossedLandRoutes(
-    primary,
-    fromId,
-    toId,
-    fromPos,
-    toPos,
-    settlementPositions,
-  );
-  if (crossed.length === 0) {
-    return primary;
-  }
-
-  // Retry A* with cumulative cell-avoidance penalties around the crossed route interiors
-  const avoidCells = new Set<number>();
-  const penalties = [45, 160, 480];
-  for (let attempt = 0; attempt < penalties.length; attempt += 1) {
-    collectAvoidCellsForCrossedRoutes(
-      crossed,
-      terrain.mesh,
-      fromPos,
-      toPos,
-      attempt >= 1,
-      avoidCells,
-    );
-    const rerouted = findTerrainPath(terrain, fromPos, toPos, kind, {
-      allowFallback,
-      avoidCells,
-      avoidPenalty: penalties[attempt],
-    });
-    if (!rerouted || rerouted.length < 2) continue;
-    const nextCrossed = guard.findCrossedLandRoutes(
-      rerouted,
+  let crossed: StoredLandRouteRecord[] = [];
+  if (primary && primary.length >= 2) {
+    crossed = guard.findCrossedLandRoutes(
+      primary,
       fromId,
       toId,
       fromPos,
       toPos,
       settlementPositions,
     );
-    if (nextCrossed.length === 0) {
-      return rerouted;
+    if (crossed.length === 0) {
+      return primary;
     }
-    crossed = nextCrossed;
   }
 
-  // Last clean geometric fallback: if the direct chord does not cross any stored polyline
-  // and stays over land (or fallback allowed), return a clean 3-point chord path
+  // Pass 2 (Guarded Path): Only when Pass 1 crossed an existing route or failed, run A* with
+  // O(1) spatial-grid segment-crossing exclusion (`forbiddenEdgeCheck`).
+  const forbiddenEdgeCheck = guard.createEdgeCrossingPredicate(
+    fromId,
+    toId,
+    fromPos,
+    toPos,
+  );
+
+  const guarded = findTerrainPath(terrain, fromPos, toPos, kind, {
+    allowFallback,
+    forbiddenEdgeCheck,
+  });
+  if (guarded && guarded.length >= 2) {
+    const guardedCrossed = guard.findCrossedLandRoutes(
+      guarded,
+      fromId,
+      toId,
+      fromPos,
+      toPos,
+      settlementPositions,
+    );
+    if (guardedCrossed.length === 0) {
+      return guarded;
+    }
+    crossed = guardedCrossed;
+
+    // Pass 3: Retry without Chaikin shortcutting ONLY when Pass 2 found a corridor with a curve graze
+    const rawStrict = findTerrainPath(terrain, fromPos, toPos, kind, {
+      allowFallback,
+      forbiddenEdgeCheck,
+      skipChaikin: true,
+    });
+    if (rawStrict && rawStrict.length >= 2) {
+      const rawCrossed = guard.findCrossedLandRoutes(
+        rawStrict,
+        fromId,
+        toId,
+        fromPos,
+        toPos,
+        settlementPositions,
+      );
+      if (rawCrossed.length === 0) {
+        return rawStrict;
+      }
+      crossed = rawCrossed;
+    }
+
+    // Pass 4: Up to 2 cumulative cell-avoidance retries around the curve graze
+    const avoidCells = new Set<number>();
+    const penalties = [120, 480];
+    for (let attempt = 0; attempt < penalties.length && crossed.length > 0; attempt += 1) {
+      collectAvoidCellsForCrossedRoutes(
+        crossed,
+        terrain.mesh,
+        fromPos,
+        toPos,
+        attempt >= 1,
+        avoidCells,
+      );
+      const rerouted = findTerrainPath(terrain, fromPos, toPos, kind, {
+        allowFallback,
+        avoidCells,
+        avoidPenalty: penalties[attempt],
+        hardAvoidCells: attempt >= 1,
+        forbiddenEdgeCheck,
+        skipChaikin: true,
+      });
+      if (!rerouted || rerouted.length < 2) break;
+      const nextCrossed = guard.findCrossedLandRoutes(
+        rerouted,
+        fromId,
+        toId,
+        fromPos,
+        toPos,
+        settlementPositions,
+      );
+      if (nextCrossed.length === 0) {
+        return rerouted;
+      }
+      crossed = nextCrossed;
+    }
+  }
+
+  // Last clean geometric fallback: direct 3-point chord ONLY if crossing-free AND water-safe
   const directChord: Vec2[] = [
     [fromPos[0], fromPos[1]],
     [(fromPos[0] + toPos[0]) * 0.5, (fromPos[1] + toPos[1]) * 0.5],
     [toPos[0], toPos[1]],
   ];
+  const pulledChord = allowFallback
+    ? { waypoints: directChord, violations: 0 }
+    : pullbackOverlandWaypoints(directChord, terrain);
   if (
+    (allowFallback || pulledChord.violations === 0) &&
     guard.findCrossedLandRoutes(
-      directChord,
+      pulledChord.waypoints,
       fromId,
       toId,
       fromPos,
@@ -941,9 +2694,13 @@ export function synthesizeNonCrossingLandPath(
       settlementPositions,
     ).length === 0
   ) {
-    const midCell = terrain.mesh.findCell(directChord[1][0], directChord[1][1]);
-    if (allowFallback || (midCell >= 0 && terrain.isLand[midCell] === 1)) {
-      return directChord;
+    const mid = pulledChord.waypoints[Math.floor(pulledChord.waypoints.length / 2)];
+    const midCell = terrain.mesh.findCell(mid[0], mid[1]);
+    if (
+      allowFallback ||
+      (midCell >= 0 && terrain.isLand[midCell] === 1 && terrain.isLake[midCell] === 0)
+    ) {
+      return pulledChord.waypoints;
     }
   }
 
@@ -1106,16 +2863,31 @@ function buildPathfindingTerrainFromScene(scene: RenderScene): {
   const biomes: BiomeId[] = new Array(n);
   let landCellCount = 0;
 
+  const landPolygons = scene.landmasses
+    .filter((lm) => !lm.isLake && lm.points.length >= 3)
+    .map((lm) => openPolygonRing(lm.points));
+  const lakePolygons = scene.lakes
+    .filter((lk) => lk.points.length >= 3)
+    .map((lk) => openPolygonRing(lk.points));
+  const lakeBBoxes = lakePolygons.map((p) => computeBBox(p));
+
   for (let i = 0; i < n; i += 1) {
     const c = scene.cells[i];
     elevation[i] = c.elevation;
-    if (c.isLand) {
+    const inCustomLake =
+      lakePolygons.length > 0 &&
+      isPointInAnyPolygon(c.center, lakePolygons, lakeBBoxes) >= 0;
+    if (c.isLake || inCustomLake) {
+      isLake[i] = 1;
+      biomes[i] = 'lake';
+    } else if (c.isLand) {
       isLand[i] = 1;
       landCellCount += 1;
+      biomes[i] = c.biome;
+    } else {
+      biomes[i] = c.biome;
     }
-    if (c.isLake) isLake[i] = 1;
-    if (c.biome === 'shallow_sea') isShallow[i] = 1;
-    biomes[i] = c.biome;
+    if (!inCustomLake && c.biome === 'shallow_sea') isShallow[i] = 1;
   }
 
   // Label connected land components in O(V + E) so cross-sea pairs are detected immediately
@@ -1151,6 +2923,8 @@ function buildPathfindingTerrainFromScene(scene: RenderScene): {
       isShallow,
       biomes,
       seaLevel: scene.seaLevel,
+      landPolygons,
+      lakePolygons,
     },
     landCellCount,
     landComponentByCell,
@@ -1808,20 +3582,15 @@ export function planSmartRoadNetwork(
     } else if (kind === 'sea_lane') {
       if (!includeSeaLanes && !preferredKind) continue;
       if (hasUsableLandTerrain) {
+        // Strict water-only sea lane: NEVER emit land-sailing fallback boats over dry terrain!
         waypoints = findTerrainPath(terrain, from.position, to.position, 'sea_lane', {
           allowFallback: false,
         });
         if (!waypoints || waypoints.length < 2) {
-          if (isMst) {
-            waypoints = findTerrainPath(terrain, from.position, to.position, 'sea_lane', {
-              allowFallback: true,
-            });
-          } else {
-            continue;
-          }
+          continue;
         }
-        if (waypoints && waypoints.length === 2) {
-          waypoints = buildGentleBackdropWaypoints(
+        if (waypoints.length === 2) {
+          const gentleSea = buildGentleBackdropWaypoints(
             from.position,
             to.position,
             width,
@@ -1829,6 +3598,8 @@ export function planSmartRoadNetwork(
             pairHash,
             true,
           );
+          const validatedGentle = pullbackAndValidateSeaLane(gentleSea, terrain);
+          if (validatedGentle) waypoints = validatedGentle;
         }
       } else {
         waypoints = buildGentleBackdropWaypoints(
@@ -2272,6 +4043,24 @@ export function populateEraRuralSettlements(
     return added;
   };
 
+  // Precompute landmasses already containing active settlements so rural villages prefer
+  // reachable inhabited continents/islands instead of spawning stranded on empty rocks.
+  const populatedLandComps = new Set<number>();
+  if (hasUsableLandTerrain) {
+    for (const s of existingSettlements) {
+      if (s.status === 'ruined') continue;
+      const cid = scene.mesh.findCell(s.position[0], s.position[1]);
+      if (cid >= 0 && landComponentByCell[cid] >= 0) {
+        populatedLandComps.add(landComponentByCell[cid]);
+      }
+    }
+  }
+  const villageCompBonus = (c: HabitableCell): number => {
+    if (!hasUsableLandTerrain || populatedLandComps.size === 0) return 0;
+    const comp = landComponentByCell[c.cellId];
+    return comp >= 0 && populatedLandComps.has(comp) ? 6.0 : -8.0;
+  };
+
   // --- Era-specific site allocation ---
   if (era === 'fantasy') {
     const villageQuota = Math.max(3, Math.round(maxNew * 0.55));
@@ -2283,7 +4072,7 @@ export function populateEraRuralSettlements(
       villageQuota,
       (c) => {
         if (c.biome === 'mountain' || c.biome === 'desert') return -1000;
-        let sc = 2.0;
+        let sc = 2.0 + villageCompBonus(c);
         if (c.biome === 'farmland') sc += 4.2;
         else if (c.biome === 'grassland') sc += 2.8;
         else if (c.biome === 'temperate_forest' || c.biome === 'savanna') sc += 1.4;
@@ -2376,7 +4165,7 @@ export function populateEraRuralSettlements(
     pickBestCells(
       remaining,
       (c) => {
-        let sc = 2.0;
+        let sc = 2.0 + villageCompBonus(c);
         if (c.biome === 'farmland' || c.biome === 'grassland') sc += 3.2;
         if (c.nearRiver) sc += 2.4;
         if (c.aboveSea < 0.32) sc += 1.5;
@@ -2504,6 +4293,7 @@ export function populateEraRuralSettlements(
       villageQ,
       (c) =>
         2.0 +
+        villageCompBonus(c) +
         (c.biome === 'farmland' ? 3.5 : c.biome === 'grassland' ? 2.4 : 0) +
         (c.nearRiver ? 2.6 : 0),
       'village',
@@ -2544,56 +4334,56 @@ export function populateEraRuralSettlements(
     }
   }
 
-  // --- Era Trunk Infrastructure (Steam railways, Modern air lanes + high-speed rail/highways) ---
-  if (era === 'steam' || era === 'modern' || era === 'mixed') {
-    const combinedNodes: Array<{
-      id: string;
-      name: string;
-      kind: SettlementKind;
-      importance: number;
-      position: Vec2;
-    }> = [
-      ...existingSettlements
-        .filter((s) => s.status !== 'ruined')
-        .map((s) => ({
-          id: s.id,
-          name: s.name,
-          kind: s.kind,
-          importance: s.importance,
-          position: s.position,
-        })),
-      ...settlementsToCreate
-        .filter((s) => s.status !== 'ruined' && s.id)
-        .map((s) => ({
-          id: s.id!,
-          name: s.name,
-          kind: s.kind,
-          importance: s.importance ?? 3,
-          position: s.position,
-        })),
-    ];
+  // --- Era Trunk Infrastructure & Rural Village Branch Roads (ALL eras!) ---
+  const combinedNodes: Array<{
+    id: string;
+    name: string;
+    kind: SettlementKind;
+    importance: number;
+    position: Vec2;
+  }> = [
+    ...existingSettlements
+      .filter((s) => s.status !== 'ruined')
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        importance: s.importance,
+        position: s.position,
+      })),
+    ...settlementsToCreate
+      .filter((s) => s.status !== 'ruined' && s.id)
+      .map((s) => ({
+        id: s.id!,
+        name: s.name,
+        kind: s.kind,
+        importance: s.importance ?? 3,
+        position: s.position,
+      })),
+  ];
 
-    const combinedPositions = combinedNodes.map((nd) => nd.position);
-    const guard = new LandRoutePlanarGuard();
-    const existingPairs = new Set<string>();
-    for (const r of doc.layers.routes) {
-      if (r.fromId && r.toId) {
-        existingPairs.add(makeSettlementPairKey(r.fromId, r.toId));
-      }
-      if (r.waypoints.length >= 2) {
-        guard.addRoute({
-          fromId: r.fromId ?? null,
-          toId: r.toId ?? null,
-          startPos: r.waypoints[0],
-          endPos: r.waypoints[r.waypoints.length - 1],
-          waypoints: r.waypoints,
-          kind: r.kind,
-        });
-      }
+  const combinedPositions = combinedNodes.map((nd) => nd.position);
+  const guard = new LandRoutePlanarGuard();
+  const existingPairs = new Set<string>();
+  for (const r of doc.layers.routes) {
+    if (r.fromId && r.toId) {
+      existingPairs.add(makeSettlementPairKey(r.fromId, r.toId));
     }
+    if (r.waypoints.length >= 2) {
+      guard.addRoute({
+        fromId: r.fromId ?? null,
+        toId: r.toId ?? null,
+        startPos: r.waypoints[0],
+        endPos: r.waypoints[r.waypoints.length - 1],
+        waypoints: r.waypoints,
+        kind: r.kind,
+      });
+    }
+  }
 
-    let routeSeq = doc.layers.routes.length + 1;
+  let routeSeq = doc.layers.routes.length + 1;
 
+  if (era === 'steam' || era === 'modern' || era === 'mixed') {
     // A. Modern / Mixed great-circle air lanes between airports
     if (era === 'modern' || era === 'mixed') {
       const airports = combinedNodes.filter((nd) => nd.kind === 'airport');
@@ -2793,6 +4583,139 @@ export function populateEraRuralSettlements(
           source: 'generated',
         });
         addedHighways += 1;
+      }
+    }
+  }
+
+  // D. Connect EVERY newly added era village (across fantasy / steam / mixed / modern)
+  //    to its nearest reachable settlement on the same landmass via a crossing-free branch road!
+  if (combinedNodes.length >= 2) {
+    const connectedNewIds = new Set<string>();
+    for (const r of routesToCreate) {
+      if (r.fromId) connectedNewIds.add(r.fromId);
+      if (r.toId) connectedNewIds.add(r.toId);
+    }
+
+    const newVillages = settlementsToCreate.filter(
+      (s) => s.kind === 'village' && s.status !== 'ruined' && Boolean(s.id),
+    );
+    const nodeCompMap = new Map<string, number>();
+    if (hasUsableLandTerrain) {
+      for (const nd of combinedNodes) {
+        const cid = scene.mesh.findCell(nd.position[0], nd.position[1]);
+        nodeCompMap.set(nd.id, cid >= 0 ? landComponentByCell[cid] : -1);
+      }
+    }
+
+    for (const vil of newVillages) {
+      const vid = vil.id!;
+      if (connectedNewIds.has(vid)) continue;
+      const vComp = hasUsableLandTerrain ? (nodeCompMap.get(vid) ?? -1) : 0;
+
+      // Rank candidate targets on the same landmass by distance (preferring already-connected / existing hubs)
+      const targets = combinedNodes
+        .filter((nd) => {
+          if (nd.id === vid) return false;
+          if (hasUsableLandTerrain && vComp >= 0) {
+            return (nodeCompMap.get(nd.id) ?? -1) === vComp;
+          }
+          return true;
+        })
+        .map((nd) => ({
+          node: nd,
+          d: dist(vil.position, nd.position),
+          isExisting: existingSettlements.some((es) => es.id === nd.id),
+        }))
+        .sort(
+          (a, b) =>
+            a.d * (a.isExisting ? 0.92 : 1.0) - b.d * (b.isExisting ? 0.92 : 1.0) ||
+            a.node.id.localeCompare(b.node.id),
+        );
+
+      let linked = false;
+      for (let tIdx = 0; tIdx < Math.min(10, targets.length); tIdx += 1) {
+        const target = targets[tIdx].node;
+        const pk = makeSettlementPairKey(vid, target.id);
+        if (existingPairs.has(pk)) continue;
+
+        const branchPath = synthesizeNonCrossingLandPath(
+          terrain,
+          hasUsableLandTerrain,
+          guard,
+          vid,
+          target.id,
+          vil.position,
+          target.position,
+          'road',
+          width,
+          height,
+          deterministicPairHash(vid, target.id),
+          {
+            allowWaterFallback: false,
+            settlementPositions: combinedPositions,
+          },
+        );
+        if (!branchPath || branchPath.length < 2) continue;
+
+        existingPairs.add(pk);
+        connectedNewIds.add(vid);
+        connectedNewIds.add(target.id);
+        guard.addRoute({
+          fromId: vid,
+          toId: target.id,
+          startPos: vil.position,
+          endPos: target.position,
+          waypoints: branchPath,
+          kind: 'road',
+        });
+        routesToCreate.push({
+          name: generateRouteName('road', vil.name, target.name, routeSeq++),
+          kind: 'road',
+          status: 'active',
+          fromId: vid,
+          toId: target.id,
+          waypoints: branchPath,
+          source: 'generated',
+        });
+        linked = true;
+        break;
+      }
+
+      // If strict non-crossing blocked all nearby same-landmass hubs (e.g. boxed-in village),
+      // still emit a clean water-safe road to the closest same-landmass hub so 0 villages stay isolated
+      if (!linked && targets.length > 0) {
+        const target = targets[0].node;
+        const pk = makeSettlementPairKey(vid, target.id);
+        if (!existingPairs.has(pk)) {
+          const fallbackRoad = findTerrainPath(
+            terrain,
+            vil.position,
+            target.position,
+            'road',
+            { allowFallback: false },
+          );
+          if (fallbackRoad && fallbackRoad.length >= 2) {
+            existingPairs.add(pk);
+            connectedNewIds.add(vid);
+            guard.addRoute({
+              fromId: vid,
+              toId: target.id,
+              startPos: vil.position,
+              endPos: target.position,
+              waypoints: fallbackRoad,
+              kind: 'road',
+            });
+            routesToCreate.push({
+              name: generateRouteName('road', vil.name, target.name, routeSeq++),
+              kind: 'road',
+              status: 'active',
+              fromId: vid,
+              toId: target.id,
+              waypoints: fallbackRoad,
+              source: 'generated',
+            });
+          }
+        }
       }
     }
   }
