@@ -16,6 +16,11 @@
  * - `destroy()` releases all observers, RAF handles, timers, DOM listeners, and GPU canvas buffers.
  */
 
+import { describeLocationAtTick as evaluateLocationBriefing } from '../bridge/briefing';
+import {
+  evaluateWorldAtTick,
+  type EvaluatedWorldState,
+} from '../bridge/evaluator';
 import {
   ALL_BRIDGE_ROUTE_KINDS,
   ALL_BRIDGE_ROUTE_STATUSES,
@@ -23,15 +28,11 @@ import {
   ALL_TERRITORY_CONTROL_KINDS,
   DEFAULT_WORLD_KEY,
   createDefaultWorldMapLayerMask,
-  describeLocationAtTick as evaluateLocationBriefing,
-  evaluateWorldAtTick,
-  isItemVisibleAtTick,
   normalizeWorldKey,
   type BaseMapDocument,
   type BindPlaceProposal,
   type BridgeRouteKind,
   type BridgeRouteStatus,
-  type EvaluatedWorldState,
   type MapActivityPin,
   type MapBindingTable,
   type MapEditorProposal,
@@ -52,8 +53,11 @@ import {
   type WorldMapLayerMask,
   type WorldMapLocationQuery,
   type WorldMapSnapshotAtTick,
-} from '../bridge';
+} from '../bridge/map-bridge-contract';
+import { isItemVisibleAtTick } from '../bridge/spoilers';
 import {
+  DEFAULT_CITY_MAX_SCALE,
+  DEFAULT_MIN_SCALE,
   clampViewportToScene,
   fitSceneToViewport,
   focusBoundsInViewport,
@@ -61,8 +65,9 @@ import {
   panViewport,
   screenToWorld,
   zoomAtPoint,
-} from '../renderer';
-import type { ThemeId, ViewportTransform } from '../schema';
+} from '../renderer/viewport';
+import type { ViewportTransform } from '../schema/engine-contract';
+import type { ThemeId } from '../schema/types';
 import {
   RuntimeMapRenderer,
   collectResolvedPlaces,
@@ -71,6 +76,8 @@ import {
   type RuntimeRendererStats,
   type RuntimeThemeMode,
 } from './runtimeRenderer';
+
+const RUNTIME_MAX_ZOOM_SCALE = DEFAULT_CITY_MAX_SCALE;
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Extended Options & Controller Interface                          */
@@ -1742,7 +1749,7 @@ export function mountWorldMap(
     const factor = wev.deltaY < 0 ? 1.14 : 1 / 1.14;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, localPt, factor),
+      zoomAtPoint(viewport, localPt, factor, DEFAULT_MIN_SCALE, RUNTIME_MAX_ZOOM_SCALE),
       bounds.width,
       bounds.height,
     );
@@ -1799,7 +1806,7 @@ export function mountWorldMap(
       if (lastPinchDist > 4 && lastPinchMid) {
         const factor = curDist / lastPinchDist;
         let next = panViewport(viewport, curMid[0] - lastPinchMid[0], curMid[1] - lastPinchMid[1]);
-        next = zoomAtPoint(next, curMid, factor);
+        next = zoomAtPoint(next, curMid, factor, DEFAULT_MIN_SCALE, RUNTIME_MAX_ZOOM_SCALE);
         viewport = clampViewportToScene(next, bounds.width, bounds.height);
         renderFrameNow();
       }
@@ -1894,7 +1901,11 @@ export function mountWorldMap(
     if (canEdit && (editPanelOpen || pendingBindPlace)) return;
     const pt = getLocalCanvasPoint(mev.clientX, mev.clientY);
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
-    viewport = clampViewportToScene(zoomAtPoint(viewport, pt, 1.4), bounds.width, bounds.height);
+    viewport = clampViewportToScene(
+      zoomAtPoint(viewport, pt, 1.4, DEFAULT_MIN_SCALE, RUNTIME_MAX_ZOOM_SCALE),
+      bounds.width,
+      bounds.height,
+    );
     renderFrameNow();
   });
 
@@ -1903,7 +1914,13 @@ export function mountWorldMap(
     cameraAnim = null;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5], 1.28),
+      zoomAtPoint(
+        viewport,
+        [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5],
+        1.28,
+        DEFAULT_MIN_SCALE,
+        RUNTIME_MAX_ZOOM_SCALE,
+      ),
       bounds.width,
       bounds.height,
     );
@@ -1914,7 +1931,13 @@ export function mountWorldMap(
     cameraAnim = null;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5], 1 / 1.28),
+      zoomAtPoint(
+        viewport,
+        [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5],
+        1 / 1.28,
+        DEFAULT_MIN_SCALE,
+        RUNTIME_MAX_ZOOM_SCALE,
+      ),
       bounds.width,
       bounds.height,
     );

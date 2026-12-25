@@ -1503,6 +1503,7 @@ export function exportToSvg(
       hasBackdrop: hasBackdropMeta,
       themeId: activeTheme.id,
       hasStreetLayout,
+      ...(hasBackdropMeta ? { hasSculptedTerrain: Boolean(scene.hasSculptedTerrain) } : {}),
     });
   const reliefStampsSvg = reliefStampsActive
     ? buildReliefStampsSvg(buildReliefStampLayout(scene), activeTheme, {
@@ -2069,11 +2070,24 @@ export function exportToSvg(
 
   // Inline upright collision-avoided elevation & bathymetry contour labels with band-colored pills (consolidated in layer-labels!)
   if (contoursActive && visibility.labels && !hasStreetLayout && !skipSurfaceGeography) {
-    const contourLabels = selectContourElevationLabels(
+    const rawContourLabels = selectContourElevationLabels(
       isBathymetryZLayer ? undefined : scene.elevationContours,
       scene.bathymetry?.contourSegments,
       { viewportScale: 1, maxLabels: 44 },
     );
+    const contourLabels =
+      effectiveSettlements.length > 0
+        ? rawContourLabels.filter((cl) => {
+            const [lx, ly] = cl.position;
+            for (let s = 0; s < effectiveSettlements.length; s += 1) {
+              const [sx, sy] = effectiveSettlements[s].position;
+              if (Math.abs(lx - sx) < 46 && ly > sy - 17 && ly < sy + 32) {
+                return false;
+              }
+            }
+            return true;
+          })
+        : rawContourLabels;
     const pillFill = activeTheme.isDark || isBathymetryZLayer ? '#090f1c' : '#fffdf8';
     const fontSize = 10;
     for (let i = 0; i < contourLabels.length; i += 1) {

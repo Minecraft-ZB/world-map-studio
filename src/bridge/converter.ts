@@ -24,11 +24,10 @@ import {
   chaikinSmoothClosed,
   closeRing,
   dist,
-  ensurePositiveWinding,
   extractBoundaryRings,
-  polygonCentroid,
 } from '../engine/geometry';
 import { deepClone } from '../engine/utils';
+import { buildReliefStampLayout } from '../renderer/reliefStamps';
 import type { RenderScene } from '../schema/engine-contract';
 import {
   ALL_SETTLEMENT_KINDS,
@@ -46,10 +45,14 @@ import {
 } from '../schema/types';
 import {
   BRIDGE_SCHEMA_VERSION,
+  WMS_BASE_MAP_GEOMETRY_KIND,
+  extractOrSynthesizeRegionPolygons,
+  isWmsBaseMapGeometry,
   normalizeWorldKey,
   type BaseMapDocument,
   type BaseMapPlace,
   type BaseMapRegion,
+  type BaseMapRegionGeometry,
   type BridgeRouteStatus,
   type MapActivityPin,
   type MapFactionInfo,
@@ -58,33 +61,25 @@ import {
   type TerrainMutation,
   type TerrainMutationOp,
   type TerritoryControlDelta,
+  type WmsBaseMapGeometry,
+  type WmsRuntimeBiomeCell,
+  type WmsRuntimeSceneSnapshot,
   type WorldMapSnapshotAtTick,
 } from './map-bridge-contract';
 
 /* -------------------------------------------------------------------------- */
-/* 1. Embedded Studio Geometry Payload Types                                  */
+/* 1. Embedded Studio Geometry Payload Types (Re-exported from Contract)      */
 /* -------------------------------------------------------------------------- */
 
-export const WMS_BASE_MAP_GEOMETRY_KIND = 'wms-base-geometry/v1' as const;
-
-export interface BaseMapRegionGeometry {
-  regionId: string;
-  name: string;
-  center: [number, number];
-  /** MultiPolygon: [polygonIdx][ringIdx][vertexIdx] with closed rings. */
-  polygons: [number, number][][][];
-  cellIds?: number[];
-  realmId?: string | null;
-  tags?: string[];
-}
-
-export interface WmsBaseMapGeometry {
-  kind: typeof WMS_BASE_MAP_GEOMETRY_KIND;
-  document: MapDocumentV1;
-  regionGeometries: Record<string, BaseMapRegionGeometry>;
-  realmToRegionIds: Record<string, string[]>;
-  cellToRegionId: Record<string, string>;
-}
+export {
+  WMS_BASE_MAP_GEOMETRY_KIND,
+  extractOrSynthesizeRegionPolygons,
+  isWmsBaseMapGeometry,
+  type BaseMapRegionGeometry,
+  type WmsBaseMapGeometry,
+  type WmsRuntimeBiomeCell,
+  type WmsRuntimeSceneSnapshot,
+};
 
 export interface MapDocumentToBaseMapOptions {
   worldKey?: string;
@@ -108,20 +103,6 @@ export interface MapDocumentToSnapshotOptions {
   originTick?: number;
   tickStep?: number;
   baseMap?: BaseMapDocument;
-}
-
-export function isWmsBaseMapGeometry(geometry: unknown): geometry is WmsBaseMapGeometry {
-  if (geometry === null || typeof geometry !== 'object' || Array.isArray(geometry)) {
-    return false;
-  }
-  const rec = geometry as Record<string, unknown>;
-  return (
-    rec.kind === WMS_BASE_MAP_GEOMETRY_KIND &&
-    typeof rec.document === 'object' &&
-    rec.document !== null &&
-    typeof rec.regionGeometries === 'object' &&
-    rec.regionGeometries !== null
-  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -290,73 +271,76 @@ export function mapDocumentToBaseMap(
     }
   }
 
-  // 2. Unclaimed land cell connected components (ensures unclaimed areas are addressable regions)
-  const visitedUnclaimed = new Uint8Array(scene.cells.length);
-  const unclaimedClusters: number[][] = [];
-  for (let i = 0; i < scene.cells.length; i++) {
-    const cell = scene.cells[i];
-    if (!cell.isLand || cell.realmId !== null || visitedUnclaimed[i] === 1) continue;
-    const comp: number[] = [];
-    const stack: number[] = [i];
-    visitedUnclaimed[i] = 1;
-    while (stack.length > 0) {
-      const curr = stack.pop()!;
-      comp.push(curr);
-      const nbs = scene.mesh.cellNeighbors[curr];
-      for (let j = 0; j < nbs.length; j++) {
-        const nb = nbs[j];
-        if (
-          visitedUnclaimed[nb] === 0 &&
-          scene.cells[nb]?.isLand &&
-          scene.cells[nb].realmId === null
-        ) {
-          visitedUnclaimed[nb] = 1;
-          stack.push(nb);
+  // 2. Unclaimed land cell connected components (overworld only; suppressed on structured city street maps
+  //    so city maps never stamp overworld "无主荒原" wilderness regions over urban quarters!)
+  if (!scene.streetLayout) {
+    const visitedUnclaimed = new Uint8Array(scene.cells.length);
+    const unclaimedClusters: number[][] = [];
+    for (let i = 0; i < scene.cells.length; i++) {
+      const cell = scene.cells[i];
+      if (!cell.isLand || cell.realmId !== null || visitedUnclaimed[i] === 1) continue;
+      const comp: number[] = [];
+      const stack: number[] = [i];
+      visitedUnclaimed[i] = 1;
+      while (stack.length > 0) {
+        const curr = stack.pop()!;
+        comp.push(curr);
+        const nbs = scene.mesh.cellNeighbors[curr];
+        for (let j = 0; j < nbs.length; j++) {
+          const nb = nbs[j];
+          if (
+            visitedUnclaimed[nb] === 0 &&
+            scene.cells[nb]?.isLand &&
+            scene.cells[nb].realmId === null
+          ) {
+            visitedUnclaimed[nb] = 1;
+            stack.push(nb);
+          }
         }
       }
+      if (comp.length >= 4) {
+        unclaimedClusters.push(comp);
+      }
     }
-    if (comp.length >= 4) {
-      unclaimedClusters.push(comp);
-    }
-  }
 
-  unclaimedClusters.sort((a, b) => b.length - a.length);
-  for (let idx = 0; idx < unclaimedClusters.length; idx++) {
-    const comp = unclaimedClusters[idx];
-    const boundary = extractBoundaryRings(comp, scene.mesh.cellPolygons);
-    const smoothedOuters = boundary.outerRings
-      .map((ring) => chaikinSmoothClosed(ring, 1, width, height))
-      .filter((ring) => ring.length >= 4);
-    const smoothedHoles = boundary.holeRings
-      .map((ring) => chaikinSmoothClosed(ring, 1, width, height))
-      .filter((ring) => ring.length >= 4);
-    const multiPoly = assembleMultiPolygon(smoothedOuters, smoothedHoles);
-    if (multiPoly.length === 0) continue;
+    unclaimedClusters.sort((a, b) => b.length - a.length);
+    for (let idx = 0; idx < unclaimedClusters.length; idx++) {
+      const comp = unclaimedClusters[idx];
+      const boundary = extractBoundaryRings(comp, scene.mesh.cellPolygons);
+      const smoothedOuters = boundary.outerRings
+        .map((ring) => chaikinSmoothClosed(ring, 1, width, height))
+        .filter((ring) => ring.length >= 4);
+      const smoothedHoles = boundary.holeRings
+        .map((ring) => chaikinSmoothClosed(ring, 1, width, height))
+        .filter((ring) => ring.length >= 4);
+      const multiPoly = assembleMultiPolygon(smoothedOuters, smoothedHoles);
+      if (multiPoly.length === 0) continue;
 
-    let sx = 0;
-    let sy = 0;
-    for (let k = 0; k < comp.length; k++) {
-      const pt = scene.mesh.cellCenters[comp[k]];
-      sx += pt[0];
-      sy += pt[1];
-    }
-    const center: [number, number] = [sx / comp.length, sy / comp.length];
-    const regionId = `reg::cell::wild_${idx}`;
-    const name = unclaimedClusters.length === 1 ? '无主荒原' : `无主荒原 ${idx + 1}`;
-    const tags = ['unclaimed', 'wilderness'];
+      let sx = 0;
+      let sy = 0;
+      for (let k = 0; k < comp.length; k++) {
+        const pt = scene.mesh.cellCenters[comp[k]];
+        sx += pt[0];
+        sy += pt[1];
+      }
+      const center: [number, number] = [sx / comp.length, sy / comp.length];
+      const regionId = `reg::cell::wild_${idx}`;
+      const name = unclaimedClusters.length === 1 ? '无主荒原' : `无主荒原 ${idx + 1}`;
+      const tags = ['unclaimed', 'wilderness'];
 
-    regions.push({ regionId, name, center, tags });
-    regionGeometries[regionId] = {
-      regionId,
-      name,
-      center: [center[0], center[1]],
-      polygons: clonePolygons(multiPoly),
-      cellIds: [...comp],
-      realmId: null,
-      tags: [...tags],
-    };
-    for (let k = 0; k < comp.length; k++) {
-      cellToRegionId[String(comp[k])] = regionId;
+      regions.push({ regionId, name, center, tags });
+      regionGeometries[regionId] = {
+        regionId,
+        name,
+        center: [center[0], center[1]],
+        polygons: clonePolygons(multiPoly),
+        cellIds: [...comp],
+        realmId: null,
+        tags: [...tags],
+      };
+      for (let k = 0; k < comp.length; k++) {
+        cellToRegionId[String(comp[k])] = regionId;
+      }
     }
   }
 
@@ -426,12 +410,93 @@ export function mapDocumentToBaseMap(
     return place;
   });
 
+  // 5. Pre-bake compact, 100% JSON-serializable runtimeScene snapshot so offline RuntimeMapRenderer
+  //    renders overworlds, provinces, copperplate relief stamps, colored contours, vertical Z layers,
+  //    backdrop tile pyramids, and 3-tier LOD city layouts with ZERO `buildRenderScene` import.
+  const reliefLayout = !scene.streetLayout ? buildReliefStampLayout(scene) : null;
+  const biomeCells: WmsRuntimeBiomeCell[] | undefined = !scene.streetLayout
+    ? scene.cells.map((c) => {
+        const entry: WmsRuntimeBiomeCell = {
+          cellId: c.cellId,
+          polygon: c.polygon.map((pt) => [pt[0], pt[1]] as Vec2),
+          center: [c.center[0], c.center[1]],
+          elevation: c.elevation,
+          isLand: c.isLand,
+          isLake: c.isLake,
+          biome: c.biome,
+        };
+        if (c.bathymetryZone !== undefined) entry.bathymetryZone = c.bathymetryZone;
+        if (c.waterDepthNormalized !== undefined) {
+          entry.waterDepthNormalized = c.waterDepthNormalized;
+        }
+        return entry;
+      })
+    : undefined;
+
+  const runtimeScene: WmsRuntimeSceneSnapshot = {
+    width: scene.width,
+    height: scene.height,
+    seed: scene.seed,
+    seaLevel: scene.seaLevel,
+    geographyRevision: scene.geographyRevision ?? scene.revision,
+    landmasses: deepClone(scene.landmasses),
+    lakes: deepClone(scene.lakes),
+    shallowWaterPolygons: deepClone(scene.shallowWaterPolygons),
+    rivers: deepClone(scene.rivers),
+    layerVisibility: deepClone(doc.view.layerVisibility),
+  };
+  if (biomeCells && biomeCells.length > 0) {
+    runtimeScene.biomeCells = biomeCells;
+  }
+  if (scene.elevationContours && scene.elevationContours.length > 0) {
+    runtimeScene.elevationContours = deepClone(scene.elevationContours);
+  }
+  if (scene.bathymetry) {
+    runtimeScene.bathymetry = deepClone(scene.bathymetry);
+  }
+  if (scene.provinces && scene.provinces.length > 0) {
+    runtimeScene.provinces = deepClone(scene.provinces);
+  }
+  if (reliefLayout && reliefLayout.stamps.length > 0) {
+    runtimeScene.reliefStamps = deepClone([...reliefLayout.stamps]);
+  }
+  if (scene.featureSymbols && scene.featureSymbols.length > 0) {
+    runtimeScene.featureSymbols = deepClone(scene.featureSymbols);
+  }
+  if (scene.settlements && scene.settlements.length > 0) {
+    runtimeScene.settlements = deepClone(scene.settlements);
+  }
+  if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
+    runtimeScene.boundaryAnchors = deepClone(scene.boundaryAnchors);
+  }
+  if (scene.activeZLayerId !== undefined) {
+    runtimeScene.activeZLayerId = scene.activeZLayerId;
+  } else if (doc.view.activeZLayerId !== undefined) {
+    runtimeScene.activeZLayerId = doc.view.activeZLayerId;
+  }
+  if (doc.zLayers && doc.zLayers.length > 0) {
+    runtimeScene.zLayers = deepClone(doc.zLayers);
+  }
+  if (scene.streetLayout) {
+    runtimeScene.streetLayout = deepClone(scene.streetLayout);
+  }
+  if (scene.streetLayoutsByLayer && Object.keys(scene.streetLayoutsByLayer).length > 0) {
+    runtimeScene.streetLayoutsByLayer = deepClone(scene.streetLayoutsByLayer);
+  }
+  if (scene.hasSculptedTerrain !== undefined) {
+    runtimeScene.hasSculptedTerrain = scene.hasSculptedTerrain;
+  }
+  if (doc.view.backdrop !== undefined) {
+    runtimeScene.backdropImage = deepClone(doc.view.backdrop);
+  }
+
   const geometry: WmsBaseMapGeometry = {
     kind: WMS_BASE_MAP_GEOMETRY_KIND,
     document: deepClone(doc),
     regionGeometries,
     realmToRegionIds,
     cellToRegionId,
+    runtimeScene,
   };
 
   const baseMap: BaseMapDocument = {
@@ -451,192 +516,8 @@ export function mapDocumentToBaseMap(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Voronoi Fallback Geometry Synthesis & BaseMap -> MapDocumentV1          */
+/* 3. BaseMap -> MapDocumentV1                                                */
 /* -------------------------------------------------------------------------- */
-
-function clipPolygonByHalfPlane(
-  polygon: readonly [number, number][],
-  midX: number,
-  midY: number,
-  nx: number,
-  ny: number,
-): [number, number][] {
-  if (polygon.length < 3) return [];
-  const out: [number, number][] = [];
-  const evalPt = (p: [number, number]) => (p[0] - midX) * nx + (p[1] - midY) * ny;
-
-  let prev = polygon[polygon.length - 1];
-  let prevVal = evalPt(prev);
-  let prevIn = prevVal <= 1e-9;
-
-  for (let i = 0; i < polygon.length; i++) {
-    const curr = polygon[i];
-    const currVal = evalPt(curr);
-    const currIn = currVal <= 1e-9;
-
-    if (currIn) {
-      if (!prevIn) {
-        const denom = currVal - prevVal;
-        const t = Math.abs(denom) < 1e-12 ? 0 : -prevVal / denom;
-        out.push([
-          prev[0] + t * (curr[0] - prev[0]),
-          prev[1] + t * (curr[1] - prev[1]),
-        ]);
-      }
-      out.push([curr[0], curr[1]]);
-    } else if (prevIn) {
-      const denom = currVal - prevVal;
-      const t = Math.abs(denom) < 1e-12 ? 0 : -prevVal / denom;
-      out.push([
-        prev[0] + t * (curr[0] - prev[0]),
-        prev[1] + t * (curr[1] - prev[1]),
-      ]);
-    }
-
-    prev = curr;
-    prevVal = currVal;
-    prevIn = currIn;
-  }
-
-  // Deduplicate near-coincident vertices
-  const deduped: [number, number][] = [];
-  for (let i = 0; i < out.length; i++) {
-    const pt = out[i];
-    const prevPt = deduped[deduped.length - 1];
-    if (!prevPt || Math.hypot(pt[0] - prevPt[0], pt[1] - prevPt[1]) > 1e-5) {
-      deduped.push(pt);
-    }
-  }
-  if (deduped.length > 1) {
-    const first = deduped[0];
-    const last = deduped[deduped.length - 1];
-    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-5) {
-      deduped.pop();
-    }
-  }
-  return deduped;
-}
-
-/**
- * Extracts materialized region polygons from `baseMap.geometry` when present, OR
- * deterministically synthesizes clean, watertight Voronoi polygons clipped to
- * `baseMap.bounds` from `baseMap.regions` centers when `geometry` is `null` or
- * an unknown external format.
- */
-export function extractOrSynthesizeRegionPolygons(
-  baseMap: BaseMapDocument,
-): Record<string, BaseMapRegionGeometry> {
-  const result: Record<string, BaseMapRegionGeometry> = {};
-  const { width, height } = baseMap.bounds;
-
-  if (isWmsBaseMapGeometry(baseMap.geometry)) {
-    const stored = baseMap.geometry.regionGeometries;
-    for (const rid of Object.keys(stored)) {
-      const entry = stored[rid];
-      if (!entry) continue;
-      const copy: BaseMapRegionGeometry = {
-        regionId: entry.regionId,
-        name: entry.name,
-        center: [entry.center[0], entry.center[1]],
-        polygons: clonePolygons(entry.polygons),
-      };
-      if (entry.cellIds !== undefined) copy.cellIds = [...entry.cellIds];
-      if (entry.realmId !== undefined) copy.realmId = entry.realmId;
-      if (entry.tags !== undefined) copy.tags = [...entry.tags];
-      result[rid] = copy;
-    }
-
-    const allCovered = baseMap.regions.every((r) => result[r.regionId] !== undefined);
-    if (allCovered) {
-      return result;
-    }
-  }
-
-  const regions = baseMap.regions;
-  const n = regions.length;
-  if (n === 0) {
-    return result;
-  }
-
-  // Deterministic micro-perturbation for exact duplicate centers so every region gets a non-empty cell
-  const sites: [number, number][] = regions.map((r, idx) => {
-    const x = Math.max(0, Math.min(width, r.center[0]));
-    const y = Math.max(0, Math.min(height, r.center[1]));
-    for (let prev = 0; prev < idx; prev++) {
-      if (Math.hypot(x - regions[prev].center[0], y - regions[prev].center[1]) < 1e-4) {
-        const angle = (idx * 2.399963229728653) % (Math.PI * 2);
-        return [
-          Math.max(0.01, Math.min(width - 0.01, x + Math.cos(angle) * 0.05)),
-          Math.max(0.01, Math.min(height - 0.01, y + Math.sin(angle) * 0.05)),
-        ];
-      }
-    }
-    return [x, y];
-  });
-
-  const maxClipNeighbors = 48;
-  for (let i = 0; i < n; i++) {
-    const reg = regions[i];
-    if (result[reg.regionId]) continue;
-
-    let poly: [number, number][] = [
-      [0, 0],
-      [width, 0],
-      [width, height],
-      [0, height],
-    ];
-
-    const siteA = sites[i];
-    let neighborIndices: number[];
-    if (n - 1 <= maxClipNeighbors) {
-      neighborIndices = [];
-      for (let j = 0; j < n; j++) {
-        if (j !== i) neighborIndices.push(j);
-      }
-    } else {
-      const scored: Array<{ j: number; d2: number }> = [];
-      for (let j = 0; j < n; j++) {
-        if (j === i) continue;
-        const dx = sites[j][0] - siteA[0];
-        const dy = sites[j][1] - siteA[1];
-        scored.push({ j, d2: dx * dx + dy * dy });
-      }
-      scored.sort((a, b) => a.d2 - b.d2);
-      neighborIndices = scored.slice(0, maxClipNeighbors).map((s) => s.j);
-    }
-
-    for (let k = 0; k < neighborIndices.length; k++) {
-      const siteB = sites[neighborIndices[k]];
-      const dx = siteB[0] - siteA[0];
-      const dy = siteB[1] - siteA[1];
-      if (dx * dx + dy * dy < 1e-10) continue;
-      const midX = (siteA[0] + siteB[0]) * 0.5;
-      const midY = (siteA[1] + siteB[1]) * 0.5;
-      poly = clipPolygonByHalfPlane(poly, midX, midY, dx, dy);
-      if (poly.length < 3) break;
-    }
-
-    const normalized = poly.length >= 3 ? closeRing(ensurePositiveWinding(poly)) : [];
-    const polygons: [number, number][][][] =
-      normalized.length >= 4
-        ? [[normalized.map((pt) => [pt[0], pt[1]] as [number, number])]]
-        : [];
-
-    const entry: BaseMapRegionGeometry = {
-      regionId: reg.regionId,
-      name: reg.name,
-      center:
-        normalized.length >= 4
-          ? polygonCentroid(normalized)
-          : [reg.center[0], reg.center[1]],
-      polygons,
-    };
-    if (reg.tags !== undefined) entry.tags = [...reg.tags];
-    result[reg.regionId] = entry;
-  }
-
-  return result;
-}
 
 const VALID_SETTLEMENT_KIND_SET: ReadonlySet<string> = new Set(ALL_SETTLEMENT_KINDS);
 
@@ -1100,7 +981,12 @@ export function mapDocumentToSnapshotAtTick(
         name: route.name,
         waypoints: buildRouteWaypoints(route),
         status,
-        progress: status === 'building' ? 0.5 : 1,
+        progress:
+          route.progress !== undefined && Number.isFinite(route.progress)
+            ? Math.max(0, Math.min(1, route.progress))
+            : status === 'building'
+              ? 0.5
+              : 1,
         visibility: 'public',
         playerVisible: true,
       };

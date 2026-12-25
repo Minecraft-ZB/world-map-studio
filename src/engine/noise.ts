@@ -235,51 +235,102 @@ export function createElevationField(
   const gain = 0.38 + r * 0.28; // [0.38, 0.66]
   const ridgeWeight = 0.14 + r * 0.24;
 
-  // Template-specific random anchor blobs for organic asymmetry
+  // Template-specific random anchor blobs & tectonic orientation for genuine organic diversity
   const centerJitterX = shapeRng.range(-0.07, 0.07);
-  const centerJitterY = shapeRng.range(-0.06, 0.06);
+  void shapeRng.range(-0.06, 0.06);
 
-  // Island/continent lobes
+  // Seed-driven anisotropic warp axes & continent framing parameters
+  const warpAngle = shapeRng.range(0, Math.PI * 2);
+  const warpCos = Math.cos(warpAngle);
+  const warpSin = Math.sin(warpAngle);
+  const warpAnisoX = shapeRng.range(0.76, 1.38);
+  const warpAnisoY = shapeRng.range(0.76, 1.38);
+
+  // Island/continent lobes (supports rotated anisotropic ellipses for non-mold silhouettes)
   interface Lobe {
     x: number;
     y: number;
     rx: number;
     ry: number;
     weight: number;
+    cosA: number;
+    sinA: number;
   }
+
+  const pushLobe = (
+    x: number,
+    y: number,
+    rx: number,
+    ry: number,
+    weight: number,
+    angle = 0,
+  ): void => {
+    lobes.push({
+      x: clamp01(x),
+      y: clamp01(y),
+      rx: Math.max(0.05, rx),
+      ry: Math.max(0.05, ry),
+      weight,
+      cosA: Math.cos(angle),
+      sinA: Math.sin(angle),
+    });
+  };
 
   const lobes: Lobe[] = [];
   if (safeTemplate === 'single-continent') {
-    lobes.push(
-      {
-        x: 0.5 + centerJitterX,
-        y: 0.5 + centerJitterY,
-        rx: 0.34,
-        ry: 0.36,
-        weight: 0.85,
-      },
-      {
-        x: 0.34 + shapeRng.range(-0.06, 0.06),
-        y: 0.44 + shapeRng.range(-0.08, 0.08),
-        rx: 0.22,
-        ry: 0.24,
-        weight: 0.68,
-      },
-      {
-        x: 0.66 + shapeRng.range(-0.06, 0.06),
-        y: 0.55 + shapeRng.range(-0.08, 0.08),
-        rx: 0.23,
-        ry: 0.24,
-        weight: 0.68,
-      },
-      {
-        x: 0.52 + shapeRng.range(-0.14, 0.14),
-        y: 0.28 + shapeRng.range(-0.04, 0.06),
-        rx: 0.16,
-        ry: 0.15,
-        weight: 0.52,
-      },
-    );
+    // Break the centered ellipse mold with seed-driven center shift, tectonic spine angle,
+    // aspect-ratio elongation (tall N-S, wide E-W, tilted diagonal, crescent/L-shaped), and asymmetric lobes
+    const mainCx = 0.5 + shapeRng.range(-0.145, 0.145);
+    const mainCy = 0.5 + shapeRng.range(-0.115, 0.115);
+    const spineAngle = shapeRng.range(0, Math.PI);
+    const sCos = Math.cos(spineAngle);
+    const sSin = Math.sin(spineAngle);
+    const pCos = -sSin;
+    const pSin = sCos;
+
+    // Pick diverse tectonic archetypes deterministically per seed so aspects & silhouettes span widely
+    const archetype = Math.floor(shapeRng.next() * 4);
+    let majorRx: number;
+    let majorRy: number;
+    if (archetype === 0) {
+      // Wide sprawling landmass
+      majorRx = shapeRng.range(0.31, 0.39);
+      majorRy = shapeRng.range(0.18, 0.25);
+    } else if (archetype === 1) {
+      // Tall / elongated continental spine
+      majorRx = shapeRng.range(0.18, 0.25);
+      majorRy = shapeRng.range(0.32, 0.40);
+    } else if (archetype === 2) {
+      // Curved crescent / C-shaped massif with deep bay
+      majorRx = shapeRng.range(0.24, 0.31);
+      majorRy = shapeRng.range(0.23, 0.31);
+    } else {
+      // Asymmetric triangular / peninsula-heavy landmass
+      majorRx = shapeRng.range(0.26, 0.35);
+      majorRy = shapeRng.range(0.21, 0.31);
+    }
+
+    // Core craton lobe (keeps main landmass unified & guarantees rich inland elevation)
+    pushLobe(mainCx, mainCy, majorRx, majorRy, shapeRng.range(0.84, 0.94), spineAngle);
+
+    // Connected tectonic arms & peninsulas projecting asymmetrically from the core
+    const armCount = 3 + Math.floor(shapeRng.next() * 3); // 3..5 attached lobes
+    const curveDir = shapeRng.next() < 0.5 ? 1 : -1;
+    for (let i = 0; i < armCount; i += 1) {
+      const side = i === 0 ? 1 : i === 1 ? -1 : shapeRng.range(-1, 1);
+      const along = side * shapeRng.range(0.12, 0.24);
+      const across =
+        archetype === 2
+          ? curveDir * Math.abs(along) * shapeRng.range(0.55, 1.05) + shapeRng.range(-0.04, 0.04)
+          : shapeRng.range(-0.15, 0.15);
+      const lx = Math.max(0.16, Math.min(0.84, mainCx + sCos * along + pCos * across));
+      const ly = Math.max(0.17, Math.min(0.83, mainCy + sSin * along + pSin * across));
+      const lRx = shapeRng.range(0.12, 0.23);
+      const lRy = shapeRng.range(0.11, 0.21);
+      const lAng = spineAngle + shapeRng.range(-0.7, 0.7);
+      const lWeight = i < 2 ? shapeRng.range(0.68, 0.84) : shapeRng.range(0.52, 0.74);
+      pushLobe(lx, ly, lRx, lRy, lWeight, lAng);
+    }
   } else if (safeTemplate === 'archipelago') {
     const islandCount = 9;
     for (let i = 0; i < islandCount; i++) {
@@ -287,13 +338,13 @@ export function createElevationField(
       const arcX = 0.16 + t * 0.68 + shapeRng.range(-0.08, 0.08);
       const arcY =
         0.5 + Math.sin(t * Math.PI * 2.2 + centerJitterX * 8) * 0.24 + shapeRng.range(-0.1, 0.1);
-      lobes.push({
-        x: clamp01(arcX),
-        y: clamp01(arcY),
-        rx: shapeRng.range(0.08, 0.15),
-        ry: shapeRng.range(0.08, 0.15),
-        weight: shapeRng.range(0.62, 0.88),
-      });
+      pushLobe(
+        arcX,
+        arcY,
+        shapeRng.range(0.08, 0.15),
+        shapeRng.range(0.08, 0.15),
+        shapeRng.range(0.62, 0.88),
+      );
     }
   } else if (safeTemplate === 'shattered') {
     const shardCount = 5;
@@ -306,18 +357,39 @@ export function createElevationField(
     ];
     for (let i = 0; i < shardCount; i++) {
       const [ax, ay] = anchors[i];
-      lobes.push({
-        x: ax + shapeRng.range(-0.06, 0.06),
-        y: ay + shapeRng.range(-0.06, 0.06),
-        rx: shapeRng.range(0.15, 0.22),
-        ry: shapeRng.range(0.15, 0.22),
-        weight: shapeRng.range(0.7, 0.88),
-      });
+      pushLobe(
+        ax + shapeRng.range(-0.06, 0.06),
+        ay + shapeRng.range(-0.06, 0.06),
+        shapeRng.range(0.15, 0.22),
+        shapeRng.range(0.15, 0.22),
+        shapeRng.range(0.7, 0.88),
+      );
     }
   }
 
-  // Inland sea strait angle
+  // Inland sea organic basin parameters (asymmetric center, rotated ellipse, harmonic rim & strait)
   const straitAngle = shapeRng.range(0, Math.PI * 2);
+  const inlandSeaCx = 0.5 + shapeRng.range(-0.11, 0.11);
+  const inlandSeaCy = 0.5 + shapeRng.range(-0.09, 0.09);
+  const inlandSeaAngle = shapeRng.range(0, Math.PI);
+  const inlandCos = Math.cos(inlandSeaAngle);
+  const inlandSin = Math.sin(inlandSeaAngle);
+  const inlandScaleX = shapeRng.range(0.95, 1.38);
+  const inlandScaleY = shapeRng.range(0.98, 1.44);
+  const inlandRingRadius = shapeRng.range(0.29, 0.36);
+  const inlandHarmonicPhi1 = shapeRng.range(0, Math.PI * 2);
+  const inlandHarmonicPhi2 = shapeRng.range(0, Math.PI * 2);
+  const inlandHarmonicAmp1 = shapeRng.range(0.06, 0.16);
+  const inlandHarmonicAmp2 = shapeRng.range(0.04, 0.12);
+
+  // Subtle continental bay-carve depression for single-continent coastal diversity
+  const bayAngle = shapeRng.range(0, Math.PI * 2);
+  const bayDist = shapeRng.range(0.24, 0.34);
+  const bayCx = clamp01(0.5 + Math.cos(bayAngle) * bayDist);
+  const bayCy = clamp01(0.5 + Math.sin(bayAngle) * bayDist * 0.85);
+  const bayRx = shapeRng.range(0.11, 0.19);
+  const bayRy = shapeRng.range(0.1, 0.17);
+  const bayDepth = shapeRng.range(0.14, 0.28);
 
   const sample = (nx: number, ny: number): number => {
     if (safeTemplate === 'blank-ocean') {
@@ -335,11 +407,17 @@ export function createElevationField(
       return clamp01(Math.min(0.34, Math.max(0.03, seabed)));
     }
 
-    // Domain warp for natural peninsulas and fjords
-    const warpAmt = 0.065 + r * 0.045;
-    const wx = nx + fbm2D(warpNoise, nx * 2.4, ny * 2.4, { octaves: 3 }) * warpAmt;
+    // Anisotropic two-scale domain warp for natural peninsulas, gulfs, and fjords
+    const isOrganicSingleOrInland =
+      safeTemplate === 'single-continent' || safeTemplate === 'inland-sea';
+    const warpAmt = isOrganicSingleOrInland ? 0.085 + r * 0.055 : 0.065 + r * 0.045;
+    const uwx = (nx - 0.5) * warpCos - (ny - 0.5) * warpSin;
+    const uwy = (nx - 0.5) * warpSin + (ny - 0.5) * warpCos;
+    const wnX = isOrganicSingleOrInland ? uwx * warpAnisoX * 2.2 + 0.5 : nx * 2.4;
+    const wnY = isOrganicSingleOrInland ? uwy * warpAnisoY * 2.2 + 0.5 : ny * 2.4;
+    const wx = nx + fbm2D(warpNoise, wnX, wnY, { octaves: 3 }) * warpAmt;
     const wy =
-      ny + fbm2D(warpNoise, nx * 2.4 + 13.7, ny * 2.4 + 7.3, { octaves: 3 }) * warpAmt;
+      ny + fbm2D(warpNoise, wnX + 13.7, wnY + 7.3, { octaves: 3 }) * warpAmt;
 
     // Aspect-balanced noise coordinates (16:10 canvas)
     const ax = wx * 1.6;
@@ -363,35 +441,54 @@ export function createElevationField(
 
     // Edge ocean falloff so continents stay naturally framed inside the map
     const edgeDist = Math.min(nx, 1 - nx, ny, 1 - ny);
-    const edgeFade = smoothstep(0.015, 0.14, edgeDist);
+    const edgeFade = smoothstep(0.015, 0.135, edgeDist);
 
     let shapeMask = 0;
 
     if (safeTemplate === 'inland-sea') {
-      const dx = (wx - (0.5 + centerJitterX * 0.5)) * 1.15;
-      const dy = (wy - (0.5 + centerJitterY * 0.5)) * 1.25;
+      const rdx = wx - inlandSeaCx;
+      const rdy = wy - inlandSeaCy;
+      const dx = (rdx * inlandCos - rdy * inlandSin) * inlandScaleX;
+      const dy = (rdx * inlandSin + rdy * inlandCos) * inlandScaleY;
       const dist = Math.hypot(dx, dy);
-      // Ring peaking around dist = 0.33, deep sea inside dist < 0.17, outer sea beyond 0.55
-      const ringProfile = Math.exp(-Math.pow((dist - 0.33) / 0.165, 2));
-      // Carve a navigable strait connecting inland sea to outer ocean
       const angle = Math.atan2(dy, dx);
+      // Asymmetric harmonic modulation of ring radius & rim thickness
+      const harmonic =
+        1 +
+        inlandHarmonicAmp1 * Math.cos(angle - inlandHarmonicPhi1) +
+        inlandHarmonicAmp2 * Math.cos(2 * angle - inlandHarmonicPhi2);
+      const localRingR = inlandRingRadius * harmonic;
+      const localBandW = 0.155 * (0.85 + 0.3 * Math.cos(angle - inlandHarmonicPhi2));
+      const ringProfile = Math.exp(-Math.pow((dist - localRingR) / localBandW, 2));
+      // Carve a navigable strait connecting inland sea to outer ocean
       let angleDiff = Math.abs(angle - straitAngle);
       if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
       const straitCarve = smoothstep(0.08, 0.38, angleDiff);
-      const innerSeaDepression = smoothstep(0.11, 0.24, dist);
-      shapeMask = ringProfile * (0.28 + 0.72 * straitCarve) * (0.15 + 0.85 * innerSeaDepression);
+      const innerSeaDepression = smoothstep(localRingR * 0.34, localRingR * 0.72, dist);
+      shapeMask =
+        ringProfile * (0.28 + 0.72 * straitCarve) * (0.14 + 0.86 * innerSeaDepression);
     } else {
       for (const lobe of lobes) {
-        const dx = (wx - lobe.x) / lobe.rx;
-        const dy = (wy - lobe.y) / lobe.ry;
-        const d2 = dx * dx + dy * dy;
+        const ldx = wx - lobe.x;
+        const ldy = wy - lobe.y;
+        const rxCoord = (ldx * lobe.cosA + ldy * lobe.sinA) / lobe.rx;
+        const ryCoord = (-ldx * lobe.sinA + ldy * lobe.cosA) / lobe.ry;
+        const d2 = rxCoord * rxCoord + ryCoord * ryCoord;
         const contrib = lobe.weight * Math.exp(-d2 * 1.35);
         if (contrib > shapeMask) {
           shapeMask = contrib;
         } else {
           // Smooth union blend
-          shapeMask = Math.min(1, shapeMask + contrib * 0.22);
+          shapeMask = Math.min(1, shapeMask + contrib * 0.24);
         }
+      }
+
+      // Organic gulf / bay embayment on single-continent so coastlines aren't convex ovals
+      if (safeTemplate === 'single-continent') {
+        const bdx = (wx - bayCx) / bayRx;
+        const bdy = (wy - bayCy) / bayRy;
+        const bayCarve = bayDepth * Math.exp(-(bdx * bdx + bdy * bdy) * 1.5);
+        shapeMask = Math.max(0, shapeMask - bayCarve);
       }
     }
 
@@ -403,10 +500,10 @@ export function createElevationField(
     } else if (safeTemplate === 'shattered') {
       combined = shapeMask * 0.58 + detail * 0.48 - 0.06;
     } else if (safeTemplate === 'inland-sea') {
-      combined = shapeMask * 0.64 + detail * 0.44 - 0.05;
+      combined = shapeMask * 0.65 + detail * 0.44 - 0.05;
     } else {
       // single-continent
-      combined = shapeMask * 0.62 + detail * 0.46 - 0.06;
+      combined = shapeMask * 0.63 + detail * 0.46 - 0.06;
     }
 
     // Apply soft ocean framing near map boundaries

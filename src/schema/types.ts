@@ -337,6 +337,8 @@ export interface RouteEntity {
   name: string;
   kind: RouteKind;
   status: RouteStatus;
+  /** Optional construction completion fraction (`0..1`), used when `status === 'building'`. */
+  progress?: number;
   fromId?: string | null;
   toId?: string | null;
   waypoints: Vec2[];

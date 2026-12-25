@@ -21,6 +21,7 @@ import type {
   SculptElevationAnchor,
   SculptElevationAnchorKind,
 } from '../engine';
+import { subtractRealmOverlap } from '../engine/polygonBoolean';
 import {
   ALL_BIOME_IDS,
   ALL_REALM_TYPES,
@@ -28,9 +29,11 @@ import {
   ALL_SETTLEMENT_KINDS,
   type BBox,
   type BiomeId,
+  type ExtensionMap,
   type MapDocumentV1,
   type RealmType,
   type RenderScene,
+  type RouteCreateMutation,
   type RouteKind,
   type SettlementKind,
   type SingleWorldMutation,
@@ -194,6 +197,19 @@ export interface AiExtractMergeStats {
   routesCreated: number;
   routesSkippedDuplicate: number;
   routesSkippedInvalid: number;
+}
+
+export interface ParseAiMapExtractOptions {
+  /** Optional chunk global world bounds for detecting & remapping chunk-local coordinates. */
+  chunkBounds?: BBox;
+}
+
+export interface PlanAiExtractMergeOptions {
+  proximityThreshold?: number;
+  /** Optional chunk global world bounds for HD concave bay refinement & local coord validation. */
+  chunkBounds?: BBox;
+  /** True for Step 0 macro overview; false/omitted alongside `chunkBounds` refines HD chunk bounds. */
+  isMacro?: boolean;
 }
 
 export interface AiExtractMergePlan {
@@ -1664,6 +1680,7 @@ function validateAndClampPoint(
 function parsePointRing(
   rawRing: unknown,
   bounds: BBox,
+  offset?: readonly [number, number],
 ): { ring: Vec2[] | null; clampedAny: boolean; wildAny: boolean } {
   if (!Array.isArray(rawRing)) {
     return { ring: null, clampedAny: false, wildAny: false };
@@ -1673,8 +1690,9 @@ function parsePointRing(
   let wildAny = false;
 
   for (const item of rawRing) {
-    const pt = parseRawVec2(item);
-    if (!pt) continue;
+    const rawPt = parseRawVec2(item);
+    if (!rawPt) continue;
+    const pt: Vec2 = offset ? [rawPt[0] + offset[0], rawPt[1] + offset[1]] : rawPt;
     const checked = validateAndClampPoint(pt, bounds);
     if (checked.wildOutOfBounds) {
       wildAny = true;
@@ -1706,14 +1724,153 @@ function parsePointRing(
   return { ring: points, clampedAny, wildAny };
 }
 
+interface DetectedLocalCoordTransform {
+  offset: [number, number];
+  validationBounds: BBox;
+}
+
+/**
+ * Detects when an entire chunk response used chunk-local 0-based coordinates relative to
+ * `[chunkMinX, chunkMinY]` instead of printed global ruler ticks.
+ * Triggers when 100% of raw points fit inside chunk-local `[0..spanX, 0..spanY]` AND
+ * not all points lie strictly inside global `chunkBounds` (either zero strict global hits,
+ * or at least one point sits deeply outside global `chunkBounds` toward the local origin),
+ * handling SE-overlapping local points cleanly without false-triggering on global payloads.
+ */
+function detectChunkLocalCoordTransform(
+  rawPoints: readonly Vec2[],
+  rawChunkBounds: BBox | undefined,
+): DetectedLocalCoordTransform | null {
+  if (!rawChunkBounds || rawPoints.length === 0) {
+    return null;
+  }
+  const chunkBounds = normalizeBBox(rawChunkBounds);
+  const [cMinX, cMinY, cMaxX, cMaxY] = chunkBounds;
+  if (cMinX <= 1 && cMinY <= 1) {
+    return null;
+  }
+
+  const spanX = Math.max(1, cMaxX - cMinX);
+  const spanY = Math.max(1, cMaxY - cMinY);
+  const localPadX = Math.max(8, spanX * 0.08);
+  const localPadY = Math.max(8, spanY * 0.08);
+  const deepMarginX = Math.max(40, spanX * 0.3);
+  const deepMarginY = Math.max(40, spanY * 0.3);
+
+  let strictGlobalHits = 0;
+  let localHits = 0;
+  let hasDeepOutsideGlobalPoint = false;
+
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    const [x, y] = rawPoints[i];
+    if (x >= cMinX && x <= cMaxX && y >= cMinY && y <= cMaxY) {
+      strictGlobalHits += 1;
+    }
+    if (
+      (cMinX > 1 && x < cMinX - deepMarginX) ||
+      (cMinY > 1 && y < cMinY - deepMarginY) ||
+      (cMinX > 1 && cMinY > 1 && x < cMinX - 16 && y < cMinY - 16)
+    ) {
+      hasDeepOutsideGlobalPoint = true;
+    }
+    if (
+      x >= -localPadX &&
+      x <= spanX + localPadX &&
+      y >= -localPadY &&
+      y <= spanY + localPadY
+    ) {
+      localHits += 1;
+    }
+  }
+
+  if (
+    localHits === rawPoints.length &&
+    strictGlobalHits < rawPoints.length &&
+    (strictGlobalHits === 0 || hasDeepOutsideGlobalPoint)
+  ) {
+    return {
+      offset: [cMinX, cMinY],
+      validationBounds: chunkBounds,
+    };
+  }
+  return null;
+}
+
+function collectRawPointsFromExtractObject(
+  rawRealms: readonly unknown[],
+  rawProvinces: readonly unknown[],
+  rawSettlements: readonly unknown[],
+  rawRoutes: readonly unknown[],
+): Vec2[] {
+  const pts: Vec2[] = [];
+
+  const pushRingPoints = (rawRing: unknown): void => {
+    if (!Array.isArray(rawRing)) return;
+    for (const item of rawRing) {
+      const pt = parseRawVec2(item);
+      if (pt) pts.push(pt);
+    }
+  };
+
+  const collectAreaItems = (items: readonly unknown[]): void => {
+    for (const entry of items) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      pushRingPoints(rec.polygon ?? rec.ring);
+      const multi = rec.polygons ?? rec.coordinates;
+      if (Array.isArray(multi)) {
+        for (const polyItem of multi) {
+          const maybeRing =
+            Array.isArray(polyItem) &&
+            polyItem.length > 0 &&
+            Array.isArray(polyItem[0]) &&
+            Array.isArray((polyItem[0] as unknown[])[0])
+              ? polyItem[0]
+              : polyItem;
+          pushRingPoints(maybeRing);
+        }
+      }
+    }
+  };
+
+  collectAreaItems(rawRealms);
+  collectAreaItems(rawProvinces);
+
+  for (const entry of rawSettlements) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const pt =
+      parseRawVec2(rec.position) ??
+      parseRawVec2(rec.pos) ??
+      parseRawVec2(rec.coord) ??
+      parseRawVec2(rec);
+    if (pt) pts.push(pt);
+  }
+
+  for (const entry of rawRoutes) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawWps = Array.isArray(rec.waypoints)
+      ? rec.waypoints
+      : Array.isArray(rec.points)
+        ? rec.points
+        : [];
+    pushRingPoints(rawWps);
+  }
+
+  return pts;
+}
+
 /**
  * Fault-tolerant, prototype-pollution-safe parser for AI extraction responses.
  * Automatically extracts JSON from Markdown fenced blocks or mixed Chinese prose,
- * validates & clamps coordinates against `worldBounds`, and returns clear Chinese diagnostics.
+ * validates & clamps coordinates against `worldBounds` (and detects/remaps chunk-local
+ * coordinates against `options.chunkBounds` when supplied), and returns clear Chinese diagnostics.
  */
 export function parseAiMapExtractResponse(
   rawText: string,
   worldBounds: BBox,
+  options?: ParseAiMapExtractOptions,
 ): AiExtractParseResult {
   const warnings: string[] = [];
   if (typeof rawText !== 'string' || rawText.trim().length === 0) {
@@ -1751,6 +1908,25 @@ export function parseAiMapExtractResponse(
   const rawSettlements = Array.isArray(safeObj.settlements) ? safeObj.settlements : [];
   const rawRoutes = Array.isArray(safeObj.routes) ? safeObj.routes : [];
 
+  const localTransform = options?.chunkBounds
+    ? detectChunkLocalCoordTransform(
+        collectRawPointsFromExtractObject(
+          rawRealms,
+          rawProvinces,
+          rawSettlements,
+          rawRoutes,
+        ),
+        options.chunkBounds,
+      )
+    : null;
+  const activeBounds = localTransform ? localTransform.validationBounds : bounds;
+  const localOffset = localTransform?.offset;
+  if (localTransform) {
+    warnings.push(
+      `检测到该子块返回了局部相对坐标，已按子块全局边界原点 [${Math.round(localTransform.offset[0])}, ${Math.round(localTransform.offset[1])}] 自动映射至全局坐标系。`,
+    );
+  }
+
   const realms: AiExtractedRealm[] = [];
   const provinces: AiExtractedProvince[] = [];
   const settlements: AiExtractedSettlement[] = [];
@@ -1779,7 +1955,7 @@ export function parseAiMapExtractResponse(
     const collectedRings: Vec2[][] = [];
     const singleCandidate = rec.polygon ?? rec.ring;
     if (Array.isArray(singleCandidate)) {
-      const parsedRing = parsePointRing(singleCandidate, bounds);
+      const parsedRing = parsePointRing(singleCandidate, activeBounds, localOffset);
       if (parsedRing.clampedAny) clampedPointsCount += 1;
       if (parsedRing.wildAny) wildCoordCount += 1;
       if (parsedRing.ring) {
@@ -1800,7 +1976,7 @@ export function parseAiMapExtractResponse(
           Array.isArray((polyItem[0] as unknown[])[0])
             ? polyItem[0]
             : polyItem;
-        const parsedRing = parsePointRing(maybeRing, bounds);
+        const parsedRing = parsePointRing(maybeRing, activeBounds, localOffset);
         if (parsedRing.clampedAny) clampedPointsCount += 1;
         if (parsedRing.wildAny) wildCoordCount += 1;
         if (parsedRing.ring) {
@@ -1846,7 +2022,7 @@ export function parseAiMapExtractResponse(
     const collectedRings: Vec2[][] = [];
     const singleCandidate = rec.polygon ?? rec.ring;
     if (Array.isArray(singleCandidate)) {
-      const parsedRing = parsePointRing(singleCandidate, bounds);
+      const parsedRing = parsePointRing(singleCandidate, activeBounds, localOffset);
       if (parsedRing.clampedAny) clampedPointsCount += 1;
       if (parsedRing.wildAny) wildCoordCount += 1;
       if (parsedRing.ring) {
@@ -1866,7 +2042,7 @@ export function parseAiMapExtractResponse(
           Array.isArray((polyItem[0] as unknown[])[0])
             ? polyItem[0]
             : polyItem;
-        const parsedRing = parsePointRing(maybeRing, bounds);
+        const parsedRing = parsePointRing(maybeRing, activeBounds, localOffset);
         if (parsedRing.clampedAny) clampedPointsCount += 1;
         if (parsedRing.wildAny) wildCoordCount += 1;
         if (parsedRing.ring) {
@@ -1936,7 +2112,10 @@ export function parseAiMapExtractResponse(
       continue;
     }
 
-    const checked = validateAndClampPoint(rawPos, bounds);
+    const mappedPos: Vec2 = localOffset
+      ? [rawPos[0] + localOffset[0], rawPos[1] + localOffset[1]]
+      : rawPos;
+    const checked = validateAndClampPoint(mappedPos, activeBounds);
     if (checked.wildOutOfBounds) {
       droppedCount += 1;
       wildCoordCount += 1;
@@ -2003,9 +2182,12 @@ export function parseAiMapExtractResponse(
         ? rec.points
         : [];
     for (const wp of rawWaypoints) {
-      const pt = parseRawVec2(wp);
-      if (!pt) continue;
-      const checked = validateAndClampPoint(pt, bounds);
+      const rawPt = parseRawVec2(wp);
+      if (!rawPt) continue;
+      const pt: Vec2 = localOffset
+        ? [rawPt[0] + localOffset[0], rawPt[1] + localOffset[1]]
+        : rawPt;
+      const checked = validateAndClampPoint(pt, activeBounds);
       if (checked.wildOutOfBounds) {
         wildCoordCount += 1;
         continue;
@@ -2136,22 +2318,539 @@ function routeKindLabelZh(kind: RouteKind): string {
   }
 }
 
+function makeBBoxRingCW(b: BBox): Vec2[] {
+  const [x0, y0, x1, y1] = normalizeBBox(b);
+  return [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+    [x0, y0],
+  ];
+}
+
+function getExistingRealmPolygons(
+  doc: MapDocumentV1,
+  scene: RenderScene,
+  realmId: string,
+): Vec2[][][] {
+  const docRealm = doc.layers.realms.find((r) => r.id === realmId);
+  if (docRealm?.geometry) {
+    if (docRealm.geometry.type === 'Polygon') {
+      return [docRealm.geometry.coordinates];
+    }
+    if (docRealm.geometry.type === 'MultiPolygon') {
+      return docRealm.geometry.coordinates;
+    }
+  }
+  const rendered = scene.realms.find((r) => r.id === realmId);
+  if (rendered && rendered.polygons.length > 0) {
+    return rendered.polygons;
+  }
+  return [];
+}
+
+function remapPayloadLocalCoordsIfNeeded(
+  payload: AiMapExtractPayload,
+  chunkBounds: BBox | undefined,
+  warnings: string[],
+): AiMapExtractPayload {
+  if (!chunkBounds) return payload;
+  const pts: Vec2[] = [];
+  for (const r of payload.realms) {
+    if (r.polygon) {
+      for (const p of r.polygon) pts.push(p);
+    }
+    if (r.polygons) {
+      for (const poly of r.polygons) {
+        for (const p of poly) pts.push(p);
+      }
+    }
+  }
+  for (const pr of payload.provinces ?? []) {
+    if (pr.polygon) {
+      for (const p of pr.polygon) pts.push(p);
+    }
+    if (pr.polygons) {
+      for (const poly of pr.polygons) {
+        for (const p of poly) pts.push(p);
+      }
+    }
+  }
+  for (const s of payload.settlements) {
+    pts.push(s.position);
+  }
+  for (const rt of payload.routes) {
+    if (rt.waypoints) {
+      for (const p of rt.waypoints) pts.push(p);
+    }
+  }
+
+  const transform = detectChunkLocalCoordTransform(pts, chunkBounds);
+  if (!transform) return payload;
+
+  const [ox, oy] = transform.offset;
+  const [minX, minY, maxX, maxY] = transform.validationBounds;
+  const mapPt = (p: Vec2): Vec2 => [
+    round2(clamp(p[0] + ox, minX, maxX)),
+    round2(clamp(p[1] + oy, minY, maxY)),
+  ];
+
+  warnings.push(
+    `检测到局部相对坐标负载，已按子块全局边界原点 [${Math.round(ox)}, ${Math.round(oy)}] 自动映射至全局坐标系。`,
+  );
+
+  return {
+    realms: payload.realms.map((r) => ({
+      ...r,
+      ...(r.polygon ? { polygon: r.polygon.map(mapPt) } : {}),
+      ...(r.polygons ? { polygons: r.polygons.map((poly) => poly.map(mapPt)) } : {}),
+    })),
+    ...(payload.provinces
+      ? {
+          provinces: payload.provinces.map((pr) => ({
+            ...pr,
+            ...(pr.polygon ? { polygon: pr.polygon.map(mapPt) } : {}),
+            ...(pr.polygons ? { polygons: pr.polygons.map((poly) => poly.map(mapPt)) } : {}),
+          })),
+        }
+      : {}),
+    settlements: payload.settlements.map((s) => ({
+      ...s,
+      position: mapPt(s.position),
+    })),
+    routes: payload.routes.map((rt) => ({
+      ...rt,
+      ...(rt.waypoints ? { waypoints: rt.waypoints.map(mapPt) } : {}),
+    })),
+  };
+}
+
+const AI_REFINE_EXTENSION_KEY = 'wms.aiRefine' as const;
+
+function readRefinedHdChunks(ext: ExtensionMap | undefined): BBox[] {
+  const rec = ext?.[AI_REFINE_EXTENSION_KEY];
+  if (!rec || typeof rec !== 'object') return [];
+  const rawList = (rec as Record<string, unknown>).hdChunks;
+  if (!Array.isArray(rawList)) return [];
+  const out: BBox[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (
+      Array.isArray(item) &&
+      item.length === 4 &&
+      item.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      out.push(normalizeBBox([item[0], item[1], item[2], item[3]]));
+    }
+  }
+  return out;
+}
+
+function buildUpdatedAiRefineExtension(
+  prevChunks: readonly BBox[],
+  nextChunk: BBox,
+): ExtensionMap {
+  const normNext = normalizeBBox(nextChunk);
+  const merged: BBox[] = prevChunks.map((b): BBox => [b[0], b[1], b[2], b[3]]);
+  const exists = merged.some(
+    (b) =>
+      Math.abs(b[0] - normNext[0]) <= 0.5 &&
+      Math.abs(b[1] - normNext[1]) <= 0.5 &&
+      Math.abs(b[2] - normNext[2]) <= 0.5 &&
+      Math.abs(b[3] - normNext[3]) <= 0.5,
+  );
+  if (!exists) {
+    merged.push(normNext);
+  }
+  return {
+    [AI_REFINE_EXTENSION_KEY]: {
+      hdChunks: merged,
+    },
+  };
+}
+
+function minDistToPolyline(pt: Vec2, polyline: readonly Vec2[]): number {
+  if (polyline.length === 0) return Infinity;
+  if (polyline.length === 1) {
+    return Math.hypot(pt[0] - polyline[0][0], pt[1] - polyline[0][1]);
+  }
+  let best = Infinity;
+  for (let i = 0; i < polyline.length - 1; i += 1) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const vx = b[0] - a[0];
+    const vy = b[1] - a[1];
+    const lenSq = vx * vx + vy * vy;
+    let d: number;
+    if (lenSq <= 1e-12) {
+      d = Math.hypot(pt[0] - a[0], pt[1] - a[1]);
+    } else {
+      const t = clamp(((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / lenSq, 0, 1);
+      d = Math.hypot(pt[0] - (a[0] + t * vx), pt[1] - (a[1] + t * vy));
+    }
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function isRedundantSameNameRoute(
+  incomingWaypoints: readonly Vec2[],
+  incomingFromId: string | null,
+  incomingToId: string | null,
+  explicitName: string,
+  kind: RouteKind,
+  workingRoutes: readonly WorkingRouteRecord[],
+  proximityThreshold: number,
+): boolean {
+  if (!explicitName) return false;
+  const targetKey = normalizeNameKey(explicitName);
+  const dupThreshold = Math.max(48, proximityThreshold * 2);
+  const startPt = incomingWaypoints[0];
+  const endPt = incomingWaypoints[incomingWaypoints.length - 1];
+
+  for (let i = 0; i < workingRoutes.length; i += 1) {
+    const ex = workingRoutes[i];
+    if (ex.removed || ex.kind !== kind) continue;
+    if (normalizeNameKey(ex.name) !== targetKey) continue;
+
+    // Two fully-settled routes sharing the same explicit name & kind remain deduplicated
+    if (incomingFromId && incomingToId && ex.fromId && ex.toId) {
+      return true;
+    }
+
+    // Spatially redundant sub-span / overlapping duplicate of an existing same-name route
+    if (
+      startPt &&
+      endPt &&
+      ex.waypoints.length >= 2 &&
+      minDistToPolyline(startPt, ex.waypoints) <= dupThreshold &&
+      minDistToPolyline(endPt, ex.waypoints) <= dupThreshold
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function spliceStitchedWaypoints(
+  chainA: readonly Vec2[],
+  chainB: readonly Vec2[],
+): Vec2[] {
+  if (chainA.length === 0) return chainB.map((p): Vec2 => [p[0], p[1]]);
+  if (chainB.length === 0) return chainA.map((p): Vec2 => [p[0], p[1]]);
+
+  const aPts = chainA.map((p): Vec2 => [p[0], p[1]]);
+  const bPts = chainB.map((p): Vec2 => [p[0], p[1]]);
+  const aLast = aPts[aPts.length - 1];
+  const bFirst = bPts[0];
+  const gapDist = Math.hypot(bFirst[0] - aLast[0], bFirst[1] - aLast[1]);
+
+  let combined: Vec2[];
+  if (gapDist <= 2) {
+    combined = [...aPts, ...bPts.slice(1)];
+  } else {
+    const aPrev = aPts[aPts.length - 2];
+    const bNext = bPts[1];
+    const gapX = bFirst[0] - aLast[0];
+    const gapY = bFirst[1] - aLast[1];
+    const aDirX = aPrev ? aLast[0] - aPrev[0] : 0;
+    const aDirY = aPrev ? aLast[1] - aPrev[1] : 0;
+    const bDirX = bNext ? bNext[0] - bFirst[0] : 0;
+    const bDirY = bNext ? bNext[1] - bFirst[1] : 0;
+
+    // Detect backward overlap inside the chunk overlap strip (prevents Z-shaped backtrack kinks)
+    const backwardOverlap =
+      gapX * aDirX + gapY * aDirY < 0 || gapX * bDirX + gapY * bDirY < 0;
+
+    if (backwardOverlap) {
+      const mid: Vec2 = [
+        round2((aLast[0] + bFirst[0]) * 0.5),
+        round2((aLast[1] + bFirst[1]) * 0.5),
+      ];
+
+      // Symmetrically trim trailing interior vertices of chainA lying at/ahead of midpoint
+      let aEndIdx = aPts.length - 1;
+      const aLen = Math.hypot(aDirX, aDirY);
+      if (aLen > 1e-6) {
+        const aux = aDirX / aLen;
+        const auy = aDirY / aLen;
+        while (aEndIdx > 1) {
+          const pt = aPts[aEndIdx - 1];
+          const prev = aPts[aEndIdx - 2];
+          const pastMid = (pt[0] - mid[0]) * aux + (pt[1] - mid[1]) * auy >= -1;
+          const turnsBack =
+            (pt[0] - prev[0]) * (mid[0] - pt[0]) + (pt[1] - prev[1]) * (mid[1] - pt[1]) < 0;
+          if (pastMid || turnsBack) {
+            aEndIdx -= 1;
+          } else {
+            break;
+          }
+        }
+      }
+      const trimmedA = aPts.slice(0, aEndIdx);
+
+      // Symmetrically trim leading interior vertices of chainB lying at/behind midpoint
+      let bStartIdx = 1;
+      const bLen = Math.hypot(bDirX, bDirY);
+      if (bLen > 1e-6) {
+        const bux = bDirX / bLen;
+        const buy = bDirY / bLen;
+        while (bStartIdx < bPts.length - 1) {
+          const pt = bPts[bStartIdx];
+          const next = bPts[bStartIdx + 1];
+          const behindMid = (pt[0] - mid[0]) * bux + (pt[1] - mid[1]) * buy <= 1;
+          const turnsBack =
+            (pt[0] - mid[0]) * (next[0] - pt[0]) + (pt[1] - mid[1]) * (next[1] - pt[1]) < 0;
+          if (behindMid || turnsBack) {
+            bStartIdx += 1;
+          } else {
+            break;
+          }
+        }
+      }
+      combined = [...trimmedA, mid, ...bPts.slice(bStartIdx)];
+    } else {
+      combined = [...aPts, ...bPts];
+    }
+  }
+
+  // Deduplicate consecutive near-identical vertices
+  const cleaned: Vec2[] = [];
+  for (let i = 0; i < combined.length; i += 1) {
+    const pt = combined[i];
+    const prev = cleaned[cleaned.length - 1];
+    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.5) {
+      cleaned.push(pt);
+    }
+  }
+  return cleaned;
+}
+
+interface WorkingRouteRecord {
+  id: string;
+  name: string;
+  kind: RouteKind;
+  fromId: string | null;
+  toId: string | null;
+  waypoints: Vec2[];
+  summary?: string;
+  locked: boolean;
+  fromExisting: boolean;
+  createMutation?: RouteCreateMutation;
+  removed?: boolean;
+}
+
+interface RouteStitchCandidate {
+  target: WorkingRouteRecord;
+  mode: 'append' | 'append_rev' | 'prepend' | 'prepend_rev';
+  seamDist: number;
+  sameName: boolean;
+  mergedFromId: string | null;
+  mergedToId: string | null;
+  mergedWaypoints: Vec2[];
+}
+
+function findBestRouteStitchMatch(
+  incoming: {
+    id?: string;
+    name: string;
+    kind: RouteKind;
+    fromId: string | null;
+    toId: string | null;
+    waypoints: Vec2[];
+  },
+  workingRoutes: readonly WorkingRouteRecord[],
+  proximityThreshold: number,
+): RouteStitchCandidate | null {
+  if (incoming.waypoints.length < 2) return null;
+
+  const namedSeamThreshold = Math.max(96, proximityThreshold * 4);
+  const anonSeamThreshold = Math.max(48, proximityThreshold * 2);
+  const inNameKey = incoming.name ? normalizeNameKey(incoming.name) : '';
+
+  const bStart = incoming.waypoints[0];
+  const bSecond = incoming.waypoints[1];
+  const bEnd = incoming.waypoints[incoming.waypoints.length - 1];
+  const bPrevEnd = incoming.waypoints[incoming.waypoints.length - 2];
+
+  let best: RouteStitchCandidate | null = null;
+
+  for (let i = 0; i < workingRoutes.length; i += 1) {
+    const existing = workingRoutes[i];
+    if (existing.removed || existing.locked) continue;
+    if (incoming.id && existing.id === incoming.id) continue;
+    if (existing.kind !== incoming.kind) continue;
+    if (existing.waypoints.length < 2) continue;
+
+    const exNameKey = existing.name ? normalizeNameKey(existing.name) : '';
+    const sameName = Boolean(inNameKey && exNameKey && inNameKey === exNameKey);
+
+    const aStart = existing.waypoints[0];
+    const aSecond = existing.waypoints[1];
+    const aEnd = existing.waypoints[existing.waypoints.length - 1];
+    const aPrevEnd = existing.waypoints[existing.waypoints.length - 2];
+
+    const configs: Array<{
+      mode: RouteStitchCandidate['mode'];
+      canJoin: boolean;
+      aSeam: Vec2;
+      aPrev: Vec2;
+      aOther: Vec2;
+      bSeam: Vec2;
+      bNext: Vec2;
+      bOther: Vec2;
+      mergedFromId: string | null;
+      mergedToId: string | null;
+    }> = [
+      {
+        mode: 'append',
+        canJoin: existing.toId === null && incoming.fromId === null,
+        aSeam: aEnd,
+        aPrev: aPrevEnd,
+        aOther: aStart,
+        bSeam: bStart,
+        bNext: bSecond,
+        bOther: bEnd,
+        mergedFromId: existing.fromId,
+        mergedToId: incoming.toId,
+      },
+      {
+        mode: 'append_rev',
+        canJoin: existing.toId === null && incoming.toId === null,
+        aSeam: aEnd,
+        aPrev: aPrevEnd,
+        aOther: aStart,
+        bSeam: bEnd,
+        bNext: bPrevEnd,
+        bOther: bStart,
+        mergedFromId: existing.fromId,
+        mergedToId: incoming.fromId,
+      },
+      {
+        mode: 'prepend',
+        canJoin: existing.fromId === null && incoming.toId === null,
+        aSeam: aStart,
+        aPrev: aSecond,
+        aOther: aEnd,
+        bSeam: bEnd,
+        bNext: bPrevEnd,
+        bOther: bStart,
+        mergedFromId: incoming.fromId,
+        mergedToId: existing.toId,
+      },
+      {
+        mode: 'prepend_rev',
+        canJoin: existing.fromId === null && incoming.fromId === null,
+        aSeam: aStart,
+        aPrev: aSecond,
+        aOther: aEnd,
+        bSeam: bStart,
+        bNext: bSecond,
+        bOther: bEnd,
+        mergedFromId: incoming.toId,
+        mergedToId: existing.toId,
+      },
+    ];
+
+    for (let ci = 0; ci < configs.length; ci += 1) {
+      const cfg = configs[ci];
+      if (!cfg.canJoin) continue;
+      if (
+        cfg.mergedFromId &&
+        cfg.mergedToId &&
+        cfg.mergedFromId === cfg.mergedToId
+      ) {
+        continue;
+      }
+
+      const seamDist = Math.hypot(
+        cfg.aSeam[0] - cfg.bSeam[0],
+        cfg.aSeam[1] - cfg.bSeam[1],
+      );
+      const maxDist = sameName ? namedSeamThreshold : anonSeamThreshold;
+      if (seamDist > maxDist) continue;
+
+      const otherDist = Math.hypot(
+        cfg.aOther[0] - cfg.bOther[0],
+        cfg.aOther[1] - cfg.bOther[1],
+      );
+      if (otherDist <= Math.max(proximityThreshold, seamDist)) continue;
+
+      // Compute directional alignment across the seam (prevents folding duplicate segments back)
+      const ax = cfg.aSeam[0] - cfg.aPrev[0];
+      const ay = cfg.aSeam[1] - cfg.aPrev[1];
+      const bx = cfg.bNext[0] - cfg.bSeam[0];
+      const by = cfg.bNext[1] - cfg.bSeam[1];
+      const aLen = Math.hypot(ax, ay);
+      const bLen = Math.hypot(bx, by);
+      const cosAlign =
+        aLen > 1e-6 && bLen > 1e-6
+          ? (ax * bx + ay * by) / (aLen * bLen)
+          : 1;
+
+      if (sameName ? cosAlign < -0.35 : cosAlign < 0.5) {
+        continue;
+      }
+
+      const isBetter =
+        !best ||
+        (sameName && !best.sameName) ||
+        (sameName === best.sameName && seamDist < best.seamDist);
+
+      if (isBetter) {
+        let mergedWaypoints: Vec2[];
+        if (cfg.mode === 'append') {
+          mergedWaypoints = spliceStitchedWaypoints(existing.waypoints, incoming.waypoints);
+        } else if (cfg.mode === 'append_rev') {
+          mergedWaypoints = spliceStitchedWaypoints(
+            existing.waypoints,
+            [...incoming.waypoints].reverse(),
+          );
+        } else if (cfg.mode === 'prepend') {
+          mergedWaypoints = spliceStitchedWaypoints(incoming.waypoints, existing.waypoints);
+        } else {
+          mergedWaypoints = spliceStitchedWaypoints(
+            [...incoming.waypoints].reverse(),
+            existing.waypoints,
+          );
+        }
+
+        best = {
+          target: existing,
+          mode: cfg.mode,
+          seamDist,
+          sameName,
+          mergedFromId: cfg.mergedFromId,
+          mergedToId: cfg.mergedToId,
+          mergedWaypoints,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
 /**
  * Plans an incremental, deduplicated merge of AI-extracted realms, settlements, and routes
  * into a single atomic `world:batch` mutation (undoable with one `Ctrl+Z` step):
  *
  * - Realms: matches existing realms by normalized name (preserving `locked: true`),
  *   creating new realms or appending custom boundary polygons via `realm:addPolygon`.
+ *   When `options.chunkBounds` is provided for a non-macro HD chunk, replaces coarse macro
+ *   geometry inside `chunkBounds` with the HD chunk's refined polygon (preserving concave bays!).
  * - Settlements: deduplicates by normalized name OR Euclidean distance `<= proximityThreshold`
  *   (default 24 logical units), strictly preserving existing `locked: true` settlements.
  * - Routes: auto-links `fromName`/`toName` to existing or newly created settlements,
- *   or falls back to raw `waypoints`, deduplicating by undirected endpoints or route name.
+ *   stitches continuous cross-chunk road fragments into unified routes, and deduplicates
+ *   redundant endpoint pairs or duplicate spans.
  */
 export function planAiExtractMergeMutations(
   doc: MapDocumentV1,
   scene: RenderScene,
   payload: AiMapExtractPayload,
-  options?: { proximityThreshold?: number },
+  options?: PlanAiExtractMergeOptions,
 ): AiExtractMergePlan {
   const proximityThreshold = Math.max(
     0,
@@ -2159,9 +2858,16 @@ export function planAiExtractMergeMutations(
       ? options.proximityThreshold
       : DEFAULT_AI_PROXIMITY_THRESHOLD,
   );
+  const hdChunkBounds =
+    options?.chunkBounds && options.isMacro !== true
+      ? normalizeBBox(options.chunkBounds)
+      : null;
 
   const mutations: SingleWorldMutation[] = [];
   const warnings: string[] = [];
+  const effectivePayload = hdChunkBounds
+    ? remapPayloadLocalCoordsIfNeeded(payload, hdChunkBounds, warnings)
+    : payload;
   const stats: AiExtractMergeStats = {
     realmsCreated: 0,
     realmsUpdated: 0,
@@ -2210,10 +2916,12 @@ export function planAiExtractMergeMutations(
 
   let paletteIdx = doc.layers.realms.length;
   const updatedRealmIds = new Set<string>();
+  const refinedRealmIds = new Set<string>();
   const plannedRealmRings: Array<{ realmId: string; ring: Vec2[] }> = [];
+  const hdChunkClipRing = hdChunkBounds ? makeBBoxRingCW(hdChunkBounds) : null;
 
   /* ---- Phase 1: Realms & Custom Polygon Borders ---- */
-  for (const extracted of payload.realms) {
+  for (const extracted of effectivePayload.realms) {
     const cleanName = extracted.name.trim();
     if (!cleanName) continue;
     const key = normalizeNameKey(cleanName);
@@ -2245,19 +2953,102 @@ export function planAiExtractMergeMutations(
         existing.hasSummary = true;
         touched = true;
       }
-      for (const ring of rings) {
+
+      // HD Concave Bay Refinement: when refining an existing realm inside a non-macro HD chunk,
+      // replace ONLY the unrefined portion of `hdChunkBounds` (excluding overlap strips already
+      // refined by earlier HD chunks) so concave bays are carved cleanly without tearing seams.
+      let replacedWithHd = false;
+      if (
+        hdChunkBounds &&
+        hdChunkClipRing &&
+        rings.length > 0 &&
+        existing.fromExisting &&
+        !refinedRealmIds.has(existing.id)
+      ) {
+        refinedRealmIds.add(existing.id);
+        const docRealm = doc.layers.realms.find((r) => r.id === existing.id);
+        const prevHdChunks = readRefinedHdChunks(docRealm?.extensions);
+        const unrefinedClipPolys =
+          prevHdChunks.length === 0
+            ? [[hdChunkClipRing]]
+            : subtractRealmOverlap(
+                [[hdChunkClipRing]],
+                prevHdChunks.map((b) => [makeBBoxRingCW(b)]),
+              );
+        const existingPolys = getExistingRealmPolygons(doc, scene, existing.id);
+        if (existingPolys.length > 0 && unrefinedClipPolys.length > 0) {
+          const clippedExisting = subtractRealmOverlap(existingPolys, unrefinedClipPolys);
+          if (clippedExisting.length > 0) {
+            for (let ci = 0; ci < clippedExisting.length; ci += 1) {
+              const poly = clippedExisting[ci];
+              mutations.push({
+                type: 'realm:addPolygon',
+                realmId: existing.id,
+                ring: poly[0],
+                ...(poly.length > 1 ? { holes: poly.slice(1) } : {}),
+                mode: ci === 0 ? 'replace' : 'append',
+                smoothPasses: 0,
+                subtractOthers: false,
+                updateSettlements: false,
+              });
+            }
+            for (const ring of rings) {
+              mutations.push({
+                type: 'realm:addPolygon',
+                realmId: existing.id,
+                ring,
+                mode: 'append',
+                smoothPasses: 0,
+                subtractOthers: true,
+                updateSettlements: true,
+              });
+              plannedRealmRings.push({ realmId: existing.id, ring });
+              stats.realmPolygonsAdded += 1;
+            }
+          } else {
+            for (let ri = 0; ri < rings.length; ri += 1) {
+              const ring = rings[ri];
+              mutations.push({
+                type: 'realm:addPolygon',
+                realmId: existing.id,
+                ring,
+                mode: ri === 0 ? 'replace' : 'append',
+                smoothPasses: 0,
+                subtractOthers: true,
+                updateSettlements: true,
+              });
+              plannedRealmRings.push({ realmId: existing.id, ring });
+              stats.realmPolygonsAdded += 1;
+            }
+          }
+          touched = true;
+          replacedWithHd = true;
+        }
         mutations.push({
-          type: 'realm:addPolygon',
-          realmId: existing.id,
-          ring,
-          mode: 'append',
-          smoothPasses: 0,
-          updateSettlements: true,
+          type: 'realm:update',
+          id: existing.id,
+          patch: {
+            extensions: buildUpdatedAiRefineExtension(prevHdChunks, hdChunkBounds),
+          },
         });
-        plannedRealmRings.push({ realmId: existing.id, ring });
-        stats.realmPolygonsAdded += 1;
-        touched = true;
       }
+
+      if (!replacedWithHd) {
+        for (const ring of rings) {
+          mutations.push({
+            type: 'realm:addPolygon',
+            realmId: existing.id,
+            ring,
+            mode: 'append',
+            smoothPasses: 0,
+            updateSettlements: true,
+          });
+          plannedRealmRings.push({ realmId: existing.id, ring });
+          stats.realmPolygonsAdded += 1;
+          touched = true;
+        }
+      }
+
       if (touched && existing.fromExisting && !updatedRealmIds.has(existing.id)) {
         updatedRealmIds.add(existing.id);
         stats.realmsUpdated += 1;
@@ -2283,6 +3074,9 @@ export function planAiExtractMergeMutations(
         summary: extracted.summary?.trim() || undefined,
         source: 'manual',
         allowAnyCanvas: true,
+        ...(hdChunkBounds && rings.length > 0
+          ? { extensions: buildUpdatedAiRefineExtension([], hdChunkBounds) }
+          : {}),
       },
     });
     stats.realmsCreated += 1;
@@ -2332,6 +3126,7 @@ export function planAiExtractMergeMutations(
   }
 
   const updatedProvinceIds = new Set<string>();
+  const refinedProvinceIds = new Set<string>();
   const resolveRealmIdAtPoint = (pt: Vec2): string | null => {
     const plannedHit = plannedRealmRings.find((item) => pointInRing(pt, item.ring));
     if (plannedHit) return plannedHit.realmId;
@@ -2345,7 +3140,7 @@ export function planAiExtractMergeMutations(
     return null;
   };
 
-  for (const extracted of payload.provinces ?? []) {
+  for (const extracted of effectivePayload.provinces ?? []) {
     const cleanName = extracted.name.trim();
     if (!cleanName) continue;
     const key = normalizeNameKey(cleanName);
@@ -2393,18 +3188,91 @@ export function planAiExtractMergeMutations(
         });
         touched = true;
       }
-      for (const ring of rings) {
+
+      let replacedProvWithHd = false;
+      if (
+        hdChunkBounds &&
+        hdChunkClipRing &&
+        rings.length > 0 &&
+        existing.fromExisting &&
+        !refinedProvinceIds.has(existing.id)
+      ) {
+        refinedProvinceIds.add(existing.id);
+        const docProv = existingProvinces.find((p) => p.id === existing.id);
+        const prevProvHdChunks = readRefinedHdChunks(docProv?.extensions);
+        const unrefinedProvClipPolys =
+          prevProvHdChunks.length === 0
+            ? [[hdChunkClipRing]]
+            : subtractRealmOverlap(
+                [[hdChunkClipRing]],
+                prevProvHdChunks.map((b) => [makeBBoxRingCW(b)]),
+              );
+        if (docProv && docProv.polygons.length > 0 && unrefinedProvClipPolys.length > 0) {
+          const clippedProv = subtractRealmOverlap(docProv.polygons, unrefinedProvClipPolys);
+          if (clippedProv.length > 0) {
+            for (let ci = 0; ci < clippedProv.length; ci += 1) {
+              const poly = clippedProv[ci];
+              mutations.push({
+                type: 'province:addPolygon',
+                provinceId: existing.id,
+                ring: poly[0],
+                ...(poly.length > 1 ? { holes: poly.slice(1) } : {}),
+                mode: ci === 0 ? 'replace' : 'append',
+                smoothPasses: 0,
+                subtractOthers: false,
+              });
+            }
+            for (const ring of rings) {
+              mutations.push({
+                type: 'province:addPolygon',
+                provinceId: existing.id,
+                ring,
+                mode: 'append',
+                smoothPasses: 0,
+                subtractOthers: true,
+              });
+              stats.provincePolygonsAdded += 1;
+            }
+          } else {
+            for (let ri = 0; ri < rings.length; ri += 1) {
+              mutations.push({
+                type: 'province:addPolygon',
+                provinceId: existing.id,
+                ring: rings[ri],
+                mode: ri === 0 ? 'replace' : 'append',
+                smoothPasses: 0,
+                subtractOthers: true,
+              });
+              stats.provincePolygonsAdded += 1;
+            }
+          }
+          touched = true;
+          replacedProvWithHd = true;
+        }
         mutations.push({
-          type: 'province:addPolygon',
-          provinceId: existing.id,
-          ring,
-          mode: 'append',
-          smoothPasses: 0,
-          subtractOthers: true,
+          type: 'province:update',
+          id: existing.id,
+          patch: {
+            extensions: buildUpdatedAiRefineExtension(prevProvHdChunks, hdChunkBounds),
+          },
         });
-        stats.provincePolygonsAdded += 1;
-        touched = true;
       }
+
+      if (!replacedProvWithHd) {
+        for (const ring of rings) {
+          mutations.push({
+            type: 'province:addPolygon',
+            provinceId: existing.id,
+            ring,
+            mode: 'append',
+            smoothPasses: 0,
+            subtractOthers: true,
+          });
+          stats.provincePolygonsAdded += 1;
+          touched = true;
+        }
+      }
+
       if (touched && existing.fromExisting && !updatedProvinceIds.has(existing.id)) {
         updatedProvinceIds.add(existing.id);
         stats.provincesUpdated += 1;
@@ -2423,6 +3291,9 @@ export function planAiExtractMergeMutations(
         labelAnchor: anchor,
         notes: extracted.summary?.trim() || undefined,
         source: 'manual',
+        ...(hdChunkBounds && rings.length > 0
+          ? { extensions: buildUpdatedAiRefineExtension([], hdChunkBounds) }
+          : {}),
       },
     });
     stats.provincesCreated += 1;
@@ -2479,7 +3350,7 @@ export function planAiExtractMergeMutations(
 
   const updatedSettlementIds = new Set<string>();
 
-  for (const extracted of payload.settlements) {
+  for (const extracted of effectivePayload.settlements) {
     const cleanName = extracted.name.trim();
     if (!cleanName) continue;
     const nameKey = normalizeNameKey(cleanName);
@@ -2595,11 +3466,22 @@ export function planAiExtractMergeMutations(
     settlementByNameKey.set(nameKey, createdRecord);
   }
 
-  /* ---- Phase 3: Routes (Endpoint Resolution & Deduplication) ---- */
+  /* ---- Phase 3: Routes (Endpoint Resolution, Cross-Chunk Stitching & Deduplication) ---- */
   const existingEndpointKeys = new Set<string>();
   const existingRouteNameKeys = new Set<string>();
+  const workingRoutes: WorkingRouteRecord[] = doc.layers.routes.map((r) => ({
+    id: r.id,
+    name: r.name,
+    kind: r.kind,
+    fromId: r.fromId ?? null,
+    toId: r.toId ?? null,
+    waypoints: r.waypoints.map((p): Vec2 => [p[0], p[1]]),
+    summary: r.summary,
+    locked: Boolean(r.locked),
+    fromExisting: true,
+  }));
 
-  for (const r of doc.layers.routes) {
+  for (const r of workingRoutes) {
     if (r.fromId && r.toId) {
       const pair = [r.fromId, r.toId].sort().join('::');
       existingEndpointKeys.add(`${pair}::${r.kind}`);
@@ -2612,7 +3494,39 @@ export function planAiExtractMergeMutations(
   const allowTerrainAutoPath =
     !doc.view.backdrop && scene.landmasses.length > 0;
 
-  for (const extracted of payload.routes) {
+  const commitWorkingRouteUpdate = (target: WorkingRouteRecord): void => {
+    if (target.fromExisting) {
+      mutations.push({
+        type: 'route:update',
+        id: target.id,
+        patch: {
+          name: target.name,
+          fromId: target.fromId,
+          toId: target.toId,
+          waypoints: target.waypoints.map((p): Vec2 => [p[0], p[1]]),
+          ...(target.summary ? { summary: target.summary } : {}),
+        },
+      });
+    } else if (target.createMutation) {
+      target.createMutation.route.name = target.name;
+      target.createMutation.route.fromId = target.fromId;
+      target.createMutation.route.toId = target.toId;
+      target.createMutation.route.waypoints = target.waypoints.map((p): Vec2 => [p[0], p[1]]);
+      target.createMutation.route.autoPath = false;
+      if (target.summary) {
+        target.createMutation.route.summary = target.summary;
+      }
+    }
+    if (target.fromId && target.toId) {
+      const pair = [target.fromId, target.toId].sort().join('::');
+      existingEndpointKeys.add(`${pair}::${target.kind}`);
+    }
+    if (target.name.trim()) {
+      existingRouteNameKeys.add(`${normalizeNameKey(target.name)}::${target.kind}`);
+    }
+  };
+
+  for (const extracted of effectivePayload.routes) {
     const kind: RouteKind = extracted.kind ?? 'road';
     const fromSettle = extracted.fromName
       ? settlementByNameKey.get(normalizeNameKey(extracted.fromName))
@@ -2631,7 +3545,7 @@ export function planAiExtractMergeMutations(
       waypoints = extracted.waypoints.map((p): Vec2 => [p[0], p[1]]);
       const snapThreshold = Math.max(48, proximityThreshold * 2);
 
-      // Re-orient waypoints if AI traced them in reverse order relative to fromName -> toName
+      // Re-orient waypoints if AI traced them in reverse order relative to matched settlement(s)
       if (fromSettle && toSettle) {
         const directScore =
           Math.hypot(
@@ -2652,6 +3566,30 @@ export function planAiExtractMergeMutations(
             waypoints[waypoints.length - 1][1] - fromSettle.position[1],
           );
         if (reverseScore + 20 < directScore) {
+          waypoints.reverse();
+        }
+      } else if (fromSettle) {
+        const startDist = Math.hypot(
+          waypoints[0][0] - fromSettle.position[0],
+          waypoints[0][1] - fromSettle.position[1],
+        );
+        const endDist = Math.hypot(
+          waypoints[waypoints.length - 1][0] - fromSettle.position[0],
+          waypoints[waypoints.length - 1][1] - fromSettle.position[1],
+        );
+        if (endDist + 20 < startDist) {
+          waypoints.reverse();
+        }
+      } else if (toSettle) {
+        const startDist = Math.hypot(
+          waypoints[0][0] - toSettle.position[0],
+          waypoints[0][1] - toSettle.position[1],
+        );
+        const endDist = Math.hypot(
+          waypoints[waypoints.length - 1][0] - toSettle.position[0],
+          waypoints[waypoints.length - 1][1] - toSettle.position[1],
+        );
+        if (startDist + 20 < endDist) {
           waypoints.reverse();
         }
       }
@@ -2705,9 +3643,86 @@ export function planAiExtractMergeMutations(
         : `${routeKindLabelZh(kind)} ${usedRouteIds.size + 1}`);
     const nameKindKey = `${normalizeNameKey(resolvedName)}::${kind}`;
 
+    if (endpointKey && existingEndpointKeys.has(endpointKey)) {
+      stats.routesSkippedDuplicate += 1;
+      continue;
+    }
+
+    // Attempt cross-chunk road stitching BEFORE rejecting same-name dangling chunk fragments
+    const stitchMatch = findBestRouteStitchMatch(
+      {
+        name: explicitName,
+        kind,
+        fromId: fromSettle?.id ?? null,
+        toId: toSettle?.id ?? null,
+        waypoints,
+      },
+      workingRoutes,
+      proximityThreshold,
+    );
+
+    if (stitchMatch) {
+      const target = stitchMatch.target;
+      target.fromId = stitchMatch.mergedFromId;
+      target.toId = stitchMatch.mergedToId;
+      target.waypoints = stitchMatch.mergedWaypoints;
+      if (!target.name.trim() && explicitName) {
+        target.name = explicitName;
+      }
+      if (!target.summary?.trim() && extracted.summary?.trim()) {
+        target.summary = extracted.summary.trim();
+      }
+
+      // Check if the newly extended route now bridges into additional cross-chunk fragments
+      for (let chainPass = 0; chainPass < 8; chainPass += 1) {
+        const chainMatch = findBestRouteStitchMatch(
+          {
+            id: target.id,
+            name: target.name,
+            kind: target.kind,
+            fromId: target.fromId,
+            toId: target.toId,
+            waypoints: target.waypoints,
+          },
+          workingRoutes,
+          proximityThreshold,
+        );
+        if (!chainMatch) break;
+        const absorbed = chainMatch.target;
+        target.fromId = chainMatch.mergedFromId;
+        target.toId = chainMatch.mergedToId;
+        target.waypoints = chainMatch.mergedWaypoints;
+        if (!target.summary?.trim() && absorbed.summary?.trim()) {
+          target.summary = absorbed.summary.trim();
+        }
+        absorbed.removed = true;
+        if (absorbed.fromExisting) {
+          mutations.push({ type: 'route:remove', id: absorbed.id });
+        } else if (absorbed.createMutation) {
+          const rmIdx = mutations.indexOf(absorbed.createMutation);
+          if (rmIdx >= 0) {
+            mutations.splice(rmIdx, 1);
+            stats.routesCreated = Math.max(0, stats.routesCreated - 1);
+          }
+        }
+      }
+
+      commitWorkingRouteUpdate(target);
+      continue;
+    }
+
     if (
-      (endpointKey && existingEndpointKeys.has(endpointKey)) ||
-      (explicitName && existingRouteNameKeys.has(nameKindKey))
+      explicitName &&
+      existingRouteNameKeys.has(nameKindKey) &&
+      isRedundantSameNameRoute(
+        waypoints,
+        fromSettle?.id ?? null,
+        toSettle?.id ?? null,
+        explicitName,
+        kind,
+        workingRoutes,
+        proximityThreshold,
+      )
     ) {
       stats.routesSkippedDuplicate += 1;
       continue;
@@ -2719,7 +3734,7 @@ export function planAiExtractMergeMutations(
       Boolean(fromSettle && toSettle) &&
       (!extracted.waypoints || extracted.waypoints.length < 2);
 
-    mutations.push({
+    const createMut: RouteCreateMutation = {
       type: 'route:create',
       route: {
         id: newRouteId,
@@ -2733,8 +3748,22 @@ export function planAiExtractMergeMutations(
         summary: extracted.summary?.trim() || undefined,
         source: 'manual',
       },
-    });
+    };
+    mutations.push(createMut);
     stats.routesCreated += 1;
+
+    workingRoutes.push({
+      id: newRouteId,
+      name: resolvedName,
+      kind,
+      fromId: fromSettle?.id ?? null,
+      toId: toSettle?.id ?? null,
+      waypoints: waypoints.map((p): Vec2 => [p[0], p[1]]),
+      summary: extracted.summary?.trim() || undefined,
+      locked: false,
+      fromExisting: false,
+      createMutation: createMut,
+    });
 
     if (endpointKey) existingEndpointKeys.add(endpointKey);
     existingRouteNameKeys.add(nameKindKey);

@@ -272,7 +272,7 @@
         <header class="demo-header">
           <h1>WorldLoom × World Map 双向桥接实测台</h1>
           <p>
-            无 React 纯 ESM 运行时 (`mountWorldMap`) · Layer 0 离屏缓存 + 60FPS 四层增量渲染 ·
+            独立零框架离线 ESM 运行时 · 底图离屏缓存与 60FPS 四层增量渲染 ·
             星历 1001-11-10 ~ 1001-11-20
           </p>
         </header>
@@ -280,7 +280,7 @@
         <!-- 1. External 60FPS Timeline Scrubber -->
         <section class="demo-card">
           <div class="demo-card-title">
-            <span>1. 外部 60FPS 时间轴（silent 双向同步防死循环）</span>
+            <span>1. 外部 60FPS 时间轴（静默双向同步）</span>
             <span id="demo-clock-badge" class="demo-pill">星历 1001-11-10</span>
           </div>
           <input
@@ -323,28 +323,28 @@
         <!-- 2. Blind-Play Anti-Spoiler Switch -->
         <section class="demo-card">
           <div class="demo-card-title">
-            <span>2. 盲玩防剧透门卫（spoilers: false vs true）</span>
-            <span id="demo-spoiler-badge" class="demo-pill">盲玩安全 (false)</span>
+            <span>2. 盲玩防剧透门卫</span>
+            <span id="demo-spoiler-badge" class="demo-pill">盲玩安全</span>
           </div>
           <div class="demo-row">
             <button id="demo-spoiler-toggle" type="button" class="demo-btn warn">
-              切换为上帝剧透视角 (spoilers: true)
+              切换为上帝剧透视角
             </button>
           </div>
           <div id="demo-spoiler-hint" style="font-size: 11px; color: var(--demo-muted)">
-            盲玩开启时：机密核井、未来 T=12400 终末裂海协议在画布、Tooltip、待落点与 AI 简报中 100% 隐身；玩家已知密令照常显示。
+            盲玩开启时：机密核井、未来 T=12400 终末裂海协议在画布、悬停卡、待落点与本地地理简报中 100% 隐身；玩家已知密令照常显示。
           </div>
         </section>
 
         <!-- 3. Zero-Cost Local AI Geographic Briefing -->
         <section class="demo-card">
           <div class="demo-card-title">
-            <span>3. 0 费用本地 AI 地理简报 (`describeLocationAtTick`)</span>
+            <span>3. 0 费用本地地理简报</span>
           </div>
           <select id="demo-briefing-select" class="demo-select" aria-label="选择简报查询目标"></select>
           <div class="demo-row">
             <button id="demo-briefing-btn" type="button" class="demo-btn primary">
-              生成当前 Tick 地理简报
+              生成当前时刻地理简报
             </button>
           </div>
           <div id="demo-briefing-output" class="demo-briefing-box">
@@ -355,7 +355,7 @@
         <!-- 4. Cross-Panel Highlight, Focus, Theme & Lifecycle -->
         <section class="demo-card">
           <div class="demo-card-title">
-            <span>4. 时空联动高亮、跨界飞镜、主题与销毁重建</span>
+            <span>4. 时空联动高亮、跨界飞镜、主题与卸载重建</span>
           </div>
           <div class="demo-row">
             <button id="demo-theme-btn" type="button" class="demo-btn">切换亮色羊皮纸主题</button>
@@ -367,7 +367,7 @@
             <button id="demo-focus-rail" type="button" class="demo-btn">飞镜：跨陆铁路</button>
             <button id="demo-focus-mirror" type="button" class="demo-btn">跨世界飞镜：以太镜像界</button>
             <button id="demo-lifecycle-btn" type="button" class="demo-btn danger">
-              测试 destroy() 卸载
+              测试卸载清理
             </button>
           </div>
         </section>
@@ -375,17 +375,17 @@
         <!-- 5. Proposal Ledger & Unbound Binding Acceptance -->
         <section class="demo-card">
           <div class="demo-card-title">
-            <span>5. 地图编辑提案账本 (`onProposeDelta`)</span>
+            <span>5. 地图编辑提案账本</span>
             <span id="demo-proposal-count" class="demo-pill">0 条待接纳</span>
           </div>
           <div class="demo-row">
             <button id="demo-accept-proposals" type="button" class="demo-btn primary">
-              模拟 WorldLoom 接纳写入账本并回推快照
+              模拟宿主接纳写入账本并回推快照
             </button>
           </div>
           <div id="demo-proposal-log" class="demo-log">
             <div class="demo-log-entry">
-              点击地图右上角「待落点」或「编辑提案」，在地图上操作后，标准 MapEditorProposal 会记录在此（绝不私自篡改静态底图）。
+              点击地图右上角「待落点」或「编辑提案」，在地图上操作后，标准变更提案会记录在此（不篡改静态底图）。
             </div>
           </div>
         </section>

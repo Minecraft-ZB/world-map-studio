@@ -63,6 +63,10 @@ export interface RenderedCoastline {
   isIsland: boolean;
   area: number;
   bbox: BBox;
+  /** Optional hydrological basin classification for inland lakes (`exorheic` with outlet river vs `endorheic_salt` terminal basin). */
+  hydrologyType?: 'exorheic' | 'endorheic_salt';
+  /** Optional ID of the outflow river draining this exorheic lake. */
+  outletRiverId?: string;
 }
 
 export interface RenderedRiver {
@@ -245,6 +249,8 @@ export interface StreetBlockZone {
   /** True when the interior courtyard should render lush green lawn / garden shading. */
   hasCourtyardGarden?: boolean;
   zoneArchetype?: CityUrbanZoneArchetype;
+  /** Optional local micro-elevation in meters sampled from the city's underlying terrain noise. */
+  microElevationMeters?: number;
 }
 
 export interface StreetWallGate {

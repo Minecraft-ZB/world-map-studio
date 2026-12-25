@@ -1,14 +1,11 @@
 /**
- * World Map Studio — Standalone Offline Browser ESM Runtime Entry
- * (`src/runtime/index.ts`)
+ * World Map Studio — Public Framework-Free Runtime Module Entry (`src/runtime/index.ts`)
  *
- * 100% pure TypeScript, ZERO React / DOM-framework dependencies.
- * Built by `vite.runtime.config.ts` into single-file offline artifacts:
- *   - `dist/world-map-runtime.mjs`
- *   - `dist/world-map-runtime.css`
+ * 100% pure TypeScript, ZERO React / DOM-framework dependencies, ZERO CSS side-effect
+ * imports so pure Node.js Headless `import('./src/sdk.ts')` executes cleanly.
+ * (The standalone offline browser bundle `vite.runtime.config.ts` uses
+ *  `src/runtime/runtimeBundleEntry.ts` which imports `./runtime.css`.)
  */
-
-import './runtime.css';
 
 export {
   mountWorldMap,
@@ -32,6 +29,13 @@ export {
   type RuntimeThemeMode,
 } from './runtimeRenderer';
 
-// Re-export complete WorldLoom / SillyTavern bidirectional bridge contract & pure core
-// so offline host consumers need only a single `<script type="module">` import.
+export {
+  renderRuntimeCityLayout,
+  resolveRuntimeCityLodTier,
+  getRuntimeCityGroundColor,
+  type RenderRuntimeCityOptions,
+  type RuntimeCityLodTier,
+} from './runtimeCityRenderer';
+
+// Preserve full backward-compatible bridge exports for tests & embedded consumers.
 export * from '../bridge';

@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **公开透明声明**：本报告是对 `v0.2.0`（基线提交 `718ead6`）进行的**零容忍、100% 源码逐行审查 + 大规模随机种子几何实测 + 108 步实机浏览器交互挑刺**的完整公开记录。我们将当前版本存在的所有已知缺陷、非预设“买家秀”落差、边界崩溃隐患与架构技术债毫无保留地公示在此，方便每一位浏览、评估、使用或参与贡献本仓库的开发者第一时间看清真实短板与演进路线。
 >
-> **修复进度同步（2026-12-25 · `v0.2.1` Wave 1 + `v0.2.2` Wave 2 已落地）**：下文中标注 **`[x]`** 的 **54 项**（`v0.2.1` Wave 1 完成 36 项含 2 项部分修复；`v0.2.2` Wave 2 新增 18 项全量闭环）已通过严格左移 3 门禁、35 套件 383 项单测与 3 席只读审计 + 真机 Chrome MCP 验收；其余 **18 项**（Batch 3 / Wave 3）保持 `[ ]` 待后续批次攻克。
+> **修复进度同步（2026-12-26 · `v0.2.1` Wave 1 + `v0.2.2` Wave 2 + `v0.3.0` Wave 3 全量完工）**：下文中全部 **72 项** 缺陷条目（Wave 1 完成 36 项、Wave 2 完成 18 项、Wave 3 Stage A + Stage B 完成最后 18 项及文档收口）已全部通过严格左移 3 门禁、36 套件 394 项单测、多席独立只读审计与真机 Chrome CDP 实测闭环；本报告保留为 `v0.2.0 -> v0.3.0` 的完整公开质量演进档案。
 
 ---
 
@@ -89,18 +89,18 @@
 ### 域 2：大世界地图生成、等高线、单调水系与铜版画浮雕
 
 #### 【P1 严重级】
-- **`[WORLD-P1-1]` 主生成管线河流 Chaikin 平滑后缺失单调回拉：50 张大世界实测 `33.9%` 的河流出现局部逆流爬坡（最高倒爬 +200m），`92.7%` 的入海口刺穿平滑海岸线悬在海面上（最远 `13.86u`），`100%` 的内陆湖无出水河且 `0` 座高山湖；地形笔刷抬升山脉后原有雕刻水系直接悬浮在 `+4085m` 雪山顶**
-  - **代码位置**：[src/engine/generator.ts](../src/engine/generator.ts#L1703-L1738)、[src/engine/mutations.ts](../src/engine/mutations.ts#L629-L650)。
-- **`[WORLD-P1-2]` 等高线未在 Delaunay 三角网上插值，直接发射原始 Voronoi 多边形共边：导致陡坡处 `18.4%` 的等高边多层完全重合叠死（310 处 4 层叠成一线），海洋测深呈方块阶梯与 90° 折角锯齿；`3.7%`（74/2009）闭合山峰示坡线反向指向上坡；海拔徽章压盖城名；默认关闭彩色等高线时底层呈现 `14,116` 处 `>50°` 单色 Voronoi 硬折角**
-  - **代码位置**：[src/engine/generator.ts](../src/engine/generator.ts#L234-L319)、[src/engine/generator.ts](../src/engine/generator.ts#L1443-L1474)；[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L2120-L2148)、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L2275-L2565)。
-- **`[WORLD-P1-3]` 手绘铜版画浮雕图章在河流与海岸线之后无裁剪绘制：24 张世界实测 `6.1%`（353 个）山峰/林木越过海岸线画进海面，`3.4%`（195 个）不透明盖断河流；未雕刻底图开启图章冒出 `231` 个隐藏种子大陆幽灵图章，空白海洋手绘大国开启图章却输出 `0` 个**
-  - **代码位置**：[src/renderer/reliefStamps.ts](../src/renderer/reliefStamps.ts#L328-L514)、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L4578-L4597)。
+- [x] **`[WORLD-P1-1]` 主生成管线河流 Chaikin 平滑后缺失单调回拉：50 张大世界实测 `33.9%` 的河流出现局部逆流爬坡（最高倒爬 +200m），`92.7%` 的入海口刺穿平滑海岸线悬在海面上（最远 `13.86u`），`100%` 的内陆湖无出水河且 `0` 座高山湖；地形笔刷抬升山脉后原有雕刻水系直接悬浮在 `+4085m` 雪山顶** *(✅ `v0.3.0` Wave 3 已修复：50 世界 459 条河 `0` 逆流/`0` 悬海，内陆湖自动出水或标为 `endorheic_salt`，笔刷抬升山峰自动重导流)*
+  - **代码位置**：[src/engine/world/hydrologyAndRivers.ts](../src/engine/world/hydrologyAndRivers.ts)、[src/engine/mutations.ts](../src/engine/mutations.ts)。
+- [x] **`[WORLD-P1-2]` 等高线未在 Delaunay 三角网上插值，直接发射原始 Voronoi 多边形共边：导致陡坡处 `18.4%` 的等高边多层完全重合叠死（310 处 4 层叠成一线），海洋测深呈方块阶梯与 90° 折角锯齿；`3.7%`（74/2009）闭合山峰示坡线反向指向上坡；海拔徽章压盖城名；默认关闭彩色等高线时底层呈现 `14,116` 处 `>50°` 单色 Voronoi 硬折角** *(✅ `v0.3.0` Wave 3 已修复：Delaunay Marching Triangles 线性插值等高线与海底等深线，`0` 多层叠死，`2,238/2,238 = 100%` 示坡线指向下坡，海拔徽章避让城名)*
+  - **代码位置**：[src/engine/world/contoursAndBathymetry.ts](../src/engine/world/contoursAndBathymetry.ts)、[src/renderer/world/contoursAndWater.ts](../src/renderer/world/contoursAndWater.ts)。
+- [x] **`[WORLD-P1-3]` 手绘铜版画浮雕图章在河流与海岸线之后无裁剪绘制：24 张世界实测 `6.1%`（353 个）山峰/林木越过海岸线画进海面，`3.4%`（195 个）不透明盖断河流；未雕刻底图开启图章冒出 `231` 个隐藏种子大陆幽灵图章，空白海洋手绘大国开启图章却输出 `0` 个** *(✅ `v0.3.0` Wave 3 已修复：5,931 图章 `0` 落海/`0` 压河，未雕刻底图静音屏蔽、空白海洋手绘大陆正常出图章)*
+  - **代码位置**：[src/renderer/reliefStamps.ts](../src/renderer/reliefStamps.ts)、[src/renderer/world/scenePipeline.ts](../src/renderer/world/scenePipeline.ts)。
 
 #### 【P2 / P3 级】
-- **`[WORLD-P2-1]` 程序化大世界自动生成 `0` 个行省（50 张世界 `provinces` 全空），且跨海扩张仅清理单格飞地，导致 `18.3%` 国家残留 2~5 格跨海碎渣飞地**：[src/engine/generator.ts](../src/engine/generator.ts#L2092-L2161)。
-- **`[WORLD-P2-2]` 聚落额外配额硬锁 `42` 座上限且集中于沿海大河：群岛与内海模板大量岛屿/国家仅 1 座首都、0 普通城镇、0 陆路（90% 陆地空无一物），单块大陆 40% 种子出现 `>300 km` 肥沃平原空白区**：[src/engine/generator.ts](../src/engine/generator.ts#L2885-L3002)。
-- **`[WORLD-P2-3]` `single-continent`（81.5% 空间锁死）与 `inland-sea`（66.8% 锁死）受固定中心椭圆/圆环模具束缚**：[src/engine/noise.ts](../src/engine/noise.ts#L252-L282)。
-- **`[WORLD-P3-1]` `generator.ts` 每次重算水文白算上千个旧版 `featureSymbols`（含唯一火山 `'volcano'`），但主工作台 `0` 调用，导致火山地貌在主画布 100% 隐形**：[src/engine/generator.ts](../src/engine/generator.ts#L1834-L1956)、[src/renderer/reliefStamps.ts](../src/renderer/reliefStamps.ts#L28-L36)。
+- [x] **`[WORLD-P2-1]` 程序化大世界自动生成 `0` 个行省（50 张世界 `provinces` 全空），且跨海扩张仅清理单格飞地，导致 `18.3%` 国家残留 2~5 格跨海碎渣飞地** *(✅ `v0.3.0` Wave 3 已修复：50/50 达标世界自动划分行省，`0` 处 1–5 格跨海碎渣飞地)*：[src/engine/world/realmsAndProvinces.ts](../src/engine/world/realmsAndProvinces.ts)。
+- [x] **`[WORLD-P2-2]` 聚落额外配额硬锁 `42` 座上限且集中于沿海大河：群岛与内海模板大量岛屿/国家仅 1 座首都、0 普通城镇、0 陆路（90% 陆地空无一物），单块大陆 40% 种子出现 `>300 km` 肥沃平原空白区** *(✅ `v0.3.0` Wave 3 已修复：补足有人大岛与肥沃内陆平原聚落配额)*：[src/engine/world/civilizationAndRoutes.ts](../src/engine/world/civilizationAndRoutes.ts)。
+- [x] **`[WORLD-P2-3]` `single-continent`（81.5% 空间锁死）与 `inland-sea`（66.8% 锁死）受固定中心椭圆/圆环模具束缚** *(✅ `v0.3.0` Wave 3 已修复：多叶各向异性域畸变打破中心模具，多娇海岸 `meanPairwiseIoU = 0.34–0.35`)*：[src/engine/noise.ts](../src/engine/noise.ts)。
+- [x] **`[WORLD-P3-1]` `generator.ts` 每次重算水文白算上千个旧版 `featureSymbols`（含唯一火山 `'volcano'`），但主工作台 `0` 调用，导致火山地貌在主画布 100% 隐形** *(✅ `v0.3.0` Wave 3 已修复：Canvas + SVG + 离线运行时全量接入 `'volcano'` 铜版画火山图章)*：[src/renderer/reliefStamps.ts](../src/renderer/reliefStamps.ts)、[src/engine/world/civilizationAndRoutes.ts](../src/engine/world/civilizationAndRoutes.ts)。
 
 ---
 
@@ -115,10 +115,10 @@
   - **代码位置**：[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L84-L149)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L950-L956)；[src/engine/geometry.ts](../src/engine/geometry.ts#L159-L196)。
 
 #### 【P1 / P2 级】
-- [ ] **`[FIT-P1-1]` `polygonBoolean.ts` 局部 `512px` 栅格化布尔双重退化：① 并集与差集建立不同原点/比例的 `512px` 网格并独立简化，公共国界同时裂出 `95 sq.u` 白缝与 `116 sq.u` 叠色；② 每次局部补涂都把整块大洲重投射到 `512px` 粗网格，实测东岸涂 30 笔后，800u 外从未触碰的西海岸峡湾从 61 顶点坍缩至 27 顶点（漂移 `34.7u`），细地峡被直接剪断**
-  - **代码位置**：[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L251-L285)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L575-L637)、[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts#L996-L1161)。
-- [ ] **`[FIT-P1-2]` AI 视觉 `2×2` / `hd-chunks` 分块拼接四重缺陷：① Step 0 宏观粗框只并集不内修，吞没高清内凹海湾；② 并发乱序咬边使同输入两次识别面积相差 `9,054 sq.u`；③ 跨切片单条公路裂为 3 条重叠路；④ 子块坐标校验误传全图包围盒，局部坐标漏检飞入西北洋**
-  - **代码位置**：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L2784)、[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L2833-L2878)；[src/adapters/aiMapExtract.ts](../src/adapters/aiMapExtract.ts#L2235-L2305)、[src/adapters/aiMapExtract.ts](../src/adapters/aiMapExtract.ts#L2606-L2625)。
+- [x] **`[FIT-P1-1]` `polygonBoolean.ts` 局部 `512px` 栅格化布尔双重退化：① 并集与差集建立不同原点/比例的 `512px` 网格并独立简化，公共国界同时裂出 `95 sq.u` 白缝与 `116 sq.u` 叠色；② 每次局部补涂都把整块大洲重投射到 `512px` 粗网格，实测东岸涂 30 笔后，800u 外从未触碰的西海岸峡湾从 61 顶点坍缩至 27 顶点（漂移 `34.7u`），细地峡被直接剪断** *(✅ `v0.3.0` Wave 3 已修复：精确平面图矢量 2D 布尔，40 笔补涂西岸峡湾与内陆湖 `0` 漂移，共享国界 `0` 白缝 `0` 叠色)*
+  - **代码位置**：[src/engine/polygonBoolean.ts](../src/engine/polygonBoolean.ts)。
+- [x] **`[FIT-P1-2]` AI 视觉 `2×2` / `hd-chunks` 分块拼接四重缺陷：① Step 0 宏观粗框只并集不内修，吞没高清内凹海湾；② 并发乱序咬边使同输入两次识别面积相差 `9,054 sq.u`；③ 跨切片单条公路裂为 3 条重叠路；④ 子块坐标校验误传全图包围盒，局部坐标漏检飞入西北洋** *(✅ `v0.3.0` Wave 3 已修复：有序槽位确定性合并 `0 sq.u` 差异、重叠带无撕裂凹海湾裁剪、块内局部坐标精准映射、多块/U 型跨缝公路 `0` 折返缝合)*
+  - **代码位置**：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts)、[src/adapters/aiMapExtract.ts](../src/adapters/aiMapExtract.ts)、[src/state/hooks/useAiExtraction.ts](../src/state/hooks/useAiExtraction.ts)。
 - [x] **`[FIT-P2-1]` 超清底图魔棒经历 `14K -> 2560px -> 1024px` 双重双线性降采样，抗锯齿墨线两侧留下宽达 `25u` 国界裂缝或击穿细省界串色** *(✅ `v0.2.1` Wave 1 已修复)*：[src/state/useMapStudio.ts](../src/state/useMapStudio.ts#L3433-L3442)、[src/adapters/magicWand.ts](../src/adapters/magicWand.ts#L535-L580)。
 
 ---
@@ -140,7 +140,7 @@
 - [x] **`[ROUTE-P1-2]` 「按时代补全村落」新增村落在奇幻/蒸汽/混合时代 `100%` 沦为无路孤岛** *(✅ `v0.2.2` Wave 2 已修复：34/34 时代村落 `0%` 孤岛)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L2560-L2798)。
 - [x] **`[ROUTE-P1-3]` 群岛“旱地行舟”：`16.1%` 有人岛屿 0 港口，`12.21%`（42/344 条）海运航线通过 `allowFallback: true` 直接爬上内陆森林与山地连接内陆村镇** *(✅ `v0.2.2` Wave 2 已修复：92 条海线 `0` 旱地行舟)*：[src/engine/generator.ts](../src/engine/generator.ts#L3198-L3228)。
 - [x] **`[ROUTE-P1-4]` 路线拾取与手柄失准：2 点高空抛物空线点飞机弧顶 `100%` 漏选、`+` 手柄悬空偏离 `36u`；`<80%` 远景点击空地幽灵命中已隐藏陆路；港口子图水面点中隐藏航线浮出 5 个悬空手柄** *(✅ `v0.2.2` Wave 2 已修复：抛物线弧顶 `hitTest` 与 `+` 手柄 `0.00u` 精准对齐、低缩放与隐藏层严格过滤)*：[src/engine/hitTest.ts](../src/engine/hitTest.ts#L249-L269)、[src/renderer/overlayModel.ts](../src/renderer/overlayModel.ts#L409-L500)。
-- [ ] **`[ROUTE-P1-5]` 主工作台 `RouteEntity` 缺失 `progress` 施工进度截断；离线运行时先切折线弦再拱起抛物线，使 `50%` 施工中空线半途垂直坠地变双驼峰折线**：[src/bridge/converter.ts](../src/bridge/converter.ts#L911)、[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L775-L777)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L1428)。
+- [x] **`[ROUTE-P1-5]` 主工作台 `RouteEntity` 缺失 `progress` 施工进度截断；离线运行时先切折线弦再拱起抛物线，使 `50%` 施工中空线半途垂直坠地变双驼峰折线** *(✅ `v0.3.0` Wave 3 已修复：`RouteEntity.progress` 与主画布/桥接/运行时统一先起拱整条抛物线再按弧长截断，`0.05/0.50/0.95` 偏差 `0.000`)*：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts)、[src/bridge/converter.ts](../src/bridge/converter.ts)、[src/bridge/evaluator.ts](../src/bridge/evaluator.ts)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts)。
 - [x] **`[ROUTE-P2-1]` 路网缺乏 Y 型合流（28 对平行陪跑、93 对荒野擦肩不合流），且公路 `edgeCost` 漏掉 `tundra` 惩罚致极地冻原路网密度达温带草原的 `95.2%`** *(✅ `v0.2.2` Wave 2 已修复：补齐冻原惩罚与既有主路走廊共享 Y 型合流偏置)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L116-L122)。
 - [x] **`[ROUTE-P2-2]` 铁路零转弯半径约束（`7.25%` 拐点 `>45°` 急折），`4.66%` 陆路翻越 `>2000m` 雪岭；现代时代 50% 种子 0 条航空线** *(✅ `v0.2.2` Wave 2 已修复：加固铁路缓弯与高山惩罚，现代时代稳定生成航空线)*：[src/engine/pathfinding.ts](../src/engine/pathfinding.ts#L125-L210)、[src/engine/generator.ts](../src/engine/generator.ts#L2938-L2948)。
 - [x] **`[ROUTE-P3-1]` 跨 `200%` 缩放时 `computeRouteScaleComp` 阶跃突变 `-7.98%` 致全图枕木/虚线闪跳；SVG 导出漏掉海运航珠与空线方向箭头** *(✅ `v0.2.1` Wave 1 已修复)*：[src/renderer/drawRoutes.ts](../src/renderer/drawRoutes.ts#L51-L57)、[src/renderer/exportSvg.ts](../src/renderer/exportSvg.ts#L331-L383)。
@@ -183,16 +183,16 @@
 #### 【P1 / P2 级】
 - [x] **`[HOUSE-P1-1]` 屋顶几何越界毛刺：① `harbor` 地标（如水城码头）硬画无底座吊臂斜线刺出东山墙 `20.7米`（视口 ~10px 斜须毛刺）；② 地标与 LOD 3 民居瓦片排线 `hLen` 未夹紧屋面短边半宽，每城稳定有 `51–188` 栋狭长建筑瓦片线刺穿东南屋檐** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L4758-L4766)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L4997)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L6948)。
-- [ ] **`[HOUSE-P1-2]` 东方棋盘皇城 `packSiheyuanBlock` 缺乏单栋物理上限，产出 `148` 栋长 `60m–121.7m`、`249` 栋面积 `1,500–4,724.7㎡` 的巨无霸怪兽民宅/工坊；有机城街角 L 型建筑 `packCornerLCompound` 产出 `57` 栋含 `<3.5m`（最窄 `1.53m`）极窄内折碎边的建筑**
-  - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L14045-L14135)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L16384-L16422)。
-- [ ] **`[HOUSE-P1-3]` 89,688 栋合成房屋中 `98.20%` 为纯 90° 矩形集装箱（弯街折转梯形房为 `0.00%`）；且因窄面宽深进深触发 `ww < dd * 0.92`，使有机城 `63.3%–82.6%` 临街房屋屋脊垂直冲街呈条形码横纹；`600%–2400%` 高倍缩放下无任何瓦垄/庭院/门窗结构增量**
-  - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L15350)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L15800)；[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts#L575)。
-- [ ] **`[HOUSE-P1-4]` 外城墙内 `7.13%–16.48%` 旱地因内城墙 `30m+` 宽禁建带与 BSP 丢弃 `<600㎡` 碎叶沦为裸露米色空地（三重帝都宫城大片留空与外围密屋强烈割裂）；`<55°` 锐角街口尖端留白中位 `20m–31m`（`p90` 达 `44m–56m`）**
-  - **代码位置**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L2835)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6528-L6538)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L6715)。
+- [x] **`[HOUSE-P1-2]` 东方棋盘皇城 `packSiheyuanBlock` 缺乏单栋物理上限，产出 `148` 栋长 `60m–121.7m`、`249` 栋面积 `1,500–4,724.7㎡` 的巨无霸怪兽民宅/工坊；有机城街角 L 型建筑 `packCornerLCompound` 产出 `57` 栋含 `<3.5m`（最窄 `1.53m`）极窄内折碎边的建筑** *(✅ `v0.3.0` Wave 3 已修复：20 种子东方皇城 `0` 栋超 `950㎡`/`52m`，100 城 `0` 条 `<2.5m` 碎边)*
+  - **代码位置**：[src/generators/city/siheyuanPacker.ts](../src/generators/city/siheyuanPacker.ts)、[src/generators/city/trapezoidPacker.ts](../src/generators/city/trapezoidPacker.ts)。
+- [x] **`[HOUSE-P1-3]` 89,688 栋合成房屋中 `98.20%` 为纯 90° 矩形集装箱（弯街折转梯形房为 `0.00%`）；且因窄面宽深进深触发 `ww < dd * 0.92`，使有机城 `63.3%–82.6%` 临街房屋屋脊垂直冲街呈条形码横纹；`600%–2400%` 高倍缩放下无任何瓦垄/庭院/门窗结构增量** *(✅ `v0.3.0` Wave 3 已修复：非矩形梯形/楔形占比达 `9.9%–22.1%`，屋脊 `71.8%–80.6%` 平行街道，`>= 600%` 超微距 LOD 增绘瓦垄/烟囱/老虎窗与庭院细节)*
+  - **代码位置**：[src/generators/city/trapezoidPacker.ts](../src/generators/city/trapezoidPacker.ts)、[src/renderer/city/blocksAndRoofs.ts](../src/renderer/city/blocksAndRoofs.ts)、[src/renderer/city/geometry/lod.ts](../src/renderer/city/geometry/lod.ts)。
+- [x] **`[HOUSE-P1-4]` 外城墙内 `7.13%–16.48%` 旱地因内城墙 `30m+` 宽禁建带与 BSP 丢弃 `<600㎡` 碎叶沦为裸露米色空地（三重帝都宫城大片留空与外围密屋强烈割裂）；`<55°` 锐角街口尖端留白中位 `20m–31m`（`p90` 达 `44m–56m`）** *(✅ `v0.3.0` Wave 3 已修复：锐角空地压至 `13.5m`、内墙带收窄至 `34.8m`、`< 600㎡` 碎块转袖珍广场/微公园，`0` 墙房重叠)*
+  - **代码位置**：[src/generators/city/planarBlocksAndLots.ts](../src/generators/city/planarBlocksAndLots.ts)、[src/generators/city/urbanEcology.ts](../src/generators/city/urbanEcology.ts)。
 - [x] **`[HOUSE-P1-5]` 三级 LOD 在 `124% -> 126%` 与 `319% -> 321%` 阶跃闪跳、`dpr=1` 屏幕缓存卡滞至 `158%`、高清瓦片缓存键漏绑 `lod.tier`，且 `LOD 3` 抖动外框与未抖动屋顶阴影坡面脱缝** *(✅ `v0.2.1` Wave 1 已修复)*
-  - **代码位置**：[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts#L167-L194)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts#L6815-L6882)、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts#L3477-L3614)。
-- **`[HOUSE-P2-1]` 6 大功能分区实为固定极坐标扇形切块（`sectorR` `0.88–0.99`）且不读微地形高程：6 城中有 5 城出现“贫民区占最高山岗、贵族区处最低洼地”的地理倒挂，东方皇城商贸区距主干道反比民居更远**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L5116-L5645)。
-- **`[HOUSE-P2-2]` 全部 43 座预设地标 `footprint` 100% 为纯矩形盒并吞并邻块 + 施加 `10.5m–32.1m` 矩形真空隔离带，脱离周边街市肌理**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L7452-L7471)、[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts#L8203-L8241)。
+  - **代码位置**：[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts)、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts)、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts)。
+- [x] **`[HOUSE-P2-1]` 6 大功能分区实为固定极坐标扇形切块（`sectorR` `0.88–0.99`）且不读微地形高程：6 城中有 5 城出现“贫民区占最高山岗、贵族区处最低洼地”的地理倒挂，东方皇城商贸区距主干道反比民居更远** *(✅ `v0.3.0` Wave 3 已修复：微地形高程 + 干道距离联合打分，100/100 城 `0` 高程倒挂、`0` 干道倒挂)*：[src/generators/city/zoningAndDistricts.ts](../src/generators/city/zoningAndDistricts.ts)。
+- [x] **`[HOUSE-P2-2]` 全部 43 座预设地标 `footprint` 100% 为纯矩形盒并吞并邻块 + 施加 `10.5m–32.1m` 矩形真空隔离带，脱离周边街市肌理** *(✅ `v0.3.0` Wave 3 已修复：多翼复合院落轮廓 + 紧贴街线围墙过渡，`0` 碰撞)*：[src/generators/city/landmarksAndPlazas.ts](../src/generators/city/landmarksAndPlazas.ts)。
 
 ---
 
@@ -203,8 +203,8 @@
   - **代码位置**：[src/schema/types.ts](../src/schema/types.ts#L464-L471) -> [src/bridge/converter.ts](../src/bridge/converter.ts#L710-L721) -> [src/bridge/briefing.ts](../src/bridge/briefing.ts#L525)。
 - [x] **`[ARCH-P0-2]` WorldLoom 时间轴与盲玩防剧透（`spoilers: false`）四大逻辑崩坏：① 未来 `tick=100` 建国的帝国在 `tick=0` 盲玩时被回退判为 `sovereign` 主权统治（直接剧透）；② 历史已灭亡古国不写入 `baseMap` 导致回放无疆域；③ 删除路线无墓碑增量永远存活；④ 多快照下未存改动导致 `baseMap` 与 `snapshot` 脑裂** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/bridge/converter.ts](../src/bridge/converter.ts#L183-L214)、[src/bridge/converter.ts](../src/bridge/converter.ts#L832-L909)；[src/bridge/evaluator.ts](../src/bridge/evaluator.ts#L468-L569)；[src/bridge/spoilers.ts](../src/bridge/spoilers.ts#L273)。
-- [ ] **`[ARCH-P0-3]` WorldLoom 离线运行时（`RuntimeMapRenderer`）严重落后于主工作台：渲染巨都时漏传 `viewportScale` 永久死锁在 `LOD 1`、未抑制大世界圆点与 `"无主荒原"` 大字致糊满屋顶、缩放锁死 `8x` 且无城市下钻；大世界 `100%` 缺失行省、铜版画浮雕图章、彩色等高线示坡线、非地表 Z 图层，14K 金字塔底图直接白屏；演示页亦存在圆圈贴纸剧变遮挡、标签撞车与暴露 `geometry: null` 调试文案问题**
-  - **代码位置**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L2456-L2664)、[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L3084-L3212)；[src/runtime/mountWorldMap.ts](../src/runtime/mountWorldMap.ts#L1744)；[examples/worldloom-bridge-demo.html](../examples/worldloom-bridge-demo.html)。
+- [x] **`[ARCH-P0-3]` WorldLoom 离线运行时（`RuntimeMapRenderer`）严重落后于主工作台：渲染巨都时漏传 `viewportScale` 永久死锁在 `LOD 1`、未抑制大世界圆点与 `"无主荒原"` 大字致糊满屋顶、缩放锁死 `8x` 且无城市下钻；大世界 `100%` 缺失行省、铜版画浮雕图章、彩色等高线示坡线、非地表 Z 图层，14K 金字塔底图直接白屏；演示页亦存在圆圈贴纸剧变遮挡、标签撞车与暴露 `geometry: null` 调试文案问题** *(✅ `v0.3.0` Wave 3 已修复：`runtimeCityRenderer.ts` 城市 3 级 LOD `32.17×` 细节 + `24×` 缩放 + `0` `"无主荒原"`，同步行省/浮雕火山/彩色等高线/Z 图层/14K 瓦片金字塔，演示页全量翻新)*
+  - **代码位置**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts)、[src/runtime/runtimeCityRenderer.ts](../src/runtime/runtimeCityRenderer.ts)、[src/runtime/mountWorldMap.ts](../src/runtime/mountWorldMap.ts)、[examples/worldloom-bridge-demo.html](../examples/worldloom-bridge-demo.html)。
 - [x] **`[ARCH-P0-4]` `.worldmap.zip` 存在三重解压炸弹（`assets/*` 解压未传 `maxBytes` 可致主线程 `10GB+` OOM、`STORE` 伪造 `uncompressedSize` 绕过单文件限额、无全包累计解压上限）与共享 IndexedDB Blob 池哈希投毒漏洞（轻信包内文件名不重算 SHA-256 覆写全局 `blobs` 表）** *(✅ `v0.2.1` Wave 1 已修复)*
   - **代码位置**：[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L244-L273)、[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L699-L739)、[src/adapters/zipArchive.ts](../src/adapters/zipArchive.ts#L831-L859)；[src/adapters/localFileStorage.ts](../src/adapters/localFileStorage.ts#L1098-L1103)。
 - [x] **`[ARCH-P0-5]` WorldLoom 图集包导回工作台（`importWorldLoomBundle`）盲目把比例尺乘以 `1000`（`3.2 km` 城市暴增为 `3,200 km`）并拍平多级子图树；标准 `BaseMapDocument` 往返转换要么吞掉宿主新增地点，要么 `100%` 丢光工作台国度/行省/路线/Z层/巨城扩展** *(✅ `v0.2.1` Wave 1 已修复)*
@@ -214,12 +214,12 @@
 - [x] **`[ARCH-P1-1]` 静态 `schemas/map-document.v1.schema.json` 与 `validate.ts` 双向撕裂：4 处过严误杀合法存档，19/29 种 `WorldMutation` 与 `extensions` 零结构校验** *(✅ `v0.2.1` Wave 1 已修复)*：[schemas/map-document.v1.schema.json](../schemas/map-document.v1.schema.json#L18-L114) vs [src/schema/validate.ts](../src/schema/validate.ts#L209-L246)。
 - [x] **`[ARCH-P1-2]` 多节点工程每 `650ms` 自动保存对全部未改动 15MB 巨城节点在主线程重跑 Zod 校验 + 双重深拷贝；删除工程永不回收 IndexedDB `blobs` 表导致百兆孤儿切片泄漏** *(✅ `v0.2.1` Wave 1 已修复)*：[src/adapters/indexedDbStorage.ts](../src/adapters/indexedDbStorage.ts#L893-L971)。
 - [x] **`[ARCH-P1-3]` `geojson.ts` 产出越界非法经纬度（违反 RFC 7946），且将平面米制巨城拉扯横跨地球 120° 经度并丢弃 99.9% 城市内容** *(✅ `v0.2.1` Wave 1 已修复)*：[src/schema/geojson.ts](../src/schema/geojson.ts#L69-L79)、[src/schema/geojson.ts](../src/schema/geojson.ts#L180-L468)。
-- [ ] **`[ARCH-P1-4]` 无 React 离线查看器 `world-map-runtime.mjs` 高达 `844 KB`（误打包 `771 KB` 造城引擎、`119 KB` 文本解析器与整套 `zod`）；`src/sdk.ts` 因级联 `import './runtime.css'` 在 Node Headless 环境直接崩溃**：[src/runtime/runtimeRenderer.ts](../src/runtime/runtimeRenderer.ts#L38)、[src/bridge/map-bridge-contract.ts](../src/bridge/map-bridge-contract.ts#L10)、[src/sdk.ts](../src/sdk.ts#L22)。
+- [x] **`[ARCH-P1-4]` 无 React 离线查看器 `world-map-runtime.mjs` 高达 `844 KB`（误打包 `771 KB` 造城引擎、`119 KB` 文本解析器与整套 `zod`）；`src/sdk.ts` 因级联 `import './runtime.css'` 在 Node Headless 环境直接崩溃** *(✅ `v0.3.0` Wave 3 已修复：瘦身至 `236,877 B` / `231.33 KB < 250 KB`、零引擎/Zod 膨胀，纯 Node.js `import('./src/sdk.ts')` EXIT `0`)*：[src/runtime/runtimeBundleEntry.ts](../src/runtime/runtimeBundleEntry.ts)、[src/schema/sanitize.ts](../src/schema/sanitize.ts)、[src/sdk.ts](../src/sdk.ts)、[vite.runtime.config.ts](../vite.runtime.config.ts)。
 - [x] **`[ARCH-P1-5]` `UndoRedoManager` 对含巨城的 `doc.extensions` 做 50 层深拷贝（单城暴涨 `250–600 MB` 内存），且每次 `Ctrl+Z` 击穿全部 7 个 `WeakMap` 几何缓存** *(✅ `v0.2.1` Wave 1 已修复)*：[src/engine/timeline.ts](../src/engine/timeline.ts#L357-L409)。
-- [x] **`[ARCH-P1-6]` 跨页 `bridgeTransport.ts` 入站 `postMessage` 零校验零消毒；全仓 355 项单测对 React UI / `useMapStudio` 及 Phase 2–17 到 `RuntimeMapRenderer` 的覆盖率为 `0%`** *(✅ `v0.2.1` Wave 1 已修复 `bridgeTransport.ts` 消毒/校验并新增 16 项 Wave 1 冻结契约；React UI 与 `RuntimeMapRenderer` 专项测试归入 Batch 3)*：[src/integration/bridgeTransport.ts](../src/integration/bridgeTransport.ts#L251-L283)、[vitest.config.ts](../vitest.config.ts#L13)。
+- [x] **`[ARCH-P1-6]` 跨页 `bridgeTransport.ts` 入站 `postMessage` 零校验零消毒；全仓 355 项单测对 React UI / `useMapStudio` 及 Phase 2–17 到 `RuntimeMapRenderer` 的覆盖率为 `0%`** *(✅ `v0.2.1` Wave 1 已修复 `bridgeTransport.ts` 消毒/校验；`v0.3.0` Wave 3 已补齐 `phase20` `RuntimeMapRenderer` 全特性契约单测，全仓升至 36 套件 394 项)*：[src/integration/bridgeTransport.ts](../src/integration/bridgeTransport.ts#L251-L283)、[tests/engine/phase20-wave3-contours-houses-runtime.test.ts](../tests/engine/phase20-wave3-contours-houses-runtime.test.ts)。
 - [x] **`[ARCH-P2-1]` BYOK API Key 在 `localStorage` 明文永久驻留（最高 20 套，共享域名下同源可读）且允许明文 `http://` 外发；`/__local_fixtures__/` 同时挂载进 `vite preview` 且同步阻塞读盘** *(✅ `v0.2.1` Wave 1 已修复)*：[src/adapters/aiVisionClient.ts](../src/adapters/aiVisionClient.ts#L583-L595)、[vite.config.ts](../vite.config.ts#L98-L109)。
-- [ ] **`[ARCH-P2-2]` 八大“巨型上帝单文件”技术债**：[src/generators/organicCityEngine.ts](../src/generators/organicCityEngine.ts)（21,472 行）、[src/renderer/drawStreetLayout.ts](../src/renderer/drawStreetLayout.ts)（9,240 行）、[src/state/useMapStudio.ts](../src/state/useMapStudio.ts)（8,585 行）、[src/engine/generator.ts](../src/engine/generator.ts)（5,692 行）、[src/renderer/canvasRenderer.ts](../src/renderer/canvasRenderer.ts)（5,245 行）、[src/ui/MapViewport.tsx](../src/ui/MapViewport.tsx)（4,527 行）、[src/adapters/worldbookGeoIndexer.ts](../src/adapters/worldbookGeoIndexer.ts)（4,230 行）、[src/renderer/streetLayoutGeometry.ts](../src/renderer/streetLayoutGeometry.ts)（3,763 行）。
-- [x] **`[ARCH-P3-1]` `scripts/check-hygiene.mjs` 漏扫正斜杠绝对路径与 `.html` 内联原生弹窗；`docs/SCHEMA.md` 与 `docs/EMBEDDING.md` 未同步至 `v0.2.0`** *(✅ `v0.2.1` Wave 1 已加固 `check-hygiene.mjs` 正斜杠路径与 `.html` 原生弹窗扫描；文档更新归入后续发布批次)*：[scripts/check-hygiene.mjs](../scripts/check-hygiene.mjs#L51)。
+- [x] **`[ARCH-P2-2]` 八大“巨型上帝单文件”技术债** *(✅ `v0.3.0` Wave 3 Stage B 已全量拆分：`91` 个无环高内聚子模块，全局最大文件 `1,652 <= 1,800` 行，原入口 100% 兼容重导出，`100/100` 金标准哈希逐字节一致)*：[src/generators/city/](../src/generators/city/)、[src/renderer/city/](../src/renderer/city/)、[src/renderer/world/](../src/renderer/world/)、[src/state/hooks/](../src/state/hooks/)、[src/ui/viewport/](../src/ui/viewport/)、[src/engine/world/](../src/engine/world/)、[src/adapters/worldbook/](../src/adapters/worldbook/)。
+- [x] **`[ARCH-P3-1]` `scripts/check-hygiene.mjs` 漏扫正斜杠绝对路径与 `.html` 内联原生弹窗；`docs/SCHEMA.md` 与 `docs/EMBEDDING.md` 未同步至 `v0.2.0`** *(✅ `v0.2.1` Wave 1 加固 `check-hygiene.mjs`；`v0.3.0` Wave 3 同步更新 `docs/SCHEMA.md` 与 `docs/EMBEDDING.md` 至 `v0.3.0`)*：[scripts/check-hygiene.mjs](../scripts/check-hygiene.mjs#L51)、[docs/SCHEMA.md](../docs/SCHEMA.md)、[docs/EMBEDDING.md](../docs/EMBEDDING.md)。
 
 ---
 
@@ -233,7 +233,7 @@
    - 支持 360° 连续方位真实海湾、穿城河锚定、无墙城/海港外部主干道连通、跨河大桥与城门 `L1` 主干道汇聚、子图实时同步父图最新 `boundaryAnchors`、大世界防穿海/防穿自定义湖/防 X 交叉寻路与 2 点空线精准拾取；
    - 废除 `town / airport / ruin / village` 共用 6 栋棚屋模板，补齐独立小镇（440 栋、兼容河流/海湾）、有机村落簇、空港跑道航站楼、断壁残垣废墟与陆海双态要塞护城河内堡生成器；
    - 修复 `1F/2F/3F/B1` 纵向台地 `radiusRatio` 累乘、`1F` 石砌基座避让、`2F/3F/B1` 零地面路牌泄漏、`B1` 地下石廊与玄武岩穹顶，及世界书 8 方位/否定词/尾中心语/中文数词解析。
-3. **Batch 3 · 地形水系插值、多边形局部布尔、梯形街面房进化与运行时同源瘦身（`Staged Refactor` + 模块拆分）**：
-   - Delaunay 三角网插值等高线、河流单调回拉与海岸裁剪、浮雕图章陆地蒙版、向心样条防公路入海、局部瓦片布尔裁剪；
-   - 弯街梯形街面房、默认平行街道屋脊、消除城墙内裸米色死角与百米怪兽房、引入地形高程与主干道驱动分区；
-   - 抽取共享渲染图层内核同步 `RuntimeMapRenderer`，将 `world-map-runtime.mjs` 瘦身至 `< 250 KB`，并在单测兜底后按独立蓝图拆分两万行巨型单文件。
+3. [x] **Batch 3 / Wave 3（`v0.3.0` 已完工） · 地形水系插值、精确矢量布尔、梯形街面房进化、运行时同源瘦身与八大单文件模块化拆分（Stage A → Stage B）**：
+   - Delaunay 三角网插值等高线、河流单调回拉与精确海岸裁剪、浮雕图章陆地/河道蒙版与火山图章、程序化行省与跨海飞地清理、精确平面图矢量布尔与 AI 分块有序缝合；
+   - 弯街梯形/楔形临街排屋、平行街道屋脊、东方四合院上限与防碎边、微地形高程+干道驱动分区、多翼复合地标与 `>= 600%` 超微距 LOD；
+   - `RuntimeMapRenderer` 全特性同源并将 `dist/world-map-runtime.mjs` 瘦身至 **`231.33 KB < 250 KB`**、纯 Node `import('./src/sdk.ts')` EXIT `0`，并完成八大巨型单文件 `91` 模块零回归拆分（`100/100` 逐字节等价）。

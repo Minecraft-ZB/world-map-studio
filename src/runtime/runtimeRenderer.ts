@@ -18,6 +18,13 @@
  * All identifiers are treated strictly as opaque strings.
  */
 
+import type {
+  EvaluatedWorldState,
+  ResolvedActivityPin,
+  ResolvedRoute,
+  ResolvedTerrainMutation,
+  ResolvedTerritoryControl,
+} from '../bridge/evaluator';
 import {
   extractOrSynthesizeRegionPolygons,
   isWmsBaseMapGeometry,
@@ -25,17 +32,12 @@ import {
   type BaseMapPlace,
   type BaseMapRegionGeometry,
   type BridgeRouteKind,
-  type EvaluatedWorldState,
   type MapActivityPinKind,
   type MapBindingTable,
-  type ResolvedActivityPin,
-  type ResolvedRoute,
-  type ResolvedTerrainMutation,
-  type ResolvedTerritoryControl,
   type TerrainMutationOp,
+  type WmsRuntimeSceneSnapshot,
   type WorldMapLayerMask,
-} from '../bridge';
-import { buildRenderScene } from '../engine/generator';
+} from '../bridge/map-bridge-contract';
 import {
   closeRing,
   dist,
@@ -43,60 +45,123 @@ import {
   pointInPolygon,
   pointInPolygonWithHoles,
 } from '../engine/geometry';
-import { signedRingArea } from '../engine/polygonBoolean';
+import { drawBackdropToContext } from '../renderer/backdropRenderer';
 import {
   buildAirLaneGeometry,
   computeRouteScaleComp,
-  computeScaleBarMetrics,
   drawAirLaneStroke,
-  drawBackdropToContext,
-  drawBoundaryAnchors,
-  drawCompassRose,
-  drawFeatureSymbols,
-  drawMapFrameAndVignette,
   drawRailwayStroke,
-  drawRiverLabels,
   drawRoadStroke,
-  drawScaleBar,
   drawSeaLaneStroke,
-  drawSettlementIcon,
-  getLabelLetterSpacing,
-  getStreetLayoutPalette,
-  getVisibleWorldBounds,
-  getZoomLodTier,
-  layoutVisibleLabels,
   offsetPolyline,
-  renderGeographyBaseToContext,
-  renderWaterAndCoastlinesToContext,
-  resolveLabelFontFamily,
   sampleRouteAlongArc,
   smoothRoutePolyline,
-  ZOOM_LOD_THRESHOLDS,
-  type CanvasSafeInsets,
+} from '../renderer/drawRoutes';
+import {
+  drawBoundaryAnchors,
+  drawCompassRose,
+  drawMapFrameAndVignette,
+  drawRiverLabels,
+  drawScaleBar,
+  drawSettlementIcon,
+  selectContourElevationLabels,
+} from '../renderer/drawSymbols';
+import {
+  getLabelLetterSpacing,
+  layoutVisibleLabels,
   type PositionedLabel,
+} from '../renderer/labels';
+import {
+  drawReliefStampsCanvas,
+  shouldRenderReliefStamps,
+} from '../renderer/reliefStamps';
+import {
+  computeScaleBarMetrics,
+  getVisibleWorldBounds,
+  getZoomLodTier,
+  ZOOM_LOD_THRESHOLDS,
   type ZoomLodTier,
-} from '../renderer';
+} from '../renderer/viewport';
+import type {
+  BackdropImageConfig,
+  ImageTilePyramidMeta,
+  ZLayer,
+  ZLayerKind,
+} from '../schema/atlas';
+import type {
+  BathymetryZone,
+  RenderedLabel,
+  RenderedProvince,
+  StreetLayoutScene,
+  ThemeTokens,
+  ViewportTransform,
+} from '../schema/engine-contract';
 import {
   ALL_SETTLEMENT_KINDS,
   createDefaultLayerVisibility,
-  type BackdropImageConfig,
   type BBox,
   type LayerVisibility,
   type MapScaleUnit,
-  type RenderScene,
-  type RenderedLabel,
   type SettlementEntity,
   type SettlementKind,
   type ThemeId,
-  type ThemeTokens,
   type Vec2,
-  type ViewportTransform,
-} from '../schema';
+} from '../schema/types';
+import { DARK_TACTICAL_THEME } from '../themes/darkTactical';
+import { MODERN_ATLAS_THEME } from '../themes/modernAtlas';
+import { PARCHMENT_FANTASY_THEME } from '../themes/parchmentFantasy';
+import { TRACING_OVERLAY_THEME } from '../themes/tracingOverlay';
 import {
-  DARK_TACTICAL_THEME,
-  PARCHMENT_FANTASY_THEME,
-  THEMES,
-} from '../themes';
+  getRuntimeCityGroundColor,
+  renderRuntimeCityLayout,
+  resolveRuntimeCityLodTier,
+} from './runtimeCityRenderer';
+
+export interface CanvasSafeInsets {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+const RUNTIME_THEMES: Record<ThemeId, ThemeTokens> = {
+  'parchment-fantasy': PARCHMENT_FANTASY_THEME,
+  'modern-atlas': MODERN_ATLAS_THEME,
+  'dark-tactical': DARK_TACTICAL_THEME,
+  'tracing-overlay': TRACING_OVERLAY_THEME,
+};
+
+function signedRingArea(ring: readonly Vec2[]): number {
+  const n = ring.length;
+  if (n < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+function resolveRuntimeLabelFontFamily(
+  label: PositionedLabel,
+  theme: ThemeTokens,
+): string {
+  if (
+    label.style === 'realm' ||
+    label.style === 'province' ||
+    label.style === 'region' ||
+    label.style === 'water'
+  ) {
+    return theme.id === 'modern-atlas'
+      ? theme.typography.sansFamily
+      : theme.typography.serifFamily;
+  }
+  if (theme.id === 'parchment-fantasy') {
+    return theme.typography.serifFamily;
+  }
+  return theme.typography.sansFamily;
+}
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Types                                                            */
@@ -146,6 +211,10 @@ export interface RuntimeRenderOptions {
   safeInsets?: CanvasSafeInsets;
   /** Draft waypoints while drawing a route proposal interactively. */
   draftRoutePoints?: readonly [number, number][];
+  /** Optional active vertical Z-layer ID (`'surface'`, `'subterranean'`, `'bathymetry'`, `'sky'`, `'floor-*'`). */
+  activeZLayerId?: string;
+  /** Optional pre-decoded 512px backdrop tile bitmaps keyed by tile hash for 14K tile-pyramid rendering. */
+  tileBitmaps?: ReadonlyMap<string, unknown>;
 }
 
 export interface RuntimeRendererStats {
@@ -165,7 +234,7 @@ const VALID_SETTLEMENT_KIND_SET: ReadonlySet<string> = new Set(ALL_SETTLEMENT_KI
 
 interface CachedWorldGeometry {
   baseMap: BaseMapDocument;
-  renderScene: RenderScene | null;
+  runtimeScene: WmsRuntimeSceneSnapshot | null;
   regionPolygons: Record<string, BaseMapRegionGeometry>;
   regionBBoxes: Map<string, [number, number, number, number]>;
 }
@@ -178,6 +247,7 @@ export interface RuntimeBackdropImageSlot {
   opacity?: number;
   brightness?: number;
   bounds?: BBox;
+  tilePyramid?: ImageTilePyramidMeta;
 }
 
 export interface RuntimeBathymetrySlot {
@@ -216,7 +286,7 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
   const rec = geometry as Record<string, unknown>;
   const slots: RuntimeIncrementalGeometrySlots = {};
 
-  if (typeof rec.stylePreset === 'string' && rec.stylePreset in THEMES) {
+  if (typeof rec.stylePreset === 'string' && rec.stylePreset in RUNTIME_THEMES) {
     slots.stylePreset = rec.stylePreset as ThemeId;
   }
 
@@ -247,7 +317,13 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
       rawBounds[3] > rawBounds[1]
         ? [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]]
         : undefined;
-    if (safeUrl || (w > 0 && h > 0)) {
+    const rawPyramid =
+      imgRec.tilePyramid &&
+      typeof imgRec.tilePyramid === 'object' &&
+      !Array.isArray(imgRec.tilePyramid)
+        ? (imgRec.tilePyramid as ImageTilePyramidMeta)
+        : undefined;
+    if (safeUrl || rawPyramid || (w > 0 && h > 0)) {
       slots.backdropImage = {
         url: safeUrl,
         hash: typeof imgRec.hash === 'string' ? imgRec.hash : undefined,
@@ -262,11 +338,12 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
             ? clamp(imgRec.brightness, 0.2, 1.8)
             : 1,
         bounds,
+        tilePyramid: rawPyramid,
       };
     }
   } else if (isWmsBaseMapGeometry(geometry)) {
-    // Fallback: inspect embedded MapDocumentV1.view.backdrop if previewUrl / inline asset dataUrl exists
-    const docBackdrop = geometry.document?.view?.backdrop;
+    // Fallback: inspect pre-baked runtimeScene.backdropImage OR embedded MapDocumentV1.view.backdrop
+    const docBackdrop = geometry.runtimeScene?.backdropImage ?? geometry.document?.view?.backdrop;
     if (docBackdrop) {
       const asset = geometry.document.assets?.[docBackdrop.assetId];
       const candidateUrl = isSafeRuntimeBackdropUrl(docBackdrop.previewUrl)
@@ -274,7 +351,8 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
         : isSafeRuntimeBackdropUrl(asset?.dataUrl)
           ? asset.dataUrl.trim()
           : undefined;
-      if (candidateUrl) {
+      const pyramid = docBackdrop.tilePyramid ?? asset?.tilePyramid;
+      if (candidateUrl || (pyramid && pyramid.levels.length > 0)) {
         slots.backdropImage = {
           url: candidateUrl,
           hash: docBackdrop.hash,
@@ -283,6 +361,7 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
           opacity: clamp(docBackdrop.opacity ?? 1, 0, 1),
           brightness: clamp(docBackdrop.brightness ?? 1, 0.2, 1.8),
           bounds: docBackdrop.bounds,
+          tilePyramid: pyramid,
         };
       }
     }
@@ -304,13 +383,13 @@ export function resolveRuntimeThemeTokens(
   stylePreset?: ThemeId,
   baseMap?: BaseMapDocument | null,
 ): ThemeTokens {
-  if (stylePreset && stylePreset in THEMES) {
-    return THEMES[stylePreset];
+  if (stylePreset && stylePreset in RUNTIME_THEMES) {
+    return RUNTIME_THEMES[stylePreset];
   }
   if (baseMap) {
     const slots = extractRuntimeGeometrySlots(baseMap.geometry);
-    if (slots.stylePreset && slots.stylePreset in THEMES) {
-      const candidate = THEMES[slots.stylePreset];
+    if (slots.stylePreset && slots.stylePreset in RUNTIME_THEMES) {
+      const candidate = RUNTIME_THEMES[slots.stylePreset];
       if (candidate.isDark === (themeMode === 'dark')) {
         return candidate;
       }
@@ -318,8 +397,8 @@ export function resolveRuntimeThemeTokens(
   }
   if (baseMap && isWmsBaseMapGeometry(baseMap.geometry)) {
     const embeddedThemeId = baseMap.geometry.document?.view?.themeId;
-    if (embeddedThemeId && embeddedThemeId in THEMES) {
-      const candidate = THEMES[embeddedThemeId];
+    if (embeddedThemeId && embeddedThemeId in RUNTIME_THEMES) {
+      const candidate = RUNTIME_THEMES[embeddedThemeId];
       if (candidate.isDark === (themeMode === 'dark')) {
         return candidate;
       }
@@ -678,6 +757,747 @@ function renderSyntheticBaseMapToContext(
 }
 
 /* -------------------------------------------------------------------------- */
+/* 3b. Lean Zero-Engine Overworld Geography, Contours, Provinces & Z-Layers   */
+/* -------------------------------------------------------------------------- */
+
+function resolveRuntimeElevationContourColor(
+  elevationMeters: number,
+  isDark: boolean,
+): string {
+  const m = Number.isFinite(elevationMeters) ? elevationMeters : 0;
+  if (m <= 300) return isDark ? '#4ade80' : '#2d8a56';
+  if (m <= 750) return isDark ? '#fbbf24' : '#c98818';
+  if (m <= 1600) return isDark ? '#fb923c' : '#c9581a';
+  if (m <= 2700) return isDark ? '#f87171' : '#8e2a1b';
+  return isDark ? '#f0abfc' : '#5a1e46';
+}
+
+function resolveRuntimeBathymetryContourColor(
+  depthMeters: number,
+  isDark: boolean,
+): string {
+  const d = Number.isFinite(depthMeters) ? Math.abs(depthMeters) : 0;
+  if (d <= 400) return isDark ? '#7dd3fc' : '#38bdf8';
+  if (d <= 1200) return isDark ? '#38bdf8' : '#0284c7';
+  if (d <= 2400) return isDark ? '#60a5fa' : '#1d4ed8';
+  return isDark ? '#818cf8' : '#1e3a8a';
+}
+
+function getRuntimeBathymetryPalette(
+  theme: ThemeTokens,
+  mode: 'surface' | 'bathymetry',
+): Record<BathymetryZone, string> {
+  if (mode === 'bathymetry') {
+    return {
+      shoal: '#2dd4bf',
+      shelf: '#0ea5e9',
+      slope: '#1d5fa7',
+      basin: '#142d6b',
+      trench: '#071130',
+    };
+  }
+  switch (theme.id) {
+    case 'modern-atlas':
+      return {
+        shoal: '#93c8e2',
+        shelf: '#69a7cd',
+        slope: '#4686b4',
+        basin: '#2d6694',
+        trench: '#1c4a73',
+      };
+    case 'dark-tactical':
+      return {
+        shoal: '#173558',
+        shelf: '#102744',
+        slope: '#0b1d36',
+        basin: '#081426',
+        trench: '#050b16',
+      };
+    case 'tracing-overlay':
+      return {
+        shoal: '#f6f9fc',
+        shelf: '#eef4f8',
+        slope: '#e5edf3',
+        basin: '#dce6ef',
+        trench: '#d2dee9',
+      };
+    default:
+      return {
+        shoal: '#cfe1df',
+        shelf: '#bccfd1',
+        slope: '#a6bec5',
+        basin: '#93aeb8',
+        trench: '#829da9',
+      };
+  }
+}
+
+function resolveRuntimeCellBathymetryZone(
+  elevation: number,
+  seaLevel: number,
+  existing?: BathymetryZone,
+  waterDepthNormalized?: number,
+): BathymetryZone {
+  if (existing) return existing;
+  const depth =
+    waterDepthNormalized !== undefined && Number.isFinite(waterDepthNormalized)
+      ? clamp(waterDepthNormalized, 0, 1)
+      : clamp((seaLevel - elevation) / Math.max(seaLevel, 0.05), 0, 1);
+  if (depth < 0.14) return 'shoal';
+  if (depth < 0.34) return 'shelf';
+  if (depth < 0.58) return 'slope';
+  if (depth < 0.82) return 'basin';
+  return 'trench';
+}
+
+function pointNearBounds(pt: Vec2, bounds: BBox, pad: number): boolean {
+  return (
+    pt[0] >= bounds[0] - pad &&
+    pt[0] <= bounds[2] + pad &&
+    pt[1] >= bounds[1] - pad &&
+    pt[1] <= bounds[3] + pad
+  );
+}
+
+function renderRuntimeGeographyBase(
+  ctx: CanvasRenderingContext2D,
+  scene: WmsRuntimeSceneSnapshot,
+  theme: ThemeTokens,
+  mask: WorldMapLayerMask,
+  grainTile: HTMLCanvasElement | null,
+  clipBounds?: BBox,
+  zKind: 'surface' | 'bathymetry' = 'surface',
+): void {
+  const { width, height } = scene;
+  const rx0 = clipBounds ? Math.min(0, clipBounds[0]) : 0;
+  const ry0 = clipBounds ? Math.min(0, clipBounds[1]) : 0;
+  const rw = clipBounds ? Math.max(width, clipBounds[2]) - rx0 : width;
+  const rh = clipBounds ? Math.max(height, clipBounds[3]) - ry0 : height;
+
+  // 1. Ocean backdrop
+  if (zKind === 'bathymetry') {
+    ctx.fillStyle = '#071130';
+    ctx.fillRect(rx0, ry0, rw, rh);
+  } else {
+    ctx.fillStyle = theme.ocean.deep;
+    ctx.fillRect(rx0, ry0, rw, rh);
+
+    ctx.save();
+    const cx = width * 0.5;
+    const cy = height * 0.49;
+    const rx = Math.max(1, width * 0.52);
+    const ry = Math.max(1, height * 0.52);
+    ctx.translate(cx, cy);
+    ctx.scale(rx, ry);
+    const grad = ctx.createRadialGradient(0, 0, 0.06, 0, 0, 0.96);
+    grad.addColorStop(0, theme.ocean.shallow);
+    grad.addColorStop(0.46, theme.ocean.mid);
+    grad.addColorStop(0.94, theme.ocean.deep);
+    grad.addColorStop(1, theme.ocean.deep);
+    ctx.fillStyle = grad;
+    ctx.fillRect(-1.1, -1.1, 2.2, 2.2);
+    ctx.restore();
+  }
+
+  const cells = scene.biomeCells ?? [];
+  const cellPad = clipBounds ? 64 : 0;
+
+  // 2. Bathymetric marine depth bands
+  if (mask.terrain && cells.length > 0) {
+    const bathyPal = getRuntimeBathymetryPalette(theme, zKind);
+    ctx.save();
+    ctx.globalAlpha =
+      zKind === 'bathymetry' ? 0.96 : theme.isDark ? 0.72 : 0.76;
+    for (let i = 0; i < cells.length; i += 1) {
+      const c = cells[i];
+      if (c.isLand || c.isLake || c.polygon.length < 3) continue;
+      if (clipBounds && !pointNearBounds(c.center, clipBounds, cellPad)) continue;
+      const zone = resolveRuntimeCellBathymetryZone(
+        c.elevation,
+        scene.seaLevel,
+        c.bathymetryZone,
+        c.waterDepthNormalized,
+      );
+      const color = bathyPal[zone];
+      ctx.beginPath();
+      traceRing(ctx, c.polygon);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (zKind === 'bathymetry') {
+    // Muted dark landmass silhouettes so seabed shelves/trenches dominate
+    if (scene.landmasses.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      for (const lm of scene.landmasses) traceRing(ctx, lm.points);
+      ctx.fillStyle = theme.isDark ? '#141c28' : '#252f3b';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.48)';
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      ctx.restore();
+    }
+    return;
+  }
+
+  // 3. Shallow coastal shelf + multi-ring ripples
+  if (mask.terrain && scene.shallowWaterPolygons.length > 0) {
+    ctx.save();
+    ctx.fillStyle = theme.ocean.shallow;
+    ctx.globalAlpha = theme.isDark ? 0.52 : 0.44;
+    ctx.beginPath();
+    for (const poly of scene.shallowWaterPolygons) traceRing(ctx, poly);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (mask.terrain && scene.landmasses.length > 0) {
+    const rippleCount = Math.max(0, Math.min(4, theme.ocean.coastRippleCount));
+    if (rippleCount > 0) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (const lm of scene.landmasses) traceRing(ctx, lm.points);
+
+      ctx.strokeStyle = theme.ocean.shallow;
+      ctx.globalAlpha = theme.isDark ? 0.26 : 0.48;
+      ctx.lineWidth = rippleCount * 10 + 8;
+      ctx.stroke();
+
+      for (let r = rippleCount; r >= 1; r -= 1) {
+        ctx.strokeStyle = theme.ocean.coastRipple;
+        ctx.globalAlpha = Math.max(0.09, 0.34 - r * 0.06);
+        ctx.lineWidth = r * 9;
+        ctx.stroke();
+        if (r > 1) {
+          ctx.strokeStyle = theme.ocean.shallow;
+          ctx.globalAlpha = theme.isDark ? 0.45 : 0.56;
+          ctx.lineWidth = r * 9 - 2.1;
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 4. Landmasses + clipped biome cells + gentle elevation shading + grain
+    ctx.save();
+    ctx.beginPath();
+    for (const lm of scene.landmasses) traceRing(ctx, lm.points);
+    ctx.fillStyle = theme.land.base;
+    ctx.fill();
+    ctx.clip();
+
+    if (cells.length > 0) {
+      const sea = scene.seaLevel;
+      const elevRange = Math.max(0.15, 1 - sea);
+      for (let i = 0; i < cells.length; i += 1) {
+        const c = cells[i];
+        if (!c.isLand || c.isLake || c.polygon.length < 3) continue;
+        if (clipBounds && !pointNearBounds(c.center, clipBounds, cellPad)) continue;
+        const fill = theme.biomes[c.biome] ?? theme.land.base;
+        ctx.beginPath();
+        traceRing(ctx, c.polygon);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.strokeStyle = fill;
+        ctx.lineWidth = 0.7;
+        ctx.stroke();
+
+        // Subtle elevation plateau uplift tint
+        const rel = clamp((c.elevation - sea) / elevRange, 0, 1);
+        if (rel > 0.52 && theme.land.hillshadeOpacity > 0) {
+          ctx.fillStyle = theme.isDark
+            ? 'rgba(148, 163, 184, 0.16)'
+            : 'rgba(92, 68, 42, 0.12)';
+          ctx.globalAlpha = theme.land.hillshadeOpacity * (rel - 0.45);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+
+    if (grainTile && theme.land.paperTextureOpacity > 0) {
+      const pattern = ctx.createPattern(grainTile, 'repeat');
+      if (pattern) {
+        ctx.save();
+        ctx.globalAlpha = theme.land.paperTextureOpacity;
+        ctx.fillStyle = pattern;
+        ctx.fillRect(0, 0, width, height);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  // 5. Coordinate grid
+  if (mask.grid || theme.isDark) {
+    const step = Math.max(80, Math.round(width / 16));
+    ctx.save();
+    ctx.strokeStyle = theme.ocean.gridLine;
+    ctx.globalAlpha = mask.grid ? 0.85 : 0.36;
+    ctx.lineWidth = mask.grid ? 0.9 : 0.65;
+    ctx.beginPath();
+    for (let x = step; x < width; x += step) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+    }
+    for (let y = step; y < height; y += step) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function renderRuntimeWaterAndCoastlines(
+  ctx: CanvasRenderingContext2D,
+  scene: WmsRuntimeSceneSnapshot,
+  theme: ThemeTokens,
+  scaleComp: number,
+  drawCoastlines: boolean,
+): void {
+  // Lakes (supports endorheic salt lakes with subtle mineral rim)
+  if (scene.lakes.length > 0) {
+    ctx.save();
+    for (let i = 0; i < scene.lakes.length; i += 1) {
+      const lake = scene.lakes[i];
+      if (lake.points.length < 3) continue;
+      ctx.beginPath();
+      traceRing(ctx, lake.points);
+      ctx.fillStyle =
+        lake.hydrologyType === 'endorheic_salt'
+          ? theme.isDark
+            ? '#2a5f6f'
+            : '#a8ccd4'
+          : theme.water.lakeFill;
+      ctx.fill();
+      ctx.strokeStyle =
+        lake.hydrologyType === 'endorheic_salt'
+          ? theme.isDark
+            ? '#99f6e4'
+            : '#d6e3df'
+          : theme.water.lakeStroke;
+      ctx.lineWidth = Math.max(0.85, 1.25 * scaleComp);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Flow-tapered rivers
+  if (scene.rivers.length > 0) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = theme.water.riverStroke;
+    for (let i = 0; i < scene.rivers.length; i += 1) {
+      const river = scene.rivers[i];
+      const pts = river.points;
+      if (pts.length < 2) continue;
+      for (let k = 0; k < pts.length - 1; k += 1) {
+        const w0 = river.widths[k] ?? 1.2;
+        const w1 = river.widths[k + 1] ?? w0;
+        ctx.lineWidth = Math.max(0.65, Math.min(7, (w0 + w1) * 0.5 * scaleComp));
+        ctx.beginPath();
+        ctx.moveTo(pts[k][0], pts[k][1]);
+        ctx.lineTo(pts[k + 1][0], pts[k + 1][1]);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // Coastlines + dark coastal micro-glow
+  if (drawCoastlines && scene.landmasses.length > 0) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (const lm of scene.landmasses) traceRing(ctx, lm.points);
+
+    if (theme.id === 'dark-tactical' || theme.land.coastGlow) {
+      const glow = theme.land.coastGlow ?? theme.land.coastlineStroke;
+      ctx.strokeStyle = glow;
+      ctx.globalAlpha = theme.isDark ? 0.24 : 0.14;
+      ctx.lineWidth = Math.max(2.6, theme.land.coastlineWidth * 3.4 * scaleComp);
+      ctx.stroke();
+      ctx.globalAlpha = theme.isDark ? 0.46 : 0.24;
+      ctx.lineWidth = Math.max(1.8, theme.land.coastlineWidth * 1.8 * scaleComp);
+      ctx.stroke();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = theme.land.coastlineStroke;
+    ctx.lineWidth = Math.max(0.95, theme.land.coastlineWidth * scaleComp);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function renderRuntimeProvinces(
+  ctx: CanvasRenderingContext2D,
+  provinces: readonly RenderedProvince[],
+  landmasses: readonly WmsRuntimeSceneSnapshot['landmasses'][number][],
+  theme: ThemeTokens,
+  scaleComp: number,
+  lodTier: ZoomLodTier,
+): void {
+  if (provinces.length === 0 || lodTier === 'world') return;
+
+  const fillAlpha = theme.id === 'tracing-overlay' ? 0.08 : theme.isDark ? 0.11 : 0.095;
+  const borderWidth = Math.max(0.85, theme.realms.borderWidth * 0.56 * scaleComp);
+
+  // Pass 1: Translucent secondary province wash
+  ctx.save();
+  if (landmasses.length > 0 && theme.id !== 'tracing-overlay') {
+    ctx.beginPath();
+    for (const lm of landmasses) traceRing(ctx, lm.points);
+    ctx.clip();
+  }
+  for (let i = 0; i < provinces.length; i += 1) {
+    const prov = provinces[i];
+    if (!prov.polygons.length) continue;
+    traceMultiPolygon(ctx, prov.polygons);
+    ctx.fillStyle =
+      prov.color?.trim() ||
+      theme.realms.palette[i % Math.max(1, theme.realms.palette.length)] ||
+      '#64748b';
+    ctx.globalAlpha = fillAlpha;
+    ctx.fill('nonzero');
+  }
+  ctx.restore();
+
+  // Pass 2: Fine dashed province boundaries
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.setLineDash([6 * scaleComp, 4 * scaleComp]);
+  ctx.lineWidth = borderWidth;
+  ctx.globalAlpha = theme.isDark ? 0.76 : 0.72;
+  for (let i = 0; i < provinces.length; i += 1) {
+    const prov = provinces[i];
+    if (!prov.polygons.length) continue;
+    ctx.strokeStyle =
+      prov.borderColor?.trim() || prov.color?.trim() || theme.typography.regionColor;
+    traceMultiPolygon(ctx, prov.polygons);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function renderRuntimeContours(
+  ctx: CanvasRenderingContext2D,
+  scene: WmsRuntimeSceneSnapshot,
+  theme: ThemeTokens,
+  viewportScale: number,
+  visibleBounds?: BBox,
+  hasBackdrop = false,
+): void {
+  const safeScale = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
+  const invScale = 1 / clamp(safeScale, 0.35, 16);
+  const pad = visibleBounds ? 64 / Math.max(0.5, safeScale) : 0;
+  const isTracing = theme.id === 'tracing-overlay';
+  const contrastHalo = theme.isDark ? 'rgba(6, 11, 22, 0.88)' : 'rgba(255, 253, 248, 0.88)';
+  const softHalo = theme.isDark ? 'rgba(6, 11, 22, 0.56)' : 'rgba(255, 253, 248, 0.62)';
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Bathymetry isobaths
+  const bathyContours = scene.bathymetry?.contourSegments;
+  if (bathyContours && bathyContours.length > 0) {
+    for (let c = 0; c < bathyContours.length; c += 1) {
+      const level = bathyContours[c];
+      if (!level.segments.length) continue;
+      const isMajor = c % 2 === 0 || level.depthMeters >= 2000;
+      const bandColor = resolveRuntimeBathymetryContourColor(level.depthMeters, theme.isDark);
+      const linePx = isMajor ? 1.55 : 0.92;
+      ctx.beginPath();
+      let segCount = 0;
+      for (let s = 0; s < level.segments.length; s += 1) {
+        const [a, b] = level.segments[s];
+        if (visibleBounds && !pointNearBounds(a, visibleBounds, pad) && !pointNearBounds(b, visibleBounds, pad)) {
+          continue;
+        }
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+        segCount += 1;
+      }
+      if (segCount === 0) continue;
+      ctx.globalAlpha = isMajor ? 0.9 : 0.74;
+      ctx.strokeStyle = bandColor;
+      ctx.lineWidth = linePx * invScale;
+      ctx.stroke();
+    }
+  }
+
+  // 2. Color-coded land elevation contours + downhill hachure ticks
+  const landContours = scene.elevationContours;
+  if (landContours && landContours.length > 0) {
+    // Minor contours
+    const minorPx = hasBackdrop || isTracing ? 1.08 : 0.98;
+    for (let i = 0; i < landContours.length; i += 1) {
+      const level = landContours[i];
+      if (level.isIndex || level.polylines.length === 0) continue;
+      ctx.beginPath();
+      let drawn = 0;
+      for (let p = 0; p < level.polylines.length; p += 1) {
+        const poly = level.polylines[p];
+        if (poly.length < 2) continue;
+        ctx.moveTo(poly[0][0], poly[0][1]);
+        for (let k = 1; k < poly.length; k += 1) ctx.lineTo(poly[k][0], poly[k][1]);
+        drawn += 1;
+      }
+      if (drawn === 0) continue;
+      if (hasBackdrop || isTracing) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = softHalo;
+        ctx.lineWidth = (minorPx + 1.2) * invScale;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = hasBackdrop ? 0.88 : 0.84;
+      ctx.strokeStyle = resolveRuntimeElevationContourColor(level.elevationMeters, theme.isDark);
+      ctx.lineWidth = minorPx * invScale;
+      ctx.stroke();
+    }
+
+    // Bold index contours
+    for (let i = 0; i < landContours.length; i += 1) {
+      const level = landContours[i];
+      if (!level.isIndex || level.polylines.length === 0) continue;
+      ctx.beginPath();
+      let drawn = 0;
+      for (let p = 0; p < level.polylines.length; p += 1) {
+        const poly = level.polylines[p];
+        if (poly.length < 2) continue;
+        ctx.moveTo(poly[0][0], poly[0][1]);
+        for (let k = 1; k < poly.length; k += 1) ctx.lineTo(poly[k][0], poly[k][1]);
+        drawn += 1;
+      }
+      if (drawn === 0) continue;
+      const isAlpine = level.elevationMeters > 2700;
+      const indexPx = isAlpine ? 2.1 : level.elevationMeters >= 1500 ? 1.95 : 1.75;
+      if (hasBackdrop || isTracing || theme.isDark || isAlpine) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = contrastHalo;
+        ctx.lineWidth = (indexPx + 1.7) * invScale;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 0.98;
+      ctx.strokeStyle = resolveRuntimeElevationContourColor(level.elevationMeters, theme.isDark);
+      ctx.lineWidth = indexPx * invScale;
+      ctx.stroke();
+    }
+
+    // Downhill hachure ticks (`示坡线`)
+    for (let i = 0; i < landContours.length; i += 1) {
+      const level = landContours[i];
+      const hachures = level.downhillHachures;
+      if (!hachures || hachures.length === 0) continue;
+      const tickLen = (level.isIndex ? 5.2 : 4.4) * invScale;
+      const tickPx = level.isIndex ? 1.35 : 1.05;
+      ctx.beginPath();
+      let count = 0;
+      for (let h = 0; h < hachures.length; h += 1) {
+        const tk = hachures[h];
+        if (visibleBounds && !pointNearBounds(tk.position, visibleBounds, pad)) continue;
+        const [x0, y0] = tk.position;
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(
+          x0 + Math.cos(tk.downhillAngle) * tickLen,
+          y0 + Math.sin(tk.downhillAngle) * tickLen,
+        );
+        count += 1;
+      }
+      if (count === 0) continue;
+      ctx.globalAlpha = 0.96;
+      ctx.strokeStyle = resolveRuntimeElevationContourColor(level.elevationMeters, theme.isDark);
+      ctx.lineWidth = tickPx * invScale;
+      ctx.stroke();
+    }
+
+    // Compact upright contour labels
+    const placedLabels = selectContourElevationLabels(landContours, bathyContours, {
+      viewportScale: safeScale,
+      visibleWorldBounds: visibleBounds,
+      maxLabels: 32,
+    });
+    if (placedLabels.length > 0) {
+      const worldFontPx = clamp(10.0 * Math.pow(safeScale, 0.12), 9.2, 12.0) * invScale;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `700 ${worldFontPx}px ${theme.typography.monoFamily}`;
+      for (let i = 0; i < placedLabels.length; i += 1) {
+        const lbl = placedLabels[i];
+        const bandColor = lbl.isBathymetry
+          ? resolveRuntimeBathymetryContourColor(lbl.elevationMeters, theme.isDark)
+          : resolveRuntimeElevationContourColor(lbl.elevationMeters, theme.isDark);
+        ctx.save();
+        ctx.translate(lbl.position[0], lbl.position[1]);
+        ctx.rotate(lbl.angleRad);
+        ctx.strokeStyle = contrastHalo;
+        ctx.lineWidth = 2.6 * invScale;
+        ctx.strokeText(lbl.text, 0, 0);
+        ctx.fillStyle = bandColor;
+        ctx.fillText(lbl.text, 0, 0);
+        ctx.restore();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function resolveRuntimeZLayerKind(
+  zLayerId: string | undefined,
+  zLayers: readonly ZLayer[] | undefined,
+): { kind: ZLayerKind; layer: ZLayer | null } {
+  const matched =
+    zLayerId && zLayers ? zLayers.find((z) => z.id === zLayerId) ?? null : null;
+  if (matched) return { kind: matched.kind, layer: matched };
+  const lower = (zLayerId ?? '').toLowerCase();
+  if (lower === 'subterranean') return { kind: 'subterranean', layer: null };
+  if (lower === 'bathymetry') return { kind: 'bathymetry', layer: null };
+  if (lower === 'sky') return { kind: 'sky', layer: null };
+  if (lower.startsWith('floor')) return { kind: 'floor', layer: null };
+  return { kind: 'surface', layer: null };
+}
+
+function renderNonSurfaceZLayerBackdropAndEntities(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  zKind: Exclude<ZLayerKind, 'surface' | 'bathymetry'>,
+  zLayer: ZLayer | null,
+  theme: ThemeTokens,
+  viewport: ViewportTransform,
+  scaleComp: number,
+): void {
+  const [visMinX, visMinY, visMaxX, visMaxY] = getVisibleWorldBounds(viewport);
+  const rx0 = Math.min(0, visMinX);
+  const ry0 = Math.min(0, visMinY);
+  const rw = Math.max(width, visMaxX) - rx0;
+  const rh = Math.max(height, visMaxY) - ry0;
+
+  ctx.save();
+  if (zKind === 'subterranean') {
+    ctx.fillStyle = '#141219';
+    ctx.fillRect(rx0, ry0, rw, rh);
+    ctx.fillStyle = '#1b1822';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.strokeStyle = 'rgba(196, 174, 146, 0.16)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    for (let x = 0; x <= width; x += 80) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+    }
+    for (let y = 0; y <= height; y += 80) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(217, 168, 108, 0.35)';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(0, 0, width, height);
+  } else if (zKind === 'sky') {
+    const grad = ctx.createLinearGradient(0, 0, 0, height);
+    if (theme.isDark) {
+      grad.addColorStop(0, '#0a162e');
+      grad.addColorStop(1, '#1a3663');
+    } else {
+      grad.addColorStop(0, '#d8ecff');
+      grad.addColorStop(1, '#f7fbff');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(rx0, ry0, rw, rh);
+  } else {
+    // `'floor'`
+    ctx.fillStyle = theme.isDark ? '#0e1623' : '#efede6';
+    ctx.fillRect(rx0, ry0, rw, rh);
+    ctx.fillStyle = theme.isDark ? '#141f30' : '#faf8f2';
+    ctx.fillRect(0, 0, width, height);
+    ctx.strokeStyle = theme.isDark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(51, 65, 85, 0.2)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    for (let x = 0; x <= width; x += 100) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+    }
+    for (let y = 0; y <= height; y += 100) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+  }
+
+  // Paint Z-layer routes, settlements & annotations
+  if (zLayer) {
+    if (zLayer.routes && zLayer.routes.length > 0) {
+      ctx.strokeStyle = zKind === 'subterranean' ? '#f59e0b' : theme.routes.roadColor;
+      ctx.lineWidth = 2.0 * scaleComp;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const r of zLayer.routes) {
+        if (!r.waypoints || r.waypoints.length < 2) continue;
+        tracePolyline(ctx, r.waypoints);
+        ctx.stroke();
+      }
+    }
+    if (zLayer.settlements && zLayer.settlements.length > 0) {
+      for (const s of zLayer.settlements) {
+        drawSettlementIcon(ctx, s, theme, scaleComp);
+      }
+    }
+    if (zLayer.annotations && zLayer.annotations.length > 0) {
+      const safeScale = Math.max(0.25, viewport.scale);
+      const fontPx = 12 / safeScale;
+      ctx.font = `600 ${fontPx}px ${theme.typography.sansFamily}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const ink = zKind === 'subterranean' || theme.isDark ? '#f8fafc' : '#1e293b';
+      const halo = zKind === 'subterranean' || theme.isDark ? 'rgba(10, 10, 16, 0.9)' : theme.typography.haloColor;
+      for (const ann of zLayer.annotations) {
+        if (ann.polygon && ann.polygon.length >= 3) {
+          ctx.beginPath();
+          traceRing(ctx, ann.polygon);
+          ctx.fillStyle = zKind === 'subterranean' ? 'rgba(217, 168, 108, 0.16)' : 'rgba(56, 189, 248, 0.14)';
+          ctx.fill();
+          ctx.strokeStyle = zKind === 'subterranean' ? '#d9a86c' : '#38bdf8';
+          ctx.lineWidth = 1.4 * scaleComp;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = zKind === 'subterranean' ? '#f59e0b' : '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(ann.position[0], ann.position[1], 4.2 * scaleComp, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (ann.text && ann.text.trim().length > 0) {
+          ctx.strokeStyle = halo;
+          ctx.lineWidth = 3 / safeScale;
+          ctx.strokeText(ann.text, ann.position[0], ann.position[1] - 10 * scaleComp);
+          ctx.fillStyle = ink;
+          ctx.fillText(ann.text, ann.position[0], ann.position[1] - 10 * scaleComp);
+        }
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+/* -------------------------------------------------------------------------- */
 /* 4. Layer 2: Territorial Control Painter                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -705,14 +1525,14 @@ function drawTerritoriesLayer(
 
   const clipToLand =
     pass === 'fills' &&
-    worldGeom.renderScene !== null &&
-    worldGeom.renderScene.landmasses.length > 0 &&
+    worldGeom.runtimeScene !== null &&
+    worldGeom.runtimeScene.landmasses.length > 0 &&
     theme.id !== 'tracing-overlay';
 
   ctx.save();
-  if (clipToLand && worldGeom.renderScene) {
+  if (clipToLand && worldGeom.runtimeScene) {
     ctx.beginPath();
-    for (const lm of worldGeom.renderScene.landmasses) {
+    for (const lm of worldGeom.runtimeScene.landmasses) {
       traceRing(ctx, lm.points);
     }
     ctx.clip();
@@ -990,13 +1810,31 @@ function drawTerrainMutationOp(
 
   if (polys.length === 0 && !center) return;
 
-  // Build clipping region (either explicit polygons or radial footprint)
+  // Build organic irregular footprint (either explicit polygons or deterministic organic radial contour
+  // instead of a rigid geometric circular sticker)
   const traceFootprint = (): void => {
     if (polys.length > 0) {
       traceMultiPolygon(ctx, polys);
     } else if (center) {
+      const steps = 28;
+      const p1 = (seed % 19) * 0.31;
+      const p2 = ((seed >>> 5) % 23) * 0.27;
       ctx.beginPath();
-      ctx.arc(center[0], center[1], radius, 0, Math.PI * 2);
+      for (let i = 0; i <= steps; i += 1) {
+        const theta = (i / steps) * Math.PI * 2;
+        const wobble =
+          0.92 +
+          0.11 * Math.sin(theta * 3 + p1) +
+          0.07 * Math.cos(theta * 5 + p2) +
+          0.04 * Math.sin(theta * 7 + p1 * 1.4);
+        const rx = radius * wobble;
+        const ry = radius * (0.86 + 0.08 * Math.cos(p2)) * wobble;
+        const px = center[0] + Math.cos(theta) * rx;
+        const py = center[1] + Math.sin(theta) * ry;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
     }
   };
 
@@ -1422,10 +2260,16 @@ function drawRouteSegmentByKind(
   scaleComp: number,
   isPlannedPreview: boolean,
   controllerColor?: string,
+  options: { preArchedAirLane?: boolean } = {},
 ): void {
   if (rawPoints.length < 2) return;
+  const preArched = kind === 'air_lane' && options.preArchedAirLane === true;
   const pts =
-    kind === 'air_lane' ? liftAirLaneCurve(rawPoints) : smoothRoutePolyline(rawPoints, 4);
+    kind === 'air_lane'
+      ? preArched
+        ? rawPoints.map((p) => [p[0], p[1]] as [number, number])
+        : liftAirLaneCurve(rawPoints)
+      : smoothRoutePolyline(rawPoints, 4);
 
   const isDamaged = status === 'damaged';
   const isDestroyed = status === 'destroyed';
@@ -1492,10 +2336,12 @@ function drawRouteSegmentByKind(
     }
 
     case 'air_lane': {
-      // Reuse Studio's unified high-altitude parabolic flight arc + ground shadow + mid-flight airplane silhouette
+      // Reuse Studio's unified high-altitude parabolic flight arc (honoring pre-arched slices without plunge)
       const studioStatus = isDestroyed || isDamaged ? 'disrupted' : 'active';
-      drawAirLaneStroke(ctx, rawPoints, studioStatus, theme, scaleComp, {
+      drawAirLaneStroke(ctx, preArched ? pts : rawPoints, studioStatus, theme, scaleComp, {
         drawDisruptedMarks: false,
+        preArched,
+        skipGroundShadow: preArched,
       });
       break;
     }
@@ -1714,17 +2560,45 @@ function drawRoutesLayer(
     }
 
     if (route.status === 'planned') {
+      const plannedPts =
+        route.plannedPolyline.length >= 2 ? route.plannedPolyline : route.polyline;
       drawRouteSegmentByKind(
         ctx,
-        route.plannedPolyline.length >= 2 ? route.plannedPolyline : route.polyline,
+        plannedPts,
         route.kind,
         route.status,
         theme,
         scaleComp,
         true,
         route.controllerColor,
+        { preArchedAirLane: route.kind === 'air_lane' && plannedPts.length >= 3 },
       );
     } else if (route.status === 'building') {
+      const isAir = route.kind === 'air_lane';
+      const airGeom = isAir ? buildAirLaneGeometry(route.polyline) : null;
+      const isPreArchedPair =
+        isAir &&
+        (route.builtPolyline.length + route.plannedPolyline.length >= 4 ||
+          route.builtPolyline.length >= 3 ||
+          route.plannedPolyline.length >= 3);
+      const preArchedBuilt = isPreArchedPair;
+      const preArchedPlanned = isPreArchedPair;
+
+      // For elevated `air_lane`, paint the full ground shadow chord once beneath both arc halves
+      if (isAir && airGeom && airGeom.groundShadow.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = theme.isDark
+          ? 'rgba(56, 189, 248, 0.22)'
+          : 'rgba(15, 23, 42, 0.18)';
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = Math.max(1.0, 1.35 * scaleComp);
+        ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
+        tracePolyline(ctx, airGeom.groundShadow);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
       // Draw unbuilt planned tail first, then solid built section on top
       if (route.plannedPolyline.length >= 2) {
         drawRouteSegmentByKind(
@@ -1736,6 +2610,7 @@ function drawRoutesLayer(
           scaleComp,
           true,
           route.controllerColor,
+          { preArchedAirLane: preArchedPlanned },
         );
       }
       if (route.builtPolyline.length >= 2) {
@@ -1748,6 +2623,7 @@ function drawRoutesLayer(
           scaleComp,
           false,
           route.controllerColor,
+          { preArchedAirLane: preArchedBuilt },
         );
         // Active construction head beacon at exact arc-length cut point
         const head = route.builtPolyline[route.builtPolyline.length - 1];
@@ -2148,11 +3024,17 @@ function drawRuntimeLabels(
   lodTier: ZoomLodTier,
   highlightedSet: ReadonlySet<string>,
   selectedHit: RuntimeHitResult | null | undefined,
+  extra?: {
+    isCityStreetLayout?: boolean;
+    provinces?: readonly RenderedProvince[];
+    showProvinces?: boolean;
+  },
 ): void {
   const safeScale = Math.max(0.25, viewport.scale);
   const visible = getVisibleWorldBounds(viewport);
   const candidates: RenderedLabel[] = [];
   const boostedIds = new Set<string>(highlightedSet);
+  const isCity = extra?.isCityStreetLayout === true;
 
   if (selectedHit) {
     if (selectedHit.kind === 'pin') boostedIds.add(selectedHit.pin.pinId);
@@ -2160,8 +3042,9 @@ function drawRuntimeLabels(
     else if (selectedHit.kind === 'region') boostedIds.add(selectedHit.regionId);
   }
 
-  // 1. Prioritize Faction / Region macro titles so sovereignty & geography read cleanly first
-  if (evaluated.baseMap) {
+  // 1. Prioritize Faction / Region macro titles on overworlds (suppressed on city street layouts so
+  //    overworld "无主荒原" / realm labels NEVER leak across urban quarters!)
+  if (!isCity && evaluated.baseMap) {
     for (let i = 0; i < evaluated.baseMap.regions.length; i += 1) {
       const reg = evaluated.baseMap.regions[i];
       const terr = evaluated.territoryByRegionId[reg.regionId];
@@ -2190,6 +3073,32 @@ function drawRuntimeLabels(
             : theme.typography.regionColor,
         uppercase: false,
       });
+    }
+
+    // Subtle secondary administrative province labels at mid/high zoom (`region` / `detail`)
+    if (
+      extra?.showProvinces !== false &&
+      lodTier !== 'world' &&
+      extra?.provinces &&
+      extra.provinces.length > 0
+    ) {
+      for (let i = 0; i < extra.provinces.length; i += 1) {
+        const prov = extra.provinces[i];
+        if (!prov.name || !prov.name.trim()) continue;
+        candidates.push({
+          id: `rt_prov_${prov.id}`,
+          entityId: prov.id,
+          layer: 'provinces',
+          text: prov.name,
+          position: [prov.labelAnchor[0], prov.labelAnchor[1]],
+          priority: 66,
+          fontSize: 11.5,
+          style: 'province',
+          color: theme.isDark
+            ? theme.typography.regionColor
+            : prov.borderColor || theme.typography.regionColor,
+        });
+      }
     }
   }
 
@@ -2225,11 +3134,13 @@ function drawRuntimeLabels(
     }
   }
 
-  // 3. Visible places (capitals/cities prioritized, deduplicated against active pins)
+  // 3. Visible places (capitals/cities prioritized, deduplicated against active pins;
+  //    on city street maps, suppress static baseMap overworld settlement dots)
   if (layerVisibility.places) {
     const hasCapitals = places.some((p) => (p.kind ?? '').toLowerCase() === 'capital');
     for (let i = 0; i < places.length; i += 1) {
       const p = places[i];
+      if (isCity && !p.fromBinding) continue;
       if (!p.name.trim()) continue;
       const isBoosted = boostedIds.has(p.placeId);
       if (!isRuntimePlaceVisibleAtLod(p, lodTier, hasCapitals, isBoosted)) continue;
@@ -2242,7 +3153,7 @@ function drawRuntimeLabels(
 
       const kind = normalizeRuntimeSettlementKind(p.kind);
       const isCap = kind === 'capital';
-      const isCity =
+      const isCityPlace =
         kind === 'city' || kind === 'fortress' || kind === 'port' || kind === 'airport';
       candidates.push({
         id: `rt_plc_${p.placeId}`,
@@ -2250,9 +3161,9 @@ function drawRuntimeLabels(
         layer: 'settlements',
         text: p.name,
         position: [p.coord[0], p.coord[1]],
-        priority: isCap ? 88 : isCity ? 72 : 48,
-        fontSize: isCap ? 13 : isCity ? 11.5 : 10.5,
-        style: isCap ? 'capital' : isCity ? 'city' : 'town',
+        priority: isCap ? 88 : isCityPlace ? 72 : 48,
+        fontSize: isCap ? 13 : isCityPlace ? 11.5 : 10.5,
+        style: isCap ? 'capital' : isCityPlace ? 'city' : 'town',
         color: theme.typography.settlementColor,
       });
     }
@@ -2285,15 +3196,15 @@ function drawRuntimeLabels(
     const weight =
       lbl.style === 'realm' || lbl.style === 'capital'
         ? '700'
-        : lbl.style === 'city' || lbl.style === 'annotation'
+        : lbl.style === 'city' || lbl.style === 'province' || lbl.style === 'annotation'
           ? '600'
           : '500';
-    const family = resolveLabelFontFamily(lbl, theme);
+    const family = resolveRuntimeLabelFontFamily(lbl, theme);
     const spacing = getLabelLetterSpacing(lbl, theme.id) / safeScale;
     const [x, y] = lbl.anchorPosition;
 
     ctx.font = `${weight} ${worldFontPx}px ${family}`;
-    ctx.globalAlpha = lbl.style === 'realm' ? 0.9 : 0.96;
+    ctx.globalAlpha = lbl.style === 'realm' ? 0.9 : lbl.style === 'province' ? 0.8 : 0.96;
     ctx.strokeStyle = theme.typography.haloColor;
     ctx.lineWidth = (theme.typography.haloWidth * 0.95) / safeScale;
     ctx.fillStyle = lbl.color ?? theme.typography.settlementColor;
@@ -2345,6 +3256,8 @@ export class RuntimeMapRenderer {
   private baseCacheCanvas: HTMLCanvasElement | null = null;
   private baseCacheKey = '';
   private baseCacheBuildCount = 0;
+  private zLayerCacheCanvas: HTMLCanvasElement | null = null;
+  private zLayerCacheKey = '';
   private detailBaseCache: RuntimeDetailCache | null = null;
   private frameCount = 0;
   private worldGeomCache = new WeakMap<BaseMapDocument, CachedWorldGeometry>();
@@ -2403,6 +3316,7 @@ export class RuntimeMapRenderer {
       brightness: slot.brightness ?? 1,
       bounds: slot.bounds,
       previewUrl: slot.url,
+      tilePyramid: slot.tilePyramid,
     };
   }
 
@@ -2418,9 +3332,83 @@ export class RuntimeMapRenderer {
     const existing = this.worldGeomCache.get(baseMap);
     if (existing) return existing;
 
-    const renderScene = isWmsBaseMapGeometry(baseMap.geometry)
-      ? buildRenderScene(baseMap.geometry.document)
-      : null;
+    let runtimeScene: WmsRuntimeSceneSnapshot | null = null;
+    if (isWmsBaseMapGeometry(baseMap.geometry)) {
+      if (baseMap.geometry.runtimeScene) {
+        runtimeScene = baseMap.geometry.runtimeScene;
+      } else {
+        // Graceful fallback for legacy WmsBaseMapGeometry created before runtimeScene pre-baking
+        // (ZERO `buildRenderScene` / `generator.ts` dependency!)
+        const doc = baseMap.geometry.document;
+        const isStreetLayoutLike = (val: unknown): val is StreetLayoutScene => {
+          if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+          const rec = val as Record<string, unknown>;
+          return Array.isArray(rec.streets) && Array.isArray(rec.blocks);
+        };
+        const rawStreetExt = doc.extensions?.['wms.streetLayout'] as
+          | (Record<string, unknown> & {
+              layout?: unknown;
+              layoutsByLayer?: Record<string, unknown>;
+            })
+          | undefined;
+        let legacyStreetLayout: StreetLayoutScene | undefined;
+        if (isStreetLayoutLike(rawStreetExt)) {
+          legacyStreetLayout = rawStreetExt;
+        } else if (rawStreetExt && isStreetLayoutLike(rawStreetExt.layout)) {
+          legacyStreetLayout = rawStreetExt.layout;
+        }
+
+        const rawByLayerExt =
+          (doc.extensions?.['wms.streetLayoutsByLayer'] as Record<string, unknown> | undefined) ??
+          rawStreetExt?.layoutsByLayer;
+        let legacyStreetLayoutsByLayer: Record<string, StreetLayoutScene> | undefined;
+        if (rawByLayerExt && typeof rawByLayerExt === 'object' && !Array.isArray(rawByLayerExt)) {
+          const collected: Record<string, StreetLayoutScene> = {};
+          for (const [layerId, candidate] of Object.entries(rawByLayerExt)) {
+            if (isStreetLayoutLike(candidate)) {
+              collected[layerId] = candidate;
+            }
+          }
+          if (Object.keys(collected).length > 0) {
+            legacyStreetLayoutsByLayer = collected;
+          }
+        }
+
+        const docProvinces: RenderedProvince[] | undefined =
+          doc.layers.provinces && doc.layers.provinces.length > 0
+            ? doc.layers.provinces.map((p) => ({
+                id: p.id,
+                name: p.name,
+                realmId: p.realmId ?? null,
+                color: p.color ?? '#64748b',
+                borderColor: p.color ?? '#475569',
+                polygons: p.polygons,
+                labelAnchor: p.labelAnchor,
+                area: 0,
+                capitalId: p.capitalId ?? null,
+              }))
+            : undefined;
+        runtimeScene = {
+          width: baseMap.bounds.width,
+          height: baseMap.bounds.height,
+          seed: doc.generator.seed,
+          seaLevel: doc.generator.params.seaLevel,
+          geographyRevision: 1,
+          landmasses: [],
+          lakes: [],
+          shallowWaterPolygons: [],
+          rivers: [],
+          provinces: docProvinces,
+          zLayers: doc.zLayers,
+          activeZLayerId: doc.view.activeZLayerId,
+          streetLayout: legacyStreetLayout,
+          streetLayoutsByLayer: legacyStreetLayoutsByLayer,
+          backdropImage: doc.view.backdrop,
+          layerVisibility: doc.view.layerVisibility,
+        };
+      }
+    }
+
     const regionPolygons = extractOrSynthesizeRegionPolygons(baseMap);
     const regionBBoxes = new Map<string, [number, number, number, number]>();
     for (const rid of Object.keys(regionPolygons)) {
@@ -2430,7 +3418,7 @@ export class RuntimeMapRenderer {
 
     const entry: CachedWorldGeometry = {
       baseMap,
-      renderScene,
+      runtimeScene,
       regionPolygons,
       regionBBoxes,
     };
@@ -2446,21 +3434,96 @@ export class RuntimeMapRenderer {
     return this.grainTiles.get(key) ?? null;
   }
 
-  private buildStaticLayerVis(mask: WorldMapLayerMask): LayerVisibility {
-    return {
-      ...createDefaultLayerVisibility(),
-      terrain: mask.terrain,
-      biomes: mask.terrain,
-      water: mask.terrain,
-      realms: false, // Dynamic Layer 2 handles all temporal faction borders!
-      provinces: false,
-      routes: false, // Dynamic Layer 3 handles all temporal routes!
-      settlements: false,
-      labels: false,
-      annotations: false,
-      grid: mask.grid,
-      decorations: false,
+  private resolveDocLayerVisibility(
+    baseMap: BaseMapDocument,
+    worldGeom: CachedWorldGeometry,
+  ): LayerVisibility {
+    const fromScene = worldGeom.runtimeScene?.layerVisibility;
+    if (fromScene) return { ...createDefaultLayerVisibility(), ...fromScene };
+    if (isWmsBaseMapGeometry(baseMap.geometry) && baseMap.geometry.document?.view?.layerVisibility) {
+      return {
+        ...createDefaultLayerVisibility(),
+        ...baseMap.geometry.document.view.layerVisibility,
+      };
+    }
+    return createDefaultLayerVisibility();
+  }
+
+  private resolveActiveStreetLayout(
+    runtimeScene: WmsRuntimeSceneSnapshot | null,
+    activeZLayerId: string | undefined,
+    zKind: ZLayerKind,
+  ): StreetLayoutScene | null {
+    if (!runtimeScene) return null;
+    if (activeZLayerId && runtimeScene.streetLayoutsByLayer?.[activeZLayerId]) {
+      return runtimeScene.streetLayoutsByLayer[activeZLayerId];
+    }
+    if (zKind === 'surface' && runtimeScene.streetLayout) {
+      return runtimeScene.streetLayout;
+    }
+    return null;
+  }
+
+  private buildTileResolver(
+    tileBitmaps?: ReadonlyMap<string, unknown>,
+  ): ((hash: string) => CanvasImageSource | null) | undefined {
+    if (!tileBitmaps || tileBitmaps.size === 0) return undefined;
+    return (hash: string): CanvasImageSource | null => {
+      const hit = tileBitmaps.get(hash);
+      return hit ? (hit as CanvasImageSource) : null;
     };
+  }
+
+  private ensureZLayerCache(
+    baseMap: BaseMapDocument,
+    zKind: Exclude<ZLayerKind, 'surface' | 'bathymetry'>,
+    zLayer: ZLayer | null,
+    theme: ThemeTokens,
+    dpr: number,
+  ): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+
+    const w = Math.max(1, baseMap.bounds.width);
+    const h = Math.max(1, baseMap.bounds.height);
+    const maxScaleX = MAX_CACHE_DIMENSION / w;
+    const maxScaleY = MAX_CACHE_DIMENSION / h;
+    const cacheScale = clamp(Math.max(dpr, 1.25), 1, Math.min(2, maxScaleX, maxScaleY));
+    const bucket = Math.round(cacheScale * 4) / 4;
+    const annCount = zLayer?.annotations?.length ?? 0;
+    const routeCount = zLayer?.routes?.length ?? 0;
+    const settleCount = zLayer?.settlements?.length ?? 0;
+    const key = `zl:${baseMap.mapId}|${zKind}|${zLayer?.id ?? 'none'}|${theme.id}|${bucket}|${annCount}:${routeCount}:${settleCount}`;
+
+    if (this.zLayerCacheCanvas && this.zLayerCacheKey === key) {
+      return this.zLayerCacheCanvas;
+    }
+
+    const canvas = this.zLayerCacheCanvas ?? document.createElement('canvas');
+    const targetW = Math.max(1, Math.round(w * bucket));
+    const targetH = Math.max(1, Math.round(h * bucket));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.setTransform(bucket, 0, 0, bucket, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    renderNonSurfaceZLayerBackdropAndEntities(
+      ctx,
+      w,
+      h,
+      zKind,
+      zLayer,
+      theme,
+      { tx: 0, ty: 0, scale: 1, viewportWidth: w, viewportHeight: h },
+      1,
+    );
+
+    this.zLayerCacheCanvas = canvas;
+    this.zLayerCacheKey = key;
+    return canvas;
   }
 
   /**
@@ -2477,6 +3540,10 @@ export class RuntimeMapRenderer {
     dpr: number,
     slots: RuntimeIncrementalGeometrySlots,
     loadedBackdrop: HTMLImageElement | null,
+    activeStreetLayout: StreetLayoutScene | null,
+    viewportScale: number,
+    zKind: 'surface' | 'bathymetry',
+    tileBitmaps?: ReadonlyMap<string, unknown>,
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
@@ -2487,16 +3554,23 @@ export class RuntimeMapRenderer {
     const cacheScale = clamp(Math.max(dpr, 1.5), 1, Math.min(2, maxScaleX, maxScaleY));
     const bucket = Math.round(cacheScale * 4) / 4;
 
+    const tileResolver = this.buildTileResolver(tileBitmaps);
+    const hasTilePyramid = Boolean(
+      slots.backdropImage?.tilePyramid &&
+        slots.backdropImage.tilePyramid.levels.length > 0 &&
+        tileResolver,
+    );
     const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
-    const geomRev = worldGeom.renderScene
-      ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
+    const geomRev = worldGeom.runtimeScene
+      ? `wms:${worldGeom.runtimeScene.geographyRevision}`
       : 'synth';
     const backdropKey =
-      loadedBackdrop && slots.backdropImage
-        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
+      (loadedBackdrop || hasTilePyramid) && slots.backdropImage
+        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}:t${tileBitmaps?.size ?? 0}`
         : 'none';
     const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
-    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}|${backdropKey}|${bathyKey}`;
+    const cityKey = activeStreetLayout ? `city:${resolveRuntimeCityLodTier(viewportScale)}` : 'ow';
+    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}|${backdropKey}|${bathyKey}|${zKind}|${cityKey}`;
 
     if (this.baseCacheCanvas && this.baseCacheKey === key) {
       return this.baseCacheCanvas;
@@ -2516,9 +3590,10 @@ export class RuntimeMapRenderer {
     ctx.clearRect(0, 0, w, h);
 
     const isBackdropTracing =
-      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+      theme.id === 'tracing-overlay' &&
+      Boolean(slots.backdropImage && (loadedBackdrop || hasTilePyramid));
 
-    if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+    if (isBackdropTracing && slots.backdropImage) {
       ctx.fillStyle = theme.ui.surface;
       ctx.fillRect(0, 0, w, h);
       drawBackdropToContext(
@@ -2528,21 +3603,33 @@ export class RuntimeMapRenderer {
         {
           config: this.toBackdropConfig(slots.backdropImage),
           overviewImage: loadedBackdrop,
+          resolveTileImage: tileResolver,
+          peekTileImage: tileResolver,
         },
         { tx: 0, ty: 0, scale: 1, viewportWidth: w, viewportHeight: h },
         bucket,
       );
+    } else if (activeStreetLayout) {
+      renderRuntimeCityLayout(ctx, activeStreetLayout, theme, {
+        sceneWidth: w,
+        sceneHeight: h,
+        viewportScale,
+        showLabels: mask.labels,
+      });
     } else {
-      if (worldGeom.renderScene) {
-        renderGeographyBaseToContext(
+      const rtScene = worldGeom.runtimeScene;
+      const hasOverworldGeometry =
+        rtScene !== null &&
+        (rtScene.landmasses.length > 0 || (rtScene.biomeCells?.length ?? 0) > 0);
+      if (hasOverworldGeometry && rtScene) {
+        renderRuntimeGeographyBase(
           ctx,
-          worldGeom.renderScene,
+          rtScene,
           theme,
-          this.buildStaticLayerVis(mask),
-          'theme',
+          mask,
           this.getGrainTile(theme),
           undefined,
-          'surface',
+          zKind,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -2555,7 +3642,7 @@ export class RuntimeMapRenderer {
         );
       }
 
-      if (loadedBackdrop && slots.backdropImage) {
+      if ((loadedBackdrop || hasTilePyramid) && slots.backdropImage) {
         drawBackdropToContext(
           ctx,
           w,
@@ -2563,6 +3650,8 @@ export class RuntimeMapRenderer {
           {
             config: this.toBackdropConfig(slots.backdropImage),
             overviewImage: loadedBackdrop,
+            resolveTileImage: tileResolver,
+            peekTileImage: tileResolver,
           },
           { tx: 0, ty: 0, scale: 1, viewportWidth: w, viewportHeight: h },
           bucket,
@@ -2578,8 +3667,8 @@ export class RuntimeMapRenderer {
 
   /**
    * High-zoom detail viewport cache (`scale > 2.0`): renders visible bounds + 15% margin
-   * at true `scale * dpr` resolution so continents, biomes, hillshade, and contours stay
-   * sharp as native vectors at 3x–6x magnification without busting on `setTimeCursor`.
+   * at true `scale * dpr` resolution so continents, biomes, 14K tile pyramids, and city LOD 3 roofs
+   * stay sharp as native vectors up to 24x magnification without busting on `setTimeCursor`.
    */
   private ensureHighZoomLayer0Cache(
     baseMap: BaseMapDocument,
@@ -2591,20 +3680,30 @@ export class RuntimeMapRenderer {
     dpr: number,
     slots: RuntimeIncrementalGeometrySlots,
     loadedBackdrop: HTMLImageElement | null,
+    activeStreetLayout: StreetLayoutScene | null,
+    zKind: 'surface' | 'bathymetry',
+    tileBitmaps?: ReadonlyMap<string, unknown>,
   ): RuntimeDetailCache | null {
     if (typeof document === 'undefined') return null;
 
     const visible = getVisibleWorldBounds(viewport);
+    const tileResolver = this.buildTileResolver(tileBitmaps);
+    const hasTilePyramid = Boolean(
+      slots.backdropImage?.tilePyramid &&
+        slots.backdropImage.tilePyramid.levels.length > 0 &&
+        tileResolver,
+    );
     const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
-    const geomRev = worldGeom.renderScene
-      ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
+    const geomRev = worldGeom.runtimeScene
+      ? `wms:${worldGeom.runtimeScene.geographyRevision}`
       : 'synth';
     const backdropKey =
-      loadedBackdrop && slots.backdropImage
-        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
+      (loadedBackdrop || hasTilePyramid) && slots.backdropImage
+        ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}:t${tileBitmaps?.size ?? 0}`
         : 'none';
     const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
-    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${backdropKey}|${bathyKey}`;
+    const cityKey = activeStreetLayout ? `city:${resolveRuntimeCityLodTier(viewport.scale)}` : 'ow';
+    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${backdropKey}|${bathyKey}|${zKind}|${cityKey}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailBaseCache && this.detailBaseCache.key === baseKey) {
@@ -2653,10 +3752,18 @@ export class RuntimeMapRenderer {
     ctx.clearRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
 
     const tileBounds: BBox = [tileMinX, tileMinY, tileMaxX, tileMaxY];
+    const detailViewport: ViewportTransform = {
+      tx: -tileMinX * sx,
+      ty: -tileMinY * sy,
+      scale: sx,
+      viewportWidth: backingW,
+      viewportHeight: backingH,
+    };
     const isBackdropTracing =
-      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+      theme.id === 'tracing-overlay' &&
+      Boolean(slots.backdropImage && (loadedBackdrop || hasTilePyramid));
 
-    if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+    if (isBackdropTracing && slots.backdropImage) {
       ctx.fillStyle = theme.ui.surface;
       ctx.fillRect(tileMinX, tileMinY, tileWorldW, tileWorldH);
       drawBackdropToContext(
@@ -2666,21 +3773,34 @@ export class RuntimeMapRenderer {
         {
           config: this.toBackdropConfig(slots.backdropImage),
           overviewImage: loadedBackdrop,
+          resolveTileImage: tileResolver,
+          peekTileImage: tileResolver,
         },
-        viewport,
-        dpr,
+        detailViewport,
+        1,
       );
+    } else if (activeStreetLayout) {
+      renderRuntimeCityLayout(ctx, activeStreetLayout, theme, {
+        sceneWidth: baseMap.bounds.width,
+        sceneHeight: baseMap.bounds.height,
+        viewportScale: viewport.scale,
+        visibleBounds: tileBounds,
+        showLabels: mask.labels,
+      });
     } else {
-      if (worldGeom.renderScene) {
-        renderGeographyBaseToContext(
+      const rtScene = worldGeom.runtimeScene;
+      const hasOverworldGeometry =
+        rtScene !== null &&
+        (rtScene.landmasses.length > 0 || (rtScene.biomeCells?.length ?? 0) > 0);
+      if (hasOverworldGeometry && rtScene) {
+        renderRuntimeGeographyBase(
           ctx,
-          worldGeom.renderScene,
+          rtScene,
           theme,
-          this.buildStaticLayerVis(mask),
-          'theme',
+          mask,
           this.getGrainTile(theme),
           tileBounds,
-          'surface',
+          zKind,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -2692,7 +3812,7 @@ export class RuntimeMapRenderer {
           this.getGrainTile(theme),
         );
       }
-      if (loadedBackdrop && slots.backdropImage) {
+      if ((loadedBackdrop || hasTilePyramid) && slots.backdropImage) {
         drawBackdropToContext(
           ctx,
           baseMap.bounds.width,
@@ -2700,9 +3820,11 @@ export class RuntimeMapRenderer {
           {
             config: this.toBackdropConfig(slots.backdropImage),
             overviewImage: loadedBackdrop,
+            resolveTileImage: tileResolver,
+            peekTileImage: tileResolver,
           },
-          viewport,
-          dpr,
+          detailViewport,
+          1,
         );
       }
     }
@@ -2890,21 +4012,54 @@ export class RuntimeMapRenderer {
 
     const slots = baseMap ? extractRuntimeGeometrySlots(baseMap.geometry) : {};
     const loadedBackdrop = this.resolveRuntimeBackdropImage(slots.backdropImage?.url);
+    const hasTilePyramid = Boolean(
+      slots.backdropImage?.tilePyramid &&
+        slots.backdropImage.tilePyramid.levels.length > 0 &&
+        options.tileBitmaps &&
+        options.tileBitmaps.size > 0,
+    );
     const isBackdropTracing =
-      theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
+      theme.id === 'tracing-overlay' &&
+      Boolean(slots.backdropImage && (loadedBackdrop || hasTilePyramid));
 
     const worldGeom = baseMap ? this.getWorldGeometry(baseMap) : null;
-    const activeStreetLayout = worldGeom?.renderScene?.streetLayout;
+    const rtScene = worldGeom?.runtimeScene ?? null;
+    const docZLayers =
+      rtScene?.zLayers ??
+      (baseMap && isWmsBaseMapGeometry(baseMap.geometry)
+        ? baseMap.geometry.document?.zLayers
+        : undefined);
+    const activeZLayerId =
+      options.activeZLayerId ??
+      rtScene?.activeZLayerId ??
+      (baseMap && isWmsBaseMapGeometry(baseMap.geometry)
+        ? baseMap.geometry.document?.view?.activeZLayerId
+        : undefined);
+    const { kind: activeZKind, layer: activeZLayer } = resolveRuntimeZLayerKind(
+      activeZLayerId,
+      docZLayers,
+    );
+    const activeStreetLayout = this.resolveActiveStreetLayout(
+      rtScene,
+      activeZLayerId,
+      activeZKind,
+    );
 
     // Seamless outer backdrop
-    ctx.fillStyle = isBackdropTracing
-      ? theme.ui.surface
-      : activeStreetLayout
-        ? getStreetLayoutPalette(theme, activeStreetLayout).ground
-        : theme.ocean.deep;
+    ctx.fillStyle =
+      activeZKind === 'subterranean' && !activeStreetLayout
+        ? '#141219'
+        : activeZKind === 'bathymetry'
+          ? '#071130'
+          : isBackdropTracing
+            ? theme.ui.surface
+            : activeStreetLayout
+              ? getRuntimeCityGroundColor(theme, activeStreetLayout)
+              : theme.ocean.deep;
     ctx.fillRect(0, 0, vw, vh);
 
     if (!baseMap || !worldGeom) return;
+    const docLayerVis = this.resolveDocLayerVisibility(baseMap, worldGeom);
     const lodTier = getZoomLodTier(viewport.scale);
     const isHighZoom = viewport.scale > ZOOM_LOD_THRESHOLDS.regionMax;
     const scaleComp = computeRouteScaleComp(viewport.scale);
@@ -2933,6 +4088,43 @@ export class RuntimeMapRenderer {
     ctx.translate(viewport.tx, viewport.ty);
     ctx.scale(viewport.scale, viewport.scale);
 
+    // Non-surface dedicated Z-layers without a city street layout (`subterranean` / `sky` / `floor`)
+    // Cached in a dedicated offscreen Z-layer canvas so switching back to `surface` preserves Layer 0!
+    if (
+      activeZKind !== 'surface' &&
+      activeZKind !== 'bathymetry' &&
+      !activeStreetLayout
+    ) {
+      const zCanvas = this.ensureZLayerCache(
+        baseMap,
+        activeZKind,
+        activeZLayer,
+        theme,
+        dpr,
+      );
+      if (zCanvas) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(zCanvas, 0, 0, baseMap.bounds.width, baseMap.bounds.height);
+      } else {
+        renderNonSurfaceZLayerBackdropAndEntities(
+          ctx,
+          baseMap.bounds.width,
+          baseMap.bounds.height,
+          activeZKind,
+          activeZLayer,
+          theme,
+          viewport,
+          scaleComp,
+        );
+      }
+      ctx.restore();
+      return;
+    }
+
+    const baseZKind: 'surface' | 'bathymetry' =
+      activeZKind === 'bathymetry' ? 'bathymetry' : 'surface';
+
     // Layer 0: Fast `drawImage` blit from offscreen base-map cache (or high-zoom detail tile when `scale > 2.0`)
     if (isHighZoom) {
       const detail = this.ensureHighZoomLayer0Cache(
@@ -2945,13 +4137,17 @@ export class RuntimeMapRenderer {
         dpr,
         slots,
         loadedBackdrop,
+        activeStreetLayout,
+        baseZKind,
+        options.tileBitmaps,
       );
       if (detail) {
         const [minX, minY, maxX, maxY] = detail.worldBounds;
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(detail.canvas, minX, minY, maxX - minX, maxY - minY);
-      } else if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+      } else if (isBackdropTracing && slots.backdropImage) {
+        const tileResolver = this.buildTileResolver(options.tileBitmaps);
         drawBackdropToContext(
           ctx,
           baseMap.bounds.width,
@@ -2959,29 +4155,57 @@ export class RuntimeMapRenderer {
           {
             config: this.toBackdropConfig(slots.backdropImage),
             overviewImage: loadedBackdrop,
+            resolveTileImage: tileResolver,
+            peekTileImage: tileResolver,
           },
           viewport,
           dpr,
         );
-      } else if (worldGeom.renderScene) {
-        renderGeographyBaseToContext(
-          ctx,
-          worldGeom.renderScene,
-          theme,
-          this.buildStaticLayerVis(layerVisibility),
-          'theme',
-          null,
+      } else if (activeStreetLayout) {
+        renderRuntimeCityLayout(ctx, activeStreetLayout, theme, {
+          sceneWidth: baseMap.bounds.width,
+          sceneHeight: baseMap.bounds.height,
+          viewportScale: viewport.scale,
           visibleBounds,
-        );
+          showLabels: layerVisibility.labels,
+        });
       } else {
-        renderSyntheticBaseMapToContext(
-          ctx,
-          baseMap,
-          worldGeom.regionPolygons,
-          theme,
-          layerVisibility,
-          null,
-        );
+        if (rtScene && (rtScene.landmasses.length > 0 || (rtScene.biomeCells?.length ?? 0) > 0)) {
+          renderRuntimeGeographyBase(
+            ctx,
+            rtScene,
+            theme,
+            layerVisibility,
+            null,
+            visibleBounds,
+            baseZKind,
+          );
+        } else {
+          renderSyntheticBaseMapToContext(
+            ctx,
+            baseMap,
+            worldGeom.regionPolygons,
+            theme,
+            layerVisibility,
+            null,
+          );
+        }
+        if ((loadedBackdrop || hasTilePyramid) && slots.backdropImage) {
+          const tileResolver = this.buildTileResolver(options.tileBitmaps);
+          drawBackdropToContext(
+            ctx,
+            baseMap.bounds.width,
+            baseMap.bounds.height,
+            {
+              config: this.toBackdropConfig(slots.backdropImage),
+              overviewImage: loadedBackdrop,
+              resolveTileImage: tileResolver,
+              peekTileImage: tileResolver,
+            },
+            viewport,
+            dpr,
+          );
+        }
       }
     } else {
       const cachedBase = this.ensureLayer0Cache(
@@ -2993,12 +4217,17 @@ export class RuntimeMapRenderer {
         dpr,
         slots,
         loadedBackdrop,
+        activeStreetLayout,
+        viewport.scale,
+        baseZKind,
+        options.tileBitmaps,
       );
       if (cachedBase) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(cachedBase, 0, 0, baseMap.bounds.width, baseMap.bounds.height);
-      } else if (isBackdropTracing && loadedBackdrop && slots.backdropImage) {
+      } else if (isBackdropTracing && slots.backdropImage) {
+        const tileResolver = this.buildTileResolver(options.tileBitmaps);
         drawBackdropToContext(
           ctx,
           baseMap.bounds.width,
@@ -3006,33 +4235,63 @@ export class RuntimeMapRenderer {
           {
             config: this.toBackdropConfig(slots.backdropImage),
             overviewImage: loadedBackdrop,
+            resolveTileImage: tileResolver,
+            peekTileImage: tileResolver,
           },
           viewport,
           dpr,
         );
-      } else if (worldGeom.renderScene) {
-        renderGeographyBaseToContext(
-          ctx,
-          worldGeom.renderScene,
-          theme,
-          this.buildStaticLayerVis(layerVisibility),
-          'theme',
-          null,
-        );
+      } else if (activeStreetLayout) {
+        renderRuntimeCityLayout(ctx, activeStreetLayout, theme, {
+          sceneWidth: baseMap.bounds.width,
+          sceneHeight: baseMap.bounds.height,
+          viewportScale: viewport.scale,
+          showLabels: layerVisibility.labels,
+        });
       } else {
-        renderSyntheticBaseMapToContext(
-          ctx,
-          baseMap,
-          worldGeom.regionPolygons,
-          theme,
-          layerVisibility,
-          null,
-        );
+        if (rtScene && (rtScene.landmasses.length > 0 || (rtScene.biomeCells?.length ?? 0) > 0)) {
+          renderRuntimeGeographyBase(
+            ctx,
+            rtScene,
+            theme,
+            layerVisibility,
+            null,
+            undefined,
+            baseZKind,
+          );
+        } else {
+          renderSyntheticBaseMapToContext(
+            ctx,
+            baseMap,
+            worldGeom.regionPolygons,
+            theme,
+            layerVisibility,
+            null,
+          );
+        }
+        if ((loadedBackdrop || hasTilePyramid) && slots.backdropImage) {
+          const tileResolver = this.buildTileResolver(options.tileBitmaps);
+          drawBackdropToContext(
+            ctx,
+            baseMap.bounds.width,
+            baseMap.bounds.height,
+            {
+              config: this.toBackdropConfig(slots.backdropImage),
+              overviewImage: loadedBackdrop,
+              resolveTileImage: tileResolver,
+              peekTileImage: tileResolver,
+            },
+            viewport,
+            dpr,
+          );
+        }
       }
     }
 
-    // Layer 2 (Pass 1): Political territory fills (under rivers & coastlines so waterways stay luminous)
-    if (layerVisibility.territories) {
+    const isCity = Boolean(activeStreetLayout);
+
+    // Layer 2 (Pass 1): Political territory fills (overworld surface only)
+    if (!isCity && baseZKind === 'surface' && layerVisibility.territories) {
       drawTerritoriesLayer(
         ctx,
         evaluated,
@@ -3047,27 +4306,75 @@ export class RuntimeMapRenderer {
       );
     }
 
-    // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & LOD terrain symbols
-    // Skips procedural coastlines & terrain symbols in tracing-overlay artwork mode or structured street-layout mode
-    if (worldGeom.renderScene && layerVisibility.terrain) {
-      const hasStreet = Boolean(worldGeom.renderScene.streetLayout);
-      renderWaterAndCoastlinesToContext(
+    // Overworld provinces (secondary borders + translucent washes at mid/high zoom)
+    if (
+      !isCity &&
+      baseZKind === 'surface' &&
+      layerVisibility.territories &&
+      docLayerVis.provinces !== false &&
+      rtScene?.provinces &&
+      rtScene.provinces.length > 0
+    ) {
+      renderRuntimeProvinces(
         ctx,
-        worldGeom.renderScene,
+        rtScene.provinces,
+        rtScene.landmasses,
         theme,
-        this.buildStaticLayerVis(layerVisibility),
-        isHighZoom ? scaleComp : 1,
-        { drawCoastlines: !isBackdropTracing && !hasStreet },
+        scaleComp,
+        lodTier,
       );
-      if (!isBackdropTracing && !hasStreet && worldGeom.renderScene.featureSymbols.length > 0) {
-        drawFeatureSymbols(ctx, worldGeom.renderScene.featureSymbols, theme, {
-          lodTier,
-          visibleWorldBounds: visibleBounds,
+    }
+
+    // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines,
+    // copperplate relief stamps (incl. 'volcano') & colored elevation contours + downhill hachures
+    if (!isCity && rtScene && layerVisibility.terrain) {
+      if (baseZKind === 'surface') {
+        renderRuntimeWaterAndCoastlines(
+          ctx,
+          rtScene,
+          theme,
+          isHighZoom ? scaleComp : 1,
+          !isBackdropTracing,
+        );
+
+        // Hand-drawn copperplate relief stamps (direct leaf import — includes volcano!)
+        const allowRelief = shouldRenderReliefStamps(docLayerVis, {
+          hasBackdrop: isBackdropTracing || hasTilePyramid,
+          themeId: theme.id,
+          hasStreetLayout: false,
         });
+        if (allowRelief && rtScene.reliefStamps && rtScene.reliefStamps.length > 0) {
+          drawReliefStampsCanvas(
+            ctx,
+            { stamps: rtScene.reliefStamps },
+            theme,
+            {
+              viewportScale: viewport.scale,
+              lodTier,
+              visibleWorldBounds: visibleBounds,
+            },
+          );
+        }
+      }
+
+      // Colored elevation contours + downhill hachures + bathymetry isobaths
+      const showContours =
+        docLayerVis.contours === true ||
+        baseZKind === 'bathymetry' ||
+        slots.bathymetry?.enabled === true;
+      if (showContours) {
+        renderRuntimeContours(
+          ctx,
+          rtScene,
+          theme,
+          viewport.scale,
+          visibleBounds,
+          isBackdropTracing || hasTilePyramid,
+        );
       }
     }
 
-    // Layer 1: Active terrain mutations (all 11 ops)
+    // Layer 1: Active terrain mutations (all 11 ops with organic contours)
     if (layerVisibility.terrainMutations && evaluated.activeTerrainMutations.length > 0) {
       for (let i = 0; i < evaluated.activeTerrainMutations.length; i += 1) {
         drawTerrainMutationOp(
@@ -3081,7 +4388,7 @@ export class RuntimeMapRenderer {
     }
 
     // Layer 2 (Pass 2): Crisp political borders & highlighted faction perimeter glow
-    if (layerVisibility.territories) {
+    if (!isCity && baseZKind === 'surface' && layerVisibility.territories) {
       drawTerritoriesLayer(
         ctx,
         evaluated,
@@ -3133,12 +4440,15 @@ export class RuntimeMapRenderer {
       ctx.restore();
     }
 
-    // Layer 4a: Base & bound places (shared cartographic settlement icons + 3-tier LOD)
+    // Layer 4a: Base & bound places (on city maps, suppress parent overworld base settlement dots)
     const resolvedPlaces = collectResolvedPlaces(evaluated, bindings);
-    if (layerVisibility.places) {
+    const visiblePlaces = isCity
+      ? resolvedPlaces.filter((p) => p.fromBinding)
+      : resolvedPlaces;
+    if (layerVisibility.places && visiblePlaces.length > 0) {
       drawPlacesLayer(
         ctx,
-        resolvedPlaces,
+        visiblePlaces,
         theme,
         highlightedSet,
         selectedPlaceId,
@@ -3179,23 +4489,25 @@ export class RuntimeMapRenderer {
       ctx.restore();
     }
 
-    // Italic major river labels along channels (`region` / `detail` tiers)
+    // Italic major river labels along channels (`region` / `detail` tiers, overworld only)
     if (
-      worldGeom.renderScene &&
-      worldGeom.renderScene.rivers.length > 0 &&
+      !isCity &&
+      baseZKind === 'surface' &&
+      rtScene &&
+      rtScene.rivers.length > 0 &&
       layerVisibility.terrain &&
       layerVisibility.labels
     ) {
-      drawRiverLabels(ctx, worldGeom.renderScene.rivers, theme, viewport.scale, {
+      drawRiverLabels(ctx, rtScene.rivers, theme, viewport.scale, {
         visibleWorldBounds: visibleBounds,
       });
     }
 
     // Child map four-edge external junction anchor signposts (if materialized child map)
-    if (worldGeom.renderScene?.boundaryAnchors && worldGeom.renderScene.boundaryAnchors.length > 0) {
+    if (rtScene?.boundaryAnchors && rtScene.boundaryAnchors.length > 0) {
       drawBoundaryAnchors(
         ctx,
-        worldGeom.renderScene.boundaryAnchors,
+        rtScene.boundaryAnchors,
         baseMap.bounds.width,
         baseMap.bounds.height,
         theme,
@@ -3203,7 +4515,7 @@ export class RuntimeMapRenderer {
       );
     }
 
-    // Cartographic labels (CJK/Latin width estimation + 4-quadrant avoidance + faction/region priority)
+    // Cartographic labels (CJK/Latin width estimation + 4-quadrant avoidance + faction/region/province priority)
     if (layerVisibility.labels) {
       drawRuntimeLabels(
         ctx,
@@ -3215,6 +4527,11 @@ export class RuntimeMapRenderer {
         lodTier,
         highlightedSet,
         options.selectedHit,
+        {
+          isCityStreetLayout: isCity,
+          provinces: rtScene?.provinces,
+          showProvinces: docLayerVis.provinces !== false,
+        },
       );
     }
 
@@ -3272,6 +4589,12 @@ export class RuntimeMapRenderer {
       this.baseCacheCanvas = null;
     }
     this.baseCacheKey = '';
+    if (this.zLayerCacheCanvas) {
+      this.zLayerCacheCanvas.width = 0;
+      this.zLayerCacheCanvas.height = 0;
+      this.zLayerCacheCanvas = null;
+    }
+    this.zLayerCacheKey = '';
     if (this.detailBaseCache) {
       this.detailBaseCache.canvas.width = 0;
       this.detailBaseCache.canvas.height = 0;

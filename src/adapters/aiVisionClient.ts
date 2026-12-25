@@ -221,6 +221,10 @@ export interface AiAutoExtractionChunkResult {
   isMacro: boolean;
   /** True when this step is the post-chunk global road-completion tracking pass. */
   isRoadPass?: boolean;
+  /** Exact global world bounds covered by this chunk or sub-chunk. */
+  chunkBounds?: BBox;
+  /** Alias for `chunkBounds` matching `AiStepImageRenderRequest.worldBounds`. */
+  worldBounds?: BBox;
   payload: AiMapExtractPayload;
   rawText: string;
   warnings: string[];
@@ -2780,6 +2784,8 @@ export async function runAutoAiMapExtraction(
     });
   };
 
+  let macroRealmHintNames: string[] = [];
+
   const buildPromptForStep = (step: PlannedExtractionStep): string => {
     if (step.isRoadPass) {
       return buildAiRoadCompletionPrompt(
@@ -2803,9 +2809,11 @@ export async function runAutoAiMapExtraction(
       });
     }
 
+    const hintNames =
+      macroRealmHintNames.length > 0 ? macroRealmHintNames : discoveredRealmDisplayNames;
     const macroHint =
-      discoveredRealmDisplayNames.length > 0
-        ? `已在宏观总图识别出的主要势力名称（遇到同名领土、行省归属或城镇归属时请优先沿用相同名称便于自动融合）：${discoveredRealmDisplayNames.join('、')}`
+      hintNames.length > 0
+        ? `已在宏观总图识别出的主要势力名称（遇到同名领土、行省归属或城镇归属时请优先沿用相同名称便于自动融合）：${hintNames.join('、')}`
         : undefined;
 
     return buildAiExtractionPrompt(options.worldBounds, {
@@ -2816,7 +2824,16 @@ export async function runAutoAiMapExtraction(
     });
   };
 
-  const executeSingleStep = async (step: PlannedExtractionStep): Promise<void> => {
+  interface OrderedSlotContext {
+    slotIndex: number;
+    buffer: AiAutoExtractionChunkResult[];
+    canEmitImmediately: () => boolean;
+  }
+
+  const executeSingleStep = async (
+    step: PlannedExtractionStep,
+    slotCtx?: OrderedSlotContext,
+  ): Promise<void> => {
     if (signal?.aborted) return;
 
     const phase: AiAutoExtractionProgress['phase'] = step.isMacro
@@ -2854,7 +2871,7 @@ export async function runAutoAiMapExtraction(
         );
         for (const subStep of subSteps) {
           if (signal?.aborted) return;
-          await executeSingleStep(subStep);
+          await executeSingleStep(subStep, slotCtx);
         }
         return;
       }
@@ -2921,7 +2938,7 @@ export async function runAutoAiMapExtraction(
             );
             for (const subStep of subSteps) {
               if (signal?.aborted) return;
-              await executeSingleStep(subStep);
+              await executeSingleStep(subStep, slotCtx);
             }
             return;
           }
@@ -2964,7 +2981,7 @@ export async function runAutoAiMapExtraction(
             );
             for (const subStep of subSteps) {
               if (signal?.aborted) return;
-              await executeSingleStep(subStep);
+              await executeSingleStep(subStep, slotCtx);
             }
             return;
           }
@@ -3007,7 +3024,9 @@ export async function runAutoAiMapExtraction(
 
       if (signal?.aborted) return;
 
-      const parsed = parseAiMapExtractResponse(rawText, options.worldBounds);
+      const parsed = parseAiMapExtractResponse(rawText, options.worldBounds, {
+        chunkBounds: !step.isMacro && !step.isRoadPass ? step.worldBounds : undefined,
+      });
       let payload: AiMapExtractPayload;
       let warnings: string[];
 
@@ -3028,20 +3047,28 @@ export async function runAutoAiMapExtraction(
 
       if (signal?.aborted) return;
 
-      recordDiscoveredPayload(payload, step.stepIndex);
       completedSteps += 1;
       activeChunkLabels.delete(step.chunkLabel);
 
-      options.onChunkResult?.({
+      const chunkResult: AiAutoExtractionChunkResult = {
         stepIndex: step.stepIndex,
         totalSteps,
         chunkLabel: step.chunkLabel,
         isMacro: step.isMacro,
         isRoadPass: step.isRoadPass,
+        chunkBounds: step.worldBounds,
+        worldBounds: step.worldBounds,
         payload,
         rawText,
         warnings,
-      });
+      };
+
+      if (!slotCtx || slotCtx.canEmitImmediately()) {
+        recordDiscoveredPayload(payload, step.stepIndex);
+        options.onChunkResult?.(chunkResult);
+      } else {
+        slotCtx.buffer.push(chunkResult);
+      }
 
       const provSeg =
         discoveredProvinceKeys.size > 0 ? ` / ${discoveredProvinceKeys.size} 行省` : '';
@@ -3072,18 +3099,44 @@ export async function runAutoAiMapExtraction(
 
   // Phase 1: Always execute Step 0 Macro Overview first
   await executeSingleStep(macroStep);
+  macroRealmHintNames = [...discoveredRealmDisplayNames];
 
   // Phase 2: In `hd-chunks` mode, run 1:1 lossless chunks via bounded concurrency worker pool (1..3)
+  // while emitting `onChunkResult` strictly in deterministic canonical row-major slot order
+  // so forward vs reversed HTTP arrival order produces bit-identical merged geometries.
   if (options.mode === 'hd-chunks' && chunkSteps.length > 0 && !signal?.aborted) {
     const workerCount = Math.min(sanitizedConfig.concurrency, chunkSteps.length);
     let cursor = 0;
+    let nextCommitSlot = 0;
+    const settledSlots = new Map<number, AiAutoExtractionChunkResult[]>();
+
+    const flushOrderedSlots = (): void => {
+      while (nextCommitSlot < chunkSteps.length && settledSlots.has(nextCommitSlot)) {
+        const buffered = settledSlots.get(nextCommitSlot)!;
+        settledSlots.delete(nextCommitSlot);
+        for (let i = 0; i < buffered.length; i += 1) {
+          if (signal?.aborted) break;
+          const res = buffered[i];
+          recordDiscoveredPayload(res.payload, res.stepIndex);
+          options.onChunkResult?.(res);
+        }
+        nextCommitSlot += 1;
+      }
+    };
 
     const runWorker = async (): Promise<void> => {
       while (!signal?.aborted) {
         const idx = cursor;
         if (idx >= chunkSteps.length) break;
         cursor += 1;
-        await executeSingleStep(chunkSteps[idx]);
+        const slotCtx: OrderedSlotContext = {
+          slotIndex: idx,
+          buffer: [],
+          canEmitImmediately: () => idx === nextCommitSlot && slotCtx.buffer.length === 0,
+        };
+        await executeSingleStep(chunkSteps[idx], slotCtx);
+        settledSlots.set(idx, slotCtx.buffer);
+        flushOrderedSlots();
       }
     };
 
@@ -3092,6 +3145,7 @@ export async function runAutoAiMapExtraction(
       workers.push(runWorker());
     }
     await Promise.all(workers);
+    flushOrderedSlots();
   }
 
   // Phase 3: In `hd-chunks` mode, automatically append 1 global road-completion tracking pass

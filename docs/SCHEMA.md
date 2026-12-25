@@ -1,6 +1,6 @@
 # 活地图文档 Schema 与 WorldMutation 协议（SCHEMA）
 
-> Schema 格式：`world-map-studio/document` · 当前版本：`1.0.0` · 静态 JSON Schema：`schemas/map-document.v1.schema.json` · 推荐文件后缀：`.worldmap.json`（完全兼容 `.wms.json` / `.json`）
+> Schema 格式：`world-map-studio/document` · 文档版本：`1.0.0`（软件版本 `v0.3.0`） · 静态 JSON Schema：`schemas/map-document.v1.schema.json` · 推荐文件后缀：`.worldmap.json`（完全兼容 `.wms.json` / `.json`）
 
 > 若需对接 SillyTavern / WorldLoom（世界织机）的四层时序模型（`BaseMapDocument` + `WorldMapSnapshotAtTick`），请同步参阅 [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md)。
 
@@ -29,24 +29,30 @@
 | `coordinateSystem` | `CoordinateSystem` | 逻辑宽高（默认 `1600×1000`）、比例尺、GeoJSON 投影预设与经纬边界 |
 | `generator` | `GeneratorConfig` | `engine: "wms-core"`、`engineVersion`、`seed` 与生成参数 `params` |
 | `overrides` | `MapOverrides` | `format: "engine-delta/v1"`、`cells`（稀疏地形/地貌覆写）与 `realmCells`（稀疏势力归属覆写） |
-| `view` | `ViewState` | 当前主题（`themeId`）、10 图层显隐（`layerVisibility`）与视口（`viewport`） |
-| `layers` | `MapLayers` | `regions`、`realms`、`settlements`、`routes`、`annotations` 实体数组 |
+| `view` | `ViewState` | 当前主题（`themeId`）、11 基础图层 + 5 可选图层显隐（`layerVisibility`）、视口（`viewport`）、当前垂直 Z 层（`activeZLayerId`）与底图金字塔（`backdrop`） |
+| `layers` | `MapLayers` | `regions`、`realms`、`provinces?`、`settlements`、`routes`、`annotations` 实体数组 |
+| `zLayers` | `ZLayer[]` (可选) | 垂直多层定义（`surface` / `bathymetry` / `subterranean` / `sky` / `floor-*`）及其专属路线、城镇与标注 |
 | `timeline` | `WorldTimeline` | `base` 初版快照、`snapshots[]` 章节快照、`activeSnapshotId` 与 `eventLog[]` |
 | `assets` | `Record<string, AssetRecord>` | 声明式资源索引（图徽/缩略图元数据） |
 | `extensionsUsed` | `string[]` | 使用到的反向域名扩展命名空间清单 |
 | `extensions` | `ExtensionMap` | 文档级第三方扩展载荷 |
 
-## 3. 活地图实体状态约定
+## 3. 活地图实体与 `v0.3.0` 扩展字段约定
 
 - **城市（`SettlementEntity`）**：
-  - `kind`：`'capital' | 'city' | 'town' | 'village' | 'fortress' | 'port' | 'ruin' | 'landmark'`
+  - `kind`：`'capital' | 'city' | 'town' | 'village' | 'fortress' | 'port' | 'airport' | 'ruin' | 'landmark'`
   - `status`：`'thriving'`（繁荣）| `'building'`（建设中）| `'damaged'`（受损）| `'ruined'`（废墟）
 - **交通网（`RouteEntity`）**：
-  - `kind`：`'road'`（公路）| `'railway'`（铁路）| `'sea_lane'`（航线）
+  - `kind`：`'road'`（公路）| `'railway'`（铁路）| `'sea_lane'`（航线）| `'air_lane'`（高空航线）
   - `status`：`'active'`（开通）| `'building'`（建设中）| `'disrupted'`（中断/损毁）
-- **势力（`RealmEntity`）**：
-  - `type`：`'empire' | 'kingdom' | 'republic' | 'federation' | 'city_state' | 'guild' | 'order' | 'tribal' | 'unclaimed'`
-  - `geometry`：物化的 `Polygon` / `MultiPolygon` 边界，随领土划转同步更新。
+  - `progress?: number`（`v0.3.0` 新增，范围 `0..1`）：用于 `status === 'building'` 的精确弧长进度切片；对 `air_lane` 会先抬升完整抛物线高空航道再按弧长切片，保证在建端点悬停在真实航道高度而绝不垂直下坠到地面弦线。
+- **势力与行省（`RealmEntity` / `ProvinceEntity`）**：
+  - `RealmEntity.type`：`'empire' | 'kingdom' | 'republic' | 'federation' | 'city_state' | 'guild' | 'order' | 'tribal' | 'unclaimed'`
+  - `RealmEntity.geometry` / `ProvinceEntity.polygons`：物化的 `Polygon` / `MultiPolygon` 边界，随领土划转同步更新（行省在中高缩放层渲染二级虚线边界与微透色阶）。
+- **水文湖泊与城廓微地形（`RenderScene` 运行时契约 `v0.3.0`）**：
+  - `RenderedCoastline.hydrologyType?: 'exorheic' | 'endorheic_salt'` 与 `outletRiverId?: string`：区分外流淡水湖（带唯一外泄河流 ID）与内流咸水终末湖。
+  - `StreetBlockZone.microElevationMeters?: number`：记录城市街区在底层微地形中的海拔米数，驱动权贵高地与低洼贫民区等 6 类城廓分区及建筑形态。
+  - `WmsBaseMapGeometry.runtimeScene?: WmsRuntimeSceneSnapshot`：`mapDocumentToBaseMap()` 预烘焙的纯 JSON 场景快照（海岸线、湖泊、河流、彩色等高线与示坡线、铜版画浮雕印章含火山、行省、垂直 Z 层、城市街道与底图金字塔），供 `< 250 KB` 离线运行时零引擎直出渲染。
 
 ## 4. 统一活地图变更指令（`WorldMutation`）
 

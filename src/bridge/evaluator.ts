@@ -13,6 +13,7 @@
 
 import { clamp01, polygonCentroid } from '../engine/geometry';
 import { REALM_COLOR_PALETTE } from '../engine/utils';
+import { buildAirLaneGeometry } from '../renderer/drawRoutes';
 import {
   DEFAULT_WORLD_KEY,
   normalizeWorldKey,
@@ -760,25 +761,33 @@ export function evaluateWorldAtTick(
       wp.coord[1],
     ]);
 
+    // [ROUTE-P1-5] For elevated `air_lane` routes, arch the FULL flight corridor curve FIRST
+    // and slice strictly along the parabolic arc so partial `building` progress stays aloft
+    // at true flight altitude instead of plunging down to the straight chord.
+    const arcPolyline: [number, number][] =
+      route.kind === 'air_lane' && polyline.length >= 2
+        ? buildAirLaneGeometry(polyline).airArc.map((pt) => [pt[0], pt[1]] as [number, number])
+        : polyline;
+
     let progress: number;
     let slice: PolylineSliceResult;
     if (route.status === 'planned') {
       progress = 0;
-      const totalLength = computePolylineLength(polyline);
+      const totalLength = computePolylineLength(arcPolyline);
       slice = {
         builtPolyline: [],
-        plannedPolyline: clonePolyline(polyline),
+        plannedPolyline: clonePolyline(arcPolyline),
         totalLength,
         builtLength: 0,
       };
     } else if (route.status === 'building') {
       progress = clamp01(route.progress ?? 0);
-      slice = slicePolylineByArcLength(polyline, progress);
+      slice = slicePolylineByArcLength(arcPolyline, progress);
     } else {
       progress = route.progress !== undefined ? clamp01(route.progress) : 1;
-      const totalLength = computePolylineLength(polyline);
+      const totalLength = computePolylineLength(arcPolyline);
       slice = {
-        builtPolyline: clonePolyline(polyline),
+        builtPolyline: clonePolyline(arcPolyline),
         plannedPolyline: [],
         totalLength,
         builtLength: totalLength,

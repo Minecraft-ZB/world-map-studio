@@ -419,6 +419,7 @@
         "name": { "type": "string", "minLength": 1 },
         "kind": { "enum": ["road", "railway", "sea_lane", "air_lane"] },
         "status": { "enum": ["active", "building", "disrupted"] },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1 },
         "fromId": { "type": ["string", "null"] },
         "toId": { "type": ["string", "null"] },
         "waypoints": {

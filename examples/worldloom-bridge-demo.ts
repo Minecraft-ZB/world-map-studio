@@ -10,6 +10,7 @@
  * acceptance, cross-world focusTarget, and destroy/remount lifecycle testing.
  */
 
+import '../src/runtime/runtime.css';
 import { buildRenderScene, generateDocument } from '../src/engine';
 import {
   mapDocumentToBaseMap,
@@ -57,12 +58,12 @@ function buildDemoBaseMaps(): {
     originTick: 0,
   });
 
-  // World 2 (`w_aether::mirror`): External baseMap with `geometry: null` & opaque IDs
+  // World 2 (`w_aether::mirror`): External baseMap synthesized from regions & places
   const mirrorBase: BaseMapDocument = {
     schemaVersion: '1.0.0',
     mapId: 'map::w_aether::mirror/v1',
     worldKey: 'w_aether::mirror',
-    title: '以太镜像界 (geometry: null)',
+    title: '以太镜像界',
     originTick: 0,
     bounds: { width: 1600, height: 1000 },
     geometry: null,
@@ -187,16 +188,38 @@ function createInitialLedger(mainBase: BaseMapDocument) {
     },
   ];
 
+  const buildOrganicZonePolygon = (
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    phase: number,
+  ): [number, number][] => {
+    const pts: [number, number][] = [];
+    const steps = 16;
+    for (let i = 0; i < steps; i += 1) {
+      const a = (i / steps) * Math.PI * 2;
+      const wobble = 0.88 + 0.16 * Math.sin(a * 3 + phase) + 0.09 * Math.cos(a * 5 - phase);
+      pts.push([
+        Math.round(Math.max(40, Math.min(1560, cx + Math.cos(a) * rx * wobble))),
+        Math.round(Math.max(40, Math.min(960, cy + Math.sin(a) * ry * wobble))),
+      ]);
+    }
+    return pts;
+  };
+
   const terrainMutations: TerrainMutation[] = [
     {
       id: 'mut::meteor_crater:7200',
       tick: 7200,
       worldKey: 'main',
       op: 'crater',
-      target: { center: [c1[0] + 30, c1[1] - 25], radius: 68 },
-      intensity: 0.95,
+      target: {
+        polygon: buildOrganicZonePolygon(c1[0] + 68, c1[1] - 52, 54, 42, 0.7),
+      },
+      intensity: 0.78,
       label: '天坠星陨坑',
-      description: '星历 11-15 午夜天坠陨石击穿中陆干线节点。',
+      description: '星历 11-15 午夜天坠陨石击穿中陆干线外侧山地。',
       visibility: 'public',
       playerVisible: true,
     },
@@ -206,10 +229,12 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       revertedAtTick: 11800,
       worldKey: 'main',
       op: 'flood',
-      target: { center: [c2[0] - 40, c2[1] + 20], radius: 82 },
-      intensity: 0.86,
+      target: {
+        polygon: buildOrganicZonePolygon(c2[0] - 74, c2[1] + 54, 68, 48, 1.9),
+      },
+      intensity: 0.72,
       label: '东湾大决堤',
-      description: '陨击诱发海啸倒灌，至 T=11800 排涝退水。',
+      description: '陨击诱发海啸倒灌低地，至 T=11800 排涝退水。',
       visibility: 'public',
       playerVisible: true,
     },
@@ -218,8 +243,10 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       tick: 8600,
       worldKey: 'main',
       op: 'rift',
-      target: { center: [midRail[0], midRail[1] + 70], radius: 64 },
-      intensity: 0.88,
+      target: {
+        polygon: buildOrganicZonePolygon(midRail[0] + 14, midRail[1] + 92, 60, 26, 2.8),
+      },
+      intensity: 0.8,
       label: '星渊大裂谷',
       visibility: 'public',
       playerVisible: true,
@@ -229,8 +256,10 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       tick: 10400,
       worldKey: 'main',
       op: 'terraforming',
-      target: { center: [c3[0], c3[1]], radius: 74 },
-      intensity: 0.85,
+      target: {
+        polygon: buildOrganicZonePolygon(c3[0] - 58, c3[1] - 42, 62, 46, 4.1),
+      },
+      intensity: 0.7,
       label: '翠脉生态重塑区',
       visibility: 'public',
       playerVisible: true,
@@ -240,9 +269,11 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       tick: 12400,
       worldKey: 'main',
       op: 'continent_split',
-      target: { center: [800, 500], radius: 110 },
-      intensity: 0.95,
-      label: '终末裂海协议（剧透机密）',
+      target: {
+        polygon: buildOrganicZonePolygon(800, 500, 96, 44, 5.2),
+      },
+      intensity: 0.85,
+      label: '终末裂海协议（机密）',
       visibility: 'secret',
       playerVisible: false,
     },
@@ -251,8 +282,10 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       tick: 5600,
       worldKey: 'w_aether::mirror',
       op: 'uplift',
-      target: { center: [780, 720], radius: 85 },
-      intensity: 0.8,
+      target: {
+        polygon: buildOrganicZonePolygon(780, 720, 74, 56, 1.3),
+      },
+      intensity: 0.72,
       label: '晶柱地壳隆起',
       visibility: 'public',
       playerVisible: true,
@@ -479,7 +512,7 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       worldKey: 'main',
       entityId: 'w_worldA::org_iron',
       regionId: r1,
-      coord: [c1[0] - 18, c1[1] + 22],
+      coord: [c1[0] - 54, c1[1] + 46],
       tickLo: 3000,
       tickHi: 7400,
       importance: 4,
@@ -492,7 +525,7 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       summary: '地脉震荡导致周边铁路中断、东湾决堤。',
       worldKey: 'main',
       regionId: r1,
-      coord: [c1[0] + 30, c1[1] - 25],
+      coord: [c1[0] + 68, c1[1] - 52],
       tickLo: 7200,
       tickHi: 12000,
       importance: 5,
@@ -516,9 +549,9 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       pinId: 'pin::restricted:known/04',
       kind: 'event',
       title: '破译的铁路密令（玩家已知）',
-      summary: '受限情报但 playerVisible=true，盲玩模式正常可见。',
+      summary: '玩家已破译的受限情报，盲玩模式照常可见。',
       worldKey: 'main',
-      coord: [midRail[0], midRail[1]],
+      coord: [midRail[0] - 24, midRail[1] - 32],
       tickLo: 1800,
       tickHi: 9000,
       importance: 3,
@@ -528,11 +561,11 @@ function createInitialLedger(mainBase: BaseMapDocument) {
     {
       pinId: 'pin::secret:bunker/09',
       kind: 'catastrophe',
-      title: '深渊核井基地（机密防剧透）',
-      summary: 'visibility=secret 且 playerVisible=false，盲玩模式下绝不泄露！',
+      title: '深渊核井基地（机密）',
+      summary: '高度机密档案，盲玩模式下自动隐藏。',
       worldKey: 'main',
       regionId: r2,
-      coord: [c2[0] + 20, c2[1] - 48],
+      coord: [c2[0] + 52, c2[1] - 64],
       tickLo: 0,
       tickHi: 14400,
       importance: 5,
@@ -759,7 +792,7 @@ function mountDemoRuntime(): void {
       onRequestUnboundPlaces: () => ledger.extraUnboundPlaces,
     },
   });
-  lifecycleBtn.textContent = '测试 destroy() 卸载';
+  lifecycleBtn.textContent = '测试卸载清理';
   updateMetrics();
   runSelectedBriefing();
 }
@@ -809,11 +842,11 @@ playBtn.addEventListener('click', () => {
 
 spoilerToggleBtn.addEventListener('click', () => {
   spoilersEnabled = !spoilersEnabled;
-  spoilerBadge.textContent = spoilersEnabled ? '剧透视角 (true)' : '盲玩安全 (false)';
+  spoilerBadge.textContent = spoilersEnabled ? '上帝剧透视角' : '盲玩安全';
   spoilerBadge.classList.toggle('spoiler', spoilersEnabled);
   spoilerToggleBtn.textContent = spoilersEnabled
-    ? '切回盲玩防剧透 (spoilers: false)'
-    : '切换为上帝剧透视角 (spoilers: true)';
+    ? '切回盲玩防剧透'
+    : '切换为上帝剧透视角';
   controller?.setSnapshot(buildSnapshot(currentTick));
   updateMetrics();
   runSelectedBriefing();
@@ -858,11 +891,11 @@ lifecycleBtn.addEventListener('click', () => {
   if (controller) {
     controller.destroy();
     controller = null;
-    lifecycleBtn.textContent = '重新挂载 mountWorldMap()';
-    appendLog('[lifecycle] 已调用 destroy()：Canvas 归零、Observer 与事件彻底释放。');
+    lifecycleBtn.textContent = '重新挂载地图实例';
+    appendLog('[lifecycle] 已卸载地图实例：画布缓存、观察器与事件监听已彻底释放。');
   } else {
     mountDemoRuntime();
-    appendLog('[lifecycle] 已重新挂载全新 WorldMapController 实例。');
+    appendLog('[lifecycle] 已重新挂载全新地图运行时实例。');
   }
 });
 

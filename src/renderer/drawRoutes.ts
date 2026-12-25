@@ -729,29 +729,185 @@ export function drawAirplaneGlyph(
   ctx.restore();
 }
 
+export interface SlicedPolylineResult {
+  built: Vec2[];
+  planned: Vec2[];
+  totalLength: number;
+  builtLength: number;
+}
+
+/**
+ * Slices any 2D polyline (including an already-arched parabolic `air_lane` curve)
+ * strictly by cumulative Euclidean arc-length proportion `progress` in `[0, 1]`.
+ * Shared cleanly across Studio Canvas 2D and WorldLoom Runtime.
+ */
+export function sliceRoutePolylineByArcLength(
+  points: readonly Vec2[],
+  progress: number,
+): SlicedPolylineResult {
+  const p = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 1;
+  if (points.length === 0) {
+    return { built: [], planned: [], totalLength: 0, builtLength: 0 };
+  }
+  if (points.length === 1) {
+    const pt: Vec2 = [points[0][0], points[0][1]];
+    if (p <= 0) return { built: [], planned: [pt], totalLength: 0, builtLength: 0 };
+    if (p >= 1) return { built: [pt], planned: [], totalLength: 0, builtLength: 0 };
+    return { built: [pt], planned: [[pt[0], pt[1]]], totalLength: 0, builtLength: 0 };
+  }
+
+  const segLengths: number[] = new Array(points.length - 1);
+  let totalLength = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const len = Math.hypot(
+      points[i + 1][0] - points[i][0],
+      points[i + 1][1] - points[i][1],
+    );
+    segLengths[i] = len;
+    totalLength += len;
+  }
+
+  if (p <= 0 || totalLength <= 1e-9) {
+    if (p >= 1) {
+      return {
+        built: points.map((pt) => [pt[0], pt[1]] as Vec2),
+        planned: [],
+        totalLength,
+        builtLength: totalLength,
+      };
+    }
+    return {
+      built: [],
+      planned: points.map((pt) => [pt[0], pt[1]] as Vec2),
+      totalLength,
+      builtLength: 0,
+    };
+  }
+  if (p >= 1) {
+    return {
+      built: points.map((pt) => [pt[0], pt[1]] as Vec2),
+      planned: [],
+      totalLength,
+      builtLength: totalLength,
+    };
+  }
+
+  const targetDist = totalLength * p;
+  const built: Vec2[] = [[points[0][0], points[0][1]]];
+  const planned: Vec2[] = [];
+  let acc = 0;
+  let splitDone = false;
+
+  const isClose = (a: Vec2, b: Vec2): boolean =>
+    Math.hypot(a[0] - b[0], a[1] - b[1]) <= 1e-7;
+
+  for (let i = 0; i < segLengths.length; i += 1) {
+    const segLen = segLengths[i];
+    const a = points[i];
+    const b = points[i + 1];
+    if (!splitDone) {
+      if (acc + segLen < targetDist - 1e-9) {
+        built.push([b[0], b[1]]);
+        acc += segLen;
+      } else {
+        const remaining = Math.max(0, targetDist - acc);
+        const t = segLen > 1e-9 ? Math.max(0, Math.min(1, remaining / segLen)) : 0;
+        const splitPt: Vec2 = [
+          a[0] + (b[0] - a[0]) * t,
+          a[1] + (b[1] - a[1]) * t,
+        ];
+        if (!isClose(built[built.length - 1], splitPt)) {
+          built.push(splitPt);
+        }
+        planned.push([splitPt[0], splitPt[1]]);
+        if (!isClose(splitPt, b)) {
+          planned.push([b[0], b[1]]);
+        }
+        splitDone = true;
+      }
+    } else if (planned.length === 0 || !isClose(planned[planned.length - 1], b)) {
+      planned.push([b[0], b[1]]);
+    }
+  }
+
+  if (!splitDone) {
+    return {
+      built: points.map((pt) => [pt[0], pt[1]] as Vec2),
+      planned: [],
+      totalLength,
+      builtLength: totalLength,
+    };
+  }
+  return { built, planned, totalLength, builtLength: targetDist };
+}
+
+export interface SlicedAirLaneGeometry extends AirLaneGeometry {
+  /** Built elevated arc portion `[0 .. progress]` along the true full parabolic flight curve. */
+  builtArc: Vec2[];
+  /** Remaining planned elevated arc portion `[progress .. 1]` along the same flight curve. */
+  plannedArc: Vec2[];
+  /** Midpoint of the built arc (for aircraft placement when partially built). */
+  builtMidpoint: RouteArcSample | null;
+}
+
+/**
+ * Arches the FULL air_lane route curve FIRST, then slices the already-arched parabolic curve
+ * by exact arc-length proportion `progress` in `[0, 1]`, guaranteeing the built endpoint stays
+ * aloft on the true flight parabola with zero mid-flight ground plunge.
+ */
+export function buildSlicedAirLaneGeometry(
+  waypoints: readonly Vec2[],
+  progress: number,
+): SlicedAirLaneGeometry {
+  const full = buildAirLaneGeometry(waypoints);
+  const sliced = sliceRoutePolylineByArcLength(full.airArc, progress);
+  const builtMid = sampleRouteMidpoint(sliced.built).sample;
+  return {
+    ...full,
+    builtArc: sliced.built,
+    plannedArc: sliced.planned,
+    builtMidpoint: builtMid,
+  };
+}
+
 function drawAirLane(
   ctx: CanvasRenderingContext2D,
   rawWaypoints: readonly Vec2[],
   route: RouteEntity,
   theme: ThemeTokens,
   scaleComp: number,
-  options: { drawDisruptedMarks?: boolean } = {},
+  options: { drawDisruptedMarks?: boolean; preArched?: boolean; skipGroundShadow?: boolean } = {},
 ): void {
-  const geom = buildAirLaneGeometry(rawWaypoints);
+  const isPreArched = options.preArched === true;
+  const geom: AirLaneGeometry = isPreArched
+    ? (() => {
+        const arc = rawWaypoints.map((p) => [p[0], p[1]] as Vec2);
+        const { sample, totalLength } = sampleRouteMidpoint(arc);
+        return { airArc: arc, groundShadow: [], midpoint: sample, totalLength };
+      })()
+    : buildAirLaneGeometry(rawWaypoints);
   if (geom.airArc.length < 2) return;
 
   const isBuilding = route.status === 'building';
   const isDisrupted = route.status === 'disrupted';
+  const hasPartialProgress =
+    !isPreArched &&
+    isBuilding &&
+    typeof route.progress === 'number' &&
+    Number.isFinite(route.progress) &&
+    route.progress > 0 &&
+    route.progress < 1;
 
+  const activeSkyColor = theme.isDark
+    ? '#38bdf8'
+    : theme.id === 'parchment-fantasy'
+      ? '#0e7490'
+      : '#0284c7';
   const primaryColor = isDisrupted
     ? theme.routes.disruptedColor
-    : isBuilding
+    : isBuilding && !hasPartialProgress
       ? theme.routes.buildingColor
-      : theme.isDark
-        ? '#38bdf8'
-        : theme.id === 'parchment-fantasy'
-          ? '#0e7490'
-          : '#0284c7';
+      : activeSkyColor;
 
   const shadowColor = theme.isDark
     ? 'rgba(56, 189, 248, 0.22)'
@@ -761,16 +917,78 @@ function drawAirLane(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Subtle ground-level shadow projection arc
-  ctx.save();
-  ctx.strokeStyle = shadowColor;
-  ctx.globalAlpha = isBuilding ? 0.55 : 0.82;
-  ctx.lineWidth = Math.max(1.0, 1.35 * scaleComp);
-  ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
-  tracePolyline(ctx, geom.groundShadow);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.restore();
+  // 1. Subtle ground-level shadow projection arc (always full chord; never sliced into mid-flight plunge)
+  if (!options.skipGroundShadow && geom.groundShadow.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = shadowColor;
+    ctx.globalAlpha = isBuilding ? 0.45 : 0.82;
+    ctx.lineWidth = Math.max(1.0, 1.35 * scaleComp);
+    ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
+    tracePolyline(ctx, geom.groundShadow);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  if (hasPartialProgress) {
+    // Arch FULL curve FIRST, then slice along the elevated parabola by exact arc length
+    const sliced = sliceRoutePolylineByArcLength(geom.airArc, route.progress!);
+
+    // 2a. Remaining planned tail aloft (dashed preview)
+    if (sliced.planned.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = theme.typography.haloColor;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = Math.max(2.2, 3.2 * scaleComp);
+      tracePolyline(ctx, sliced.planned);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.65;
+      ctx.strokeStyle = theme.routes.buildingColor;
+      ctx.lineWidth = Math.max(1.2, 1.65 * scaleComp);
+      ctx.setLineDash([5 * scaleComp, 6 * scaleComp]);
+      tracePolyline(ctx, sliced.planned);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // 2b. Built elevated arc portion aloft (solid/crisp sky corridor ending at true parabolic point)
+    if (sliced.built.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = theme.typography.haloColor;
+      ctx.globalAlpha = theme.id === 'tracing-overlay' ? 0.72 : 0.5;
+      ctx.lineWidth = Math.max(2.6, 3.8 * scaleComp);
+      tracePolyline(ctx, sliced.built);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.globalAlpha = 0.94;
+      ctx.strokeStyle = activeSkyColor;
+      ctx.lineWidth = Math.max(1.45, 2.05 * scaleComp);
+      ctx.setLineDash([]);
+      tracePolyline(ctx, sliced.built);
+      ctx.stroke();
+
+      // Aloft construction head beacon at exact arc-length cut point
+      const tip = sliced.built[sliced.built.length - 1];
+      const builtMid = sampleRouteMidpoint(sliced.built);
+      if (builtMid.sample && builtMid.totalLength >= 36) {
+        drawAirplaneGlyph(
+          ctx,
+          tip[0],
+          tip[1],
+          builtMid.sample.angle,
+          5.8 * scaleComp,
+          activeSkyColor,
+          theme.typography.haloColor,
+        );
+      }
+    }
+
+    ctx.restore();
+    return;
+  }
 
   // 2. Soft halo casing under the elevated flight arc for contrast over artwork/terrain
   ctx.save();
@@ -850,13 +1068,19 @@ export function drawAirLaneStroke(
   status: RouteEntity['status'],
   theme: ThemeTokens,
   scaleComp: number,
-  options: { drawDisruptedMarks?: boolean } = {},
+  options: {
+    drawDisruptedMarks?: boolean;
+    preArched?: boolean;
+    skipGroundShadow?: boolean;
+    progress?: number;
+  } = {},
 ): void {
   const pseudoRoute: RouteEntity = {
     id: '',
     name: '',
     kind: 'air_lane',
     status,
+    progress: options.progress,
     waypoints: [],
     source: 'generated',
   };
@@ -1081,12 +1305,41 @@ export function drawRoutes(
       ctx.restore();
     }
 
-    if (route.kind === 'railway') {
+    const hasSurfaceProgress =
+      route.kind !== 'air_lane' &&
+      route.status === 'building' &&
+      typeof route.progress === 'number' &&
+      Number.isFinite(route.progress) &&
+      route.progress > 0 &&
+      route.progress < 1;
+
+    if (route.kind === 'air_lane') {
+      drawAirLane(ctx, route.waypoints, route, theme, scaleComp);
+    } else if (hasSurfaceProgress) {
+      const sliced = sliceRoutePolylineByArcLength(smoothed, route.progress!);
+      if (sliced.planned.length >= 2) {
+        if (route.kind === 'railway') {
+          drawRailway(ctx, sliced.planned, route, theme, scaleComp);
+        } else if (route.kind === 'sea_lane') {
+          drawSeaLane(ctx, sliced.planned, route, theme, scaleComp);
+        } else {
+          drawRoad(ctx, sliced.planned, route, theme, scaleComp);
+        }
+      }
+      if (sliced.built.length >= 2) {
+        const builtRoute: RouteEntity = { ...route, status: 'active' };
+        if (route.kind === 'railway') {
+          drawRailway(ctx, sliced.built, builtRoute, theme, scaleComp);
+        } else if (route.kind === 'sea_lane') {
+          drawSeaLane(ctx, sliced.built, builtRoute, theme, scaleComp);
+        } else {
+          drawRoad(ctx, sliced.built, builtRoute, theme, scaleComp);
+        }
+      }
+    } else if (route.kind === 'railway') {
       drawRailway(ctx, smoothed, route, theme, scaleComp);
     } else if (route.kind === 'sea_lane') {
       drawSeaLane(ctx, smoothed, route, theme, scaleComp);
-    } else if (route.kind === 'air_lane') {
-      drawAirLane(ctx, route.waypoints, route, theme, scaleComp);
     } else {
       drawRoad(ctx, smoothed, route, theme, scaleComp);
     }

@@ -666,6 +666,28 @@ function executeSingleMutation(
         }
       }
 
+      // If terrain elevation is sculpted on a backdrop document, flag `hasSculptedTerrain: true`
+      // so sculpted backdrop geography is cleanly distinguished from unsculpted seed continents.
+      if (doc.view.backdrop && brushMode !== 'set_biome') {
+        const rawGeo = doc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
+          | CustomGeographyExtension
+          | undefined;
+        if (!rawGeo?.hasSculptedTerrain) {
+          const nextGeo: CustomGeographyExtension = {
+            ...(rawGeo?.rivers ? { rivers: deepClone(rawGeo.rivers) } : {}),
+            ...(rawGeo?.lakes ? { lakes: deepClone(rawGeo.lakes) } : {}),
+            hasSculptedTerrain: true,
+          };
+          doc.extensions = {
+            ...doc.extensions,
+            [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+          };
+          registerExtensionsUsed(doc, {
+            [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
+          });
+        }
+      }
+
       changedLayers.add('terrain');
       changedLayers.add('biomes');
       changedLayers.add('water');

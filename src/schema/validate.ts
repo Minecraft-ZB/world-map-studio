@@ -54,67 +54,15 @@ import {
 /* 1. Prototype Pollution Sanitization & Security Helpers                     */
 /* -------------------------------------------------------------------------- */
 
-const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+import { isPlainRecord, sanitizeUnsafeObject, type SanitizeResult } from './sanitize';
+export { sanitizeUnsafeObject, type SanitizeResult };
+
 export const MAX_DOCUMENT_JSON_BYTES = 20 * 1024 * 1024; // 20 MB DoS guard for light-shell JSON
 const SAFE_DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
 const SAFE_HTTP_OR_RELATIVE_URL_REGEX = /^(https?:\/\/|\/|\.\.?\/)/i;
 const SAFE_BLOB_PREVIEW_URL_REGEX = /^blob:(?:https?:\/\/|null\/|nodedata:)[^\s<>"']+$/i;
 const DANGEROUS_SCHEME_REGEX =
   /^\s*(javascript|vbscript|data:text\/html|data:application\/|data:image\/svg\+xml)/i;
-
-export interface SanitizeResult<T = unknown> {
-  value: T;
-  strippedPaths: string[];
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/**
- * Deeply clones an arbitrary parsed value while stripping any own
- * `__proto__`, `constructor`, or `prototype` keys at every nesting depth.
- */
-export function sanitizeUnsafeObject<T = unknown>(input: T): SanitizeResult<T> {
-  const strippedPaths: string[] = [];
-
-  const walk = (node: unknown, currentPath: string): unknown => {
-    if (Array.isArray(node)) {
-      return node.map((item, idx) => walk(item, `${currentPath}[${idx}]`));
-    }
-    if (isPlainRecord(node)) {
-      const clean: Record<string, unknown> = {};
-      for (const key of Object.getOwnPropertyNames(node)) {
-        const nextPath = currentPath ? `${currentPath}.${key}` : key;
-        if (UNSAFE_OBJECT_KEYS.has(key)) {
-          strippedPaths.push(nextPath);
-          continue;
-        }
-        const descriptor = Object.getOwnPropertyDescriptor(node, key);
-        if (!descriptor || !descriptor.enumerable) {
-          continue;
-        }
-        Object.defineProperty(clean, key, {
-          value: walk(descriptor.value, nextPath),
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-      return clean;
-    }
-    return node;
-  };
-
-  return {
-    value: walk(input, '') as T,
-    strippedPaths,
-  };
-}
 
 export function isSafeAssetUrl(url: string): boolean {
   if (DANGEROUS_SCHEME_REGEX.test(url)) {
@@ -475,6 +423,7 @@ const routeEntitySchema = z
     name: z.string().min(1),
     kind: routeKindSchema,
     status: routeStatusSchema.default('active'),
+    progress: finiteNumber.min(0).max(1).optional(),
     fromId: z.string().nullable().optional(),
     toId: z.string().nullable().optional(),
     waypoints: z.array(vec2Schema).min(2),

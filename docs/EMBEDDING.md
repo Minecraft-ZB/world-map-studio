@@ -1,6 +1,6 @@
 # 跨网页嵌入与活地图联动协议（EMBEDDING）
 
-> 协议版本：`world-map-studio/v1`（iframe 双向协议） & `BaseMapDocument / WorldMapSnapshotAtTick v1.0.0`（离线 ESM 无框架运行时） · 零私有域名、零硬编码密钥、强制 Origin 白名单
+> 协议版本：`world-map-studio/v1`（iframe 双向协议） & `BaseMapDocument / WorldMapSnapshotAtTick v1.0.0`（`v0.3.0` 轻量 `< 250 KB` 离线 ESM 无框架运行时 + 纯 Node.js Headless SDK） · 零私有域名、零硬编码密钥、强制 Origin 白名单
 
 ## 0. 两种嵌入方式选型对比
 
@@ -8,9 +8,9 @@ World Map Studio 提供两种互补的跨网页集成路径，可按宿主形态
 
 | 维度 | 方式 A：独立离线 ESM 运行时（`mountWorldMap()`） | 方式 B：`iframe + postMessage`（`?mode=embed`） |
 | :--- | :--- | :--- |
-| **产物与依赖** | `dist/world-map-runtime.mjs` + `dist/world-map-runtime.css`（**零 React 依赖、零外部 CDN**） | 静态托管完整应用并通过 `<iframe>` 加载 |
+| **产物与依赖** | `dist/world-map-runtime.mjs`（**< 250 KB**）+ `dist/world-map-runtime.css`（**零 React、零 Zod、零程序化引擎依赖、零 `'evenodd'`、零外部 CDN**） | 静态托管完整应用并通过 `<iframe>` 加载 |
 | **典型宿主** | SillyTavern 酒馆扩展、WorldLoom 世界织机、单页应用面板与 `[popover]` 浮层 | 文档站点、Wiki、策略游戏网页、跨源隔离站点 |
-| **时间轴与防剧透** | 原生 60 FPS 四层增量渲染、弧长铁轨延伸、盲玩防剧透门卫、0 费用本地 AI 地理简报 | 通过 `world:mutate` / `timeline:snapshot` / `timeline:switch` / `overlay:setPins` 驱动 |
+| **渲染与缩放能力** | 原生 60 FPS 四层增量渲染、最高 **24×（2400%）缩放**、城市 3 级缩放 LOD、行省/铜版浮雕（含火山）/彩色等高线与示坡线、垂直 Z 层（`activeZLayerId`）、14K 底图瓦片金字塔（`tileBitmaps`）、高空航线抛物线弧长进度切片、盲玩防剧透与 0 费用本地简报 | 通过 `world:mutate` / `timeline:snapshot` / `timeline:switch` / `overlay:setPins` 驱动 |
 | **样式与安全隔离** | `.wm-*` 前缀隔离 + `data-wm-theme="dark" \| "light"` + 零原生弹窗 | 浏览器跨源 iframe 沙盒 + 严格 `VITE_EMBED_ALLOWED_ORIGINS` 白名单 |
 | **参考文档与演示** | [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md) · `examples/worldloom-bridge-demo.html` | 本文第 1–6 节 · `examples/embed-host-demo.html` |
 
@@ -98,9 +98,11 @@ type ProtocolMessage =
 - 默认内置纯浏览器开箱实现：`IndexedDbStorageAdapter`（多草稿自动持久化）与 `LocalFileStorageAdapter`（`.worldmap.json` / `.wms.json` 与 WorldLoom `BaseMapDocument` 双向本地导入导出）；
 - 第三方站点接入自有云端或对象存储时，仅需实现 `StorageAdapter` / `AssetAdapter` 并在应用挂载点注入即可。
 
-## 7. 独立离线 ESM 运行时快速接入（SillyTavern / WorldLoom）
+## 7. 独立离线 ESM 运行时与纯 Node.js Headless SDK（`v0.3.0`）
 
-若宿主希望零 React、零 iframe 直接在本地挂载 60 FPS 四层时序地图，可直接加载生产构建产出的 `dist/world-map-runtime.mjs` 与 `dist/world-map-runtime.css`：
+### 7.1 浏览器端 `< 250 KB` 独立离线 ESM 运行时（SillyTavern / WorldLoom）
+
+若宿主希望零 React、零 Zod、零引擎依赖、零 iframe 直接在本地挂载 60 FPS 四层时序地图，可直接加载 `npm run build:runtime` 产出的 `dist/world-map-runtime.mjs`（`< 250 KB`）与 `dist/world-map-runtime.css`：
 
 ```html
 <link rel="stylesheet" href="./dist/world-map-runtime.css" />
@@ -119,6 +121,19 @@ type ProtocolMessage =
     },
   });
 </script>
+```
+
+`RuntimeMapRenderer.render(canvas, options)` 在 `v0.3.0` 中与工作室渲染器实现核心能力对齐：
+- **24× 极限缩放与城市 3 级 LOD**：支持最高 `24×`（`2400%`）缩放查看城市细部；自动按缩放档位（`< 1.25` / `1.25..3.2` / `>= 3.2`）切换街区填充、小巷与轮廓、坡屋顶/屋脊/摊位细节，并自动屏蔽大世界 `"无主荒原"` 与父级聚落圆点。
+- **大世界完整要素**：原生渲染二级行省边界与标注、铜版画浮雕印章（含 `volcano` 火山）、分海拔着色等高线与示坡线、内流/外流湖泊、以及高空航线（`air_lane`）抛物线弧长在建进度切片。
+- **垂直 Z 层与 14K 瓦片金字塔**：支持通过 `options.activeZLayerId` 切换 `surface` / `bathymetry` / `subterranean` / `sky` / `floor-*` 垂直图层，并通过 `options.tileBitmaps` 注入已解码的 512px 底图瓦片，大分辨率底图零白屏、零 OOM。
+
+### 7.2 纯 Node.js Headless SDK（无 Vite / 无 CSS 插件直接导入）
+
+`src/runtime/index.ts` 与 `src/sdk.ts` 均不包含 `.css` 副作用导入，可直接在纯 Node.js / `tsx` / CLI / 自动化测试管线中无头运行：
+
+```bash
+npx tsx -e "import('./src/sdk.ts').then(m => console.log(typeof m.generateDocument, typeof m.mountWorldMap, typeof m.RuntimeMapRenderer))"
 ```
 
 完整的四层契约、防剧透规则、编辑提案与 0 费用地理简报接口详见 [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md)，可交互实测页面见 `examples/worldloom-bridge-demo.html`。

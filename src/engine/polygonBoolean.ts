@@ -11,12 +11,16 @@
  *
  * Boolean Operations (`mergeRealmPolygons` / `subtractRealmOverlap`):
  *   - Bounding-box-disjoint exclaves are preserved losslessly (winding-normalized only).
- *   - Overlapping / touching polygons are rasterized into a tight local-bbox `Uint8Array`
- *     mask (default longest edge `512px`, +2px empty margin) using exact half-open
- *     nonzero scanline fill (rasterizing outer + cutting holes per polygon).
- *   - Resulting binary masks are vectorized via directed pixel-grid boundary tracing
- *     with left-turn pinch disambiguation, exact interior-pixel hole-to-outer nesting,
- *     and iterative closed-ring Douglas-Peucker simplification (`simplifyEpsilon = 1.1px`).
+ *   - Intersecting / touching polygons are processed primarily by an exact planar-graph
+ *     vector 2D polygon boolean engine (segment intersection + snap-rounding subdivision +
+ *     zero-division symbolic-perturbation side classification + rightmost-turn simple-cycle
+ *     extraction + hole nesting), yielding:
+ *       * 100% zero drift and exact vertex preservation outside the edit region;
+ *       * Watertight shared borders (0 sq.u gap and 0 sq.u overlap);
+ *       * Canonical CW outer + CCW hole output with zero proper self-intersections.
+ *   - Self-intersecting raw inputs (figure-8 bowties, keyhole rings) decompose cleanly via
+ *     parity scanline fill, and the local rasterizer serves only as a safety fallback if
+ *     exact vector boolean encounters degenerate numerical pathology.
  */
 
 import type { BBox, Vec2 } from '../schema/types';
@@ -1248,6 +1252,874 @@ function extractPolygonsFromMask(
 }
 
 /* -------------------------------------------------------------------------- */
+/* 5.5 Exact Planar-Graph Vector 2D Polygon Boolean Engine                    */
+/* -------------------------------------------------------------------------- */
+
+const VEC_SNAP_EPS = 1e-6;
+const VEC_SNAP_EPS_SQ = VEC_SNAP_EPS * VEC_SNAP_EPS;
+const VEC_HASH_CELL = 1e-4;
+const VEC_COVER_EPS_SQ = (VEC_SNAP_EPS * 2) * (VEC_SNAP_EPS * 2);
+const TWO_PI = Math.PI * 2;
+
+interface IndexedRing {
+  open: Vec2[];
+  bbox: BBox;
+}
+
+interface IndexedPoly {
+  outer: IndexedRing;
+  holes: IndexedRing[];
+  bbox: BBox;
+}
+
+interface PlanSegment {
+  ringId: number;
+  polyIndex: number;
+  setId: 0 | 1;
+  v0: number;
+  v1: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  splits: Array<{ t: number; vid: number }>;
+}
+
+class SnapVertexTable {
+  public readonly coords: Vec2[] = [];
+  private readonly buckets = new Map<string, number[]>();
+
+  public getOrAdd(x: number, y: number): number {
+    const gx = Math.floor(x / VEC_HASH_CELL);
+    const gy = Math.floor(y / VEC_HASH_CELL);
+    let bestVid = -1;
+    let bestD2 = VEC_SNAP_EPS_SQ;
+
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const list = this.buckets.get(`${gx + dx},${gy + dy}`);
+        if (!list) continue;
+        for (let i = 0; i < list.length; i += 1) {
+          const vid = list[i];
+          const pt = this.coords[vid];
+          const ddx = pt[0] - x;
+          const ddy = pt[1] - y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            bestVid = vid;
+          }
+        }
+      }
+    }
+
+    if (bestVid >= 0) {
+      return bestVid;
+    }
+
+    const vid = this.coords.length;
+    this.coords.push([x, y]);
+    const key = `${gx},${gy}`;
+    const bucket = this.buckets.get(key);
+    if (bucket) {
+      bucket.push(vid);
+    } else {
+      this.buckets.set(key, [vid]);
+    }
+    return vid;
+  }
+}
+
+function pointInBBoxPadded(x: number, y: number, b: BBox, pad: number): boolean {
+  return (
+    x >= b[0] - pad &&
+    x <= b[2] + pad &&
+    y >= b[1] - pad &&
+    y <= b[3] + pad
+  );
+}
+
+/**
+ * Exact zero-division symbolic-perturbation point-in-ring test for an infinitesimal
+ * probe `M' = M + 0^+ * (nx, ny)` anchored at midpoint `M = (mx, my)` of atomic
+ * segment `(P, Q)` (which has no interior intersections with any non-coincident edge).
+ */
+function pointInRingInfinitesimal(
+  p: Vec2,
+  q: Vec2,
+  mx: number,
+  my: number,
+  nx: number,
+  ny: number,
+  ring: IndexedRing,
+): boolean {
+  const b = ring.bbox;
+  if (
+    mx < b[0] - VEC_SNAP_EPS * 2 ||
+    mx > b[2] + VEC_SNAP_EPS * 2 ||
+    my < b[1] - VEC_SNAP_EPS * 2 ||
+    my > b[3] + VEC_SNAP_EPS * 2
+  ) {
+    return false;
+  }
+
+  const open = ring.open;
+  const n = open.length;
+  const useNonStrictY = ny < 0;
+  let inside = false;
+
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const a = open[j];
+    const c = open[i];
+    const ay = a[1];
+    const cy = c[1];
+
+    const straddles = useNonStrictY
+      ? (ay >= my) !== (cy >= my)
+      : (ay > my) !== (cy > my);
+    if (!straddles) continue;
+
+    const ax = a[0];
+    const cx = c[0];
+    const ex = cx - ax;
+    const ey = cy - ay;
+    const cross = ex * (my - ay) - ey * (mx - ax);
+
+    const isCovered =
+      pointToSegmentDistSq(p, a, c) <= VEC_COVER_EPS_SQ &&
+      pointToSegmentDistSq(q, a, c) <= VEC_COVER_EPS_SQ;
+
+    let crosses: boolean;
+    if (isCovered || Math.abs(cross) <= 1e-12) {
+      const deriv = ex * ny - ey * nx;
+      crosses = ey > 0 ? deriv > 0 : deriv < 0;
+    } else {
+      crosses = ey > 0 ? cross > 0 : cross < 0;
+    }
+
+    if (crosses) {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
+
+function pointInPolyInfinitesimal(
+  p: Vec2,
+  q: Vec2,
+  mx: number,
+  my: number,
+  nx: number,
+  ny: number,
+  poly: IndexedPoly,
+): boolean {
+  if (!pointInRingInfinitesimal(p, q, mx, my, nx, ny, poly.outer)) {
+    return false;
+  }
+  for (let h = 0; h < poly.holes.length; h += 1) {
+    if (pointInRingInfinitesimal(p, q, mx, my, nx, ny, poly.holes[h])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pointInPolySetInfinitesimal(
+  p: Vec2,
+  q: Vec2,
+  mx: number,
+  my: number,
+  nx: number,
+  ny: number,
+  polys: readonly IndexedPoly[],
+): boolean {
+  for (let i = 0; i < polys.length; i += 1) {
+    if (pointInPolyInfinitesimal(p, q, mx, my, nx, ny, polys[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildIndexedPolys(polys: readonly Vec2[][][]): IndexedPoly[] {
+  const out: IndexedPoly[] = [];
+  for (let p = 0; p < polys.length; p += 1) {
+    const poly = polys[p];
+    if (poly.length === 0) continue;
+    const outerOpen = extractCleanOpenRing(poly[0]);
+    if (outerOpen.length < 3) continue;
+    const outerBBox = ringBBox(outerOpen);
+    const holes: IndexedRing[] = [];
+    for (let h = 1; h < poly.length; h += 1) {
+      const hOpen = extractCleanOpenRing(poly[h]);
+      if (hOpen.length >= 3) {
+        holes.push({ open: hOpen, bbox: ringBBox(hOpen) });
+      }
+    }
+    out.push({
+      outer: { open: outerOpen, bbox: outerBBox },
+      holes,
+      bbox: outerBBox,
+    });
+  }
+  return out;
+}
+
+function addSegmentSplit(seg: PlanSegment, vid: number, vx: number, vy: number): void {
+  if (vid === seg.v0 || vid === seg.v1) return;
+  const dx = seg.x1 - seg.x0;
+  const dy = seg.y1 - seg.y0;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-18) return;
+  const t = ((vx - seg.x0) * dx + (vy - seg.y0) * dy) / lenSq;
+  if (t <= 1e-12 || t >= 1 - 1e-12) return;
+  for (let i = 0; i < seg.splits.length; i += 1) {
+    if (seg.splits[i].vid === vid) return;
+  }
+  seg.splits.push({ t, vid });
+}
+
+function removeCollinearInEditWindow(
+  open: readonly Vec2[],
+  editBBox: BBox,
+): Vec2[] {
+  const n = open.length;
+  if (n <= 3) return open.map((p): Vec2 => [p[0], p[1]]);
+
+  const pad = 1e-4;
+  const pts: Vec2[] = open.map((p): Vec2 => [p[0], p[1]]);
+  let changed = true;
+
+  while (changed && pts.length > 3) {
+    changed = false;
+    const nextPts: Vec2[] = [];
+    const len = pts.length;
+    for (let i = 0; i < len; i += 1) {
+      const prev = pts[(i - 1 + len) % len];
+      const curr = pts[i];
+      const next = pts[(i + 1) % len];
+
+      // NEVER touch or remove any vertex strictly outside the active edit window!
+      if (!pointInBBoxPadded(curr[0], curr[1], editBBox, pad)) {
+        nextPts.push(curr);
+        continue;
+      }
+
+      const d2 = pointToSegmentDistSq(curr, prev, next);
+      if (d2 <= 1e-10) {
+        const dot =
+          (curr[0] - prev[0]) * (next[0] - curr[0]) +
+          (curr[1] - prev[1]) * (next[1] - curr[1]);
+        if (dot >= -1e-10) {
+          changed = true;
+          continue;
+        }
+      }
+      nextPts.push(curr);
+    }
+    if (nextPts.length < 3) break;
+    pts.length = 0;
+    for (let i = 0; i < nextPts.length; i += 1) {
+      pts.push(nextPts[i]);
+    }
+  }
+
+  return pts;
+}
+
+/**
+ * Exact planar-graph vector 2D boolean (`union`: `A ∪ B`, `difference`: `A \ B`)
+ * operating directly on normalized simple MultiPolygons `[outerCW, ...holesCCW]`.
+ *
+ * Guarantees:
+ * - Zero coordinate drift and 100% vertex preservation outside the active edit region;
+ * - Exact shared-border vertices for watertight neighbor union + subtraction;
+ * - Returns `null` ONLY if an unexpected topological/numerical validation fails,
+ *   allowing the caller to fall back cleanly to the local rasterizer.
+ */
+function exactVectorBooleanPolygons(
+  subjectPolys: readonly Vec2[][][],
+  clipPolys: readonly Vec2[][][],
+  op: 'union' | 'difference',
+  minOuterArea: number,
+  minHoleArea: number,
+): Vec2[][][] | null {
+  const subjectEntries = buildIndexedPolys(subjectPolys);
+  const clipEntries = buildIndexedPolys(clipPolys);
+
+  if (subjectEntries.length === 0) {
+    return op === 'union' ? clipPolys.map((p) => p.map((r) => r.map((pt): Vec2 => [pt[0], pt[1]]))) : [];
+  }
+  if (clipEntries.length === 0) {
+    return subjectPolys.map((p) => p.map((r) => r.map((pt): Vec2 => [pt[0], pt[1]])));
+  }
+
+  const clipUnionBBox = unionBBoxes(clipEntries.map((p) => p.bbox));
+
+  // Register all original vertices: subject FIRST so untouched subject coordinates are preserved bit-for-bit
+  const vtable = new SnapVertexTable();
+  const segments: PlanSegment[] = [];
+  let nextRingId = 0;
+
+  const registerPolySet = (entries: readonly IndexedPoly[], setId: 0 | 1): void => {
+    for (let pi = 0; pi < entries.length; pi += 1) {
+      const poly = entries[pi];
+      const allRings: IndexedRing[] = [poly.outer, ...poly.holes];
+      for (let ri = 0; ri < allRings.length; ri += 1) {
+        const ring = allRings[ri];
+        const ringId = nextRingId++;
+        const open = ring.open;
+        const n = open.length;
+        const vids = new Array<number>(n);
+        for (let k = 0; k < n; k += 1) {
+          vids[k] = vtable.getOrAdd(open[k][0], open[k][1]);
+        }
+        for (let k = 0; k < n; k += 1) {
+          const v0 = vids[k];
+          const v1 = vids[(k + 1) % n];
+          if (v0 === v1) continue;
+          const p0 = vtable.coords[v0];
+          const p1 = vtable.coords[v1];
+          segments.push({
+            ringId,
+            polyIndex: pi,
+            setId,
+            v0,
+            v1,
+            x0: p0[0],
+            y0: p0[1],
+            x1: p1[0],
+            y1: p1[1],
+            minX: p0[0] < p1[0] ? p0[0] : p1[0],
+            maxX: p0[0] > p1[0] ? p0[0] : p1[0],
+            minY: p0[1] < p1[1] ? p0[1] : p1[1],
+            maxY: p0[1] > p1[1] ? p0[1] : p1[1],
+            splits: [],
+          });
+        }
+      }
+    }
+  };
+
+  registerPolySet(subjectEntries, 0);
+  registerPolySet(clipEntries, 1);
+
+  const segCount = segments.length;
+  if (segCount === 0) return [];
+
+  // Pass 1: X-sorted sweep segment-segment intersection & collinear endpoint splitting
+  const order = new Array<number>(segCount);
+  for (let i = 0; i < segCount; i += 1) order[i] = i;
+  order.sort((a, b) => segments[a].minX - segments[b].minX);
+
+  for (let i = 0; i < segCount; i += 1) {
+    const ea = segments[order[i]];
+    const rx = ea.x1 - ea.x0;
+    const ry = ea.y1 - ea.y0;
+    const lenRSq = rx * rx + ry * ry;
+    if (lenRSq <= 1e-18) continue;
+    const lenR = Math.sqrt(lenRSq);
+    const tEps = VEC_SNAP_EPS / Math.max(lenR, 1e-9);
+
+    for (let j = i + 1; j < segCount; j += 1) {
+      const eb = segments[order[j]];
+      if (eb.minX > ea.maxX + VEC_SNAP_EPS) break;
+      if (eb.maxY < ea.minY - VEC_SNAP_EPS || eb.minY > ea.maxY + VEC_SNAP_EPS) continue;
+
+      if (
+        ea.ringId === eb.ringId &&
+        (ea.v0 === eb.v0 || ea.v0 === eb.v1 || ea.v1 === eb.v0 || ea.v1 === eb.v1)
+      ) {
+        continue;
+      }
+
+      const sx = eb.x1 - eb.x0;
+      const sy = eb.y1 - eb.y0;
+      const lenSSq = sx * sx + sy * sy;
+      if (lenSSq <= 1e-18) continue;
+      const lenS = Math.sqrt(lenSSq);
+      const uEps = VEC_SNAP_EPS / Math.max(lenS, 1e-9);
+
+      const rxs = rx * sy - ry * sx;
+      if (Math.abs(rxs) > 1e-10 * lenR * lenS) {
+        const qpx = eb.x0 - ea.x0;
+        const qpy = eb.y0 - ea.y0;
+        const t = (qpx * sy - qpy * sx) / rxs;
+        const u = (qpx * ry - qpy * rx) / rxs;
+        if (t >= -tEps && t <= 1 + tEps && u >= -uEps && u <= 1 + uEps) {
+          let vid: number;
+          if (t <= tEps) {
+            vid = ea.v0;
+          } else if (t >= 1 - tEps) {
+            vid = ea.v1;
+          } else if (u <= uEps) {
+            vid = eb.v0;
+          } else if (u >= 1 - uEps) {
+            vid = eb.v1;
+          } else {
+            vid = vtable.getOrAdd(ea.x0 + t * rx, ea.y0 + t * ry);
+          }
+          const pt = vtable.coords[vid];
+          addSegmentSplit(ea, vid, pt[0], pt[1]);
+          addSegmentSplit(eb, vid, pt[0], pt[1]);
+        }
+      } else {
+        // Parallel / collinear: check endpoints of each segment lying on the other
+        const a0: Vec2 = [ea.x0, ea.y0];
+        const a1: Vec2 = [ea.x1, ea.y1];
+        const b0: Vec2 = [eb.x0, eb.y0];
+        const b1: Vec2 = [eb.x1, eb.y1];
+        if (pointToSegmentDistSq(b0, a0, a1) <= VEC_SNAP_EPS_SQ) {
+          addSegmentSplit(ea, eb.v0, eb.x0, eb.y0);
+        }
+        if (pointToSegmentDistSq(b1, a0, a1) <= VEC_SNAP_EPS_SQ) {
+          addSegmentSplit(ea, eb.v1, eb.x1, eb.y1);
+        }
+        if (pointToSegmentDistSq(a0, b0, b1) <= VEC_SNAP_EPS_SQ) {
+          addSegmentSplit(eb, ea.v0, ea.x0, ea.y0);
+        }
+        if (pointToSegmentDistSq(a1, b0, b1) <= VEC_SNAP_EPS_SQ) {
+          addSegmentSplit(eb, ea.v1, ea.x1, ea.y1);
+        }
+      }
+    }
+  }
+
+  // Pass 2: Snap-rounding vertex-on-segment consistency pass (only for segments overlapping
+  // clipUnionBBox or another subject polygon's bbox — untouched far-coast segments are skipped!)
+  const hasMultipleSubjects = subjectEntries.length > 1;
+  const activeSegIndices: number[] = [];
+  const activeBoxes: BBox[] = [clipUnionBBox];
+
+  for (let i = 0; i < segCount; i += 1) {
+    const seg = segments[i];
+    const segBox: BBox = [seg.minX, seg.minY, seg.maxX, seg.maxY];
+    let active = seg.setId === 1 || seg.splits.length > 0 || bboxesOverlap(segBox, clipUnionBBox, VEC_SNAP_EPS * 4);
+    if (!active && hasMultipleSubjects) {
+      for (let pi = 0; pi < subjectEntries.length; pi += 1) {
+        if (pi === seg.polyIndex) continue;
+        if (bboxesOverlap(segBox, subjectEntries[pi].bbox, VEC_SNAP_EPS * 4)) {
+          active = true;
+          activeBoxes.push(subjectEntries[pi].bbox);
+          break;
+        }
+      }
+    }
+    if (active) {
+      activeSegIndices.push(i);
+    }
+  }
+
+  if (activeSegIndices.length > 0) {
+    const activeRegionBBox = unionBBoxes(activeBoxes);
+    const activeVids: number[] = [];
+    for (let vid = 0; vid < vtable.coords.length; vid += 1) {
+      const pt = vtable.coords[vid];
+      if (pointInBBoxPadded(pt[0], pt[1], activeRegionBBox, VEC_SNAP_EPS * 4)) {
+        activeVids.push(vid);
+      }
+    }
+    activeVids.sort((a, b) => vtable.coords[a][0] - vtable.coords[b][0]);
+
+    for (let ai = 0; ai < activeSegIndices.length; ai += 1) {
+      const seg = segments[activeSegIndices[ai]];
+      const sMinX = seg.minX - VEC_SNAP_EPS;
+      const sMaxX = seg.maxX + VEC_SNAP_EPS;
+      const sMinY = seg.minY - VEC_SNAP_EPS;
+      const sMaxY = seg.maxY + VEC_SNAP_EPS;
+      const a0: Vec2 = [seg.x0, seg.y0];
+      const a1: Vec2 = [seg.x1, seg.y1];
+
+      // Binary search first vertex with x >= sMinX
+      let lo = 0;
+      let hi = activeVids.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (vtable.coords[activeVids[mid]][0] < sMinX) lo = mid + 1;
+        else hi = mid;
+      }
+
+      for (let k = lo; k < activeVids.length; k += 1) {
+        const vid = activeVids[k];
+        const pt = vtable.coords[vid];
+        if (pt[0] > sMaxX) break;
+        if (pt[1] < sMinY || pt[1] > sMaxY) continue;
+        if (vid === seg.v0 || vid === seg.v1) continue;
+        if (pointToSegmentDistSq(pt, a0, a1) <= VEC_SNAP_EPS_SQ) {
+          addSegmentSplit(seg, vid, pt[0], pt[1]);
+        }
+      }
+    }
+  }
+
+  // Subdivide into unique undirected atomic edges
+  interface AtomicEdge {
+    u: number;
+    v: number;
+    fastSubjectKeep: boolean;
+  }
+  const stride = vtable.coords.length + 1;
+  const edgeMap = new Map<number, AtomicEdge>();
+
+  for (let i = 0; i < segCount; i += 1) {
+    const seg = segments[i];
+    let chain: number[];
+    if (seg.splits.length === 0) {
+      chain = [seg.v0, seg.v1];
+    } else {
+      seg.splits.sort((a, b) => a.t - b.t);
+      chain = [seg.v0];
+      for (let s = 0; s < seg.splits.length; s += 1) {
+        const sv = seg.splits[s].vid;
+        if (sv !== chain[chain.length - 1]) {
+          chain.push(sv);
+        }
+      }
+      if (seg.v1 !== chain[chain.length - 1]) {
+        chain.push(seg.v1);
+      }
+    }
+
+    const canBeFastSubject = seg.setId === 0 && seg.splits.length === 0;
+
+    for (let k = 0; k < chain.length - 1; k += 1) {
+      const u = chain[k];
+      const v = chain[k + 1];
+      if (u === v) continue;
+      const loV = u < v ? u : v;
+      const hiV = u < v ? v : u;
+      const key = loV * stride + hiV;
+      const existing = edgeMap.get(key);
+      if (existing) {
+        // Shared edge between >=2 segments must go through exact side classification
+        existing.fastSubjectKeep = false;
+      } else {
+        let fastKeep = false;
+        if (canBeFastSubject) {
+          const pu = vtable.coords[u];
+          const pv = vtable.coords[v];
+          const mx = (pu[0] + pv[0]) * 0.5;
+          const my = (pu[1] + pv[1]) * 0.5;
+          if (!pointInBBoxPadded(mx, my, clipUnionBBox, VEC_SNAP_EPS * 8)) {
+            fastKeep = true;
+            if (hasMultipleSubjects) {
+              for (let pi = 0; pi < subjectEntries.length; pi += 1) {
+                if (pi === seg.polyIndex) continue;
+                if (pointInBBoxPadded(mx, my, subjectEntries[pi].bbox, VEC_SNAP_EPS * 8)) {
+                  fastKeep = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        edgeMap.set(key, { u, v, fastSubjectKeep: fastKeep });
+      }
+    }
+  }
+
+  // Classify each atomic edge's left & right sides and emit directed boundary edges
+  // (solid interior strictly on RIGHT side of every emitted directed edge u -> v)
+  interface DirEdge {
+    from: number;
+    to: number;
+    angle: number;
+    used: boolean;
+  }
+  const outAdj = new Map<number, DirEdge[]>();
+  const inDeg = new Map<number, number>();
+  const outDeg = new Map<number, number>();
+  let totalDirEdges = 0;
+
+  const pushDirEdge = (from: number, to: number): void => {
+    const pf = vtable.coords[from];
+    const pt = vtable.coords[to];
+    const edge: DirEdge = {
+      from,
+      to,
+      angle: Math.atan2(pt[1] - pf[1], pt[0] - pf[0]),
+      used: false,
+    };
+    const list = outAdj.get(from);
+    if (list) list.push(edge);
+    else outAdj.set(from, [edge]);
+    outDeg.set(from, (outDeg.get(from) ?? 0) + 1);
+    inDeg.set(to, (inDeg.get(to) ?? 0) + 1);
+    totalDirEdges += 1;
+  };
+
+  for (const edge of edgeMap.values()) {
+    if (edge.fastSubjectKeep) {
+      pushDirEdge(edge.u, edge.v);
+      continue;
+    }
+
+    const p = vtable.coords[edge.u];
+    const q = vtable.coords[edge.v];
+    const dx = q[0] - p[0];
+    const dy = q[1] - p[1];
+    const len = Math.hypot(dx, dy);
+    if (len <= 1e-9) continue;
+
+    const mx = (p[0] + q[0]) * 0.5;
+    const my = (p[1] + q[1]) * 0.5;
+    const invLen = 1 / len;
+    const nRx = -dy * invLen;
+    const nRy = dx * invLen;
+    const nLx = dy * invLen;
+    const nLy = -dx * invLen;
+
+    const rInA = pointInPolySetInfinitesimal(p, q, mx, my, nRx, nRy, subjectEntries);
+    const lInA = pointInPolySetInfinitesimal(p, q, mx, my, nLx, nLy, subjectEntries);
+    const rInB = pointInPolySetInfinitesimal(p, q, mx, my, nRx, nRy, clipEntries);
+    const lInB = pointInPolySetInfinitesimal(p, q, mx, my, nLx, nLy, clipEntries);
+
+    const rIn = op === 'union' ? rInA || rInB : rInA && !rInB;
+    const lIn = op === 'union' ? lInA || lInB : lInA && !lInB;
+
+    if (rIn && !lIn) {
+      pushDirEdge(edge.u, edge.v);
+    } else if (lIn && !rIn) {
+      pushDirEdge(edge.v, edge.u);
+    }
+  }
+
+  if (totalDirEdges === 0) {
+    return [];
+  }
+
+  // Verify strict Eulerian balance at every boundary vertex before tracing
+  for (const [vid, od] of outDeg.entries()) {
+    if ((inDeg.get(vid) ?? 0) !== od) {
+      return null;
+    }
+  }
+  for (const [vid, id] of inDeg.entries()) {
+    if ((outDeg.get(vid) ?? 0) !== id) {
+      return null;
+    }
+  }
+
+  // Trace all directed boundary edges into strictly vertex-simple closed loops using
+  // Rightmost-Turn (hug solid interior) + stack-based simple-cycle popping
+  const simpleLoops: number[][] = [];
+  const maxTotalSteps = totalDirEdges * 2 + 16;
+
+  for (const [startVid, startEdges] of outAdj.entries()) {
+    for (let ei = 0; ei < startEdges.length; ei += 1) {
+      const firstEdge = startEdges[ei];
+      if (firstEdge.used) continue;
+
+      firstEdge.used = true;
+      const pathVids: number[] = [startVid, firstEdge.to];
+      const posInPath = new Map<number, number>();
+      posInPath.set(startVid, 0);
+
+      let prevVid = startVid;
+      let currVid = firstEdge.to;
+      let steps = 1;
+
+      while (steps < maxTotalSteps) {
+        // Check if currVid closes a simple sub-loop
+        const existingIdx = posInPath.get(currVid);
+        if (existingIdx !== undefined) {
+          const loop = pathVids.slice(existingIdx, pathVids.length - 1);
+          if (loop.length >= 3) {
+            simpleLoops.push(loop);
+          }
+          for (let rm = existingIdx + 1; rm < pathVids.length - 1; rm += 1) {
+            posInPath.delete(pathVids[rm]);
+          }
+          pathVids.length = existingIdx + 1;
+          if (existingIdx === 0) {
+            break;
+          }
+          prevVid = pathVids[existingIdx - 1];
+        } else {
+          posInPath.set(currVid, pathVids.length - 1);
+        }
+
+        const candidates = outAdj.get(currVid);
+        if (!candidates || candidates.length === 0) {
+          return null;
+        }
+
+        const pPrev = vtable.coords[prevVid];
+        const pCurr = vtable.coords[currVid];
+        const backAngle = Math.atan2(pPrev[1] - pCurr[1], pPrev[0] - pCurr[0]);
+
+        let bestEdge: DirEdge | null = null;
+        let bestCcwDelta = Infinity;
+
+        for (let ci = 0; ci < candidates.length; ci += 1) {
+          const cand = candidates[ci];
+          if (cand.used) continue;
+          let ccwDelta = (backAngle - cand.angle) % TWO_PI;
+          if (ccwDelta <= 1e-12) ccwDelta += TWO_PI;
+          if (ccwDelta < bestCcwDelta) {
+            bestCcwDelta = ccwDelta;
+            bestEdge = cand;
+          }
+        }
+
+        if (!bestEdge) {
+          return null;
+        }
+
+        bestEdge.used = true;
+        prevVid = currVid;
+        currVid = bestEdge.to;
+        pathVids.push(currVid);
+        steps += 1;
+      }
+    }
+  }
+
+  // Partition into CW outers (> 0) and CCW holes (< 0), cleaning collinear splits ONLY in clipUnionBBox
+  interface VectorOuter {
+    open: Vec2[];
+    indexed: IndexedRing;
+    area: number;
+    holes: Vec2[][];
+  }
+  interface VectorHole {
+    open: Vec2[];
+    area: number;
+    probeP: Vec2;
+    probeQ: Vec2;
+    probeMx: number;
+    probeMy: number;
+    probeNLx: number;
+    probeNLy: number;
+  }
+
+  const outers: VectorOuter[] = [];
+  const holes: VectorHole[] = [];
+
+  for (let li = 0; li < simpleLoops.length; li += 1) {
+    const vids = simpleLoops[li];
+    const rawPts: Vec2[] = new Array(vids.length);
+    for (let k = 0; k < vids.length; k += 1) {
+      const c = vtable.coords[vids[k]];
+      rawPts[k] = [c[0], c[1]];
+    }
+    const cleaned = removeCollinearInEditWindow(rawPts, clipUnionBBox);
+    if (cleaned.length < 3) continue;
+
+    if (ringHasProperSelfIntersection(cleaned)) {
+      return null;
+    }
+
+    const area = signedRingArea(cleaned);
+    if (area > MIN_RING_AREA_EPS) {
+      outers.push({
+        open: cleaned,
+        indexed: { open: cleaned, bbox: ringBBox(cleaned) },
+        area,
+        holes: [],
+      });
+    } else if (area < -MIN_RING_AREA_EPS) {
+      // Pick longest edge midpoint + left normal (points strictly into hole void)
+      let bestEdgeIdx = 0;
+      let bestLenSq = -1;
+      for (let k = 0; k < cleaned.length; k += 1) {
+        const a = cleaned[k];
+        const b = cleaned[(k + 1) % cleaned.length];
+        const d2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
+        if (d2 > bestLenSq) {
+          bestLenSq = d2;
+          bestEdgeIdx = k;
+        }
+      }
+      const pa = cleaned[bestEdgeIdx];
+      const pb = cleaned[(bestEdgeIdx + 1) % cleaned.length];
+      const len = Math.sqrt(Math.max(1e-18, bestLenSq));
+      const dx = pb[0] - pa[0];
+      const dy = pb[1] - pa[1];
+      holes.push({
+        open: cleaned,
+        area: Math.abs(area),
+        probeP: pa,
+        probeQ: pb,
+        probeMx: (pa[0] + pb[0]) * 0.5,
+        probeMy: (pa[1] + pb[1]) * 0.5,
+        probeNLx: dy / len,
+        probeNLy: -dx / len,
+      });
+    }
+  }
+
+  if (outers.length === 0) {
+    return [];
+  }
+
+  outers.sort((a, b) => b.area - a.area);
+
+  // Assign each CCW hole to its smallest enclosing CW outer ring
+  for (let hi = 0; hi < holes.length; hi += 1) {
+    const hole = holes[hi];
+    if (hole.area < minHoleArea) continue;
+
+    let bestOuterIdx = -1;
+    let bestOuterArea = Infinity;
+    for (let oi = 0; oi < outers.length; oi += 1) {
+      const outer = outers[oi];
+      if (outer.area <= hole.area || outer.area >= bestOuterArea) continue;
+      if (
+        pointInRingInfinitesimal(
+          hole.probeP,
+          hole.probeQ,
+          hole.probeMx,
+          hole.probeMy,
+          hole.probeNLx,
+          hole.probeNLy,
+          outer.indexed,
+        )
+      ) {
+        bestOuterArea = outer.area;
+        bestOuterIdx = oi;
+      }
+    }
+    if (bestOuterIdx >= 0) {
+      outers[bestOuterIdx].holes.push(hole.open);
+    }
+  }
+
+  // Close all surviving rings and filter by net area
+  const result: Vec2[][][] = [];
+  for (let oi = 0; oi < outers.length; oi += 1) {
+    const item = outers[oi];
+    if (item.area < minOuterArea) continue;
+
+    const closedOuter = item.open.map((pt): Vec2 => [pt[0], pt[1]]);
+    closedOuter.push([closedOuter[0][0], closedOuter[0][1]]);
+
+    const rings: Vec2[][] = [closedOuter];
+    let holesAreaSum = 0;
+
+    for (let hi = 0; hi < item.holes.length; hi += 1) {
+      const hOpen = item.holes[hi];
+      const hArea = Math.abs(signedRingArea(hOpen));
+      if (hArea < minHoleArea) continue;
+      const closedHole = hOpen.map((pt): Vec2 => [pt[0], pt[1]]);
+      closedHole.push([closedHole[0][0], closedHole[0][1]]);
+      rings.push(closedHole);
+      holesAreaSum += hArea;
+    }
+
+    if (item.area - holesAreaSum < minOuterArea) continue;
+    result.push(rings);
+  }
+
+  return result;
+}
+
+/* -------------------------------------------------------------------------- */
 /* 6. Public Boolean Operations: Union (`mergeRealmPolygons`) & Difference    */
 /* -------------------------------------------------------------------------- */
 
@@ -1275,9 +2147,10 @@ function masksTouchOrOverlap(
 /**
  * Merges `incomingPolygon` into `existingPolygons` for the same realm:
  * - Disjoint exclaves whose bounding boxes do not overlap/touch the merge cluster are
- *   preserved untouched (winding-normalized only, zero rasterization loss).
- * - Overlapping or touching polygons + `incomingPolygon` are fused via Union in a local
- *   tight-bbox `Uint8Array` raster mask, yielding clean closed CW outer rings and CCW holes.
+ *   preserved untouched (winding-normalized only, zero modification).
+ * - Overlapping or touching polygons + `incomingPolygon` are fused via exact planar-graph
+ *   vector union (100% zero drift outside the edit window, watertight shared borders),
+ *   falling back to the local rasterizer only on extreme degenerate pathology.
  */
 export function mergeRealmPolygons(
   existingPolygons: readonly PolygonRings[],
@@ -1347,11 +2220,39 @@ export function mergeRealmPolygons(
     }
   }
 
-  // Fast path: no existing polygon's bbox intersects/touches incoming -> zero rasterization
+  // Fast path: no existing polygon's bbox intersects/touches incoming -> zero work
   if (clusterPolys.length === 0) {
     return [...preserved, normIncoming];
   }
 
+  let minInputArea = Math.abs(signedRingArea(normIncoming[0]));
+  for (let i = 0; i < clusterPolys.length; i += 1) {
+    const a = Math.abs(signedRingArea(clusterPolys[i][0]));
+    if (a < minInputArea) minInputArea = a;
+  }
+
+  const explicitMinArea =
+    options?.minArea !== undefined && Number.isFinite(options.minArea)
+      ? Math.max(0, options.minArea)
+      : undefined;
+  const minOuterArea =
+    explicitMinArea ?? Math.max(MIN_RING_AREA_EPS, Math.min(DEFAULT_MIN_AREA, minInputArea * 0.1));
+  const minHoleArea =
+    explicitMinArea ?? Math.max(MIN_RING_AREA_EPS, Math.min(DEFAULT_MIN_AREA, minInputArea * 0.05));
+
+  // Primary path: exact planar-graph vector union (zero drift outside edit window, watertight seams)
+  const vectorMerged = exactVectorBooleanPolygons(
+    clusterPolys,
+    [normIncoming],
+    'union',
+    minOuterArea,
+    minHoleArea,
+  );
+  if (vectorMerged !== null && vectorMerged.length > 0) {
+    return [...preserved, ...vectorMerged];
+  }
+
+  // Safety fallback: local tight-bbox raster mask union
   const combinedBBox = unionBBoxes(clusterBBoxes);
   const grid = createLocalRasterGrid(combinedBBox, maxGridDim);
   if (!grid) {
@@ -1371,8 +2272,6 @@ export function mergeRealmPolygons(
   }
   rasterizePolygonIntoMask(normIncoming, grid, incomingMask, rowBuf);
 
-  // If bboxes overlapped (e.g. island inside a U-shape bay) without pixels actually
-  // touching or overlapping, preserve every polygon losslessly without rasterization.
   if (
     !existingSelfOverlap &&
     !masksTouchOrOverlap(existingMask, incomingMask, grid.gridW, grid.gridH)
@@ -1380,25 +2279,9 @@ export function mergeRealmPolygons(
     return [...preserved, ...clusterPolys, normIncoming];
   }
 
-  // Union mask (existingMask |= incomingMask)
   for (let i = 0; i < totalPixels; i += 1) {
     existingMask[i] |= incomingMask[i];
   }
-
-  let minInputArea = Math.abs(signedRingArea(normIncoming[0]));
-  for (let i = 0; i < clusterPolys.length; i += 1) {
-    const a = Math.abs(signedRingArea(clusterPolys[i][0]));
-    if (a < minInputArea) minInputArea = a;
-  }
-
-  const explicitMinArea =
-    options?.minArea !== undefined && Number.isFinite(options.minArea)
-      ? Math.max(0, options.minArea)
-      : undefined;
-  const minOuterArea =
-    explicitMinArea ?? Math.max(MIN_RING_AREA_EPS, Math.min(DEFAULT_MIN_AREA, minInputArea * 0.1));
-  const minHoleArea =
-    explicitMinArea ?? Math.max(MIN_RING_AREA_EPS, Math.min(DEFAULT_MIN_AREA, minInputArea * 0.05));
 
   const fused = extractPolygonsFromMask(
     existingMask,
@@ -1417,10 +2300,10 @@ export function mergeRealmPolygons(
 
 /**
  * Subtracts `cutterPolygons` from `targetPolygons` (Difference: `target \ cutter`):
- * - Target polygons whose bounding boxes do not overlap any cutter (or whose raster masks
- *   have 0 erased pixels) are preserved losslessly (same reference from normalized targets).
- * - Intersecting targets are carved in a tight local-bbox `Uint8Array` raster mask
- *   (`targetMask & ~cutterMask`), dropping debris below `minArea` (default `1.0`).
+ * - Target polygons whose bounding boxes do not overlap any cutter are preserved losslessly.
+ * - Intersecting targets are carved via exact planar-graph vector difference
+ *   (100% zero drift outside the cutter window, watertight shared borders, dropping
+ *   debris below `minArea`), with the local rasterizer as safety fallback only.
  * - Returns `[]` when `targetPolygons` are completely engulfed by `cutterPolygons`.
  */
 export function subtractRealmOverlap(
@@ -1476,7 +2359,22 @@ export function subtractRealmOverlap(
       continue;
     }
 
-    // Use target's own tight bbox because (target \ cutter) is always a subset of target
+    // Primary path: exact planar-graph vector difference
+    const vectorCarved = exactVectorBooleanPolygons(
+      [target],
+      overlappingCutters,
+      'difference',
+      minArea,
+      minArea,
+    );
+    if (vectorCarved !== null) {
+      for (let k = 0; k < vectorCarved.length; k += 1) {
+        result.push(vectorCarved[k]);
+      }
+      continue;
+    }
+
+    // Safety fallback: local tight-bbox raster mask subtraction
     const grid = createLocalRasterGrid(targetBBox, maxGridDim);
     if (!grid) {
       continue;
@@ -1505,13 +2403,11 @@ export function subtractRealmOverlap(
       }
     }
 
-    // No actual overlap inside target's area -> preserve original target losslessly
     if (removedPixels === 0) {
       result.push(target);
       continue;
     }
 
-    // Completely swallowed by cutter -> emit nothing
     if (remainingPixels === 0) {
       continue;
     }
