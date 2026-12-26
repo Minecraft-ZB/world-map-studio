@@ -25,9 +25,11 @@ import {
   tracePolygonRing,
 } from './shared';
 import {
+  blendHexColors,
   getBathymetryZonePalette,
   getDerivedTerrainCache,
   resolveCellBathymetryZone,
+  resolveContinuousHypsometricColor,
   resolveHypsometricLandColor,
 } from './terrainPalettes';
 
@@ -759,17 +761,52 @@ function drawLandAndBiomes(
   // Clip all interior biome/hypsometric polygons, farmland furrows, NW hillshade, contours, and paper grain inside coastlines
   ctx.clip();
 
+  const derived = getDerivedTerrainCache(scene);
+  const sea = scene.seaLevel;
+  const elevRange = Math.max(0.15, 1 - sea);
+
+  // Subtle continuous hypsometric tint blend strength for standard land biomes
+  // (keeps tracing-overlay ultra-clean while giving parchment/modern/dark immediate 3D elevation warmth)
+  const standardHypsoBlend =
+    theme.id === 'modern-atlas'
+      ? 0.34
+      : theme.id === 'dark-tactical'
+        ? 0.28
+        : theme.id === 'parchment-fantasy'
+          ? 0.25
+          : 0.08;
+
+  const resolveCellLandFill = (cell: RenderedBiomeCell): string => {
+    if (hypsometricOn) {
+      return resolveContinuousHypsometricColor(cell.elevation, sea, theme);
+    }
+    const baseColor =
+      cell.biome === 'farmland' && !showFarmland
+        ? theme.biomes.grassland
+        : (theme.biomes[cell.biome] ?? theme.land.base);
+    if (standardHypsoBlend <= 0.01) return baseColor;
+    const hypsoTint = resolveContinuousHypsometricColor(cell.elevation, sea, theme);
+    // Keep snow peaks luminous and desert/farmland hues distinctive while gently warming/shading elevation
+    const biomeBlendMult =
+      cell.biome === 'snow'
+        ? 0.14
+        : cell.biome === 'desert' || cell.biome === 'farmland'
+          ? 0.52
+          : 1.0;
+    const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
+    const weight = standardHypsoBlend * biomeBlendMult * (0.72 + 0.42 * rel);
+    return blendHexColors(baseColor, hypsoTint, clamp(weight, 0, 0.48));
+  };
+
   if ((visibility.biomes || hypsometricOn) && scene.cells.length > 0) {
+    const resolvedCellColors: string[] = new Array(scene.cells.length);
     for (let i = 0; i < scene.cells.length; i += 1) {
       const cell = scene.cells[i];
       if (!cell.isLand || cell.isLake || cell.polygon.length < 3) continue;
       if (clipBounds && !isPointInPaddedBounds(cell.center, clipBounds, cellPad)) continue;
 
-      const color = hypsometricOn
-        ? resolveHypsometricLandColor(cell.elevation, scene.seaLevel, theme)
-        : cell.biome === 'farmland' && !showFarmland
-          ? theme.biomes.grassland
-          : (theme.biomes[cell.biome] ?? theme.land.base);
+      const color = resolveCellLandFill(cell);
+      resolvedCellColors[i] = color;
       ctx.beginPath();
       tracePolygonRing(ctx, cell.polygon);
       ctx.fillStyle = color;
@@ -778,6 +815,67 @@ function drawLandAndBiomes(
       ctx.strokeStyle = color;
       ctx.lineWidth = 0.7;
       ctx.stroke();
+    }
+
+    // Soft Feathered Biome Transition Pass: dissolves hard Voronoi hex borders between contrasting
+    // biomes (especially snow caps, tundra, desert, and forests) into painterly atlas transitions
+    if (!hypsometricOn && derived.biomeBoundaryEdges.length > 0) {
+      const avgSp = clamp(derived.avgCellSpacing, 12, 48);
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      for (let e = 0; e < derived.biomeBoundaryEdges.length; e += 1) {
+        const edge = derived.biomeBoundaryEdges[e];
+        if (
+          clipBounds &&
+          !isPointInPaddedBounds(edge.a, clipBounds, cellPad) &&
+          !isPointInPaddedBounds(edge.b, clipBounds, cellPad)
+        ) {
+          continue;
+        }
+        const cellA = scene.cells[edge.cellIdxA];
+        const cellB = scene.cells[edge.cellIdxB];
+        if (!cellA || !cellB) continue;
+        const colA = resolvedCellColors[edge.cellIdxA] ?? resolveCellLandFill(cellA);
+        const colB = resolvedCellColors[edge.cellIdxB] ?? resolveCellLandFill(cellB);
+        const midColor = blendHexColors(colA, colB, 0.5);
+
+        if (edge.isSnowEdge) {
+          // Multi-layer contour-aligned snow-cap feathering: eliminates jarring jagged white hex blocks
+          const nonSnowColor = cellA.biome === 'snow' ? colB : colA;
+          const snowColor = cellA.biome === 'snow' ? colA : colB;
+          const softSkirt = blendHexColors(nonSnowColor, snowColor, 0.42);
+          const frostRim = blendHexColors(nonSnowColor, snowColor, 0.68);
+
+          ctx.beginPath();
+          ctx.moveTo(edge.a[0], edge.a[1]);
+          ctx.lineTo(edge.b[0], edge.b[1]);
+          ctx.strokeStyle = softSkirt;
+          ctx.globalAlpha = theme.isDark ? 0.34 : 0.4;
+          ctx.lineWidth = avgSp * 0.54;
+          ctx.stroke();
+
+          ctx.strokeStyle = frostRim;
+          ctx.globalAlpha = theme.isDark ? 0.38 : 0.46;
+          ctx.lineWidth = avgSp * 0.28;
+          ctx.stroke();
+        } else {
+          // Painterly feathered edge blend between contrasting forests, deserts, tundra, grasslands, mountains
+          ctx.beginPath();
+          ctx.moveTo(edge.a[0], edge.a[1]);
+          ctx.lineTo(edge.b[0], edge.b[1]);
+          ctx.strokeStyle = midColor;
+          ctx.globalAlpha = theme.isDark ? 0.28 : 0.34;
+          ctx.lineWidth = avgSp * 0.38;
+          ctx.stroke();
+
+          ctx.globalAlpha = theme.isDark ? 0.32 : 0.38;
+          ctx.lineWidth = avgSp * 0.19;
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
     // Warm wheat-gold / soft-green plowed field stripe textures on `'farmland'` biome cells
@@ -795,36 +893,37 @@ function drawLandAndBiomes(
 
   // Northwest (315°) directional Voronoi hillshade + hypsometric relief
   const effectiveHillshadeOpacity = hypsometricOn
-    ? Math.max(theme.land.hillshadeOpacity, 0.26)
-    : theme.land.hillshadeOpacity;
+    ? Math.max(theme.land.hillshadeOpacity, 0.3)
+    : theme.id === 'tracing-overlay'
+      ? theme.land.hillshadeOpacity
+      : Math.max(theme.land.hillshadeOpacity, 0.24);
   if (
     (visibility.terrain || hypsometricOn) &&
     effectiveHillshadeOpacity > 0 &&
     scene.cells.length > 0
   ) {
-    const derived = getDerivedTerrainCache(scene);
-    const sea = scene.seaLevel;
-    const elevRange = Math.max(0.15, 1 - sea);
     const baseReliefMult =
       theme.id === 'modern-atlas'
-        ? 1.42
+        ? 1.52
         : theme.id === 'dark-tactical'
-          ? 1.15
-          : 1.05;
-    const reliefMult = hypsometricOn ? baseReliefMult * 1.32 : baseReliefMult;
+          ? 1.24
+          : theme.id === 'parchment-fantasy'
+            ? 1.28
+            : 1.0;
+    const reliefMult = hypsometricOn ? baseReliefMult * 1.26 : baseReliefMult;
 
     const litColor =
       theme.id === 'dark-tactical'
-        ? 'rgba(125, 211, 252, 0.32)'
+        ? 'rgba(148, 218, 255, 0.34)'
         : theme.id === 'modern-atlas'
-          ? 'rgba(255, 252, 236, 0.58)'
-          : 'rgba(255, 248, 224, 0.44)';
+          ? 'rgba(255, 253, 240, 0.62)'
+          : 'rgba(255, 249, 226, 0.5)';
     const shadowColor =
       theme.id === 'dark-tactical'
-        ? 'rgba(2, 6, 18, 0.62)'
+        ? 'rgba(2, 6, 18, 0.66)'
         : theme.id === 'modern-atlas'
-          ? 'rgba(36, 48, 60, 0.46)'
-          : 'rgba(78, 54, 32, 0.38)';
+          ? 'rgba(34, 48, 64, 0.48)'
+          : 'rgba(72, 48, 28, 0.4)';
 
     for (let i = 0; i < scene.cells.length; i += 1) {
       const cell = scene.cells[i];
@@ -833,14 +932,14 @@ function drawLandAndBiomes(
 
       const shade = derived.hillshade[i] ?? 0;
       const absShade = Math.abs(shade);
-      if (absShade > 0.04) {
+      if (absShade > 0.03) {
         ctx.beginPath();
         tracePolygonRing(ctx, cell.polygon);
         ctx.fillStyle = shade > 0 ? litColor : shadowColor;
         ctx.globalAlpha = clamp(
           effectiveHillshadeOpacity * absShade * reliefMult,
           0,
-          hypsometricOn ? 0.68 : 0.62,
+          hypsometricOn ? 0.68 : 0.6,
         );
         ctx.fill();
       } else {

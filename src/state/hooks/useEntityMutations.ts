@@ -557,11 +557,13 @@ export function useEntityMutations(
         setAiAutoState((prev) => ({ ...prev, running: false, progress: null }));
       }
       const cleanSeed = seed.trim() || generateRandomSeed();
+      const activeEra: EraPresetId = docRef.current.view.eraPreset ?? 'fantasy';
       const nextDoc = generateDocument(cleanSeed, params, {
         themeId: docRef.current.view.themeId,
+        eraPreset: activeEra,
       });
       nextDoc.view.layerVisibility = { ...docRef.current.view.layerVisibility };
-      nextDoc.view.eraPreset = docRef.current.view.eraPreset ?? 'fantasy';
+      nextDoc.view.eraPreset = activeEra;
       const nextScene = buildRenderScene(nextDoc);
       highlightsRef.current = new Set();
       highlightColorsRef.current = new Map();

@@ -21,7 +21,11 @@ import type {
   TransientOverlayPin,
   Vec2,
 } from '../schema';
-import { drawAirplaneGlyph } from './drawRoutes';
+import {
+  drawAirplaneGlyph,
+  drawAirshipCompassGlyph,
+  resolveAirLaneVisualStyle,
+} from './drawRoutes';
 import {
   formatScaleNumber,
   getZoomLodTier,
@@ -898,6 +902,12 @@ function drawHillSymbol(
   ctx.restore();
 }
 
+/**
+ * Strict micro-tree scale ratio (`0.40`, calibrated inside the `35%–45%` target window)
+ * ensuring NO individual tree symbol ever exceeds settlement / capital icon scale.
+ */
+export const MICRO_TREE_ICON_SCALE_RATIO = 0.4;
+
 function drawPineTreeSymbol(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -906,17 +916,24 @@ function drawPineTreeSymbol(
   variant: number,
   theme: ThemeTokens,
 ): void {
+  // Micro-scaled cluster of 5 tiny tapered conifer spires (each spire ~40% of legacy size)
+  const tUnit = size * MICRO_TREE_ICON_SCALE_RATIO;
+  const spread = size * 0.62;
   const offsets: Array<[number, number, number]> =
     variant % 2 === 0
       ? [
-          [-size * 0.4, size * 0.08, 0.78],
-          [size * 0.38, size * 0.12, 0.74],
-          [0, -size * 0.02, 1.02],
+          [-spread * 0.62, -spread * 0.16, 0.88],
+          [spread * 0.12, -spread * 0.24, 0.96],
+          [spread * 0.66, -spread * 0.08, 0.82],
+          [-spread * 0.24, spread * 0.22, 1.04],
+          [spread * 0.36, spread * 0.26, 0.92],
         ]
       : [
-          [-size * 0.28, size * 0.08, 0.82],
-          [size * 0.24, -size * 0.02, 0.96],
-          [size * 0.52, size * 0.14, 0.66],
+          [-spread * 0.56, -spread * 0.22, 0.92],
+          [spread * 0.26, -spread * 0.2, 0.86],
+          [-spread * 0.12, spread * 0.04, 1.06],
+          [-spread * 0.64, spread * 0.24, 0.8],
+          [spread * 0.52, spread * 0.22, 0.94],
         ];
 
   ctx.save();
@@ -926,53 +943,53 @@ function drawPineTreeSymbol(
   for (const [ox, oy, s] of offsets) {
     const cx = x + ox;
     const cy = y + oy;
-    const th = size * 0.94 * s;
-    const tw = size * 0.42 * s;
+    const th = tUnit * 1.12 * s;
+    const tw = tUnit * 0.46 * s;
 
     ctx.beginPath();
     ctx.moveTo(cx, cy - th);
-    ctx.lineTo(cx - tw, cy - th * 0.15);
-    ctx.lineTo(cx - tw * 0.52, cy - th * 0.15);
-    ctx.lineTo(cx - tw * 1.08, cy + th * 0.22);
-    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
-    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
-    ctx.lineTo(cx + tw, cy - th * 0.15);
+    ctx.lineTo(cx - tw, cy - th * 0.18);
+    ctx.lineTo(cx - tw * 0.52, cy - th * 0.18);
+    ctx.lineTo(cx - tw * 1.06, cy + th * 0.24);
+    ctx.lineTo(cx + tw * 1.06, cy + th * 0.24);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.18);
+    ctx.lineTo(cx + tw, cy - th * 0.18);
     ctx.closePath();
 
     ctx.fillStyle = theme.features.treeFill;
-    ctx.globalAlpha = theme.isDark ? 0.82 : 0.78;
+    ctx.globalAlpha = theme.isDark ? 0.84 : 0.8;
     ctx.fill();
 
-    // Shaded eastern conifer spire facet for crisp needle-leaf volume
+    // Shaded eastern conifer spire facet
     ctx.beginPath();
     ctx.moveTo(cx, cy - th);
-    ctx.lineTo(cx + tw, cy - th * 0.15);
-    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
-    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
-    ctx.lineTo(cx, cy + th * 0.22);
+    ctx.lineTo(cx + tw, cy - th * 0.18);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.18);
+    ctx.lineTo(cx + tw * 1.06, cy + th * 0.24);
+    ctx.lineTo(cx, cy + th * 0.24);
     ctx.closePath();
     ctx.fillStyle = theme.features.treeStroke;
-    ctx.globalAlpha = theme.isDark ? 0.22 : 0.18;
+    ctx.globalAlpha = theme.isDark ? 0.24 : 0.2;
     ctx.fill();
 
     ctx.strokeStyle = theme.features.treeStroke;
-    ctx.globalAlpha = 0.88;
-    ctx.lineWidth = Math.max(0.7, size * 0.075);
+    ctx.globalAlpha = 0.84;
+    ctx.lineWidth = Math.max(0.55, tUnit * 0.12);
     ctx.beginPath();
     ctx.moveTo(cx, cy - th);
-    ctx.lineTo(cx - tw, cy - th * 0.15);
-    ctx.lineTo(cx - tw * 0.52, cy - th * 0.15);
-    ctx.lineTo(cx - tw * 1.08, cy + th * 0.22);
-    ctx.lineTo(cx + tw * 1.08, cy + th * 0.22);
-    ctx.lineTo(cx + tw * 0.52, cy - th * 0.15);
-    ctx.lineTo(cx + tw, cy - th * 0.15);
+    ctx.lineTo(cx - tw, cy - th * 0.18);
+    ctx.lineTo(cx - tw * 0.52, cy - th * 0.18);
+    ctx.lineTo(cx - tw * 1.06, cy + th * 0.24);
+    ctx.lineTo(cx + tw * 1.06, cy + th * 0.24);
+    ctx.lineTo(cx + tw * 0.52, cy - th * 0.18);
+    ctx.lineTo(cx + tw, cy - th * 0.18);
     ctx.closePath();
     ctx.stroke();
 
-    // Trunk tick
+    // Miniature trunk tick
     ctx.beginPath();
-    ctx.moveTo(cx, cy + th * 0.22);
-    ctx.lineTo(cx, cy + th * 0.38);
+    ctx.moveTo(cx, cy + th * 0.24);
+    ctx.lineTo(cx, cy + th * 0.42);
     ctx.stroke();
   }
 
@@ -987,16 +1004,24 @@ function drawDeciduousTreeSymbol(
   variant: number,
   theme: ThemeTokens,
 ): void {
+  // Micro-scaled deciduous woodland grove of 5 tiny scalloped broadleaf canopies (~40% legacy tree size)
+  const tUnit = size * MICRO_TREE_ICON_SCALE_RATIO;
+  const spread = size * 0.58;
   const cluster: Array<[number, number, number]> =
     variant % 2 === 0
       ? [
-          [-size * 0.36, size * 0.08, 0.78],
-          [size * 0.38, size * 0.1, 0.74],
-          [0, -size * 0.02, 1.0],
+          [-spread * 0.54, -spread * 0.16, 0.88],
+          [spread * 0.18, -spread * 0.24, 0.94],
+          [spread * 0.62, -spread * 0.04, 0.82],
+          [-spread * 0.22, spread * 0.2, 1.04],
+          [spread * 0.34, spread * 0.24, 0.9],
         ]
       : [
-          [-size * 0.24, size * 0.06, 0.84],
-          [size * 0.26, 0, 0.94],
+          [-spread * 0.48, -spread * 0.2, 0.92],
+          [spread * 0.34, -spread * 0.18, 0.86],
+          [-spread * 0.06, spread * 0.02, 1.02],
+          [-spread * 0.56, spread * 0.22, 0.82],
+          [spread * 0.48, spread * 0.22, 0.94],
         ];
 
   ctx.save();
@@ -1006,33 +1031,33 @@ function drawDeciduousTreeSymbol(
   for (const [ox, oy, s] of cluster) {
     const cx = x + ox;
     const cy = y + oy;
-    const r = size * 0.32 * s;
+    const r = tUnit * 0.42 * s;
     const shift = variant % 2 === 0 ? 1 : -1;
 
-    // Trunk
+    // Miniature trunk
     ctx.strokeStyle = theme.features.treeStroke;
-    ctx.lineWidth = Math.max(0.85, size * 0.085 * s);
-    ctx.globalAlpha = 0.84;
+    ctx.lineWidth = Math.max(0.55, tUnit * 0.13 * s);
+    ctx.globalAlpha = 0.78;
     ctx.beginPath();
-    ctx.moveTo(cx, cy + r * 0.14);
-    ctx.lineTo(cx, cy + r * 1.12);
+    ctx.moveTo(cx, cy + r * 0.22);
+    ctx.lineTo(cx, cy + r * 1.05);
     ctx.stroke();
 
-    // Rounded broadleaf canopy puffs
+    // Multi-lobe miniature broadleaf canopy
     ctx.beginPath();
-    ctx.arc(cx - r * 0.56 * shift, cy - r * 0.1, r * 0.7, 0, Math.PI * 2);
-    ctx.arc(cx + r * 0.54 * shift, cy - r * 0.04, r * 0.66, 0, Math.PI * 2);
-    ctx.arc(cx, cy - r * 0.52, r * 0.82, 0, Math.PI * 2);
+    ctx.arc(cx - r * 0.54 * shift, cy - r * 0.08, r * 0.68, 0, Math.PI * 2);
+    ctx.arc(cx + r * 0.52 * shift, cy - r * 0.04, r * 0.64, 0, Math.PI * 2);
+    ctx.arc(cx, cy - r * 0.48, r * 0.78, 0, Math.PI * 2);
     ctx.fillStyle = theme.features.treeFill;
-    ctx.globalAlpha = theme.isDark ? 0.8 : 0.78;
+    ctx.globalAlpha = theme.isDark ? 0.82 : 0.78;
     ctx.fill();
 
-    // Delicate shaded canopy crown contour
+    // Delicate shaded scalloped crown contour
     ctx.strokeStyle = theme.features.treeStroke;
-    ctx.globalAlpha = 0.85;
-    ctx.lineWidth = Math.max(0.7, size * 0.075 * s);
+    ctx.globalAlpha = 0.8;
+    ctx.lineWidth = Math.max(0.52, tUnit * 0.11 * s);
     ctx.beginPath();
-    ctx.arc(cx, cy - r * 0.4, r * 0.9, Math.PI * 0.9, Math.PI * 2.1);
+    ctx.arc(cx, cy - r * 0.36, r * 0.88, Math.PI * 0.92, Math.PI * 2.08);
     ctx.stroke();
   }
 
@@ -1047,52 +1072,56 @@ function drawPalmTreeSymbol(
   variant: number,
   theme: ThemeTokens,
 ): void {
+  // Micro-scaled tropical grove of 3 miniature arching palms + tiny low undergrowth (~40% legacy tree size)
+  const tUnit = size * MICRO_TREE_ICON_SCALE_RATIO;
+  const spread = size * 0.56;
   const dir = variant % 2 === 0 ? 1 : -1;
   const palms: Array<[number, number, number, number]> = [
-    [0, 0, 1.0, dir],
-    [-dir * size * 0.34, size * 0.1, 0.74, -dir],
+    [-dir * spread * 0.46, -spread * 0.08, 0.86, -dir],
+    [dir * spread * 0.44, spread * 0.06, 0.82, dir],
+    [0, spread * 0.16, 1.0, dir],
   ];
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Tropical understory bush tuft at base
+  // Miniature low tropical understory cluster
   ctx.fillStyle = theme.features.treeFill;
-  ctx.globalAlpha = theme.isDark ? 0.65 : 0.6;
+  ctx.globalAlpha = theme.isDark ? 0.68 : 0.62;
   ctx.beginPath();
-  ctx.arc(x - dir * size * 0.16, y + size * 0.18, size * 0.24, Math.PI, Math.PI * 2);
-  ctx.arc(x + dir * size * 0.14, y + size * 0.2, size * 0.2, Math.PI, Math.PI * 2);
+  ctx.arc(x - dir * spread * 0.24, y + spread * 0.24, tUnit * 0.38, Math.PI, Math.PI * 2);
+  ctx.arc(x + dir * spread * 0.22, y + spread * 0.26, tUnit * 0.34, Math.PI, Math.PI * 2);
   ctx.fill();
 
   for (const [ox, oy, s, lean] of palms) {
     const px = x + ox;
     const py = y + oy;
-    const topX = px + lean * size * 0.22 * s;
-    const topY = py - size * 0.64 * s;
+    const topX = px + lean * tUnit * 0.32 * s;
+    const topY = py - tUnit * 0.88 * s;
 
     ctx.strokeStyle = theme.features.treeStroke;
-    ctx.lineWidth = Math.max(0.9, size * 0.09 * s);
-    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = Math.max(0.6, tUnit * 0.14 * s);
+    ctx.globalAlpha = 0.86;
 
-    // Curved tropical trunk
+    // Slender curved tropical trunk
     ctx.beginPath();
-    ctx.moveTo(px, py + size * 0.24 * s);
-    ctx.quadraticCurveTo(px + lean * size * 0.06 * s, py - size * 0.22 * s, topX, topY);
+    ctx.moveTo(px, py + tUnit * 0.24 * s);
+    ctx.quadraticCurveTo(px + lean * tUnit * 0.09 * s, py - tUnit * 0.28 * s, topX, topY);
     ctx.stroke();
 
-    // Lush radiating palm fronds
+    // Miniature radiating palm fronds
     const frondAngles = [-2.6, -1.9, -1.1, -0.35, 0.28];
-    ctx.lineWidth = Math.max(0.75, size * 0.078 * s);
+    ctx.lineWidth = Math.max(0.52, tUnit * 0.12 * s);
     for (const ang of frondAngles) {
-      const len = size * 0.48 * s;
+      const len = tUnit * 0.56 * s;
       const fx = topX + Math.cos(ang) * len;
-      const fy = topY + Math.sin(ang) * len + size * 0.14 * s;
+      const fy = topY + Math.sin(ang) * len + tUnit * 0.16 * s;
       ctx.beginPath();
       ctx.moveTo(topX, topY);
       ctx.quadraticCurveTo(
         (topX + fx) * 0.5,
-        Math.min(topY, fy) - size * 0.14 * s,
+        Math.min(topY, fy) - tUnit * 0.15 * s,
         fx,
         fy,
       );
@@ -1406,12 +1435,12 @@ export function drawSettlementIcon(
     ctx.quadraticCurveTo(x, y + r * 0.72, x + r * 0.5, y + r * 0.18);
     ctx.stroke();
   } else if (settlement.kind === 'airport') {
-    // Modern aviation badge: rounded medallion + runway guide + NE aircraft silhouette
+    // World-consistent aviation / airship harbor badge: modern jetliner strictly on modern-atlas,
+    // antique gold-ochre / muted ink-teal airship-compass emblem on parchment / dark / tracing.
+    const airStyle = resolveAirLaneVisualStyle(theme);
     const aviationAccent = isRuined
       ? theme.settlements.ruinedColor
-      : theme.isDark
-        ? '#38bdf8'
-        : '#0284c7';
+      : airStyle.color;
     ctx.beginPath();
     ctx.arc(x, y, r * 1.06, 0, Math.PI * 2);
     ctx.fillStyle = fill;
@@ -1420,7 +1449,7 @@ export function drawSettlementIcon(
     ctx.lineWidth = 1.5 * scaleComp;
     ctx.stroke();
 
-    // Subtle dashed runway guide behind aircraft
+    // Subtle bearing guide behind emblem
     ctx.save();
     ctx.strokeStyle = aviationAccent;
     ctx.globalAlpha *= 0.35;
@@ -1431,15 +1460,27 @@ export function drawSettlementIcon(
     ctx.stroke();
     ctx.restore();
 
-    drawAirplaneGlyph(
-      ctx,
-      x,
-      y,
-      -Math.PI * 0.25,
-      r * 0.68,
-      isRuined ? theme.settlements.ruinedColor : stroke,
-      fill,
-    );
+    if (airStyle.useModernJetliner) {
+      drawAirplaneGlyph(
+        ctx,
+        x,
+        y,
+        -Math.PI * 0.25,
+        r * 0.68,
+        isRuined ? theme.settlements.ruinedColor : stroke,
+        fill,
+      );
+    } else {
+      drawAirshipCompassGlyph(
+        ctx,
+        x,
+        y,
+        -Math.PI * 0.25,
+        r * 0.66,
+        isRuined ? theme.settlements.ruinedColor : stroke,
+        fill,
+      );
+    }
   } else if (settlement.kind === 'city') {
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);

@@ -3,8 +3,22 @@
 > 唯一进度账本 · 最后更新：2026-12-26
 
 ## 当前阶段
-- **状态**：**`v0.3.1` 制图美学重塑与存储可靠性大翻新（Phase 21 · Wave A 存储事务/孤儿切片回收根治 + Wave B Watabou MFCG / Mike Schley 手绘城市美学重塑 + Wave C 城图/大世界标签彻底隔离与铜版画山峰火山降噪 + Wave D 反作弊回归与 1920×1080 真机多模态实拍两轮严审）** 已全面完工并通过全量门禁与两轮 Chrome `1920×1080` 五图实机肉眼验收！`npm run check` 全绿（**37 套件 / 409 项单测 `409/409` 全绿**，含新增 `phase21-v031-aesthetics-and-persistence.test.ts` `15/15`、`tsc --noEmit` `0` 错、`eslint` `0` 错、`hygiene` `247` 文件 `0` 违规、`0 evenodd`、`0 React` in 核心纯 TS 层），`src/bridge/` 与 `package.json` 严格 `0 B` 改动，`dist/world-map-runtime.mjs` 保持 **`238.36 KB`（`< 250 KB`）**；已通过本地大型 303 条 SillyTavern 地图专项世界书端到端雕刻、主城重建、IndexedDB 落盘零报错与 `1920×1080` 真机多模态实拍检验，待用户亲手试用确认（`driver-accepted`）。
+- **状态**：**`v0.3.2` 大地图自然地理物理建模与古典舆图交通网络大翻新（Phase 22 · Wave 1 板块造山带/15 级等高线+坡面阴影/物理雪线 + Wave 2 全局填洼树枝水系与平滑合并湖泊 + Wave 3 首都全连通铁路网/共线三级公路/微缩山林群落 + Wave 4 反作弊回归与 1920×1080 真机两轮多模态实拍严审）** 已全面完工并通过全量门禁与两轮 Chrome `1920×1080` 真机肉眼验收！`npm run check` 全绿（**38 套件 / 414 项单测 `414/414` 全绿**，含新增 `phase22-v032-overworld-geography-and-rail.test.ts` `5/5`、`tsc --noEmit` `0` 错、`eslint` `0` 错、`hygiene` `248` 文件 `0` 违规、`0 evenodd`、`0 React` in 核心纯 TS 层），`src/bridge/` 与 `package.json` 严格 `0 B` 改动，`dist/world-map-runtime.mjs` 保持 **`243.36 KB`（`< 250 KB`）**；已通过默认种子大地图（奇幻 + 蒸汽时代）与本地大型 303 条 SillyTavern 地图专项世界书一键塑形大地图两轮真机 `1920×1080` 多模态实拍检验，待用户亲手试用确认（`driver-accepted`）。
 - **仓库根目录**：`./`（独立静态 Web 应用、纯 TS 核心层与独立离线 ESM 运行时，MIT 开源协议）
+
+## `v0.3.2` 大地图物理地理与交通网络翻新回执（Phase 22 · Waves 1–4）
+1. **Wave 1 · 蜿蜒板块造山带、15 级加密等高线+坡面阴影与物理雪线**：
+   - `src/engine/noise.ts`、`src/engine/world/documentBuilder.ts`、`src/adapters/worldbook/sculptPlanBuilder.ts`：废除正圆靶心高斯山包，在基础大陆与世界书塑形中统一落地弯曲造山脊线（长宽比 `5:1–10:1`、不对称迎/背风坡、鞍部山口、斜向侧脉与 `ridgedFbm2D` 褶皱），主山脉（`>= 1200m`）PCA 长宽比实测 `λ1/λ2 = 7.52–40.01`（均 `>= 3.2`）。
+   - `src/engine/world/contoursAndBathymetry.ts`、`src/renderer/world/contoursAndWater.ts`、`geographyBase.ts`、`terrainPalettes.ts`：等高线由 7 级加密至 **15 级精细梯度**（`50..3700m`，`0–600m` 平原丘陵含 `6` 级），区分计曲线与随缩放 LOD 渐显的首/助曲线，彻底修复闭合山峰示坡线反向（`0` 反向），并在陆地底色叠加连续高程分层设色微渐变、西北 315° 坡面晕渲阴影与跨生态羽化过渡。
+   - `src/engine/world/hydrologyAndRivers.ts`、`meshAndElevation.ts`：重构北半球高纬渐冷梯度与 `computePhysicalSnowlineMeters(ny)` 物理雪线硬约束（`<= ±0.04` 低气候噪声），世界书低纬雪原自动抬升为高山雪脊；实测雪线相关性 `r = 0.783–0.844 >= 0.78`，中低纬 `< 600m` 陆地雪斑 **`0%`**，`> 3200m` 高峰积雪 **`100%`**。
+2. **Wave 2 · 全局统一树枝状奔流入海水系与圆润湖泊裁剪融合**：
+   - `src/adapters/worldbook/sculptPlanBuilder.ts`、`src/engine/world/meshAndElevation.ts`、`hydrologyAndRivers.ts`、`documentBuilder.ts`、`sceneBuilder.ts`、`src/renderer/world/contoursAndWater.ts`：自定义与自然湖泊经精确矢量布尔 Union 合并并平滑至 **`>= 36–58` 顶点**（零 10 边形硬折角与重叠湖）后直接作为汇点注入统一 Priority-Flood 排水树，实测湖内河点 **`0`**、非内流陆河平地断头率 **`0%`**、平滑后逆流率 **`0%`**、悬海河口 **`0`**；每座外流湖仅出唯一承接全湖流量的下游干流；全流域流量守恒并按 `sqrt(flux)` 连续渐变河宽（`0.65–0.92` 源头 → `3.2–5.2` 喇叭口入海，干流口源比 `2.61–7.22 >= 2.4`），渲染端严格先河后湖双重隔断。
+3. **Wave 3 · 首都核心连通铁路网、共线三级公路与微缩手绘地貌群落**：
+   - `src/engine/pathfinding.ts`、`src/engine/world/civilizationAndRoutes.ts`：引入已建干道 `0.28x` 复用折扣、`< 15°` 中间枢纽自动拆分与发散角守卫，同枢纽 `< 12°` 平行直连长路束实测 **`0`**；废除 `railQuota = 2..3` 与 `if (spec.preferredKind) continue` 误杀，凡蒸汽/现代/混搭或含铁路世界书均构建地形坡度加权**全连通大陆铁路骨干网 + 1–2 条环线**（首都接入 **`100%`**、城市接入 **`100% >= 75%`**、每大陆单一连通分量），同时保持纯奇幻随机大世界 `0` 铁路不退化；并顺手修复 `useEntityMutations.ts:560` 重生成世界漏传 `eraPreset` 及世界书 `sea` 锚点过宽误淹内陆首都与湖盆的 2 处真机 Bug。
+   - `src/renderer/drawRoutes.ts`、`drawSymbols.ts`、`reliefStamps.ts`、`exportSvg.ts`：落地三级道路视觉（一级双线驰道 / 二级省际大道 / 三级低倍自动淡化驿道）、羊皮纸罗盘飞空艇航线（现代客机仅保留于地图册主题）、高对比道砟护边+铁灰轨枕+套环枢纽站铁路样式；树木缩至 `40%` 严小于聚落图标并聚落化为微缩林冠簇，山峰沿造山脊线连绵排布并做前后遮挡消隐与背光排线阴影（`0` 底座溢海）。
+4. **Wave 4 · 物理地理反作弊回归与 `1920×1080` 两轮真机多模态看图门禁**：
+   - 新增 `tests/engine/phase22-v032-overworld-geography-and-rail.test.ts`（`5/5` 绿灯，覆盖随机大世界与 100% 通用虚构 303 条世界书塑形大世界），同步更新 `phase8` 旧 7 级等高线精确数组断言。
+   - 在 `http://127.0.0.1:4173/` 以真实 Chrome `1920×1080` 完成两轮多模态逐张肉眼检查（默认种子大地图全景与 331% 特写、蒸汽时代全大陆首都铁路骨干网全景、本地 303 条大世界书一键塑形全景与 293% 湖泊+首都路网铁路枢纽特写），`0` 控制台报错、`0` 自动保存警告，全部达标。
 
 ## `v0.3.1` 制图美学与存储可靠性翻新回执（Phase 21 · Waves A–D）
 1. **Wave A · 自动保存弹窗根治、IndexedDB 事务零中断与全生命周期孤儿切片回收**：
@@ -80,5 +94,5 @@
   - `driver-accepted` 需由用户亲自打开 `http://127.0.0.1:4173/`、`/examples/worldloom-bridge-demo.html` 与 `/examples/embed-host-demo.html` 实玩确认。
 
 ## 下一道门（Next Gate）
-- **当前停止点**：等待用户亲手验收 `v0.3.0` Wave 3（`http://127.0.0.1:4173/` 大世界行省/铜版画山林与火山/Delaunay 等高线、钻进城池放大至 `600%+` 看梯形临街房与瓦垄烟囱、打开 `/examples/worldloom-bridge-demo.html` 与 `/examples/embed-host-demo.html` 体验 `231 KB` 离线运行时与跨网页联动），确认 `driver-accepted` 或下达发布/下一版本指令。
-- **约束**：未收到用户明确指令前，不执行 `git push`、发版打标或公网部署。
+- **当前停止点**：等待用户亲手刷新 `http://127.0.0.1:4173/` 验收 **`v0.3.2` 大地图自然地理物理建模与古典舆图交通网络大翻新**（检查默认大地图的绵延造山脊线、15 级加密等高线与坡面阴影、北纬/高海拔物理雪线、树枝状入海水系、共线三级公路与微缩手绘山林；切换「蒸汽工业」重新生成或导入世界书一键塑形，检查圆润合湖与全连通大陆首都铁路骨干网），确认 `driver-accepted` 或下达发布/下一版本指令。
+- **约束**：未收到用户明确指令前，不执行 `git push`、发版打标或公网部署；全仓严禁写入本机绝对路径或私有世界书名称/地名。

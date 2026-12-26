@@ -42,6 +42,8 @@ import {
   STREET_LAYOUT_EXTENSION_KEY,
   STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   fingerprintCellOverrides,
+  fingerprintCustomLakes,
+  fingerprintCustomRivers,
   extractCustomGeographyFromDoc,
   fingerprintCustomGeography,
   buildRenderedCustomRivers,
@@ -309,8 +311,11 @@ export function buildRenderScene(
   const safeTemplate = normalizeContinentTemplate(params.template);
 
   const cellOvSig = fingerprintCellOverrides(doc.overrides.cells);
+  const customGeo = extractCustomGeographyFromDoc(doc);
+  const customLakesSig = fingerprintCustomLakes(customGeo?.lakes);
+  const customRiversSig = fingerprintCustomRivers(customGeo?.rivers);
   const baseHydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|none`;
-  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}${skipHydrology ? '|fast' : ''}`;
+  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
 
   // Anchor procedural realms to un-overridden base hydrology so local terrain brush edits
   // never trigger distant political border reshuffles across untouched regions of the map.
@@ -388,7 +393,6 @@ export function buildRenderScene(
       : undefined) ?? extractStreetLayoutFromDoc(doc);
   const labels = buildRenderedLabels(doc, renderedRealms, renderedProvinces);
   const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
-  const customGeo = extractCustomGeographyFromDoc(doc);
   const customGeoSig = fingerprintCustomGeography(customGeo);
   sceneRevisionCounter += 1;
 
@@ -440,21 +444,10 @@ export function buildRenderScene(
     bbox: [...c.bbox] as [number, number, number, number],
   }));
 
-  const mergedRivers: RenderedRiver[] =
-    !streetLayout && customGeo?.rivers && customGeo.rivers.length > 0
-      ? [
-          ...proceduralRivers,
-          ...buildRenderedCustomRivers(
-            customGeo.rivers,
-            mesh.width,
-            mesh.height,
-            new Set(proceduralRivers.map((r) => r.id)),
-          ),
-        ]
-      : proceduralRivers;
-
+  // When `!skipHydrology`, `hydro.lakes` already contains all boolean-merged smooth procedural + custom lakes.
+  // Only append missing custom lakes during fast `skipHydrology` drag previews.
   const mergedLakes: RenderedCoastline[] =
-    !streetLayout && customGeo?.lakes && customGeo.lakes.length > 0
+    !streetLayout && skipHydrology && customGeo?.lakes && customGeo.lakes.length > 0
       ? [
           ...proceduralLakes,
           ...buildRenderedCustomLakes(
@@ -465,6 +458,25 @@ export function buildRenderScene(
           ),
         ]
       : proceduralLakes;
+
+  const mergedRivers: RenderedRiver[] =
+    !streetLayout && customGeo?.rivers && customGeo.rivers.length > 0
+      ? [
+          ...proceduralRivers,
+          ...buildRenderedCustomRivers(
+            customGeo.rivers,
+            mesh.width,
+            mesh.height,
+            new Set(proceduralRivers.map((r) => r.id)),
+            {
+              mesh,
+              flux: hydro.flux,
+              landmasses: hydro.landmasses,
+              lakes: mergedLakes,
+            },
+          ),
+        ]
+      : proceduralRivers;
 
   const elevationContours: ElevationContourLevel[] = streetLayout
     ? []

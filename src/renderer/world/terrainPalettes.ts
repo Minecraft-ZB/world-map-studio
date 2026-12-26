@@ -13,11 +13,23 @@ import type {
 } from '../../schema';
 import { clamp, CONTOUR_BANDS } from './shared';
 
+export interface BiomeBoundaryEdge {
+  readonly a: Vec2;
+  readonly b: Vec2;
+  readonly cellIdxA: number;
+  readonly cellIdxB: number;
+  readonly isSnowEdge: boolean;
+}
+
 interface DerivedTerrainCache {
   /** Signed NW (315°) hillshade value per cell index in [-1, 1]; >0 sunlit, <0 shaded. */
   hillshade: Float32Array;
   /** Topographic contour line segments along Voronoi edges separating elevation bands. */
   contourSegments: Array<[Vec2, Vec2]>;
+  /** Shared Voronoi edges separating adjacent land cells of contrasting biomes for soft feathering. */
+  biomeBoundaryEdges: BiomeBoundaryEdge[];
+  /** Average Voronoi cell spacing in world units. */
+  avgCellSpacing: number;
 }
 
 const derivedTerrainWeakCache = new WeakMap<RenderScene, DerivedTerrainCache>();
@@ -101,6 +113,108 @@ export function resolveHypsometricLandColor(
   const palette = getHypsometricLandPalette(theme);
   const band = resolveHypsometricBandIndex(elevation, seaLevel);
   return palette[band] ?? palette[0];
+}
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.charCodeAt(0) === 35 ? hex.slice(1) : hex;
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return [Number.isFinite(r) ? r : 128, Number.isFinite(g) ? g : 128, Number.isFinite(b) ? b : 128];
+  }
+  const num = parseInt(clean.slice(0, 6), 16);
+  if (!Number.isFinite(num)) return [128, 128, 128];
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const rr = Math.max(0, Math.min(255, Math.round(r)));
+  const gg = Math.max(0, Math.min(255, Math.round(g)));
+  const bb = Math.max(0, Math.min(255, Math.round(b)));
+  return `#${((1 << 24) | (rr << 16) | (gg << 8) | bb).toString(16).slice(1)}`;
+}
+
+/**
+ * Pure linear RGB blend between two CSS hex colors (`weight = 0` -> `baseHex`, `weight = 1` -> `tintHex`).
+ */
+export function blendHexColors(baseHex: string, tintHex: string, weight: number): string {
+  const w = clamp(weight, 0, 1);
+  if (w <= 1e-4) return baseHex;
+  if (w >= 1 - 1e-4) return tintHex;
+  const [r0, g0, b0] = parseHexRgb(baseHex);
+  const [r1, g1, b1] = parseHexRgb(tintHex);
+  return rgbToHex(r0 + (r1 - r0) * w, g0 + (g1 - g0) * w, b0 + (b1 - b0) * w);
+}
+
+const CONTINUOUS_HYPSO_STOPS: Record<
+  ThemeTokens['id'],
+  ReadonlyArray<readonly [number, readonly [number, number, number]]>
+> = {
+  'parchment-fantasy': [
+    [0.0, [166, 189, 138]],   // coastal warm verdant lowland
+    [0.14, [198, 206, 149]],  // river terrace pale olive
+    [0.3, [224, 206, 146]],   // rolling hills warm ochre
+    [0.48, [212, 174, 118]],  // foothills warm amber
+    [0.68, [176, 134, 96]],   // alpine rocky umber
+    [0.84, [186, 174, 162]],  // sub-nival scree grey-umber
+    [1.0, [246, 243, 235]],   // high snowline ivory-white
+  ],
+  'modern-atlas': [
+    [0.0, [118, 184, 122]],   // lush lowland verdant green
+    [0.14, [166, 206, 136]],  // terrace olive-green
+    [0.3, [212, 214, 138]],   // upland warm chartreuse-ochre
+    [0.48, [226, 192, 124]],  // foothill warm amber
+    [0.66, [188, 134, 88]],   // alpine rocky umber
+    [0.84, [168, 156, 148]],  // granite ridge grey
+    [1.0, [242, 247, 250]],   // high alpine snowline
+  ],
+  'dark-tactical': [
+    [0.0, [32, 72, 62]],      // dark verdant lowland
+    [0.16, [44, 88, 68]],     // terrace dark sage
+    [0.34, [66, 98, 68]],     // olive upland
+    [0.52, [96, 86, 60]],     // amber-umber foothills
+    [0.7, [104, 78, 66]],     // rocky umber ridge
+    [0.86, [112, 124, 142]],  // cold alpine slate
+    [1.0, [168, 188, 208]],   // snowy summit highlight
+  ],
+  'tracing-overlay': [
+    [0.0, [130, 198, 152]],
+    [0.2, [196, 214, 144]],
+    [0.45, [228, 188, 116]],
+    [0.7, [196, 128, 92]],
+    [1.0, [246, 244, 248]],
+  ],
+};
+
+/**
+ * Smooth continuous hypsometric RGB elevation color resolver (lowland warm verdant ->
+ * terrace olive-ochre -> foothill warm amber -> alpine rocky umber -> high-altitude snowline).
+ */
+export function resolveContinuousHypsometricColor(
+  elevation: number,
+  seaLevel: number,
+  theme: ThemeTokens,
+): string {
+  const stops = CONTINUOUS_HYPSO_STOPS[theme.id] ?? CONTINUOUS_HYPSO_STOPS['parchment-fantasy'];
+  const range = Math.max(0.15, 1 - seaLevel);
+  const rel = clamp((elevation - seaLevel) / range, 0, 1);
+
+  for (let i = 0; i < stops.length - 1; i += 1) {
+    const [t0, c0] = stops[i];
+    const [t1, c1] = stops[i + 1];
+    if (rel <= t1 || i === stops.length - 2) {
+      const span = Math.max(1e-6, t1 - t0);
+      const u = clamp((rel - t0) / span, 0, 1);
+      return rgbToHex(
+        c0[0] + (c1[0] - c0[0]) * u,
+        c0[1] + (c1[1] - c0[1]) * u,
+        c0[2] + (c1[2] - c0[2]) * u,
+      );
+    }
+  }
+  const last = stops[stops.length - 1][1];
+  return rgbToHex(last[0], last[1], last[2]);
 }
 
 /**
@@ -296,8 +410,8 @@ function getElevationBand(elevation: number, seaLevel: number): number {
 }
 
 /**
- * Computes and caches per-cell Northwest (315°) Voronoi relief hillshade and
- * Voronoi elevation contour segments once per immutable `RenderScene`.
+ * Computes and caches per-cell Northwest (315°) Voronoi relief hillshade,
+ * Voronoi elevation contour segments, and cross-biome boundary edges once per immutable `RenderScene`.
  */
 export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache {
   const cached = derivedTerrainWeakCache.get(scene);
@@ -306,20 +420,29 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
   const cellCount = scene.cells.length;
   const hillshade = new Float32Array(cellCount);
   const contourSegments: Array<[Vec2, Vec2]> = [];
+  const biomeBoundaryEdges: BiomeBoundaryEdge[] = [];
 
   if (cellCount === 0) {
-    const empty: DerivedTerrainCache = { hillshade, contourSegments };
+    const empty: DerivedTerrainCache = {
+      hillshade,
+      contourSegments,
+      biomeBoundaryEdges,
+      avgCellSpacing: 24,
+    };
     derivedTerrainWeakCache.set(scene, empty);
     return empty;
   }
 
   // Build fallback map only if cells are not densely indexed by cellId
   let fallbackMap: Map<number, RenderedBiomeCell> | null = null;
+  let fallbackIndexMap: Map<number, number> | null = null;
   for (let i = 0; i < cellCount; i += 1) {
     if (scene.cells[i].cellId !== i) {
       fallbackMap = new Map();
+      fallbackIndexMap = new Map();
       for (let k = 0; k < cellCount; k += 1) {
         fallbackMap.set(scene.cells[k].cellId, scene.cells[k]);
+        fallbackIndexMap.set(scene.cells[k].cellId, k);
       }
       break;
     }
@@ -328,7 +451,7 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
   const avgSpacing = Math.sqrt(
     (Math.max(1, scene.width) * Math.max(1, scene.height)) / Math.max(1, cellCount),
   );
-  const slopeGain = avgSpacing * 2.85;
+  const slopeGain = avgSpacing * 3.35;
   const sea = scene.seaLevel;
   const elevRange = Math.max(0.15, 1 - sea);
   const bands = new Int8Array(cellCount).fill(-1);
@@ -341,6 +464,7 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
   }
 
   const neighborsTable = scene.mesh?.cellNeighbors ?? [];
+  const rawHillshade = new Float32Array(cellCount);
 
   for (let i = 0; i < cellCount; i += 1) {
     const cell = scene.cells[i];
@@ -371,16 +495,31 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
         nbCount += 1;
       }
 
-      // Extract shared Voronoi edge once per adjacent land pair crossing a contour band
+      // Extract shared Voronoi edges once per adjacent land pair for legacy contours & biome feathering
       if (cid < nbId && nbCell.isLand && !nbCell.isLake && nbCell.polygon.length >= 3) {
+        const nbIdx = fallbackIndexMap ? (fallbackIndexMap.get(nbId) ?? -1) : nbId;
         const nbBand =
-          nbId < bands.length && scene.cells[nbId]?.cellId === nbId
-            ? bands[nbId]
+          nbIdx >= 0 && nbIdx < bands.length
+            ? bands[nbIdx]
             : getElevationBand(nbCell.elevation, sea);
-        if (bands[i] !== nbBand) {
+        const crossesBand = bands[i] !== nbBand;
+        const crossesBiome = cell.biome !== nbCell.biome && nbIdx >= 0;
+
+        if (crossesBand || crossesBiome) {
           const edge = findSharedVoronoiEdge(cell.polygon, nbCell.polygon);
           if (edge) {
-            contourSegments.push(edge);
+            if (crossesBand) {
+              contourSegments.push(edge);
+            }
+            if (crossesBiome) {
+              biomeBoundaryEdges.push({
+                a: edge[0],
+                b: edge[1],
+                cellIdxA: i,
+                cellIdxB: nbIdx,
+                isSnowEdge: cell.biome === 'snow' || nbCell.biome === 'snow',
+              });
+            }
           }
         }
       }
@@ -392,11 +531,39 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
       // Northwest light (315° azimuth): slopes rising toward SE face NW sun -> sunlit (>0)
       const dot = (sx + sy) * Math.SQRT1_2;
       const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
-      hillshade[i] = clamp(dot * (0.58 + rel * 0.95), -1, 1);
+      // Balanced sqrt(rel) relief boost makes both lowland foothills and tall cordilleras pop in 3D
+      rawHillshade[i] = clamp(dot * (0.52 + Math.sqrt(rel) * 0.96), -1, 1);
     }
   }
 
-  const result: DerivedTerrainCache = { hillshade, contourSegments };
+  // 1-pass gentle neighbor smoothing eliminates harsh faceted Voronoi hex shading while preserving crisp ridges
+  for (let i = 0; i < cellCount; i += 1) {
+    const cell = scene.cells[i];
+    if (!cell.isLand || cell.isLake) continue;
+    const nbs = neighborsTable[cell.cellId];
+    if (!nbs || nbs.length === 0) {
+      hillshade[i] = rawHillshade[i];
+      continue;
+    }
+    let nbSum = 0;
+    let nbValid = 0;
+    for (let j = 0; j < nbs.length; j += 1) {
+      const nbId = nbs[j];
+      const nbIdx = fallbackIndexMap ? (fallbackIndexMap.get(nbId) ?? -1) : nbId;
+      if (nbIdx >= 0 && nbIdx < cellCount && scene.cells[nbIdx]?.isLand && !scene.cells[nbIdx]?.isLake) {
+        nbSum += rawHillshade[nbIdx];
+        nbValid += 1;
+      }
+    }
+    hillshade[i] = nbValid > 0 ? clamp(rawHillshade[i] * 0.68 + (nbSum / nbValid) * 0.32, -1, 1) : rawHillshade[i];
+  }
+
+  const result: DerivedTerrainCache = {
+    hillshade,
+    contourSegments,
+    biomeBoundaryEdges,
+    avgCellSpacing: avgSpacing,
+  };
   derivedTerrainWeakCache.set(scene, result);
   return result;
 }

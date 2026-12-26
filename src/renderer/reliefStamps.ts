@@ -34,6 +34,14 @@ export type ReliefStampKind =
   | 'dune_ripple'
   | 'wetland_reeds';
 
+/**
+ * Single-tree visual scale calibration relative to legacy giant relief trees.
+ * Kept at 0.40 (strictly inside 35%–45%) so every individual tree in a woodland cluster
+ * stays markedly smaller than settlement / capital icons while clusters read as dense
+ * hand-engraved atlas forests.
+ */
+export const RELIEF_TREE_MICRO_SCALE_FACTOR = 0.4;
+
 export interface ReliefStampItem {
   id: string;
   kind: ReliefStampKind;
@@ -41,6 +49,10 @@ export interface ReliefStampItem {
   scale: number;
   variant: number;
   cellId: number;
+  /** Ridge chain role for connected mountain ranges (tall spine summits flanked by lower shoulders). */
+  ridgeRole?: 'spine_summit' | 'ridge_shoulder';
+  /** Local ridge axis orientation in radians for cohesive mountain chain silhouettes. */
+  ridgeAngle?: number;
 }
 
 export interface ReliefStampLayout {
@@ -645,6 +657,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     variant: number;
     minSep: number;
     priority: number;
+    ridgeRole?: 'spine_summit' | 'ridge_shoulder';
+    ridgeAngle?: number;
   }
 
   const candidates: Candidate[] = [];
@@ -680,11 +694,170 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Ridge-Aligned Mountain Chain Extraction:
+  // Trace high-elevation mountain cells into connected ridge spines so tall
+  // dramatic main summits align along each cordillera spine, flanked by
+  // progressively smaller shoulder mountains and outer foothill aprons.
+  // -------------------------------------------------------------------------
+  const elevRangeGlobal = Math.max(0.05, 1 - seaLevel);
+  const isMountainCell = (cell: RenderedBiomeCell | undefined): boolean => {
+    if (!cell || isWaterCell(cell)) return false;
+    const aboveSea = Math.max(0, (cell.elevation - seaLevel) / elevRangeGlobal);
+    return (
+      cell.biome === 'mountain' ||
+      (cell.biome === 'snow' && aboveSea >= 0.52) ||
+      aboveSea > 0.56
+    );
+  };
+
+  const mountainCellIds: number[] = [];
+  const mountainCellSet = new Set<number>();
+  for (let i = 0; i < n; i += 1) {
+    if (isMountainCell(scene.cells[i])) {
+      mountainCellIds.push(i);
+      mountainCellSet.add(i);
+    }
+  }
+  mountainCellIds.sort((a, b) => scene.cells[b].elevation - scene.cells[a].elevation || a - b);
+
+  const ridgeAssigned = new Map<
+    number,
+    { role: 'spine_summit' | 'ridge_shoulder'; angle: number; rank: number }
+  >();
+  const ridgeVisited = new Set<number>();
+
+  const walkRidgeDirection = (startCid: number, prevDx: number, prevDy: number): number[] => {
+    const chain: number[] = [];
+    let cur = startCid;
+    let dirX = prevDx;
+    let dirY = prevDy;
+    const maxSteps = 22;
+
+    for (let step = 0; step < maxSteps; step += 1) {
+      const nbs = scene.mesh.cellNeighbors[cur];
+      if (!nbs || nbs.length === 0) break;
+      const curCenter = scene.cells[cur].center;
+      let bestNb = -1;
+      let bestScore = -Infinity;
+
+      for (let k = 0; k < nbs.length; k += 1) {
+        const nb = nbs[k];
+        if (!mountainCellSet.has(nb) || ridgeVisited.has(nb)) continue;
+        const nbCenter = scene.cells[nb].center;
+        const dx = nbCenter[0] - curCenter[0];
+        const dy = nbCenter[1] - curCenter[1];
+        const dist = Math.hypot(dx, dy);
+        if (dist < 1e-4) continue;
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const align = dirX !== 0 || dirY !== 0 ? nx * dirX + ny * dirY : 0.5;
+        if ((dirX !== 0 || dirY !== 0) && align < 0.05) continue;
+        const elev = scene.cells[nb].elevation;
+        const score = elev * 1.45 + align * 0.28;
+        if (score > bestScore) {
+          bestScore = score;
+          bestNb = nb;
+        }
+      }
+
+      if (bestNb < 0) break;
+      ridgeVisited.add(bestNb);
+      chain.push(bestNb);
+      const nbCenter = scene.cells[bestNb].center;
+      const dx = nbCenter[0] - curCenter[0];
+      const dy = nbCenter[1] - curCenter[1];
+      const dist = Math.hypot(dx, dy) || 1;
+      dirX = dx / dist;
+      dirY = dy / dist;
+      cur = bestNb;
+    }
+
+    return chain;
+  };
+
+  for (let m = 0; m < mountainCellIds.length; m += 1) {
+    const seedCid = mountainCellIds[m];
+    if (ridgeVisited.has(seedCid)) continue;
+    ridgeVisited.add(seedCid);
+
+    const forward = walkRidgeDirection(seedCid, 0, 0);
+    let revDx = 0;
+    let revDy = 0;
+    if (forward.length > 0) {
+      const a = scene.cells[seedCid].center;
+      const b = scene.cells[forward[0]].center;
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+      revDx = -(b[0] - a[0]) / d;
+      revDy = -(b[1] - a[1]) / d;
+    }
+    const backward = walkRidgeDirection(seedCid, revDx, revDy);
+    const spine = [...backward.reverse(), seedCid, ...forward];
+
+    for (let idx = 0; idx < spine.length; idx += 1) {
+      const cid = spine[idx];
+      const prevPt = scene.cells[spine[Math.max(0, idx - 1)]].center;
+      const nextPt = scene.cells[spine[Math.min(spine.length - 1, idx + 1)]].center;
+      const angle =
+        spine.length > 1
+          ? Math.atan2(nextPt[1] - prevPt[1], nextPt[0] - prevPt[0])
+          : (hashUnit(seedHash, cid, 71) - 0.5) * 0.7;
+
+      const isEndTip = spine.length >= 3 && (idx === 0 || idx === spine.length - 1);
+      ridgeAssigned.set(cid, {
+        role: isEndTip ? 'ridge_shoulder' : 'spine_summit',
+        angle,
+        rank: idx,
+      });
+    }
+
+    // Tag unvisited immediate mountain flank cells along this ridge as lower shoulder crags
+    for (let idx = 0; idx < spine.length; idx += 1) {
+      const cid = spine[idx];
+      const spineMeta = ridgeAssigned.get(cid);
+      const nbs = scene.mesh.cellNeighbors[cid];
+      if (!nbs || !spineMeta) continue;
+      for (let k = 0; k < nbs.length; k += 1) {
+        const nb = nbs[k];
+        if (!mountainCellSet.has(nb) || ridgeVisited.has(nb)) continue;
+        // Only demote lower flank cells as shoulders; keep secondary high crests for their own spine pass
+        if (scene.cells[nb].elevation <= scene.cells[cid].elevation + 0.015) {
+          ridgeVisited.add(nb);
+          ridgeAssigned.set(nb, {
+            role: 'ridge_shoulder',
+            angle: spineMeta.angle,
+            rank: idx,
+          });
+        }
+      }
+    }
+  }
+
+  // Track cells adjacent to mountain ranges to gently boost surrounding foothill aprons
+  const mountainFoothillHalo = new Set<number>();
+  for (const mCid of mountainCellSet) {
+    const nbs = scene.mesh.cellNeighbors[mCid];
+    if (!nbs) continue;
+    for (let k = 0; k < nbs.length; k += 1) {
+      const nb = nbs[k];
+      if (!mountainCellSet.has(nb) && !isWaterCell(scene.cells[nb])) {
+        mountainFoothillHalo.add(nb);
+      }
+    }
+  }
+
+  // Smooth deterministic forest-clearing modulation so woodland groves breathe naturally
+  const clearingPhaseX = hashUnit(seedHash, 1, 91) * Math.PI * 2;
+  const clearingPhaseY = hashUnit(seedHash, 2, 97) * Math.PI * 2;
+  const clearingScale = Math.max(85, Math.min(180, Math.min(width, height) * 0.14));
+
   for (let i = 0; i < n; i += 1) {
     const srcCell = scene.cells[i];
     if (isWaterCell(srcCell)) continue;
 
-    // Polar organic jitter using independent hash angles so points NEVER align on a Cartesian grid
+    // Polar organic jitter using independent hash angles so points NEVER align on a Cartesian grid.
+    // Ridge spine peaks use tighter lateral jitter so summits stay coherently aligned along the ridge!
+    const ridgeMetaSrc = ridgeAssigned.get(srcCell.cellId);
     const uAngle = hashUnit(seedHash, srcCell.cellId, 11);
     const uRad = hashUnit(seedHash, srcCell.cellId, 17);
     const uProb = hashUnit(seedHash, srcCell.cellId, 23);
@@ -692,10 +865,31 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     const uVar = hashCell(seedHash, srcCell.cellId, 37) & 3;
     const uPrio = hashCell(seedHash, srcCell.cellId, 43);
 
-    const theta = uAngle * Math.PI * 2;
-    const r = (0.14 + Math.sqrt(uRad) * 0.86) * jitterRadius;
-    const px = Math.round(Math.max(margin, Math.min(width - margin, srcCell.center[0] + Math.cos(theta) * r)) * 100) / 100;
-    const py = Math.round(Math.max(margin, Math.min(height - margin, srcCell.center[1] + Math.sin(theta) * r)) * 100) / 100;
+    let px: number;
+    let py: number;
+    if (ridgeMetaSrc?.role === 'spine_summit') {
+      const along = (uRad - 0.5) * jitterRadius * 0.52;
+      const across = (uAngle - 0.5) * jitterRadius * 0.34;
+      const cosA = Math.cos(ridgeMetaSrc.angle);
+      const sinA = Math.sin(ridgeMetaSrc.angle);
+      px =
+        Math.round(
+          Math.max(margin, Math.min(width - margin, srcCell.center[0] + cosA * along - sinA * across)) * 100,
+        ) / 100;
+      py =
+        Math.round(
+          Math.max(margin, Math.min(height - margin, srcCell.center[1] + sinA * along + cosA * across)) * 100,
+        ) / 100;
+    } else {
+      const theta = uAngle * Math.PI * 2;
+      const r = (0.14 + Math.sqrt(uRad) * 0.86) * jitterRadius;
+      px =
+        Math.round(Math.max(margin, Math.min(width - margin, srcCell.center[0] + Math.cos(theta) * r)) * 100) /
+        100;
+      py =
+        Math.round(Math.max(margin, Math.min(height - margin, srcCell.center[1] + Math.sin(theta) * r)) * 100) /
+        100;
+    }
 
     if (hitsSettlement(px, py)) continue;
 
@@ -708,8 +902,38 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     const spec = classifyCellStamp(hitCell, seaLevel, uVar, uScale);
     if (!spec) continue;
 
+    const ridgeMeta = ridgeAssigned.get(hitCid) ?? ridgeMetaSrc;
+    let adjustedScale = spec.scale;
+    let adjustedMinSepFactor = spec.minSepFactor;
+    let prob = spec.prob;
+    let ridgeRole: 'spine_summit' | 'ridge_shoulder' | undefined;
+    let ridgeAngle: number | undefined;
+
+    if (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') {
+      if (ridgeMeta) {
+        ridgeRole = ridgeMeta.role;
+        ridgeAngle = ridgeMeta.angle;
+        if (ridgeMeta.role === 'spine_summit') {
+          // Dramatic central summits linked tightly enough along the ridge to form continuous chains
+          adjustedScale = Math.min(1.42, spec.scale * 1.1);
+          adjustedMinSepFactor = 0.94;
+          prob = Math.min(0.92, spec.prob * 1.28);
+        } else {
+          // Progressively smaller flanking shoulder mountains framing the tall ridge spine
+          adjustedScale = Math.max(0.72, spec.scale * 0.82);
+          adjustedMinSepFactor = 1.02;
+          prob = Math.min(0.76, spec.prob * 1.02);
+        }
+      }
+    } else if (spec.kind === 'hill' && mountainFoothillHalo.has(hitCid)) {
+      // Gentle foothill apron skirting connected mountain chains
+      prob = Math.min(0.62, prob * 1.55);
+      adjustedScale = Math.max(0.74, spec.scale * 0.94);
+      adjustedMinSepFactor = 1.08;
+    }
+
     // Clip stamp base footprint strictly to smoothed land coastlines & keep opaque stamps off rivers/passes
-    const roundedScale = Math.round(spec.scale * 100) / 100;
+    const roundedScale = Math.round(adjustedScale * 100) / 100;
     if (spec.kind !== 'wetland_reeds' && hitsMajorRiver(px, py, spec.kind, roundedScale)) continue;
     if (
       (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') &&
@@ -719,8 +943,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     }
     if (!isFootprintStrictlyOnLand(px, py, spec.kind, roundedScale, hitCid)) continue;
 
-    // Organic woodland grove clustering: lightly boost probability when surrounded by same biome
-    let prob = spec.prob;
+    // Organic woodland grove clustering with natural breathing clearings:
+    // Dense miniature multi-tree patches inside woodland hearts separated by open glades.
     const nbs = scene.mesh.cellNeighbors[hitCid];
     if (
       nbs &&
@@ -734,20 +958,29 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
         if (scene.cells[nbs[k]]?.biome === hitCell.biome) sameCount += 1;
       }
       const cohesion = sameCount / nbs.length;
-      prob = prob * (0.62 + cohesion * 0.66);
+      const clearingWave =
+        Math.sin(px / clearingScale + clearingPhaseX) *
+        Math.cos(py / clearingScale + clearingPhaseY);
+      // Carve gentle organic breathing clearings where clearingWave < -0.52 while thickening grove cores
+      const gladeMod = clearingWave < -0.52 ? 0.34 : clearingWave > 0.25 ? 1.24 : 0.94;
+      prob = Math.min(0.84, prob * (0.64 + cohesion * 0.72) * gladeMod);
+      adjustedMinSepFactor = clearingWave > 0.25 ? 0.88 : 0.98;
     }
 
     if (uProb >= prob) continue;
 
-    // Give major landforms slightly higher spatial-packing priority than gentle foothills
+    // Priority order: Volcanoes (5) > Ridge Spine Summits (4.5 -> 5-tier) > Alpine/Ridge Shoulders > Dunes/Marshes > Groves/Hills
     const kindWeight =
-      spec.kind === 'alpine_peak'
+      (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') && ridgeRole === 'spine_summit'
         ? 4
-        : spec.kind === 'mountain_ridge'
+        : spec.kind === 'alpine_peak'
           ? 3
-          : spec.kind === 'dune_ripple' || spec.kind === 'wetland_reeds'
+          : spec.kind === 'mountain_ridge'
             ? 2
-            : 1;
+            : spec.kind === 'dune_ripple' || spec.kind === 'wetland_reeds'
+              ? 2
+              : 1;
+    const spineBonus = ridgeRole === 'spine_summit' ? 0x08000000 : 0;
 
     candidates.push({
       cellId: hitCid,
@@ -755,8 +988,10 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
       position: [px, py],
       scale: roundedScale,
       variant: uVar,
-      minSep: baseMinSep * spec.minSepFactor,
-      priority: kindWeight * 0x10000000 + (uPrio & 0x0fffffff),
+      minSep: baseMinSep * adjustedMinSepFactor,
+      priority: kindWeight * 0x10000000 + spineBonus + (uPrio & 0x07ffffff),
+      ...(ridgeRole ? { ridgeRole } : {}),
+      ...(ridgeAngle !== undefined ? { ridgeAngle } : {}),
     });
   }
 
@@ -768,7 +1003,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
   const bucketKey = (gx: number, gy: number): number => ((gx + 2048) << 12) ^ (gy + 2048);
 
   const accepted: ReliefStampItem[] = [];
-  const maxStamps = Math.max(180, Math.min(480, Math.round((width * height) / 4200)));
+  const maxStamps = Math.max(220, Math.min(540, Math.round((width * height) / 3600)));
 
   const isMountainOrVolcano = (k: ReliefStampKind): boolean =>
     k === 'alpine_peak' || k === 'mountain_ridge' || k === 'volcano';
@@ -789,9 +1024,14 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
           const other = list[k];
           const dx = cx - other.position[0];
           const dy = cy - other.position[1];
-          // Keep mountain ridges, alpine peaks & volcanoes airy and breathable (no dark jammed piles)
+          // Allow ridge-aligned mountain shoulders & spines to knit into continuous overlapping ranges
+          // while preventing dark jammed piles!
           const pairFactor =
-            isMountainOrVolcano(c.kind) && isMountainOrVolcano(other.kind) ? 1.04 : 1;
+            isMountainOrVolcano(c.kind) && isMountainOrVolcano(other.kind)
+              ? c.ridgeRole && other.ridgeRole
+                ? 0.86
+                : 0.96
+              : 1;
           if (dx * dx + dy * dy < minSepSq * pairFactor * pairFactor) {
             blocked = true;
             break;
@@ -809,6 +1049,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
       scale: c.scale,
       variant: c.variant,
       cellId: c.cellId,
+      ...(c.ridgeRole ? { ridgeRole: c.ridgeRole } : {}),
+      ...(c.ridgeAngle !== undefined ? { ridgeAngle: c.ridgeAngle } : {}),
     };
     accepted.push(item);
 
@@ -966,30 +1208,29 @@ function emitSweepingPeak(
         }
       : {}),
     hatchStrokes(p) {
-      // Curved copperplate slope hachure lines hugging the shaded eastern flank
-      const h1Start = splitCubicFromStart(peakPt, sCp1, sCp2, [spineFootX, by], 0.34).end;
-      const h1End = splitCubicFromStart(peakPt, rCp1, rCp2, rEnd, 0.66).end;
-      p.moveTo(h1Start[0] + w * 0.03, h1Start[1] + h * 0.02);
-      p.quadTo(
-        (h1Start[0] + h1End[0]) * 0.5 - w * 0.03,
-        (h1Start[1] + h1End[1]) * 0.5 + h * 0.06,
-        h1End[0] - w * 0.05,
-        h1End[1] - h * 0.02,
-      );
-
-      const h2Start = splitCubicFromStart(peakPt, sCp1, sCp2, [spineFootX, by], 0.58).end;
-      const h2End = splitCubicFromStart(peakPt, rCp1, rCp2, rEnd, 0.82).end;
-      p.moveTo(h2Start[0] + w * 0.03, h2Start[1]);
-      p.quadTo(
-        (h2Start[0] + h2End[0]) * 0.5 - w * 0.02,
-        (h2Start[1] + h2End[1]) * 0.5 + h * 0.05,
-        h2End[0] - w * 0.04,
-        h2End[1] - h * 0.01,
-      );
-
-      const h3Start = splitCubicFromStart(peakPt, sCp1, sCp2, [spineFootX, by], 0.78).end;
-      p.moveTo(h3Start[0] + w * 0.04, h3Start[1]);
-      p.quadTo(x + w * 0.22 * flare, by - h * 0.06, rx - w * 0.20 * flare, by);
+      // Fine copperplate leeward-slope hachure strokes fanning along the shadowed eastern face
+      const hTiers: ReadonlyArray<[number, number, number]> = [
+        [0.24, 0.48, 0.045],
+        [0.40, 0.64, 0.055],
+        [0.56, 0.78, 0.052],
+        [0.72, 0.90, 0.044],
+      ];
+      for (let hi = 0; hi < hTiers.length; hi += 1) {
+        const [tStart, tEnd, sag] = hTiers[hi];
+        const hs = splitCubicFromStart(peakPt, sCp1, sCp2, [spineFootX, by], tStart).end;
+        const he = splitCubicFromStart(peakPt, rCp1, rCp2, rEnd, tEnd).end;
+        p.moveTo(hs[0] + w * 0.025, hs[1] + h * 0.012);
+        p.quadTo(
+          (hs[0] + he[0]) * 0.5 - w * 0.022,
+          (hs[1] + he[1]) * 0.5 + h * sag,
+          he[0] - w * 0.045,
+          he[1] - h * 0.015,
+        );
+      }
+      // Subtle lower apron shadow stroke grounding the eastern foot
+      const hBase = splitCubicFromStart(peakPt, sCp1, sCp2, [spineFootX, by], 0.84).end;
+      p.moveTo(hBase[0] + w * 0.04, hBase[1]);
+      p.quadTo(x + w * 0.24 * flare, by - h * 0.05, rx - w * 0.18 * flare, by - h * 0.005);
     },
     inkOutline(p) {
       // Sweeping concave outer ridge contours + organic curved central spine (no hard flat base line)
@@ -1146,12 +1387,16 @@ function emitSaddleMassif(
       : {}),
     hatchStrokes(p) {
       // Fine curved copperplate hachures along the shadowed eastern flanks
-      p.moveTo(p1x + w * 0.06, p1y + h * 0.44);
-      p.quadTo(p1x + w * 0.16, y - h * 0.24, p1x + w * 0.26, by - h * 0.14);
+      p.moveTo(p1x + w * 0.05, p1y + h * 0.30);
+      p.quadTo(p1x + w * 0.13, p1y + h * 0.44, p1x + w * 0.21, p1y + h * 0.54);
+      p.moveTo(p1x + w * 0.06, p1y + h * 0.48);
+      p.quadTo(p1x + w * 0.16, y - h * 0.22, p1x + w * 0.27, by - h * 0.15);
       p.moveTo(p1x + w * 0.09, y - h * 0.26);
-      p.quadTo(p1x + w * 0.20, by - h * 0.12, p1x + w * 0.30, by - h * 0.02);
-      p.moveTo(rightSummit[0] + w * 0.06, rightSummit[1] + h * 0.24);
-      p.quadTo(rightSummit[0] + w * 0.18, y - h * 0.14, rx - w * 0.14, by - h * 0.04);
+      p.quadTo(p1x + w * 0.20, by - h * 0.11, p1x + w * 0.31, by - h * 0.02);
+      p.moveTo(rightSummit[0] + w * 0.05, rightSummit[1] + h * 0.18);
+      p.quadTo(rightSummit[0] + w * 0.15, rightSummit[1] + h * 0.36, rx - w * 0.20, by - h * 0.14);
+      p.moveTo(rightSummit[0] + w * 0.06, rightSummit[1] + h * 0.32);
+      p.quadTo(rightSummit[0] + w * 0.18, y - h * 0.10, rx - w * 0.12, by - h * 0.03);
     },
     inkOutline(p) {
       traceUpperRoof(p);
@@ -1164,40 +1409,88 @@ function emitSaddleMassif(
 }
 
 /**
- * Builds 4 genuinely distinct concave Azgaar copperplate mountain silhouettes,
- * strictly ordered back-to-front so foreground peaks cleanly occlude rear peak legs (0 X-ray crossings).
+ * Builds ridge-aligned hand-drawn copperplate mountain silhouettes, strictly ordered
+ * back-to-front so foreground summits cleanly occlude rear shoulder peaks (0 X-ray crossings).
+ * Spine summits stand tall and dramatic flanked by progressively lower ridge shoulders while
+ * staying strictly inside the land-verified base half-width (`<= 12.2 * scale`).
  */
 function buildMountainLayers(stamp: ReliefStampItem): PeakLayer[] {
   const [x, y] = stamp.position;
   const isAlpine = stamp.kind === 'alpine_peak';
+  const isSpine = stamp.ridgeRole === 'spine_summit';
+  const isShoulder = stamp.ridgeRole === 'ridge_shoulder';
   const s = Math.max(7.5, Math.min(24, 12.2 * stamp.scale));
   const v = stamp.variant & 3;
-  const dir = (stamp.cellId + v) % 2 === 0 ? 1 : -1;
-  const hBoost = isAlpine ? 1.12 : 1.0;
-  const wBoost = isAlpine ? 1.06 : 1.0;
+  // Bias shoulder/lean orientation gently with local ridge axis when available
+  const ridgeCos = stamp.ridgeAngle !== undefined ? Math.cos(stamp.ridgeAngle) : 0;
+  const dir =
+    Math.abs(ridgeCos) > 0.2
+      ? ridgeCos >= 0
+        ? 1
+        : -1
+      : (stamp.cellId + v) % 2 === 0
+        ? 1
+        : -1;
+  const hBoost = (isAlpine ? 1.14 : 1.0) * (isSpine ? 1.16 : isShoulder ? 0.86 : 1.0);
+  const wBoost = (isAlpine ? 1.02 : 0.98) * (isSpine ? 1.02 : isShoulder ? 0.92 : 1.0);
+
+  if (isSpine && v === 0) {
+    // Grand ridge-spine massif: dual recessed shoulders framing a dramatic soaring central horn peak
+    const rearLeft = emitSweepingPeak(
+      x - dir * s * 0.36,
+      y - s * 0.11,
+      s * 0.90 * wBoost,
+      s * 0.62 * hBoost,
+      -dir * 0.06,
+      false,
+      v + 1,
+      0.94,
+    );
+    const rearRight = emitSweepingPeak(
+      x + dir * s * 0.36,
+      y - s * 0.08,
+      s * 0.88 * wBoost,
+      s * 0.56 * hBoost,
+      dir * 0.06,
+      false,
+      v + 2,
+      0.94,
+    );
+    const front = emitSweepingPeak(
+      x,
+      y + s * 0.04,
+      s * 1.44 * wBoost,
+      s * 1.04 * hBoost,
+      dir * -0.04,
+      isAlpine,
+      v,
+      1.02,
+    );
+    return [rearLeft, rearRight, front];
+  }
 
   switch (v) {
     case 0: {
       // Variant 0: Recessed broad shoulder behind a tall sweeping horn peak
       const rear = emitSweepingPeak(
-        x + dir * s * 0.44,
+        x + dir * s * 0.38,
         y - s * 0.09,
-        s * 1.04 * wBoost,
-        s * 0.62 * hBoost,
+        s * 0.96 * wBoost,
+        s * 0.60 * hBoost,
         dir * 0.06,
         false,
         v + 1,
-        0.96,
+        0.95,
       );
       const front = emitSweepingPeak(
-        x - dir * s * 0.08,
+        x - dir * s * 0.06,
         y + s * 0.04,
-        s * 1.46 * wBoost,
+        s * 1.42 * wBoost,
         s * 0.98 * hBoost,
         dir * -0.06,
         isAlpine,
         v,
-        1.05,
+        1.03,
       );
       return [rear, front];
     }
@@ -1208,8 +1501,8 @@ function buildMountainLayers(stamp: ReliefStampItem): PeakLayer[] {
         emitSaddleMassif(
           x,
           y + s * 0.02,
-          s * 1.38 * wBoost,
-          s * 0.94 * hBoost,
+          s * 1.32 * wBoost,
+          s * 0.96 * hBoost,
           dir,
           isAlpine,
         ),
@@ -1219,24 +1512,24 @@ function buildMountainLayers(stamp: ReliefStampItem): PeakLayer[] {
     case 2: {
       // Variant 2: Distant steep rear crag peeking behind an asymmetric sweeping foreground summit
       const rear = emitSweepingPeak(
-        x - dir * s * 0.36,
+        x - dir * s * 0.34,
         y - s * 0.14,
-        s * 0.94 * wBoost,
-        s * 0.68 * hBoost,
+        s * 0.90 * wBoost,
+        s * 0.66 * hBoost,
         -dir * 0.07,
         false,
         v + 2,
         0.94,
       );
       const front = emitSweepingPeak(
-        x + dir * s * 0.16,
-        y + s * 0.06,
-        s * 1.48 * wBoost,
-        s * 0.94 * hBoost,
-        dir * 0.09,
+        x + dir * s * 0.12,
+        y + s * 0.05,
+        s * 1.42 * wBoost,
+        s * 0.96 * hBoost,
+        dir * 0.08,
         isAlpine,
         v,
-        1.06,
+        1.02,
       );
       return [rear, front];
     }
@@ -1244,24 +1537,24 @@ function buildMountainLayers(stamp: ReliefStampItem): PeakLayer[] {
     default: {
       // Variant 3: Classic wide-flared Tolkien/Azgaar solitary prominence + low outer rocky spur
       const rear = emitSweepingPeak(
-        x - dir * s * 0.50,
+        x - dir * s * 0.40,
         y + s * 0.01,
-        s * 0.84 * wBoost,
+        s * 0.82 * wBoost,
         s * 0.46 * hBoost,
         -dir * 0.05,
         false,
         v + 1,
-        0.95,
+        0.94,
       );
       const front = emitSweepingPeak(
-        x + dir * s * 0.05,
+        x + dir * s * 0.04,
         y + s * 0.03,
-        s * 1.60 * wBoost,
+        s * 1.50 * wBoost,
         s * 0.96 * hBoost,
         dir * -0.04,
         isAlpine,
         v,
-        1.1,
+        1.04,
       );
       return [rear, front];
     }
@@ -1414,36 +1707,43 @@ function buildStampGeometry(stamp: ReliefStampItem): StampLayerEmits {
     }
 
     case 'conifer_cluster': {
-      // Organic staggered cluster of 3 curved spruce/pine silhouettes:
-      // 2 rear flanking pines painted completely before the foreground central pine (0 X-ray crossings)
+      // Micro-scaled hand-engraved taiga woodland cluster:
+      // 6 miniature tapered conifer spires (each at ~40% of legacy single-tree size,
+      // strictly smaller than settlement/capital icons), painted rear-row -> front-row.
+      const micro = s * RELIEF_TREE_MICRO_SCALE_FACTOR;
       const rearTrees: Array<[number, number, number]> = [
-        [x - s * 0.44 * dir, y + s * 0.06, s * 0.74],
-        [x + s * 0.42 * dir, y + s * 0.1, s * 0.68],
+        [x - s * 0.42 * dir, y - s * 0.14, micro * 0.96],
+        [x + s * 0.02 * dir, y - s * 0.22, micro * 1.06],
+        [x + s * 0.40 * dir, y - s * 0.10, micro * 0.92],
       ];
-      const frontTree: [number, number, number] = [x, y + s * 0.04, s * 0.94];
+      const frontTrees: Array<[number, number, number]> = [
+        [x - s * 0.26 * dir, y + s * 0.09, micro * 1.02],
+        [x + s * 0.14 * dir, y + s * 0.12, micro * 1.08],
+        [x + s * 0.48 * dir, y + s * 0.06, micro * 0.84],
+      ];
       const traceConifer = (p: PathSink, tx: number, ty: number, ts: number, shadedOnly: boolean) => {
-        const topY = ty - ts * 0.88;
-        const midY = ty - ts * 0.3;
+        const topY = ty - ts * 0.96;
+        const midY = ty - ts * 0.34;
         const botY = ty + ts * 0.22;
-        const wMid = ts * 0.34;
-        const wBot = ts * 0.48;
+        const wMid = ts * 0.30;
+        const wBot = ts * 0.44;
         if (shadedOnly) {
           p.moveTo(tx, topY);
-          p.quadTo(tx + wMid * 0.42, topY + ts * 0.32, tx + wMid, midY);
-          p.lineTo(tx + wMid * 0.48, midY + ts * 0.02);
-          p.quadTo(tx + wBot * 0.76, midY + ts * 0.3, tx + wBot, botY);
-          p.quadTo(tx + wBot * 0.35, botY + ts * 0.08, tx, botY + ts * 0.03);
+          p.quadTo(tx + wMid * 0.42, topY + ts * 0.34, tx + wMid, midY);
+          p.lineTo(tx + wMid * 0.46, midY + ts * 0.02);
+          p.quadTo(tx + wBot * 0.74, midY + ts * 0.30, tx + wBot, botY);
+          p.quadTo(tx + wBot * 0.34, botY + ts * 0.08, tx, botY + ts * 0.03);
           p.close();
           return;
         }
         p.moveTo(tx, topY);
-        p.quadTo(tx - wMid * 0.42, topY + ts * 0.32, tx - wMid, midY);
-        p.lineTo(tx - wMid * 0.48, midY + ts * 0.02);
-        p.quadTo(tx - wBot * 0.76, midY + ts * 0.3, tx - wBot, botY);
-        p.quadTo(tx, botY + ts * 0.12, tx + wBot, botY);
-        p.quadTo(tx + wBot * 0.76, midY + ts * 0.3, tx + wMid * 0.48, midY + ts * 0.02);
+        p.quadTo(tx - wMid * 0.42, topY + ts * 0.34, tx - wMid, midY);
+        p.lineTo(tx - wMid * 0.46, midY + ts * 0.02);
+        p.quadTo(tx - wBot * 0.74, midY + ts * 0.30, tx - wBot, botY);
+        p.quadTo(tx, botY + ts * 0.10, tx + wBot, botY);
+        p.quadTo(tx + wBot * 0.74, midY + ts * 0.30, tx + wMid * 0.46, midY + ts * 0.02);
         p.lineTo(tx + wMid, midY);
-        p.quadTo(tx + wMid * 0.42, topY + ts * 0.32, tx, topY);
+        p.quadTo(tx + wMid * 0.42, topY + ts * 0.34, tx, topY);
         p.close();
       };
       return {
@@ -1458,130 +1758,184 @@ function buildStampGeometry(stamp: ReliefStampItem): StampLayerEmits {
             for (const [tx, ty, ts] of rearTrees) {
               traceConifer(p, tx, ty, ts, false);
               p.moveTo(tx, ty + ts * 0.22);
-              p.lineTo(tx, ty + ts * 0.38);
+              p.lineTo(tx, ty + ts * 0.36);
             }
           },
         },
         litBody(p) {
-          traceConifer(p, frontTree[0], frontTree[1], frontTree[2], false);
+          for (const [tx, ty, ts] of frontTrees) traceConifer(p, tx, ty, ts, false);
         },
         shadeFace(p) {
-          traceConifer(p, frontTree[0], frontTree[1], frontTree[2], true);
+          for (const [tx, ty, ts] of frontTrees) traceConifer(p, tx, ty, ts, true);
         },
         inkOutline(p) {
-          traceConifer(p, frontTree[0], frontTree[1], frontTree[2], false);
-          p.moveTo(frontTree[0], frontTree[1] + frontTree[2] * 0.22);
-          p.lineTo(frontTree[0], frontTree[1] + frontTree[2] * 0.4);
+          for (const [tx, ty, ts] of frontTrees) {
+            traceConifer(p, tx, ty, ts, false);
+            p.moveTo(tx, ty + ts * 0.22);
+            p.lineTo(tx, ty + ts * 0.38);
+          }
         },
       };
     }
 
     case 'deciduous_cluster': {
-      // Azgaar / Tolkien billowy scalloped woodland canopy cloud + short trunks
-      const rx = s * 0.74;
-      const ry = s * 0.54;
-      const cy = y - s * 0.16;
-      const traceCanopy = (p: PathSink) => {
-        p.moveTo(x - rx * 0.88, cy + ry * 0.44);
+      // Micro-scaled hand-engraved deciduous grove:
+      // 6 delicate miniature scalloped broadleaf crowns (each ~40% of legacy giant canopy)
+      // layered rear -> front so woodland areas read as crisp atlas copses, never giant broccoli!
+      const micro = s * RELIEF_TREE_MICRO_SCALE_FACTOR;
+      const rearCrowns: Array<[number, number, number]> = [
+        [x - s * 0.38 * dir, y - s * 0.16, micro * 0.94],
+        [x + s * 0.04 * dir, y - s * 0.22, micro * 1.02],
+        [x + s * 0.40 * dir, y - s * 0.12, micro * 0.88],
+      ];
+      const frontCrowns: Array<[number, number, number]> = [
+        [x - s * 0.22 * dir, y + s * 0.04, micro * 1.00],
+        [x + s * 0.18 * dir, y + s * 0.08, micro * 1.04],
+        [x - s * 0.48 * dir, y + s * 0.06, micro * 0.80],
+      ];
+      const traceMicroCrown = (p: PathSink, cx: number, cy: number, cs: number) => {
+        const rx = cs * 0.62;
+        const ry = cs * 0.46;
+        p.moveTo(cx - rx * 0.88, cy + ry * 0.40);
         p.cubicTo(
-          x - rx * 1.06, cy - ry * 0.1,
-          x - rx * 0.68, cy - ry * 0.72,
-          x - rx * 0.26, cy - ry * 0.62,
+          cx - rx * 1.06, cy - ry * 0.10,
+          cx - rx * 0.64, cy - ry * 0.72,
+          cx - rx * 0.22, cy - ry * 0.60,
         );
         p.cubicTo(
-          x - rx * 0.12, cy - ry * 1.1,
-          x + rx * 0.42, cy - ry * 1.05,
-          x + rx * 0.48, cy - ry * 0.52,
+          cx - rx * 0.08, cy - ry * 1.06,
+          cx + rx * 0.44, cy - ry * 1.02,
+          cx + rx * 0.48, cy - ry * 0.48,
         );
         p.cubicTo(
-          x + rx * 0.96, cy - ry * 0.54,
-          x + rx * 1.08, cy + ry * 0.12,
-          x + rx * 0.76, cy + ry * 0.48,
+          cx + rx * 0.96, cy - ry * 0.50,
+          cx + rx * 1.06, cy + ry * 0.14,
+          cx + rx * 0.76, cy + ry * 0.46,
         );
-        p.quadTo(x + rx * 0.26, cy + ry * 0.74, x - rx * 0.08, cy + ry * 0.54);
-        p.quadTo(x - rx * 0.52, cy + ry * 0.76, x - rx * 0.88, cy + ry * 0.44);
+        p.quadTo(cx + rx * 0.22, cy + ry * 0.70, cx - rx * 0.10, cy + ry * 0.52);
+        p.quadTo(cx - rx * 0.54, cy + ry * 0.72, cx - rx * 0.88, cy + ry * 0.40);
+        p.close();
+      };
+      const traceMicroShade = (p: PathSink, cx: number, cy: number, cs: number) => {
+        const rx = cs * 0.62;
+        const ry = cs * 0.46;
+        p.moveTo(cx - rx * 0.28, cy + ry * 0.44);
+        p.quadTo(cx + rx * 0.18, cy + ry * 0.18, cx + rx * 0.50, cy - ry * 0.30);
+        p.cubicTo(
+          cx + rx * 0.94, cy - ry * 0.18,
+          cx + rx * 1.00, cy + ry * 0.22,
+          cx + rx * 0.74, cy + ry * 0.46,
+        );
+        p.quadTo(cx + rx * 0.22, cy + ry * 0.68, cx - rx * 0.10, cy + ry * 0.52);
         p.close();
       };
       return {
-        litBody: traceCanopy,
+        rear: {
+          litBody(p) {
+            for (const [cx, cy, cs] of rearCrowns) traceMicroCrown(p, cx, cy, cs);
+          },
+          shadeFace(p) {
+            for (const [cx, cy, cs] of rearCrowns) traceMicroShade(p, cx, cy, cs);
+          },
+          inkOutline(p) {
+            for (const [cx, cy, cs] of rearCrowns) {
+              traceMicroCrown(p, cx, cy, cs);
+              p.moveTo(cx, cy + cs * 0.25);
+              p.lineTo(cx, cy + cs * 0.44);
+            }
+          },
+        },
+        litBody(p) {
+          for (const [cx, cy, cs] of frontCrowns) traceMicroCrown(p, cx, cy, cs);
+        },
         shadeFace(p) {
-          p.moveTo(x - rx * 0.34, cy + ry * 0.48);
-          p.quadTo(x + rx * 0.18, cy + ry * 0.18, x + rx * 0.52, cy - ry * 0.34);
-          p.cubicTo(
-            x + rx * 0.96, cy - ry * 0.22,
-            x + rx * 1.02, cy + ry * 0.22,
-            x + rx * 0.74, cy + ry * 0.48,
-          );
-          p.quadTo(x + rx * 0.26, cy + ry * 0.72, x - rx * 0.08, cy + ry * 0.54);
-          p.quadTo(x - rx * 0.22, cy + ry * 0.58, x - rx * 0.34, cy + ry * 0.48);
-          p.close();
+          for (const [cx, cy, cs] of frontCrowns) traceMicroShade(p, cx, cy, cs);
         },
         hatchStrokes(p) {
-          // Delicate inner foliage scallop curls
-          p.moveTo(x - rx * 0.36, cy - ry * 0.1);
-          p.quadTo(x - rx * 0.1, cy - ry * 0.38, x + rx * 0.16, cy - ry * 0.12);
-          p.moveTo(x + rx * 0.12, cy + ry * 0.14);
-          p.quadTo(x + rx * 0.36, cy - ry * 0.06, x + rx * 0.56, cy + ry * 0.16);
+          for (const [cx, cy, cs] of frontCrowns) {
+            p.moveTo(cx - cs * 0.22, cy - cs * 0.04);
+            p.quadTo(cx, cy - cs * 0.20, cx + cs * 0.18, cy - cs * 0.02);
+          }
         },
         inkOutline(p) {
-          traceCanopy(p);
-          // Subtle southern woodland trunks peeking under the canopy
-          p.moveTo(x - rx * 0.32, cy + ry * 0.58);
-          p.quadTo(x - rx * 0.34, cy + ry * 0.82, x - rx * 0.38, cy + ry * 0.94);
-          p.moveTo(x + rx * 0.22, cy + ry * 0.6);
-          p.quadTo(x + rx * 0.24, cy + ry * 0.84, x + rx * 0.28, cy + ry * 0.96);
+          for (const [cx, cy, cs] of frontCrowns) {
+            traceMicroCrown(p, cx, cy, cs);
+            p.moveTo(cx - cs * 0.04, cy + cs * 0.25);
+            p.lineTo(cx - cs * 0.06, cy + cs * 0.46);
+          }
         },
       };
     }
 
     case 'tropical_cluster': {
-      // Lush layered jungle undergrowth + 2 arching palm crowns
-      const rx = s * 0.68;
-      const ry = s * 0.36;
-      const baseY = y + s * 0.18;
-      const palmTopX = x + dir * s * 0.22;
-      const palmTopY = y - s * 0.58;
-      const palm2X = x - dir * s * 0.36;
-      const palm2Y = y - s * 0.34;
-      const fR = s * 0.46;
-      const fR2 = s * 0.34;
-      return {
-        litBody(p) {
-          p.moveTo(x - rx, baseY);
-          p.quadTo(x - rx * 0.62, baseY - ry * 1.4, x - rx * 0.08, baseY - ry * 0.82);
-          p.quadTo(x + rx * 0.42, baseY - ry * 1.46, x + rx, baseY);
-          p.quadTo(x, baseY + ry * 0.36, x - rx, baseY);
+      // Micro-scaled tropical jungle copse:
+      // 4 miniature scalloped undergrowth mounds + 4 miniature arching palm crowns (~40% legacy tree size)
+      // layered back-to-front so dense jungle texture never dominates settlement markers.
+      const micro = s * RELIEF_TREE_MICRO_SCALE_FACTOR;
+      const rearPalms: Array<[number, number, number, number]> = [
+        [x - s * 0.34 * dir, y - s * 0.02, micro * 0.96, -dir],
+        [x + s * 0.30 * dir, y - s * 0.06, micro * 0.92, dir],
+      ];
+      const frontPalms: Array<[number, number, number, number]> = [
+        [x - s * 0.06 * dir, y + s * 0.14, micro * 1.04, dir],
+        [x + s * 0.40 * dir, y + s * 0.12, micro * 0.86, -dir],
+      ];
+      const traceUnderstory = (p: PathSink, ux: number, uy: number, us: number, shade: boolean) => {
+        const rx = us * 0.70;
+        const ry = us * 0.38;
+        if (shade) {
+          p.moveTo(ux - rx * 0.08, uy - ry * 0.56);
+          p.quadTo(ux + rx * 0.42, uy - ry * 1.12, ux + rx, uy);
+          p.quadTo(ux + rx * 0.32, uy + ry * 0.26, ux - rx * 0.08, uy);
           p.close();
+          return;
+        }
+        p.moveTo(ux - rx, uy);
+        p.quadTo(ux - rx * 0.58, uy - ry * 1.32, ux - rx * 0.06, uy - ry * 0.78);
+        p.quadTo(ux + rx * 0.44, uy - ry * 1.38, ux + rx, uy);
+        p.quadTo(ux, uy + ry * 0.32, ux - rx, uy);
+        p.close();
+      };
+      const traceMicroPalm = (p: PathSink, px0: number, py0: number, ps: number, leanDir: number) => {
+        const rx = ps * 0.70;
+        const ry = ps * 0.38;
+        const topX = px0 + leanDir * ps * 0.20;
+        const topY = py0 - ps * 0.90;
+        const fR = ps * 0.52;
+        p.moveTo(px0 - rx, py0);
+        p.quadTo(px0 - rx * 0.58, py0 - ry * 1.32, px0 - rx * 0.06, py0 - ry * 0.78);
+        p.quadTo(px0 + rx * 0.44, py0 - ry * 1.38, px0 + rx, py0);
+        p.moveTo(px0 + leanDir * ps * 0.04, py0 - ry * 0.10);
+        p.quadTo(px0 + leanDir * ps * 0.12, py0 - ps * 0.46, topX, topY);
+        p.moveTo(topX, topY);
+        p.quadTo(topX - fR * 0.56, topY - fR * 0.44, topX - fR, topY + fR * 0.16);
+        p.moveTo(topX, topY);
+        p.quadTo(topX + fR * 0.56, topY - fR * 0.42, topX + fR * 0.96, topY + fR * 0.18);
+        p.moveTo(topX, topY);
+        p.quadTo(topX - fR * 0.36, topY + fR * 0.04, topX - fR * 0.62, topY + fR * 0.52);
+        p.moveTo(topX, topY);
+        p.quadTo(topX + fR * 0.36, topY + fR * 0.06, topX + fR * 0.60, topY + fR * 0.54);
+      };
+      return {
+        rear: {
+          litBody(p) {
+            for (const [px0, py0, ps] of rearPalms) traceUnderstory(p, px0, py0, ps, false);
+          },
+          shadeFace(p) {
+            for (const [px0, py0, ps] of rearPalms) traceUnderstory(p, px0, py0, ps, true);
+          },
+          inkOutline(p) {
+            for (const [px0, py0, ps, ld] of rearPalms) traceMicroPalm(p, px0, py0, ps, ld);
+          },
+        },
+        litBody(p) {
+          for (const [px0, py0, ps] of frontPalms) traceUnderstory(p, px0, py0, ps, false);
         },
         shadeFace(p) {
-          p.moveTo(x - rx * 0.06, baseY - ry * 0.6);
-          p.quadTo(x + rx * 0.45, baseY - ry * 1.25, x + rx, baseY);
-          p.quadTo(x + rx * 0.35, baseY + ry * 0.28, x - rx * 0.06, baseY);
-          p.close();
+          for (const [px0, py0, ps] of frontPalms) traceUnderstory(p, px0, py0, ps, true);
         },
         inkOutline(p) {
-          // Undergrowth canopy contour
-          p.moveTo(x - rx, baseY);
-          p.quadTo(x - rx * 0.62, baseY - ry * 1.4, x - rx * 0.08, baseY - ry * 0.82);
-          p.quadTo(x + rx * 0.42, baseY - ry * 1.46, x + rx, baseY);
-          // Primary curved palm trunk + 4 arching Bézier fronds
-          p.moveTo(x + dir * s * 0.06, baseY - ry * 0.1);
-          p.quadTo(x + dir * s * 0.12, y - s * 0.24, palmTopX, palmTopY);
-          p.moveTo(palmTopX, palmTopY);
-          p.quadTo(palmTopX - fR * 0.58, palmTopY - fR * 0.46, palmTopX - fR, palmTopY + fR * 0.14);
-          p.moveTo(palmTopX, palmTopY);
-          p.quadTo(palmTopX + fR * 0.58, palmTopY - fR * 0.42, palmTopX + fR * 0.96, palmTopY + fR * 0.18);
-          p.moveTo(palmTopX, palmTopY);
-          p.quadTo(palmTopX - fR * 0.38, palmTopY + fR * 0.02, palmTopX - fR * 0.66, palmTopY + fR * 0.54);
-          p.moveTo(palmTopX, palmTopY);
-          p.quadTo(palmTopX + fR * 0.38, palmTopY + fR * 0.06, palmTopX + fR * 0.64, palmTopY + fR * 0.56);
-          // Secondary flanking palm
-          p.moveTo(x - dir * s * 0.24, baseY - ry * 0.06);
-          p.quadTo(x - dir * s * 0.28, y - s * 0.12, palm2X, palm2Y);
-          p.moveTo(palm2X, palm2Y);
-          p.quadTo(palm2X - fR2 * 0.55, palm2Y - fR2 * 0.42, palm2X - fR2 * 0.92, palm2Y + fR2 * 0.16);
-          p.moveTo(palm2X, palm2Y);
-          p.quadTo(palm2X + fR2 * 0.52, palm2Y - fR2 * 0.38, palm2X + fR2 * 0.86, palm2Y + fR2 * 0.18);
+          for (const [px0, py0, ps, ld] of frontPalms) traceMicroPalm(p, px0, py0, ps, ld);
         },
       };
     }
@@ -1843,11 +2197,17 @@ export function drawReliefStampsCanvas(
     const conShade: Array<(p: PathSink) => void> = [];
     const conInk: Array<(p: PathSink) => void> = [];
 
+    const decRearFill: Array<(p: PathSink) => void> = [];
+    const decRearShade: Array<(p: PathSink) => void> = [];
+    const decRearInk: Array<(p: PathSink) => void> = [];
     const decFill: Array<(p: PathSink) => void> = [];
     const decShade: Array<(p: PathSink) => void> = [];
     const decHatch: Array<(p: PathSink) => void> = [];
     const decInk: Array<(p: PathSink) => void> = [];
 
+    const troRearFill: Array<(p: PathSink) => void> = [];
+    const troRearShade: Array<(p: PathSink) => void> = [];
+    const troRearInk: Array<(p: PathSink) => void> = [];
     const troFill: Array<(p: PathSink) => void> = [];
     const troShade: Array<(p: PathSink) => void> = [];
     const troInk: Array<(p: PathSink) => void> = [];
@@ -1900,12 +2260,22 @@ export function drawReliefStampsCanvas(
           conInk.push(geom.inkOutline);
           break;
         case 'deciduous_cluster':
+          if (geom.rear) {
+            decRearFill.push(geom.rear.litBody);
+            if (geom.rear.shadeFace) decRearShade.push(geom.rear.shadeFace);
+            decRearInk.push(geom.rear.inkOutline);
+          }
           decFill.push(geom.litBody);
           if (geom.shadeFace) decShade.push(geom.shadeFace);
           if (geom.hatchStrokes) decHatch.push(geom.hatchStrokes);
           decInk.push(geom.inkOutline);
           break;
         case 'tropical_cluster':
+          if (geom.rear) {
+            troRearFill.push(geom.rear.litBody);
+            if (geom.rear.shadeFace) troRearShade.push(geom.rear.shadeFace);
+            troRearInk.push(geom.rear.inkOutline);
+          }
           troFill.push(geom.litBody);
           if (geom.shadeFace) troShade.push(geom.shadeFace);
           troInk.push(geom.inkOutline);
@@ -1950,22 +2320,28 @@ export function drawReliefStampsCanvas(
     flushStrokeBatch(ctx, sink, hillHatch, palette.inkSoft, fineW, 0.4);
     flushStrokeBatch(ctx, sink, hillInk, palette.inkSoft, 0.86 * invLineComp, 0.66);
 
-    // 3. Woodland clusters (Conifer rear->front, Deciduous, Tropical)
-    flushFillBatch(ctx, sink, conRearFill, palette.coniferFill, 0.9);
-    flushFillBatch(ctx, sink, conRearShade, palette.coniferShade, 0.58);
-    flushStrokeBatch(ctx, sink, conRearInk, palette.coniferStroke, 0.82 * invLineComp, 0.76);
+    // 3. Micro-scaled woodland clusters (all 3 types layered rear -> front for crisp depth occlusion)
+    flushFillBatch(ctx, sink, conRearFill, palette.coniferFill, 0.88);
+    flushFillBatch(ctx, sink, conRearShade, palette.coniferShade, 0.56);
+    flushStrokeBatch(ctx, sink, conRearInk, palette.coniferStroke, 0.64 * invLineComp, 0.72);
     flushFillBatch(ctx, sink, conFill, palette.coniferFill, 0.92);
     flushFillBatch(ctx, sink, conShade, palette.coniferShade, 0.58);
-    flushStrokeBatch(ctx, sink, conInk, palette.coniferStroke, 0.84 * invLineComp, 0.78);
+    flushStrokeBatch(ctx, sink, conInk, palette.coniferStroke, 0.68 * invLineComp, 0.76);
 
+    flushFillBatch(ctx, sink, decRearFill, palette.deciduousFill, baseAlpha * 0.86);
+    flushFillBatch(ctx, sink, decRearShade, palette.deciduousShade, baseAlpha * 0.52);
+    flushStrokeBatch(ctx, sink, decRearInk, palette.deciduousStroke, 0.64 * invLineComp, 0.72);
     flushFillBatch(ctx, sink, decFill, palette.deciduousFill, baseAlpha * 0.9);
     flushFillBatch(ctx, sink, decShade, palette.deciduousShade, baseAlpha * 0.54);
-    flushStrokeBatch(ctx, sink, decHatch, palette.deciduousStroke, fineW, 0.44);
-    flushStrokeBatch(ctx, sink, decInk, palette.deciduousStroke, 0.86 * invLineComp, 0.78);
+    flushStrokeBatch(ctx, sink, decHatch, palette.deciduousStroke, 0.52 * invLineComp, 0.42);
+    flushStrokeBatch(ctx, sink, decInk, palette.deciduousStroke, 0.68 * invLineComp, 0.76);
 
+    flushFillBatch(ctx, sink, troRearFill, palette.tropicalFill, baseAlpha * 0.82);
+    flushFillBatch(ctx, sink, troRearShade, palette.tropicalShade, baseAlpha * 0.50);
+    flushStrokeBatch(ctx, sink, troRearInk, palette.tropicalStroke, 0.66 * invLineComp, 0.74);
     flushFillBatch(ctx, sink, troFill, palette.tropicalFill, baseAlpha * 0.86);
     flushFillBatch(ctx, sink, troShade, palette.tropicalShade, baseAlpha * 0.52);
-    flushStrokeBatch(ctx, sink, troInk, palette.tropicalStroke, 0.88 * invLineComp, 0.8);
+    flushStrokeBatch(ctx, sink, troInk, palette.tropicalStroke, 0.70 * invLineComp, 0.78);
 
     // 3b. Softly faded hills/woodlands/dunes under active overworld label core boxes (`alpha * 0.28`)
     for (let f = 0; f < fadedUnderLabel.length; f += 1) {
@@ -2007,11 +2383,11 @@ export function drawReliefStampsCanvas(
     }
 
     // 4. Mountain Ridges, Alpine Peaks & Volcanoes:
-    // Softened copperplate opacity strictly controlled in 0.62–0.78 range (faded by 0.28 under label core boxes),
+    // Harmonious copperplate opacity strictly controlled in 0.64–0.78 range (faded by 0.28 under label core boxes),
     // with delicate light copperplate smoke wisps on volcanoes.
     const mtnLitAlpha = theme.isDark ? 0.74 : 0.76;
-    const mtnShadeAlpha = theme.isDark ? 0.62 : 0.64;
-    const mtnSnowAlpha = theme.isDark ? 0.66 : 0.76;
+    const mtnShadeAlpha = theme.isDark ? 0.64 : 0.66;
+    const mtnSnowAlpha = theme.isDark ? 0.68 : 0.76;
     const mtnInkAlpha = theme.isDark ? 0.68 : 0.7;
     const volcLitAlpha = theme.isDark ? 0.72 : 0.74;
     const volcInkAlpha = theme.isDark ? 0.68 : 0.72;
@@ -2032,7 +2408,7 @@ export function drawReliefStampsCanvas(
 
         if (vGeom.shadeFace) {
           ctx.fillStyle = palette.volcanoShade;
-          ctx.globalAlpha = 0.62 * fade;
+          ctx.globalAlpha = 0.64 * fade;
           ctx.beginPath();
           vGeom.shadeFace(sink);
           ctx.fill();
@@ -2170,8 +2546,8 @@ export function buildReliefStampsSvg(
 
   const parts: string[] = [];
   const mtnLitAlpha = theme.isDark ? '0.74' : '0.76';
-  const mtnShadeAlpha = theme.isDark ? '0.62' : '0.64';
-  const mtnSnowAlpha = theme.isDark ? '0.66' : '0.76';
+  const mtnShadeAlpha = theme.isDark ? '0.64' : '0.66';
+  const mtnSnowAlpha = theme.isDark ? '0.68' : '0.76';
   const mtnInkAlpha = theme.isDark ? '0.68' : '0.7';
   const volcLitAlpha = theme.isDark ? '0.72' : '0.74';
   const volcInkAlpha = theme.isDark ? '0.68' : '0.72';
@@ -2191,7 +2567,7 @@ export function buildReliefStampsSvg(
 
       if (litD) parts.push(`<path data-stamp-kind="volcano" d="${litD}" fill="${palette.volcanoLit}" fill-opacity="${volcLitAlpha}"/>`);
       if (shadeD) {
-        parts.push(`<path d="${shadeD}" fill="${palette.volcanoShade}" fill-opacity="0.62"/>`);
+        parts.push(`<path d="${shadeD}" fill="${palette.volcanoShade}" fill-opacity="0.64"/>`);
       }
       if (craterD) {
         parts.push(`<path d="${craterD}" fill="${palette.volcanoCrater}" fill-opacity="0.74"/>`);
@@ -2280,40 +2656,64 @@ export function buildReliefStampsSvg(
         const rLitD = recordSvgPath(geom.rear.litBody, fmt);
         const rShadeD = recordSvgPath(geom.rear.shadeFace, fmt);
         const rInkD = recordSvgPath(geom.rear.inkOutline, fmt);
-        if (rLitD) parts.push(`<path d="${rLitD}" fill="${palette.coniferFill}" fill-opacity="0.95"/>`);
-        if (rShadeD) parts.push(`<path d="${rShadeD}" fill="${palette.coniferShade}" fill-opacity="0.62"/>`);
+        if (rLitD) parts.push(`<path d="${rLitD}" fill="${palette.coniferFill}" fill-opacity="0.9"/>`);
+        if (rShadeD) parts.push(`<path d="${rShadeD}" fill="${palette.coniferShade}" fill-opacity="0.58"/>`);
         if (rInkD) {
           parts.push(
-            `<path d="${rInkD}" fill="none" stroke="${palette.coniferStroke}" stroke-opacity="0.8" stroke-width="0.86" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<path d="${rInkD}" fill="none" stroke="${palette.coniferStroke}" stroke-opacity="0.74" stroke-width="0.66" stroke-linecap="round" stroke-linejoin="round"/>`,
           );
         }
       }
-      if (litD) parts.push(`<path d="${litD}" fill="${palette.coniferFill}" fill-opacity="0.97"/>`);
-      if (shadeD) parts.push(`<path d="${shadeD}" fill="${palette.coniferShade}" fill-opacity="0.62"/>`);
+      if (litD) parts.push(`<path d="${litD}" fill="${palette.coniferFill}" fill-opacity="0.94"/>`);
+      if (shadeD) parts.push(`<path d="${shadeD}" fill="${palette.coniferShade}" fill-opacity="0.6"/>`);
       if (inkD) {
         parts.push(
-          `<path d="${inkD}" fill="none" stroke="${palette.coniferStroke}" stroke-opacity="0.82" stroke-width="0.88" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${inkD}" fill="none" stroke="${palette.coniferStroke}" stroke-opacity="0.78" stroke-width="0.7" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
     } else if (st.kind === 'deciduous_cluster') {
+      if (geom.rear) {
+        const rLitD = recordSvgPath(geom.rear.litBody, fmt);
+        const rShadeD = recordSvgPath(geom.rear.shadeFace, fmt);
+        const rInkD = recordSvgPath(geom.rear.inkOutline, fmt);
+        if (rLitD) parts.push(`<path d="${rLitD}" fill="${palette.deciduousFill}" fill-opacity="0.82"/>`);
+        if (rShadeD) parts.push(`<path d="${rShadeD}" fill="${palette.deciduousShade}" fill-opacity="0.5"/>`);
+        if (rInkD) {
+          parts.push(
+            `<path d="${rInkD}" fill="none" stroke="${palette.deciduousStroke}" stroke-opacity="0.74" stroke-width="0.66" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
+      }
       if (litD) parts.push(`<path d="${litD}" fill="${palette.deciduousFill}" fill-opacity="0.86"/>`);
       if (shadeD) parts.push(`<path d="${shadeD}" fill="${palette.deciduousShade}" fill-opacity="0.52"/>`);
       if (hatchD) {
         parts.push(
-          `<path d="${hatchD}" fill="none" stroke="${palette.deciduousStroke}" stroke-opacity="0.48" stroke-width="0.7" stroke-linecap="round"/>`,
+          `<path d="${hatchD}" fill="none" stroke="${palette.deciduousStroke}" stroke-opacity="0.44" stroke-width="0.54" stroke-linecap="round"/>`,
         );
       }
       if (inkD) {
         parts.push(
-          `<path d="${inkD}" fill="none" stroke="${palette.deciduousStroke}" stroke-opacity="0.82" stroke-width="0.92" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${inkD}" fill="none" stroke="${palette.deciduousStroke}" stroke-opacity="0.78" stroke-width="0.7" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
     } else if (st.kind === 'tropical_cluster') {
-      if (litD) parts.push(`<path d="${litD}" fill="${palette.tropicalFill}" fill-opacity="0.82"/>`);
-      if (shadeD) parts.push(`<path d="${shadeD}" fill="${palette.tropicalShade}" fill-opacity="0.5"/>`);
+      if (geom.rear) {
+        const rLitD = recordSvgPath(geom.rear.litBody, fmt);
+        const rShadeD = recordSvgPath(geom.rear.shadeFace, fmt);
+        const rInkD = recordSvgPath(geom.rear.inkOutline, fmt);
+        if (rLitD) parts.push(`<path d="${rLitD}" fill="${palette.tropicalFill}" fill-opacity="0.8"/>`);
+        if (rShadeD) parts.push(`<path d="${rShadeD}" fill="${palette.tropicalShade}" fill-opacity="0.48"/>`);
+        if (rInkD) {
+          parts.push(
+            `<path d="${rInkD}" fill="none" stroke="${palette.tropicalStroke}" stroke-opacity="0.76" stroke-width="0.68" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
+      }
+      if (litD) parts.push(`<path d="${litD}" fill="${palette.tropicalFill}" fill-opacity="0.84"/>`);
+      if (shadeD) parts.push(`<path d="${shadeD}" fill="${palette.tropicalShade}" fill-opacity="0.52"/>`);
       if (inkD) {
         parts.push(
-          `<path d="${inkD}" fill="none" stroke="${palette.tropicalStroke}" stroke-opacity="0.84" stroke-width="0.94" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path d="${inkD}" fill="none" stroke="${palette.tropicalStroke}" stroke-opacity="0.8" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
     } else if (st.kind === 'dune_ripple') {

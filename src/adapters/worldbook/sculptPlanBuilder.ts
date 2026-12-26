@@ -83,14 +83,44 @@ function defaultImportanceForKind(kind: SettlementKind): number {
 }
 
 function buildOrganicLakePolygon(center: Vec2, radius: number, seed: number): Vec2[] {
+  // 20-vertex multi-harmonic natural shoreline (organic bays, coves & peninsulas) followed by
+  // 1 closed Chaikin corner-cutting pass -> 40 smooth vertices (>= 32 guaranteed!).
+  const baseCount = 20;
+  const rot = (((seed * 1.61803398875) % 1) + 1) % 1 * Math.PI * 2;
+  const cosR = Math.cos(rot);
+  const sinR = Math.sin(rot);
+  const aspectX = 1.18 + 0.16 * Math.sin(seed * 2.13);
+  const aspectY = 0.78 + 0.12 * Math.cos(seed * 1.71);
+  const p1 = seed * 1.37;
+  const p2 = seed * 2.51 + 0.8;
+  const p3 = seed * 3.19 + 1.7;
+  const p4 = seed * 4.07 + 2.4;
+
+  const control: Vec2[] = [];
+  for (let i = 0; i < baseCount; i += 1) {
+    const a = (i / baseCount) * Math.PI * 2;
+    const harmonic =
+      1.0 +
+      0.16 * Math.sin(a * 2 + p1) +
+      0.11 * Math.cos(a * 3 + p2) +
+      0.065 * Math.sin(a * 4 + p3) +
+      0.04 * Math.cos(a * 5 + p4);
+    const lx = Math.cos(a) * radius * aspectX * harmonic;
+    const ly = Math.sin(a) * radius * aspectY * harmonic;
+    control.push([
+      center[0] + lx * cosR - ly * sinR,
+      center[1] + lx * sinR + ly * cosR,
+    ]);
+  }
+
   const pts: Vec2[] = [];
-  const count = 10;
-  for (let i = 0; i < count; i += 1) {
-    const angle = (i / count) * Math.PI * 2;
-    const wobble = 0.82 + 0.34 * Math.abs(Math.sin(angle * 2 + seed * 1.37));
-    const rx = radius * 1.15 * wobble;
-    const ry = radius * 0.82 * wobble;
-    pts.push([round2(center[0] + Math.cos(angle) * rx), round2(center[1] + Math.sin(angle) * ry)]);
+  for (let i = 0; i < control.length; i += 1) {
+    const a = control[i];
+    const b = control[(i + 1) % control.length];
+    pts.push(
+      [round2(0.75 * a[0] + 0.25 * b[0]), round2(0.75 * a[1] + 0.25 * b[1])],
+      [round2(0.25 * a[0] + 0.75 * b[0]), round2(0.25 * a[1] + 0.75 * b[1])],
+    );
   }
   return pts;
 }
@@ -172,10 +202,33 @@ export function buildGeographySculptPlanFromWorldbook(
       elevationAnchors.push({
         name: a.name,
         position: pos,
-        radius: round2(clamp(diag * (isPeak ? 0.065 : 0.09), 48, 175)),
+        radius: round2(clamp(diag * (isPeak ? 0.068 : 0.092), 52, 175)),
         kind: isPeak ? 'peak' : 'mountain',
-        intensity: isPeak ? 0.94 : 0.84,
+        intensity: isPeak ? 0.94 : 0.86,
       });
+    } else if (a.kind === 'snow') {
+      // Physical Snowline Rule: never stamp circular flat 'snow' on warm mid/south lowlands;
+      // uplift mid/south snow anchors into an alpine snow-peak cordillera above local snowline!
+      if (a.ny >= 0.14) {
+        elevationAnchors.push({
+          name: a.name,
+          position: pos,
+          radius: round2(clamp(diag * 0.075, 55, 160)),
+          kind: 'peak',
+          intensity: 0.95,
+        });
+      }
+    } else if (a.kind === 'tundra') {
+      // Mid/south tundra sits physically on a cool elevated highland plateau rather than warm plains
+      if (a.ny >= 0.35) {
+        elevationAnchors.push({
+          name: a.name,
+          position: pos,
+          radius: round2(clamp(diag * 0.095, 62, 180)),
+          kind: 'plateau',
+          intensity: 0.58,
+        });
+      }
     } else if (a.kind === 'plateau') {
       elevationAnchors.push({
         name: a.name,
@@ -207,9 +260,9 @@ export function buildGeographySculptPlanFromWorldbook(
       elevationAnchors.push({
         name: a.name,
         position: pos,
-        radius: round2(clamp(diag * 0.135, 85, 255)),
+        radius: round2(clamp(diag * 0.062, 42, 112)),
         kind: 'sea',
-        intensity: 0.88,
+        intensity: 0.78,
       });
     } else if (a.kind === 'continent' || a.kind === 'island') {
       elevationAnchors.push({
@@ -231,21 +284,20 @@ export function buildGeographySculptPlanFromWorldbook(
       });
     }
 
-    // 2. Biome zones
+    // 2. Biome zones (skip circular 'mountain' biome circles & warm-lowland 'snow' stamps —
+    // sculpted cordillera elevation & physical snowline classify mountain/snow along exact ridges!)
     const biome = BIOME_ANCHOR_MAP[a.kind];
-    if (biome) {
-      biomeZones.push({
-        name: a.name,
-        position: pos,
-        radius: round2(
-          clamp(
-            diag * (a.kind === 'mountain' ? 0.055 : 0.082),
-            a.kind === 'mountain' ? 36 : 52,
-            165,
-          ),
-        ),
-        biome,
-      });
+    if (biome && a.kind !== 'mountain') {
+      if (a.kind === 'snow' && a.ny >= 0.14) {
+        // Already uplifted as alpine peak cordillera above; let physical snowline paint snow naturally
+      } else {
+        biomeZones.push({
+          name: a.name,
+          position: pos,
+          radius: round2(clamp(diag * 0.082, 52, 165)),
+          biome,
+        });
+      }
     }
 
     // 3. Lakes & River Seed Anchors (traced strictly downhill on sculpted elevation in generator.ts)
@@ -254,6 +306,14 @@ export function buildGeographySculptPlanFromWorldbook(
       lakes.push({
         name: a.name,
         polygon: buildOrganicLakePolygon(pos, lakeRadius, i + 1),
+      });
+      // Ensure every inland lake sits inside a real terrestrial basin rim (never floating in open ocean)
+      elevationAnchors.push({
+        name: `${a.name}盆地`,
+        position: pos,
+        radius: round2(clamp(lakeRadius * 2.4, 48, 112)),
+        kind: 'continent',
+        intensity: 0.36,
       });
     } else if (a.kind === 'river') {
       riverSeedAnchors.push({ name: a.name, position: pos });
@@ -278,14 +338,15 @@ export function buildGeographySculptPlanFromWorldbook(
           source: 'manual',
         });
       }
-      if (stlKind !== 'port' && elevationAnchors.length < 96) {
-        // Gentle local land support so inland settlements don't sink on blank-ocean canvas
+      if (stlKind !== 'port') {
+        // Reliable terrestrial land support so inland capitals/cities/towns never sink under sea craters
+        const isMajorHub = stlKind === 'capital' || stlKind === 'city' || stlKind === 'fortress';
         elevationAnchors.push({
           name: a.name,
           position: pos,
-          radius: round2(clamp(diag * 0.048, 32, 95)),
+          radius: round2(clamp(diag * (isMajorHub ? 0.062 : 0.048), isMajorHub ? 48 : 34, isMajorHub ? 115 : 92)),
           kind: 'continent',
-          intensity: 0.28,
+          intensity: isMajorHub ? 0.38 : 0.32,
         });
       }
     }

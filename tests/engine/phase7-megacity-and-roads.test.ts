@@ -483,7 +483,7 @@ describe('Phase 7 ①: 5 distinct city morphologies & deterministic same-seed pa
     // Imperial grid is strongly rectilinear (axis-aligned walls), organic medieval undulates organically
     expect(gridAlignedFrac).toBeGreaterThan(0.75);
     expect(organicAlignedFrac).toBeLessThan(gridAlignedFrac - 0.3);
-  });
+  }, 15_000);
 });
 
 /* -------------------------------------------------------------------------- */

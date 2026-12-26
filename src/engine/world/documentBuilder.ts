@@ -40,9 +40,13 @@ import {
 } from '../geometry';
 import { generateRealmName, generateWorldTitle } from '../names';
 import {
+  buildCurvedCordilleraSpine,
   createSimplex2D,
   fbm2D,
+  minPolylineDistance,
   normalizeContinentTemplate,
+  sampleTectonicSpineUplift,
+  type TectonicCordilleraSpine,
 } from '../noise';
 import { createPrng, cyrb128 } from '../prng';
 import {
@@ -53,10 +57,15 @@ import {
 import {
   DEFAULT_TIMESTAMP,
   cellHashUnit,
+  computePhysicalSnowlineMeters,
   type HydrologyStageData,
   extractCustomGeographyFromDoc,
+  mergeAndSmoothCustomLakeEntities,
 } from './meshAndElevation';
-import { metersToNormalizedElevation } from './contoursAndBathymetry';
+import {
+  metersToNormalizedElevation,
+  normalizedElevationToMeters,
+} from './contoursAndBathymetry';
 import {
   getOrBuildProceduralRealms,
   resolveRenderedRealms,
@@ -470,6 +479,10 @@ export function sculptGeographyFromFeatures(
   const reliefNoise = createSimplex2D(
     createPrng(nextDoc.generator.seed).fork('sculpt-relief'),
   );
+  const tectonicFoldNoise = createSimplex2D(
+    createPrng(nextDoc.generator.seed).fork('sculpt-tectonic-fold'),
+  );
+  const spineRng = createPrng(nextDoc.generator.seed).fork('sculpt-cordillera');
 
   const origElev = new Float64Array(n);
   const targetElev = new Float64Array(n);
@@ -507,10 +520,58 @@ export function sculptGeographyFromFeatures(
     }
   }
 
-  const anchors = input.elevationAnchors ?? [];
+  const inputBiomeZones = input.biomeZones ?? [];
+  const rawAnchors = input.elevationAnchors ?? [];
+  const anchors: SculptElevationAnchor[] = [...rawAnchors];
 
-  // Helper applying a list of elevation anchors with smooth Gaussian / super-Gaussian falloff
-  const applyAnchorGroup = (group: readonly SculptElevationAnchor[]): void => {
+  // Physical snowline enforcement for worldbook/manual 'snow' and mid/south 'tundra' biomeZones:
+  // Never leave a mid/south 'snow' anchor flat on warm lowlands — automatically uplift into an
+  // alpine snow-peak cordillera spine above local computePhysicalSnowlineMeters(ny)!
+  for (let zIdx = 0; zIdx < inputBiomeZones.length; zIdx += 1) {
+    const zone = inputBiomeZones[zIdx];
+    if (!zone || !Array.isArray(zone.position)) continue;
+    const [zx, zy] = zone.position;
+    if (!Number.isFinite(zx) || !Number.isFinite(zy)) continue;
+    const ny = clamp01(zy / Math.max(1, height));
+    const zr = Math.max(24, Number.isFinite(zone.radius) ? zone.radius : 95);
+
+    if (zone.biome === 'snow' && ny >= 0.14) {
+      const hasNearbyAlpine = anchors.some(
+        (a) =>
+          (a.kind === 'peak' || a.kind === 'mountain') &&
+          Math.hypot(a.position[0] - zx, a.position[1] - zy) <= zr * 1.15,
+      );
+      if (!hasNearbyAlpine) {
+        anchors.push({
+          name: zone.name ?? 'Alpine Snow Ridge',
+          position: [zx, zy],
+          radius: clamp(zr * 0.92, 56, 155),
+          kind: 'peak',
+          intensity: 0.94,
+        });
+      }
+    } else if (zone.biome === 'tundra' && ny >= 0.42) {
+      const hasNearbyHighland = anchors.some(
+        (a) =>
+          (a.kind === 'peak' || a.kind === 'mountain' || a.kind === 'plateau') &&
+          Math.hypot(a.position[0] - zx, a.position[1] - zy) <= zr * 1.1,
+      );
+      if (!hasNearbyHighland) {
+        anchors.push({
+          name: zone.name ?? 'Highland Tundra Tableland',
+          position: [zx, zy],
+          radius: clamp(zr * 0.95, 60, 165),
+          kind: 'plateau',
+          intensity: 0.56,
+        });
+      }
+    }
+  }
+
+  // Helper applying non-orogenic elevation anchors (continent, sea, elongated plateau, basin, valley).
+  // Mountain/peak/hill anchors are NEVER stamped as circular Gaussian mounds; they are synthesized
+  // below as sweeping curved multi-point Tectonic Cordillera Spines!
+  const applyNonOrogenicAnchorGroup = (group: readonly SculptElevationAnchor[]): void => {
     for (let aIdx = 0; aIdx < group.length; aIdx += 1) {
       const anchor = group[aIdx];
       if (
@@ -524,9 +585,21 @@ export function sculptGeographyFromFeatures(
       const [ax, ay] = anchor.position;
       const r = Math.max(18, Number.isFinite(anchor.radius) ? anchor.radius : 120);
       const intensity = clamp(anchor.intensity ?? 0.78, 0.05, 1.0);
+
+      // Elongated anisotropic orientation for plateaus (tectonic tableland escarpment, ~2.6:1 aspect,
+      // capped cleanly at realistic ~820..1120m tableland elevation so plateaus never form circular >=1200m blobs)
+      const plateauAngle =
+        Math.atan2(ay - (by0 + bh * 0.5), ax - (bx0 + bw * 0.5)) +
+        Math.PI * 0.5 +
+        ((aIdx % 3) - 1) * 0.32;
+      const pCos = Math.cos(plateauAngle);
+      const pSin = Math.sin(plateauAngle);
+      const plateauRx = r * 1.45;
+      const plateauRy = Math.max(18, r * 0.56);
+
       const sigma = r * 0.56;
       const invTwoSigmaSq = 1 / (2 * sigma * sigma);
-      const cutoff = r * 2.35;
+      const cutoff = anchor.kind === 'plateau' ? plateauRx * 1.85 : r * 2.35;
       const cutoffSq = cutoff * cutoff;
 
       for (let i = 0; i < n; i += 1) {
@@ -547,15 +620,20 @@ export function sculptGeographyFromFeatures(
         const fadeT = clamp01(1 - d / cutoff);
         const fade = fadeT * fadeT * (3 - 2 * fadeT);
         const gaussian = Math.exp(-(organicD * organicD) * invTwoSigmaSq) * fade;
-        if (gaussian < 1e-4) continue;
+        if (gaussian < 1e-4 && anchor.kind !== 'plateau') continue;
 
         const cur = targetElev[i];
         let next = cur;
 
         switch (anchor.kind) {
           case 'continent': {
-            const desired = seaLevel + (0.11 + 0.1 * intensity + nVal * 0.04) * Math.min(1, gaussian * 1.45);
-            next = cur < desired ? cur + (desired - cur) * Math.min(1, gaussian * 1.35) : cur + 0.04 * intensity * gaussian;
+            const desired =
+              seaLevel +
+              (0.1 + 0.08 * intensity + nVal * 0.038) * Math.min(1, gaussian * 1.45);
+            next =
+              cur < desired
+                ? cur + (desired - cur) * Math.min(1, gaussian * 1.35)
+                : cur + 0.03 * intensity * gaussian;
             break;
           }
           case 'sea': {
@@ -565,29 +643,17 @@ export function sculptGeographyFromFeatures(
             next = Math.min(cur, depressed);
             break;
           }
-          case 'peak': {
-            const lift = (0.48 * intensity + 0.04 * nVal) * gaussian;
-            const floorPeak = seaLevel + 0.44 * intensity * gaussian;
-            next = Math.max(cur + lift, floorPeak);
-            break;
-          }
-          case 'mountain': {
-            const lift = (0.38 * intensity + 0.035 * nVal) * gaussian;
-            const floorMtn = seaLevel + 0.34 * intensity * gaussian;
-            next = Math.max(cur + lift, floorMtn);
-            break;
-          }
           case 'plateau': {
-            const u = organicD / Math.max(12, r * 0.78);
-            const flatTop = Math.exp(-(u * u * u)) * fade;
-            const desired = seaLevel + (0.24 + 0.14 * intensity + nVal * 0.025) * flatTop;
+            const uLong = (dx * pCos + dy * pSin) / plateauRx;
+            const uShort = (-dx * pSin + dy * pCos) / plateauRy;
+            const anisoDist = Math.hypot(uLong, uShort) * (1 + 0.14 * nVal);
+            const flatTop = Math.exp(-(anisoDist * anisoDist * anisoDist)) * fade;
+            if (flatTop < 1e-4) continue;
+            // Realistic tableland elevation (~780..1120m): rich escarpment contours without round >=1200m blobs
+            const plateauTargetMeters = 780 + 340 * intensity;
+            const plateauNorm = metersToNormalizedElevation(plateauTargetMeters, seaLevel);
+            const desired = seaLevel + (plateauNorm - seaLevel + nVal * 0.018) * flatTop;
             next = Math.max(cur, cur + (desired - cur) * Math.min(1, flatTop * 1.35));
-            break;
-          }
-          case 'hill': {
-            const lift = (0.19 * intensity + 0.02 * nVal) * gaussian;
-            const floorHill = seaLevel + 0.16 * intensity * gaussian;
-            next = Math.max(cur + lift, floorHill);
             break;
           }
           case 'basin': {
@@ -600,6 +666,8 @@ export function sculptGeographyFromFeatures(
             next = cur >= seaLevel ? Math.max(seaLevel + 0.018, cur - drop) : cur - drop * 0.3;
             break;
           }
+          default:
+            break;
         }
 
         targetElev[i] = clamp01(next);
@@ -620,18 +688,19 @@ export function sculptGeographyFromFeatures(
     'savanna',
   ]);
   const lowReliefSuppression = new Float32Array(n);
+  const seaSuppression = new Float32Array(n);
   const mountainDominance = new Float32Array(n);
-  const inputBiomeZones = input.biomeZones ?? [];
+  const lowReliefCenters: Array<{ pos: Vec2; radius: number }> = [];
 
   for (let aIdx = 0; aIdx < anchors.length; aIdx += 1) {
     const anchor = anchors[aIdx];
     if (!anchor || !Array.isArray(anchor.position)) continue;
     const isLowAnchor =
       anchor.kind === 'basin' || anchor.kind === 'valley' || anchor.kind === 'sea';
-    const isHighAnchor = anchor.kind === 'mountain' || anchor.kind === 'peak';
-    if (!isLowAnchor && !isHighAnchor) continue;
+    if (!isLowAnchor) continue;
     const [ax, ay] = anchor.position;
     const r = Math.max(18, Number.isFinite(anchor.radius) ? anchor.radius : 120);
+    lowReliefCenters.push({ pos: [ax, ay], radius: r });
     const cutoff = r * 1.65;
     const cutoffSq = cutoff * cutoff;
     const sigma = r * 0.72;
@@ -642,11 +711,11 @@ export function sculptGeographyFromFeatures(
       const d2 = dx * dx + dy * dy;
       if (d2 > cutoffSq) continue;
       const w = Math.exp(-d2 * invTwoSigmaSq);
-      if (isLowAnchor && w > lowReliefSuppression[i]) {
+      if (w > lowReliefSuppression[i]) {
         lowReliefSuppression[i] = w;
       }
-      if (isHighAnchor && w > mountainDominance[i]) {
-        mountainDominance[i] = w;
+      if (anchor.kind === 'sea' && w > seaSuppression[i]) {
+        seaSuppression[i] = w;
       }
     }
   }
@@ -655,6 +724,7 @@ export function sculptGeographyFromFeatures(
     if (!zone || !LOW_RELIEF_BIOMES.has(zone.biome)) continue;
     const [zx, zy] = zone.position;
     const r = Math.max(18, Number.isFinite(zone.radius) ? zone.radius : 95);
+    lowReliefCenters.push({ pos: [zx, zy], radius: r });
     const cutoff = r * 1.55;
     const cutoffSq = cutoff * cutoff;
     const sigma = r * 0.8;
@@ -671,8 +741,8 @@ export function sculptGeographyFromFeatures(
     }
   }
 
-  // Order: 2. Continents -> 3. Macro slope -> 4. Seas -> 5. Highlands/Mountains -> 6. Basins/Valleys
-  applyAnchorGroup(anchors.filter((a) => a.kind === 'continent'));
+  // Order: 2. Continents -> 3. Macro slope -> 4. Seas -> 5. Plateaus & Tectonic Cordillera Spines -> 6. Basins/Valleys
+  applyNonOrogenicAnchorGroup(anchors.filter((a) => a.kind === 'continent'));
 
   if (input.macroSlope) {
     const w2e = clamp(input.macroSlope.westToEast ?? 0, -1, 1);
@@ -696,13 +766,13 @@ export function sculptGeographyFromFeatures(
         let delta = 0;
         // Sign convention: westToEast > 0 => 西高东低; northToSouth > 0 => 北高南低
         if (Math.abs(w2e) > 1e-4) {
-          delta += (0.5 - nx) * w2e * 0.22;
+          delta += (0.5 - nx) * w2e * 0.2;
         }
         if (Math.abs(n2s) > 1e-4) {
-          delta += (0.5 - ny) * n2s * 0.22;
+          delta += (0.5 - ny) * n2s * 0.2;
         }
         if (Math.abs(centerUp) > 1e-4) {
-          const upliftRaw = (0.55 - radial * 0.65) * centerUp * 0.24;
+          const upliftRaw = (0.55 - radial * 0.65) * centerUp * 0.16;
           // Suppress positive centerUplift around explicit basin/valley/sea/desert/wetland/tundra/plains
           const upliftFactor =
             upliftRaw > 0 ? Math.max(0, 1 - lowReliefSuppression[i] * 1.15) : 1;
@@ -727,26 +797,493 @@ export function sculptGeographyFromFeatures(
     }
   }
 
-  applyAnchorGroup(anchors.filter((a) => a.kind === 'sea'));
-  applyAnchorGroup(
-    anchors.filter(
+  applyNonOrogenicAnchorGroup(anchors.filter((a) => a.kind === 'sea'));
+  // Re-assert gentle terrestrial dry-land cushion under compact inland settlement/lake-rim anchors
+  // (where NOT directly inside an explicit sea-anchor core) so neighboring bay/sea carvings never
+  // drown inland capitals or leave custom freshwater lakes floating out in open ocean.
+  {
+    const localDryAnchors = anchors.filter(
+      (a) => a.kind === 'continent' && Number.isFinite(a.radius) && a.radius <= 116,
+    );
+    for (let aIdx = 0; aIdx < localDryAnchors.length; aIdx += 1) {
+      const anchor = localDryAnchors[aIdx];
+      const [ax, ay] = anchor.position;
+      const r = Math.max(24, anchor.radius);
+      const cutoff = r * 1.18;
+      const cutoffSq = cutoff * cutoff;
+      const sigma = r * 0.68;
+      const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+      const intensity = clamp01(anchor.intensity ?? 0.34);
+      const landFloor = seaLevel + 0.055 + 0.075 * intensity;
+      for (let i = 0; i < n; i += 1) {
+        if (seaSuppression[i] > 0.72) continue;
+        const dx = mesh.points[i * 2] - ax;
+        const dy = mesh.points[i * 2 + 1] - ay;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > cutoffSq) continue;
+        const w = Math.exp(-d2 * invTwoSigmaSq);
+        if (w < 0.22) continue;
+        const desired = seaLevel + (landFloor - seaLevel) * clamp01(w * 1.35);
+        if (targetElev[i] < desired) {
+          targetElev[i] = clamp01(desired);
+          touched[i] = 1;
+        }
+      }
+    }
+    const rawLakes = input.lakes ?? [];
+    for (let lIdx = 0; lIdx < rawLakes.length; lIdx += 1) {
+      const poly = rawLakes[lIdx]?.polygon;
+      if (!poly || poly.length < 3) continue;
+      const [lx0, ly0, lx1, ly1] = computeBBox(poly);
+      const cx = (lx0 + lx1) * 0.5;
+      const cy = (ly0 + ly1) * 0.5;
+      const rad = Math.max(22, Math.hypot(lx1 - lx0, ly1 - ly0) * 0.5 + 34);
+      const radSq = rad * rad;
+      const rimFloor = seaLevel + 0.065;
+      for (let i = 0; i < n; i += 1) {
+        if (seaSuppression[i] > 0.8) continue;
+        const dx = mesh.points[i * 2] - cx;
+        const dy = mesh.points[i * 2 + 1] - cy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > radSq) continue;
+        const t = 1 - Math.sqrt(d2) / rad;
+        if (t < 0.15) continue;
+        const desired = seaLevel + (rimFloor - seaLevel) * clamp01(t * 1.6);
+        if (targetElev[i] < desired) {
+          targetElev[i] = clamp01(desired);
+          touched[i] = 1;
+        }
+      }
+    }
+  }
+  applyNonOrogenicAnchorGroup(anchors.filter((a) => a.kind === 'plateau'));
+
+  // 5B. Tectonic Cordillera Spine Engine for 'mountain' / 'peak' / 'hill' anchors (0 circular mounds!)
+  // Clusters & chains nearby mountain/peak anchors into continuous curved multi-point cordilleras;
+  // auto-projects standalone mountain/peak/hill anchors into curved 5-point tectonic spines (aspect 5:1-9:1).
+  const applyOrogenicCordilleraSpines = (
+    group: readonly SculptElevationAnchor[],
+    isHillGroup: boolean,
+  ): void => {
+    const valid = group.filter(
       (a) =>
-        a.kind === 'plateau' ||
-        a.kind === 'hill' ||
-        a.kind === 'mountain' ||
-        a.kind === 'peak',
-    ),
+        a &&
+        Array.isArray(a.position) &&
+        Number.isFinite(a.position[0]) &&
+        Number.isFinite(a.position[1]),
+    );
+    if (valid.length === 0) return;
+
+    const diag = Math.hypot(bw, bh);
+    const mapCx = bx0 + bw * 0.5;
+    const mapCy = by0 + bh * 0.5;
+    const clampToBounds = (x: number, y: number): readonly [number, number] => [
+      clamp(x, bx0 + bw * 0.05, bx0 + bw * 0.95),
+      clamp(y, by0 + bh * 0.06, by0 + bh * 0.94),
+    ];
+
+    // Proximity-based single-linkage clustering to chain nearby mountain/peak anchors into ranges
+    const visitedAnchor = new Uint8Array(valid.length);
+    const clusters: number[][] = [];
+    for (let i = 0; i < valid.length; i += 1) {
+      if (visitedAnchor[i] === 1) continue;
+      visitedAnchor[i] = 1;
+      const comp: number[] = [i];
+      const q: number[] = [i];
+      while (q.length > 0) {
+        const u = q.shift()!;
+        const aU = valid[u];
+        const rU = Math.max(24, Number.isFinite(aU.radius) ? aU.radius : 120);
+        for (let v = 0; v < valid.length; v += 1) {
+          if (visitedAnchor[v] === 1) continue;
+          const aV = valid[v];
+          const rV = Math.max(24, Number.isFinite(aV.radius) ? aV.radius : 120);
+          const linkDist = Math.min(
+            diag * (isHillGroup ? 0.2 : 0.25),
+            Math.max(150, (rU + rV) * (isHillGroup ? 1.55 : 1.95)),
+          );
+          const d = Math.hypot(
+            aU.position[0] - aV.position[0],
+            aU.position[1] - aV.position[1],
+          );
+          if (d <= linkDist && comp.length < 5) {
+            visitedAnchor[v] = 1;
+            comp.push(v);
+            q.push(v);
+          }
+        }
+      }
+      clusters.push(comp);
+    }
+
+    const builtSpines: Array<{ spine: TectonicCordilleraSpine; isHighAlpine: boolean }> = [];
+    const worldFoldingFreq = 5.4 / Math.max(400, diag);
+
+    // Score candidate strike angle for standalone anchors: prefer continent tangent while
+    // steering cleanly away from explicit sea/desert/basin centers and already-built spines
+    const pickBestStandaloneStrike = (
+      ax: number,
+      ay: number,
+      len: number,
+      baseTangent: number,
+    ): number => {
+      let bestAng = baseTangent;
+      let bestScore = -Infinity;
+      const halfL = len * 0.5;
+      for (let k = 0; k < 12; k += 1) {
+        const cand = baseTangent + (k / 12) * Math.PI;
+        const dx = Math.cos(cand);
+        const dy = Math.sin(cand);
+        const samplePts: Array<readonly [number, number]> = [
+          clampToBounds(ax - dx * halfL, ay - dy * halfL),
+          clampToBounds(ax - dx * halfL * 0.5, ay - dy * halfL * 0.5),
+          [ax, ay],
+          clampToBounds(ax + dx * halfL * 0.5, ay + dy * halfL * 0.5),
+          clampToBounds(ax + dx * halfL, ay + dy * halfL),
+        ];
+
+        // Gentle preference for natural continent-rim tangent alignment
+        const alignDiff = Math.abs(Math.sin(cand - baseTangent));
+        let score = -alignDiff * 24;
+
+        // Strong avoidance of explicit desert / basin / sea zones
+        for (let lr = 0; lr < lowReliefCenters.length; lr += 1) {
+          const zone = lowReliefCenters[lr];
+          for (let s = 0; s < samplePts.length; s += 1) {
+            if (s === 2) continue; // anchor center itself is fixed
+            const d = Math.hypot(samplePts[s][0] - zone.pos[0], samplePts[s][1] - zone.pos[1]);
+            const clear = zone.radius * 1.1;
+            if (d < clear) {
+              score -= ((clear - d) / Math.max(1, clear)) * 120;
+            }
+          }
+        }
+
+        // Strong avoidance of intersecting previously built spines (prevents X-blobs!)
+        for (let b = 0; b < builtSpines.length; b += 1) {
+          const minD = minPolylineDistance(samplePts, builtSpines[b].spine.samples);
+          const wantGap = Math.max(115, builtSpines[b].spine.gentleWidth * 3.1);
+          if (minD < wantGap) {
+            score -= ((wantGap - minD) / wantGap) * 160;
+          }
+        }
+
+        // Mild penalty if spine clips out of map boundaries
+        const rawEnd1X = ax - dx * halfL;
+        const rawEnd1Y = ay - dy * halfL;
+        const rawEnd2X = ax + dx * halfL;
+        const rawEnd2Y = ay + dy * halfL;
+        if (
+          rawEnd1X < bx0 + bw * 0.04 ||
+          rawEnd1X > bx0 + bw * 0.96 ||
+          rawEnd1Y < by0 + bh * 0.05 ||
+          rawEnd1Y > by0 + bh * 0.95 ||
+          rawEnd2X < bx0 + bw * 0.04 ||
+          rawEnd2X > bx0 + bw * 0.96 ||
+          rawEnd2Y < by0 + bh * 0.05 ||
+          rawEnd2Y > by0 + bh * 0.95
+        ) {
+          score -= 40;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestAng = cand;
+        }
+      }
+      return bestAng;
+    };
+
+    for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+      const comp = clusters[cIdx];
+
+      if (comp.length === 1) {
+        // Standalone mountain / peak / hill anchor -> curved 5-point tectonic cordillera spine
+        const a = valid[comp[0]];
+        const [ax, ay] = a.position;
+        const r = Math.max(24, Number.isFinite(a.radius) ? a.radius : 120);
+        const intensity = clamp(a.intensity ?? 0.82, 0.1, 1.0);
+        const isPeak = a.kind === 'peak';
+
+        // Compute continent tangent (perpendicular to vector from map center) + deterministic seed tilt
+        const radialAng = Math.atan2(ay - mapCy, ax - mapCx);
+        const baseTangent = radialAng + Math.PI * 0.5 + spineRng.range(-0.35, 0.35);
+        const spineLen = clamp(
+          r * (isHillGroup ? 2.4 : isPeak ? 2.85 : 3.05),
+          isHillGroup ? 165 : 220,
+          Math.min(bw, bh) * (isHillGroup ? 0.36 : 0.46),
+        );
+        const strikeAng = pickBestStandaloneStrike(ax, ay, spineLen, baseTangent);
+        const dirX = Math.cos(strikeAng);
+        const dirY = Math.sin(strikeAng);
+        const perpX = -dirY;
+        const perpY = dirX;
+        const sagSign = spineRng.next() < 0.5 ? 1 : -1;
+        const sagitta = sagSign * spineLen * spineRng.range(0.065, 0.115);
+
+        // 5 curved control points passing RIGHT THROUGH [ax, ay] at center index 2!
+        const ctrlPts: Array<readonly [number, number]> = [
+          clampToBounds(ax - dirX * spineLen * 0.5 - perpX * sagitta, ay - dirY * spineLen * 0.5 - perpY * sagitta),
+          clampToBounds(ax - dirX * spineLen * 0.25 - perpX * sagitta * 0.22, ay - dirY * spineLen * 0.25 - perpY * sagitta * 0.22),
+          [ax, ay],
+          clampToBounds(ax + dirX * spineLen * 0.25 - perpX * sagitta * 0.22, ay + dirY * spineLen * 0.25 - perpY * sagitta * 0.22),
+          clampToBounds(ax + dirX * spineLen * 0.5 - perpX * sagitta, ay + dirY * spineLen * 0.5 - perpY * sagitta),
+        ];
+
+        // Aspect ratio strictly 5.5:1 - 8.2:1 (full width = ~2.1 * halfWidth -> len / (2.1*halfW) >= 5.5)
+        const halfWidth = clamp(
+          spineLen / spineRng.range(11.8, 14.8),
+          isHillGroup ? 16 : 24,
+          isHillGroup ? 36 : 48,
+        );
+        const targetPeakMeters = isHillGroup
+          ? 700 + 360 * intensity
+          : isPeak
+            ? 3680 + 520 * intensity
+            : 2950 + 900 * intensity;
+        const targetPeakNorm = metersToNormalizedElevation(targetPeakMeters, seaLevel);
+        const peakHeight = Math.max(0.14, targetPeakNorm - seaLevel);
+
+        const spine = buildCurvedCordilleraSpine({
+          controlPoints: ctrlPts,
+          halfWidth,
+          peakHeight,
+          steepSide: sagSign === 1 ? 1 : -1,
+          controlWeights: [0.72, 0.96, 1.08, 0.95, 0.7],
+          saddleCount: 2,
+          spurCount: isHillGroup ? 1 : 2,
+          rng: spineRng,
+        });
+        builtSpines.push({ spine, isHighAlpine: !isHillGroup });
+      } else {
+        // Multi-anchor cluster -> order along MST longest diameter path into one continuous curved cordillera
+        const kCount = comp.length;
+        // Build MST over cluster anchors
+        const inTree = new Uint8Array(kCount);
+        inTree[0] = 1;
+        const adj: number[][] = Array.from({ length: kCount }, () => []);
+        for (let step = 1; step < kCount; step += 1) {
+          let bestU = -1;
+          let bestV = -1;
+          let bestD = Infinity;
+          for (let u = 0; u < kCount; u += 1) {
+            if (inTree[u] === 0) continue;
+            for (let v = 0; v < kCount; v += 1) {
+              if (inTree[v] === 1) continue;
+              const aU = valid[comp[u]].position;
+              const aV = valid[comp[v]].position;
+              const d = Math.hypot(aU[0] - aV[0], aU[1] - aV[1]);
+              if (d < bestD) {
+                bestD = d;
+                bestU = u;
+                bestV = v;
+              }
+            }
+          }
+          if (bestU >= 0 && bestV >= 0) {
+            inTree[bestV] = 1;
+            adj[bestU].push(bestV);
+            adj[bestV].push(bestU);
+          }
+        }
+
+        // Find tree diameter (longest path across the MST) via two BFS passes
+        const bfsFarthest = (start: number): { farthest: number; parent: Int32Array } => {
+          const distArr = new Float64Array(kCount).fill(-1);
+          const parent = new Int32Array(kCount).fill(-1);
+          distArr[start] = 0;
+          const q = [start];
+          let farthest = start;
+          while (q.length > 0) {
+            const u = q.shift()!;
+            for (const v of adj[u]) {
+              if (distArr[v] >= 0) continue;
+              const aU = valid[comp[u]].position;
+              const aV = valid[comp[v]].position;
+              distArr[v] = distArr[u] + Math.hypot(aU[0] - aV[0], aU[1] - aV[1]);
+              parent[v] = u;
+              if (distArr[v] > distArr[farthest]) farthest = v;
+              q.push(v);
+            }
+          }
+          return { farthest, parent };
+        };
+        const pass1 = bfsFarthest(0);
+        const pass2 = bfsFarthest(pass1.farthest);
+        const chainIdx: number[] = [];
+        for (let cur = pass2.farthest; cur >= 0; cur = pass2.parent[cur]) {
+          chainIdx.push(cur);
+        }
+        chainIdx.reverse();
+
+        // Build smooth curved control points through ordered chain anchors + graceful tapered wings
+        const chainAnchors = chainIdx.map((idx) => valid[comp[idx]]);
+        const ctrlPts: Array<readonly [number, number]> = [];
+        const ctrlWeights: number[] = [];
+
+        const first = chainAnchors[0];
+        const second = chainAnchors[1];
+        const startAng = Math.atan2(
+          first.position[1] - second.position[1],
+          first.position[0] - second.position[0],
+        );
+        const startExt = clamp(
+          Math.max(45, (first.radius || 100) * 0.72),
+          50,
+          120,
+        );
+        ctrlPts.push(
+          clampToBounds(
+            first.position[0] + Math.cos(startAng) * startExt,
+            first.position[1] + Math.sin(startAng) * startExt,
+          ),
+        );
+        ctrlWeights.push(0.58);
+
+        for (let m = 0; m < chainAnchors.length; m += 1) {
+          const curA = chainAnchors[m];
+          const w = curA.kind === 'peak' ? 1.08 : isHillGroup ? 0.96 : 1.0;
+          ctrlPts.push([curA.position[0], curA.position[1]]);
+          ctrlWeights.push(w);
+
+          if (m < chainAnchors.length - 1) {
+            const nxtA = chainAnchors[m + 1];
+            const dx = nxtA.position[0] - curA.position[0];
+            const dy = nxtA.position[1] - curA.position[1];
+            const segLen = Math.hypot(dx, dy);
+            if (segLen > 40) {
+              const bendSign = (m + cIdx) % 2 === 0 ? 1 : -1;
+              const bend = bendSign * segLen * spineRng.range(0.06, 0.12);
+              const mx = (curA.position[0] + nxtA.position[0]) * 0.5 - (dy / segLen) * bend;
+              const my = (curA.position[1] + nxtA.position[1]) * 0.5 + (dx / segLen) * bend;
+              ctrlPts.push(clampToBounds(mx, my));
+              ctrlWeights.push(0.82);
+            }
+          }
+        }
+
+        const last = chainAnchors[chainAnchors.length - 1];
+        const prev = chainAnchors[chainAnchors.length - 2];
+        const endAng = Math.atan2(
+          last.position[1] - prev.position[1],
+          last.position[0] - prev.position[0],
+        );
+        const endExt = clamp(Math.max(45, (last.radius || 100) * 0.72), 50, 120);
+        ctrlPts.push(
+          clampToBounds(
+            last.position[0] + Math.cos(endAng) * endExt,
+            last.position[1] + Math.sin(endAng) * endExt,
+          ),
+        );
+        ctrlWeights.push(0.58);
+
+        let estLen = 0;
+        for (let k = 1; k < ctrlPts.length; k += 1) {
+          estLen += Math.hypot(
+            ctrlPts[k][0] - ctrlPts[k - 1][0],
+            ctrlPts[k][1] - ctrlPts[k - 1][1],
+          );
+        }
+        const maxIntensity = Math.max(
+          ...chainAnchors.map((ca) => clamp(ca.intensity ?? 0.84, 0.1, 1.0)),
+        );
+        const hasPeak = chainAnchors.some((ca) => ca.kind === 'peak');
+        const halfWidth = clamp(
+          estLen / spineRng.range(11.5, 14.5),
+          isHillGroup ? 16 : 26,
+          isHillGroup ? 36 : 52,
+        );
+        const targetPeakMeters = isHillGroup
+          ? 720 + 360 * maxIntensity
+          : hasPeak
+            ? 3700 + 500 * maxIntensity
+            : 3000 + 850 * maxIntensity;
+        const targetPeakNorm = metersToNormalizedElevation(targetPeakMeters, seaLevel);
+        const peakHeight = Math.max(0.16, targetPeakNorm - seaLevel);
+
+        const spine = buildCurvedCordilleraSpine({
+          controlPoints: ctrlPts,
+          halfWidth,
+          peakHeight,
+          steepSide: cIdx % 2 === 0 ? 1 : -1,
+          controlWeights: ctrlWeights,
+          saddleCount: Math.min(2, chainAnchors.length),
+          spurCount: isHillGroup ? 1 : 3,
+          rng: spineRng,
+        });
+        builtSpines.push({ spine, isHighAlpine: !isHillGroup });
+      }
+    }
+
+    // Apply all built curved cordillera spines smoothly onto Voronoi cells
+    for (let i = 0; i < n; i += 1) {
+      if (seaSuppression[i] > 0.72) continue;
+      const px = mesh.points[i * 2];
+      const py = mesh.points[i * 2 + 1];
+      let bestUplift = 0;
+      let bestHighRatio = 0;
+
+      for (let s = 0; s < builtSpines.length; s += 1) {
+        const { spine, isHighAlpine } = builtSpines[s];
+        const u = sampleTectonicSpineUplift(
+          spine,
+          px,
+          py,
+          tectonicFoldNoise,
+          worldFoldingFreq,
+        );
+        if (u > 1e-4) {
+          if (u > bestUplift) {
+            bestUplift = u + bestUplift * 0.08;
+          } else {
+            bestUplift += u * 0.08;
+          }
+          if (isHighAlpine) {
+            const ratio = clamp01(u / Math.max(0.08, spine.peakHeight));
+            if (ratio > bestHighRatio) bestHighRatio = ratio;
+          }
+        }
+      }
+
+      if (bestUplift <= 1e-4) continue;
+      // Gently taper off if right beside an explicit sea anchor
+      const coastalFactor = seaSuppression[i] > 0.15 ? clamp01(1 - (seaSuppression[i] - 0.15) / 0.57) : 1;
+      const effUplift = bestUplift * coastalFactor;
+      if (effUplift <= 1e-4) continue;
+
+      const cur = targetElev[i];
+      const baseFloor = Math.max(cur, seaLevel + 0.03);
+      // Lift cordillera crests cleanly above local snowline (2400..4200m) while preserving foothill valleys
+      const lifted = isHillGroup
+        ? Math.max(seaLevel + 0.02 + effUplift, baseFloor + effUplift * 0.55)
+        : Math.max(seaLevel + 0.04 + effUplift * 1.16, baseFloor + effUplift * 0.94);
+      targetElev[i] = clamp01(Math.max(cur, lifted));
+      touched[i] = 1;
+
+      if (bestHighRatio > mountainDominance[i]) {
+        mountainDominance[i] = bestHighRatio;
+      }
+    }
+  };
+
+  applyOrogenicCordilleraSpines(
+    anchors.filter((a) => a.kind === 'mountain' || a.kind === 'peak'),
+    false,
   );
-  applyAnchorGroup(anchors.filter((a) => a.kind === 'basin' || a.kind === 'valley'));
+  applyOrogenicCordilleraSpines(
+    anchors.filter((a) => a.kind === 'hill'),
+    true,
+  );
+  applyNonOrogenicAnchorGroup(anchors.filter((a) => a.kind === 'basin' || a.kind === 'valley'));
 
   // Gently keep explicit desert/wetland/tundra/plains/farmland/basin zones at realistic lowland relief (~100–450m)
-  // unless an explicit mountain/peak anchor strongly dominates right on top of the cell.
+  // unless an explicit cordillera spine strongly dominates right on top of the cell.
   const lowReliefCapMin = metersToNormalizedElevation(180, seaLevel);
   const lowReliefCapMax = metersToNormalizedElevation(430, seaLevel);
   for (let i = 0; i < n; i += 1) {
     const supp = lowReliefSuppression[i];
     if (supp < 0.25 || targetElev[i] < seaLevel) continue;
-    if (mountainDominance[i] > 0.48) continue;
+    if (mountainDominance[i] > 0.42) continue;
     const capElev = lowReliefCapMax - (lowReliefCapMax - lowReliefCapMin) * clamp01(supp * 0.55);
     if (targetElev[i] > capElev) {
       const blend = clamp01((supp - 0.2) * 1.25) * (1 - mountainDominance[i]);
@@ -769,9 +1306,10 @@ export function sculptGeographyFromFeatures(
     modifiedCells += 1;
   }
 
-  // 7. Apply biome zones STRICTLY onto land cells (never paint desert/forest/farmland over ocean!)
+  // 7. Apply biome zones STRICTLY onto land cells while enforcing physical snowline coupling!
   const biomeZones = input.biomeZones ?? [];
   const biomeTouched = new Uint8Array(n);
+  const invWorldH = 1 / Math.max(1, height);
   for (let zIdx = 0; zIdx < biomeZones.length; zIdx += 1) {
     const zone = biomeZones[zIdx];
     if (!zone || !zone.biome) continue;
@@ -822,15 +1360,67 @@ export function sculptGeographyFromFeatures(
       }
 
       if (!inside) continue;
+
+      const cellNy = clamp01(cy * invWorldH);
+      const cellMeters = normalizedElevationToMeters(targetElev[i], seaLevel);
+      const snowlineM = computePhysicalSnowlineMeters(cellNy);
+
+      let resolvedBiome: BiomeId = zone.biome;
+      if (cellMeters >= snowlineM) {
+        // High-peak snow invariant: alpine peaks above local snowline MUST remain 'snow' even over biomeZones
+        resolvedBiome = 'snow';
+      } else if (zone.biome === 'snow' && cellNy >= 0.14) {
+        // Zero mid/south lowland snow invariant: never stamp flat 'snow' below local snowline!
+        if (cellMeters >= Math.max(1250, snowlineM * 0.62)) {
+          resolvedBiome = 'mountain';
+        } else if (cellNy < 0.34) {
+          resolvedBiome = 'tundra';
+        } else if (cellMeters >= 600) {
+          resolvedBiome = 'taiga';
+        } else {
+          continue; // Keep natural climate biome on warm lowlands < 600m
+        }
+      }
+
       const key = String(i);
       const prev = nextDoc.overrides.cells[key];
       nextDoc.overrides.cells[key] = prev
-        ? { ...prev, biome: zone.biome }
-        : { biome: zone.biome };
+        ? { ...prev, biome: resolvedBiome }
+        : { biome: resolvedBiome };
       if (touched[i] === 0 && biomeTouched[i] === 0) {
         biomeTouched[i] = 1;
         modifiedCells += 1;
       }
+    }
+  }
+
+  // 7B. Final Physical Snowline Reconciliation Pass over all sculpted land cells:
+  // Guarantees 100% of land cells above local snowlineMeters(ny) (incl. >3200m peaks) are 'snow',
+  // and 0% of mid/south lowland cells (ny >= 0.22, < 600m) carry 'snow'.
+  for (let i = 0; i < n; i += 1) {
+    if (targetElev[i] < seaLevel) continue;
+    const cellNy = clamp01(mesh.points[i * 2 + 1] * invWorldH);
+    const cellMeters = normalizedElevationToMeters(targetElev[i], seaLevel);
+    const snowlineM = computePhysicalSnowlineMeters(cellNy);
+    const key = String(i);
+    const prev = nextDoc.overrides.cells[key];
+
+    if (cellMeters >= snowlineM) {
+      if (prev?.biome !== 'snow') {
+        nextDoc.overrides.cells[key] = prev ? { ...prev, biome: 'snow' } : { biome: 'snow' };
+        if (touched[i] === 0 && biomeTouched[i] === 0) {
+          biomeTouched[i] = 1;
+          modifiedCells += 1;
+        }
+      }
+    } else if (prev?.biome === 'snow' && cellNy >= 0.14) {
+      const nextOv: CellOverride = { ...prev };
+      if (cellMeters >= Math.max(1250, snowlineM * 0.62)) {
+        nextOv.biome = 'mountain';
+      } else {
+        delete nextOv.biome;
+      }
+      nextDoc.overrides.cells[key] = nextOv;
     }
   }
 
@@ -839,7 +1429,7 @@ export function sculptGeographyFromFeatures(
   const mergedRivers: CustomRiverEntity[] = existingGeo?.rivers
     ? deepClone(existingGeo.rivers)
     : [];
-  const mergedLakes: CustomLakeEntity[] = existingGeo?.lakes
+  let mergedLakes: CustomLakeEntity[] = existingGeo?.lakes
     ? deepClone(existingGeo.lakes)
     : [];
   const usedRiverIds = new Set(mergedRivers.map((r) => r.id));
@@ -908,6 +1498,64 @@ export function sculptGeographyFromFeatures(
       if (lk.name && lk.name.trim().length > 0) entity.name = lk.name.trim();
       mergedLakes.push(entity);
       lakesAdded += 1;
+    }
+  }
+
+  // 8a. Run exact vector polygon boolean Union + organic smoothing (>= 36 vertices)
+  //     on all overlapping, touching, or nearby custom lakes and level their Voronoi basin cells
+  //     so Priority-Flood hydrology naturally drains surrounding slopes into the lake shoreline!
+  if (mergedLakes.length > 0) {
+    mergedLakes = mergeAndSmoothCustomLakeEntities(mergedLakes, width, height, 5);
+
+    for (let lkIdx = 0; lkIdx < mergedLakes.length; lkIdx += 1) {
+      const lakePoly = mergedLakes[lkIdx].polygon;
+      const bb = computeBBox(lakePoly);
+      const coveredCells: number[] = [];
+      for (let i = 0; i < n; i += 1) {
+        if (targetElev[i] < seaLevel) continue;
+        const cx = mesh.points[i * 2];
+        const cy = mesh.points[i * 2 + 1];
+        if (cx < bb[0] || cx > bb[2] || cy < bb[1] || cy > bb[3]) continue;
+        if (pointInPolygon([cx, cy], lakePoly)) {
+          coveredCells.push(i);
+        }
+      }
+      if (coveredCells.length === 0) continue;
+
+      const coveredSet = new Set<number>(coveredCells);
+      let minRimElev = Infinity;
+      for (let k = 0; k < coveredCells.length; k += 1) {
+        const nbs = mesh.cellNeighbors[coveredCells[k]];
+        for (let j = 0; j < nbs.length; j += 1) {
+          const nb = nbs[j];
+          if (!coveredSet.has(nb) && targetElev[nb] >= seaLevel && targetElev[nb] < minRimElev) {
+            minRimElev = targetElev[nb];
+          }
+        }
+      }
+      if (!Number.isFinite(minRimElev)) continue;
+
+      const lakeFloor =
+        Math.floor(
+          clamp01(Math.max(seaLevel + 0.0004, minRimElev - 0.0012)) * 10000,
+        ) / 10000;
+      for (let k = 0; k < coveredCells.length; k += 1) {
+        const cid = coveredCells[k];
+        if (targetElev[cid] > lakeFloor) {
+          targetElev[cid] = lakeFloor;
+          const key = String(cid);
+          const prev = nextDoc.overrides.cells[key];
+          const nextOv: CellOverride = prev
+            ? { ...prev, elevation: lakeFloor }
+            : { elevation: lakeFloor };
+          delete nextOv.elevationDelta;
+          nextDoc.overrides.cells[key] = nextOv;
+          if (touched[cid] === 0) {
+            touched[cid] = 1;
+            modifiedCells += 1;
+          }
+        }
+      }
     }
   }
 

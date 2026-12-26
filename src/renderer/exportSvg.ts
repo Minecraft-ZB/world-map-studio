@@ -41,9 +41,15 @@ import {
 } from './canvasRenderer';
 import {
   buildAirLaneGeometry,
-  offsetPolyline,
+  buildOverlandHubDegreeMap,
+  collectRailwayStationHubs,
+  resolveAirLaneVisualStyle,
+  resolveRailwayVisualStyle,
+  resolveRoadTierStyle,
+  resolveRoadVisualTier,
   sampleRouteAlongArc,
   smoothRoutePolyline,
+  type VisualRoadTier,
 } from './drawRoutes';
 import {
   buildStreetLayoutSvg,
@@ -252,10 +258,43 @@ function buildAirplanePathSvg(
   return `<path d="${d}" transform="translate(${fmt(cx)},${fmt(cy)}) rotate(${fmt(angleDeg)})" fill="${fill}" stroke="${halo}" stroke-width="${fmt(Math.max(1.5, s * 0.36))}" stroke-linejoin="round" paint-order="stroke"/>`;
 }
 
+function buildAirshipCompassPathSvg(
+  cx: number,
+  cy: number,
+  angleDeg: number,
+  size: number,
+  fill: string,
+  halo: string,
+  fmt: (n: number) => string,
+): string {
+  const s = Math.max(3.6, size);
+  const d =
+    `M${fmt(s * 1.08)},0` +
+    `Q${fmt(s * 0.62)},${fmt(s * 0.34)} ${fmt(s * 0.14)},${fmt(s * 0.34)}` +
+    `L${fmt(-s * 0.02)},${fmt(s * 0.78)}` +
+    `L${fmt(-s * 0.18)},${fmt(s * 0.32)}` +
+    `Q${fmt(-s * 0.58)},${fmt(s * 0.28)} ${fmt(-s * 0.88)},${fmt(s * 0.12)}` +
+    `L${fmt(-s * 1.06)},${fmt(s * 0.38)}` +
+    `L${fmt(-s * 0.96)},0` +
+    `L${fmt(-s * 1.06)},${fmt(-s * 0.38)}` +
+    `L${fmt(-s * 0.88)},${fmt(-s * 0.12)}` +
+    `Q${fmt(-s * 0.58)},${fmt(-s * 0.28)} ${fmt(-s * 0.18)},${fmt(-s * 0.32)}` +
+    `L${fmt(-s * 0.02)},${fmt(-s * 0.78)}` +
+    `L${fmt(s * 0.14)},${fmt(-s * 0.34)}` +
+    `Q${fmt(s * 0.62)},${fmt(-s * 0.34)} ${fmt(s * 1.08)},0Z`;
+  return (
+    `<g transform="translate(${fmt(cx)},${fmt(cy)}) rotate(${fmt(angleDeg)})">` +
+    `<path d="${d}" fill="${fill}" stroke="${halo}" stroke-width="${fmt(Math.max(1.4, s * 0.34))}" stroke-linejoin="round" paint-order="stroke"/>` +
+    `<circle cx="${fmt(s * 0.06)}" cy="0" r="${fmt(Math.max(0.85, s * 0.16))}" fill="${halo}"/>` +
+    `</g>`
+  );
+}
+
 function buildRouteSvg(
   route: RouteEntity,
   theme: ThemeTokens,
   fmt: (n: number) => string,
+  options?: { roadTier?: VisualRoadTier; eraPreset?: string },
 ): string {
   if (!route.waypoints || route.waypoints.length < 2) return '';
   const airGeom =
@@ -266,76 +305,75 @@ function buildRouteSvg(
 
   const isBuilding = route.status === 'building';
   const isDisrupted = route.status === 'disrupted';
+  const roadTierAttr =
+    route.kind === 'road' ? ` data-road-tier="${options?.roadTier ?? 2}"` : '';
 
-  const groupOpen = `<g id="route-${sanitizeId(route.id)}" data-route-id="${escapeXml(route.id)}" data-route-kind="${escapeXml(route.kind)}" data-route-status="${escapeXml(route.status)}"${isBuilding ? ' opacity="0.74"' : ''}>`;
+  const groupOpen = `<g id="route-${sanitizeId(route.id)}" data-route-id="${escapeXml(route.id)}" data-route-kind="${escapeXml(route.kind)}"${roadTierAttr} data-route-status="${escapeXml(route.status)}"${isBuilding ? ' opacity="0.74"' : ''}>`;
   const parts: string[] = [];
 
   if (route.kind === 'railway') {
-    const baseW = theme.routes.railwayWidth;
-    const gauge = Math.max(2.6, baseW * 1.18);
-    const railW = Math.max(0.85, baseW * 0.34);
-    const primary = sanitizeColor(
+    const railStyle = resolveRailwayVisualStyle(theme);
+    const baseW = Math.max(2.2, theme.routes.railwayWidth * 1.08);
+    const trackColor = sanitizeColor(
       isDisrupted
         ? theme.routes.disruptedColor
         : isBuilding
           ? theme.routes.buildingColor
-          : theme.routes.railwayColor,
-      '#3a2617',
+          : railStyle.trackColor,
+      '#21262e',
     );
-    const tieColor = sanitizeColor(
+    const sleeperColor = sanitizeColor(
       isDisrupted
         ? theme.routes.disruptedColor
         : isBuilding
           ? theme.routes.buildingColor
-          : theme.routes.railwayTieColor,
-      '#5c3f28',
+          : railStyle.sleeperColor,
+      '#323944',
+    );
+    const ballastColor = sanitizeColor(railStyle.ballastColor, halo);
+    const segmentColor = sanitizeColor(railStyle.segmentColor, '#f9f5eb');
+
+    if (railStyle.glowColor && !isBuilding) {
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${sanitizeColor(isDisrupted ? theme.routes.disruptedColor : railStyle.glowColor, '#94a3b8')}" stroke-opacity="${isDisrupted ? '0.24' : '0.18'}" stroke-width="${fmt(baseW * 2.4)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+
+    // 1. Crisp pale-ivory / white ballast bed halo
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${ballastColor}" stroke-opacity="${isBuilding ? '0.45' : '0.9'}" stroke-width="${fmt(baseW + 3.0)}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
 
-    if (theme.id === 'modern-atlas' && route.status === 'active') {
+    // 2. Rhythmic perpendicular iron sleepers (ties)
+    const tieSpacing = Math.max(5.8, baseW * 2.35);
+    const tieHalf = baseW * 0.92;
+    const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
+    let tiesD = '';
+    for (let i = 0; i < ties.length; i += 1) {
+      if (isDisrupted && i % 3 === 1) continue;
+      const t = ties[i];
+      tiesD += `M${fmt(t.point[0] - t.normal[0] * tieHalf)},${fmt(t.point[1] - t.normal[1] * tieHalf)}L${fmt(t.point[0] + t.normal[0] * tieHalf)},${fmt(t.point[1] + t.normal[1] * tieHalf)}`;
+    }
+    if (tiesD) {
       parts.push(
-        `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.72" stroke-width="${fmt(baseW + 1.8)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<path data-route-detail="rail-sleepers" d="${tiesD}" fill="none" stroke="${sleeperColor}" stroke-width="${fmt(Math.max(0.85, baseW * 0.34))}" stroke-linecap="round"/>`,
       );
-      parts.push(
-        `<path d="${centerPath}" fill="none" stroke="${primary}" stroke-width="${fmt(baseW)}" stroke-linecap="round" stroke-linejoin="round"/>`,
-      );
-      parts.push(
-        `<path d="${centerPath}" fill="none" stroke="${tieColor}" stroke-width="${fmt(Math.max(1.1, baseW - 1.1))}" stroke-dasharray="6.5 6.5" stroke-linejoin="round"/>`,
-      );
-    } else {
-      // Vector ballast halo
-      parts.push(
-        `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.52" stroke-width="${fmt(gauge + 2)}" stroke-linecap="round" stroke-linejoin="round"/>`,
-      );
+    }
 
-      // Vector perpendicular railway sleepers (ties) combined into a single clean path
-      const tieSpacing = Math.max(5.5, gauge * 2.15);
-      const tieHalf = gauge * 0.92;
-      const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
-      let tiesD = '';
-      for (let i = 0; i < ties.length; i += 1) {
-        if (isDisrupted && i % 3 === 1) continue;
-        const t = ties[i];
-        tiesD += `M${fmt(t.point[0] - t.normal[0] * tieHalf)},${fmt(t.point[1] - t.normal[1] * tieHalf)}L${fmt(t.point[0] + t.normal[0] * tieHalf)},${fmt(t.point[1] + t.normal[1] * tieHalf)}`;
-      }
-      if (tiesD) {
-        parts.push(
-          `<path d="${tiesD}" fill="none" stroke="${tieColor}" stroke-width="${fmt(Math.max(0.85, railW * 0.95))}" stroke-linecap="round"/>`,
-        );
-      }
+    // 3. Continuous iron-charcoal main track
+    const dashAttr = isBuilding
+      ? ' stroke-dasharray="6.5 5"'
+      : isDisrupted
+        ? ' stroke-dasharray="9 8"'
+        : '';
+    parts.push(
+      `<path d="${centerPath}" fill="none" stroke="${trackColor}" stroke-width="${fmt(baseW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
+    );
 
-      // Parallel double rails
-      const leftD = polylineToPath(offsetPolyline(smoothed, gauge * 0.48), fmt);
-      const rightD = polylineToPath(offsetPolyline(smoothed, -gauge * 0.48), fmt);
-      const dashAttr = isBuilding
-        ? ' stroke-dasharray="6 5"'
-        : isDisrupted
-          ? ' stroke-dasharray="9 8"'
-          : '';
+    // 4. Bold alternating light/dark track segments across ALL themes
+    if (route.status === 'active') {
       parts.push(
-        `<path d="${leftD}" fill="none" stroke="${primary}" stroke-width="${fmt(railW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
-      );
-      parts.push(
-        `<path d="${rightD}" fill="none" stroke="${primary}" stroke-width="${fmt(railW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
+        `<path data-route-detail="rail-segments" d="${centerPath}" fill="none" stroke="${segmentColor}" stroke-width="${fmt(Math.max(1.0, baseW * 0.48))}" stroke-dasharray="6.4 6.4" stroke-linecap="butt" stroke-linejoin="round"/>`,
       );
     }
   } else if (route.kind === 'sea_lane') {
@@ -368,53 +406,62 @@ function buildRouteSvg(
       }
     }
   } else if (route.kind === 'air_lane' && airGeom) {
+    const airStyle = resolveAirLaneVisualStyle(theme, options?.eraPreset);
     const color = sanitizeColor(
       isDisrupted
         ? theme.routes.disruptedColor
         : isBuilding
           ? theme.routes.buildingColor
-          : theme.isDark
-            ? '#38bdf8'
-            : theme.id === 'parchment-fantasy'
-              ? '#0e7490'
-              : '#0284c7',
-      '#0284c7',
+          : airStyle.color,
+      '#94692c',
     );
-    const shadowColor = theme.isDark
-      ? 'rgba(56, 189, 248, 0.22)'
-      : 'rgba(15, 23, 42, 0.18)';
+    const shadowColor = sanitizeColor(airStyle.shadowColor, 'rgba(92, 68, 42, 0.15)');
     const shadowD = polylineToPath(airGeom.groundShadow, fmt);
     if (shadowD) {
       parts.push(
-        `<path d="${shadowD}" fill="none" stroke="${shadowColor}" stroke-width="1.35" stroke-dasharray="4 6" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<path d="${shadowD}" fill="none" stroke="${shadowColor}" stroke-width="${fmt(airStyle.useModernJetliner ? 1.25 : 1.0)}" stroke-dasharray="4 6" stroke-linecap="round" stroke-linejoin="round"/>`,
       );
     }
-    const dash = isDisrupted ? '6 8' : isBuilding ? '5 6' : '10 4.8';
+    const dash = isDisrupted
+      ? '6 8'
+      : isBuilding
+        ? '5 6'
+        : airStyle.dash.map(fmt).join(' ');
     parts.push(
-      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="${theme.id === 'tracing-overlay' ? '0.72' : '0.48'}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="${theme.id === 'tracing-overlay' ? '0.7' : '0.45'}" stroke-width="${fmt(airStyle.lineWidth + 1.55)}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
     parts.push(
-      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.94" stroke-width="1.95" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="${airStyle.useModernJetliner ? '0.92' : '0.88'}" stroke-width="${fmt(airStyle.lineWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
     if (airGeom.midpoint && airGeom.totalLength >= 36) {
       const deg = (airGeom.midpoint.angle * 180) / Math.PI;
       parts.push(
-        buildAirplanePathSvg(
-          airGeom.midpoint.point[0],
-          airGeom.midpoint.point[1],
-          deg,
-          6.2,
-          color,
-          halo,
-          fmt,
-        ),
+        airStyle.useModernJetliner
+          ? buildAirplanePathSvg(
+              airGeom.midpoint.point[0],
+              airGeom.midpoint.point[1],
+              deg,
+              6.2,
+              color,
+              halo,
+              fmt,
+            )
+          : buildAirshipCompassPathSvg(
+              airGeom.midpoint.point[0],
+              airGeom.midpoint.point[1],
+              deg,
+              5.6,
+              color,
+              halo,
+              fmt,
+            ),
       );
     }
-    // Subtle directional flight chevrons on long active corridors (matches Canvas 2D drawAirLane)
+    // Subtle directional navigation chevrons on long active corridors (matches Canvas 2D drawAirLane)
     if (route.status === 'active' && airGeom.totalLength >= 220) {
       const chevrons = sampleRouteAlongArc(airGeom.airArc, 96, 52);
       const midDist = airGeom.totalLength * 0.5;
-      const sz = 4.0;
+      const sz = airStyle.useModernJetliner ? 3.8 : 3.2;
       let chevD = '';
       for (const c of chevrons) {
         if (Math.abs(c.distance - midDist) < 28) continue;
@@ -428,27 +475,49 @@ function buildRouteSvg(
       }
       if (chevD) {
         parts.push(
-          `<path data-route-detail="air-chevrons" d="${chevD}" fill="none" stroke="${color}" stroke-opacity="0.78" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<path data-route-detail="air-chevrons" d="${chevD}" fill="none" stroke="${color}" stroke-opacity="0.74" stroke-width="${fmt(airStyle.useModernJetliner ? 1.35 : 1.1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
     }
   } else {
-    // road
+    // 3-tier overland road hierarchy (Canvas == SVG parity)
+    const tier: VisualRoadTier = options?.roadTier ?? 2;
+    const tierStyle = resolveRoadTierStyle(tier, theme);
+    const baseW = theme.routes.roadWidth;
+    const w = baseW * tierStyle.casingWidthFactor;
     const color = sanitizeColor(
       isDisrupted
         ? theme.routes.disruptedColor
         : isBuilding
           ? theme.routes.buildingColor
-          : theme.routes.roadColor,
-      '#6f4e33',
-    );
-    const dash = isBuilding ? '4.5 5.5' : isDisrupted ? '6 7.5' : '7 4.2';
-    parts.push(
-      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="0.46" stroke-width="${fmt(theme.routes.roadWidth + 1.6)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          : tierStyle.casingColor,
+      '#7c5636',
     );
     parts.push(
-      `<path d="${centerPath}" fill="none" stroke="${color}" stroke-width="${fmt(theme.routes.roadWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<path d="${centerPath}" fill="none" stroke="${halo}" stroke-opacity="${tier === 1 ? '0.55' : tier === 3 ? '0.32' : '0.44'}" stroke-width="${fmt(w + (tier === 1 ? 2.2 : tier === 3 ? 1.1 : 1.5))}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
+    if (tierStyle.isCased && route.status === 'active') {
+      // Tier 1 · Imperial Highway double-lined Cased Highway
+      const coreColor = sanitizeColor(tierStyle.coreColor, '#f5e4bc');
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="${fmt(tierStyle.alpha)}" stroke-width="${fmt(w)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+      parts.push(
+        `<path data-route-detail="highway-core" d="${centerPath}" fill="none" stroke="${coreColor}" stroke-opacity="0.95" stroke-width="${fmt(Math.max(0.85, baseW * tierStyle.coreWidthFactor))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    } else {
+      const dashStr = isBuilding
+        ? '4.5 5.5'
+        : isDisrupted
+          ? '6 7.5'
+          : tierStyle.dash.length > 0
+            ? tierStyle.dash.map(fmt).join(' ')
+            : '';
+      const dashAttr = dashStr ? ` stroke-dasharray="${dashStr}"` : '';
+      parts.push(
+        `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="${fmt(isBuilding ? 0.72 : tierStyle.alpha)}" stroke-width="${fmt(w)}"${dashAttr} stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
   }
 
   // Disrupted warning cross marks
@@ -538,11 +607,10 @@ function buildSettlementSvg(
       `<path d="${anchor}" fill="none" stroke="${stroke}" stroke-width="1.25" stroke-linecap="round"/>`,
     );
   } else if (settlement.kind === 'airport') {
+    const airStyle = resolveAirLaneVisualStyle(theme);
     const aviationAccent = isRuined
       ? sanitizeColor(theme.settlements.ruinedColor, '#64748b')
-      : theme.isDark
-        ? '#38bdf8'
-        : '#0284c7';
+      : sanitizeColor(airStyle.color, '#0284c7');
     parts.push(
       `<circle cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(r * 1.06)}" fill="${fill}" stroke="${aviationAccent}" stroke-width="1.5"/>`,
     );
@@ -550,7 +618,9 @@ function buildSettlementSvg(
       `<line x1="${fmt(x - r * 0.6)}" y1="${fmt(y + r * 0.6)}" x2="${fmt(x + r * 0.6)}" y2="${fmt(y - r * 0.6)}" stroke="${aviationAccent}" stroke-opacity="0.35" stroke-width="0.9" stroke-linecap="round"/>`,
     );
     parts.push(
-      buildAirplanePathSvg(x, y, -45, r * 0.68, stroke, fill, fmt),
+      airStyle.useModernJetliner
+        ? buildAirplanePathSvg(x, y, -45, r * 0.68, stroke, fill, fmt)
+        : buildAirshipCompassPathSvg(x, y, -45, r * 0.66, stroke, fill, fmt),
     );
   } else if (settlement.kind === 'city') {
     parts.push(
@@ -1695,19 +1765,74 @@ export function exportToSvg(
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 6. layer-routes (railways, roads, sea lanes + status indicators)       */
+  /* 6. layer-routes (3-tier roads, high-contrast railways, stations, lanes)*/
   /* ---------------------------------------------------------------------- */
   const routeParts: string[] = [];
   const filteredSvgRoutes = filterStreetLayoutRoutes(effectiveRoutes, hasStreetLayout);
   if (visibility.routes && filteredSvgRoutes.length > 0) {
-    const orderWeight = (k: RouteEntity['kind']): number =>
-      k === 'sea_lane' ? 0 : k === 'road' ? 1 : k === 'railway' ? 2 : 3;
+    const svgSettleById = new Map<string, SettlementEntity>();
+    for (let i = 0; i < effectiveSettlements.length; i += 1) {
+      svgSettleById.set(effectiveSettlements[i].id, effectiveSettlements[i]);
+    }
+    const svgOverlandDeg = buildOverlandHubDegreeMap(filteredSvgRoutes);
+    const svgRoadTierById = new Map<string, VisualRoadTier>();
+    for (let i = 0; i < filteredSvgRoutes.length; i += 1) {
+      const r = filteredSvgRoutes[i];
+      if (r.kind === 'road') {
+        svgRoadTierById.set(
+          r.id,
+          resolveRoadVisualTier(r, svgSettleById, svgOverlandDeg, effectiveSettlements),
+        );
+      }
+    }
+
+    const orderWeight = (r: RouteEntity): number => {
+      if (r.kind === 'sea_lane') return 0;
+      if (r.kind === 'road') {
+        const tier = svgRoadTierById.get(r.id) ?? 2;
+        return tier === 3 ? 1 : tier === 2 ? 2 : 3;
+      }
+      if (r.kind === 'railway') return 4;
+      return 5;
+    };
     const sortedRoutes = [...filteredSvgRoutes].sort(
-      (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
+      (a, b) => orderWeight(a) - orderWeight(b),
     );
     for (const route of sortedRoutes) {
-      const rSvg = buildRouteSvg(route, activeTheme, fmt);
+      const rSvg = buildRouteSvg(route, activeTheme, fmt, {
+        roadTier: route.kind === 'road' ? svgRoadTierById.get(route.id) : undefined,
+        eraPreset: doc.view.eraPreset,
+      });
       if (rSvg) routeParts.push(rSvg);
+    }
+
+    // Hollow ringed railway hub station collars framing rail-served settlements (Canvas == SVG parity)
+    const stationHubs = collectRailwayStationHubs(sortedRoutes, effectiveSettlements);
+    if (stationHubs.length > 0) {
+      const railStyle = resolveRailwayVisualStyle(activeTheme);
+      const ringColor = sanitizeColor(railStyle.stationRingColor, '#21262e');
+      const ringHalo = sanitizeColor(railStyle.stationHaloColor, '#fcf8ef');
+      const stationElems: string[] = [];
+      for (let i = 0; i < stationHubs.length; i += 1) {
+        const hub = stationHubs[i];
+        const [cx, cy] = hub.position;
+        const r = hub.radius;
+        const tIn = r - 0.5;
+        const tOut = r + 1.65;
+        const ticksD =
+          `M${fmt(cx - tOut)},${fmt(cy)}L${fmt(cx - tIn)},${fmt(cy)}` +
+          `M${fmt(cx + tIn)},${fmt(cy)}L${fmt(cx + tOut)},${fmt(cy)}` +
+          `M${fmt(cx)},${fmt(cy - tOut)}L${fmt(cx)},${fmt(cy - tIn)}` +
+          `M${fmt(cx)},${fmt(cy + tIn)}L${fmt(cx)},${fmt(cy + tOut)}`;
+        stationElems.push(
+          `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}" fill="none" stroke="${ringHalo}" stroke-opacity="0.88" stroke-width="3"/>`,
+          `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}" fill="none" stroke="${ringColor}" stroke-opacity="0.94" stroke-width="1.35"/>`,
+          `<path d="${ticksD}" fill="none" stroke="${ringColor}" stroke-opacity="0.94" stroke-width="1.35" stroke-linecap="round"/>`,
+        );
+      }
+      routeParts.push(
+        `<g id="routes-railway-stations" data-station-count="${stationHubs.length}">${stationElems.join('')}</g>`,
+      );
     }
   }
 

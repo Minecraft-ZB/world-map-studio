@@ -27,6 +27,42 @@ export interface AirLaneGeometry {
   totalLength: number;
 }
 
+export type VisualRoadTier = 1 | 2 | 3;
+
+export interface RoadTierStyle {
+  casingColor: string;
+  coreColor: string;
+  casingWidthFactor: number;
+  coreWidthFactor: number;
+  dash: number[];
+  alpha: number;
+  isCased: boolean;
+}
+
+export interface RailwayVisualStyle {
+  ballastColor: string;
+  trackColor: string;
+  segmentColor: string;
+  sleeperColor: string;
+  stationRingColor: string;
+  stationHaloColor: string;
+  glowColor: string | null;
+}
+
+export interface AirLaneVisualStyle {
+  useModernJetliner: boolean;
+  color: string;
+  shadowColor: string;
+  lineWidth: number;
+  dash: number[];
+}
+
+export interface RailwayStationHub {
+  position: Vec2;
+  radius: number;
+  settlementId?: string;
+}
+
 export interface DrawRoutesOptions {
   selectedEntityId?: string | null;
   highlightedEntityIds?: ReadonlySet<string>;
@@ -37,10 +73,402 @@ export interface DrawRoutesOptions {
   lodTier?: ZoomLodTier;
   /** When true, renders all routes regardless of LOD tier (used for full-map exports). */
   disableLodFiltering?: boolean;
-  /** Optional settlements list for identifying major hubs (capital / airport / city) during world-tier air_lane LOD. */
+  /** Optional settlements list for identifying major hubs (capital / airport / city) during world-tier air_lane LOD & 3-tier road styling. */
   settlements?: readonly SettlementEntity[];
   /** Optional precomputed major-hub settlement IDs for world-tier air_lane LOD filtering. */
   hubSettlementIds?: ReadonlySet<string>;
+  /** Optional era hint for world-consistent air-lane iconography. */
+  eraPreset?: string;
+}
+
+/**
+ * Computes endpoint overland degrees across a route list for deterministic 3-tier road classification.
+ */
+export function buildOverlandHubDegreeMap(
+  routes: readonly RouteEntity[],
+): Map<string, number> {
+  const degrees = new Map<string, number>();
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    if (r.kind !== 'road' && r.kind !== 'railway') continue;
+    if (r.fromId) degrees.set(r.fromId, (degrees.get(r.fromId) ?? 0) + 1);
+    if (r.toId) degrees.set(r.toId, (degrees.get(r.toId) ?? 0) + 1);
+  }
+  return degrees;
+}
+
+/**
+ * Classifies an overland `'road'` route into 3 clean visual tiers with zero schema breakage:
+ * - Tier 1 · Imperial Highway / Trunk Road: connects `capital <-> capital/city/port/airport`
+ *   or major trunk bridges (`importance >= 4`, cross-realm hubs, or high-degree hubs).
+ * - Tier 3 · Frontier Trail / Forest Track: connects `village`, `ruin`, or `landmark`.
+ * - Tier 2 · Provincial / Intercity Road: connects `city`, `town`, `port`, `fortress`.
+ */
+export function resolveRoadVisualTier(
+  route: RouteEntity,
+  settlementById?: ReadonlyMap<string, SettlementEntity>,
+  overlandDegreeById?: ReadonlyMap<string, number>,
+  allSettlements?: readonly SettlementEntity[],
+): VisualRoadTier {
+  const extTier = route.extensions?.['wms.routing']?.roadTier;
+  if (extTier === 1 || extTier === 2 || extTier === 3) {
+    return extTier;
+  }
+
+  const findEndpoint = (
+    id: string | null | undefined,
+    pt: Vec2 | undefined,
+  ): SettlementEntity | undefined => {
+    if (id && settlementById) {
+      const hit = settlementById.get(id);
+      if (hit) return hit;
+    }
+    if (pt && allSettlements && allSettlements.length > 0) {
+      let best: SettlementEntity | undefined;
+      let bestD2 = 24 * 24;
+      for (let i = 0; i < allSettlements.length; i += 1) {
+        const s = allSettlements[i];
+        const dx = s.position[0] - pt[0];
+        const dy = s.position[1] - pt[1];
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= bestD2) {
+          bestD2 = d2;
+          best = s;
+        }
+      }
+      return best;
+    }
+    return undefined;
+  };
+
+  const from = findEndpoint(route.fromId, route.waypoints[0]);
+  const to = findEndpoint(route.toId, route.waypoints[route.waypoints.length - 1]);
+  if (!from && !to) return 2;
+
+  const fk = from?.kind;
+  const tk = to?.kind;
+  if (
+    fk === 'village' ||
+    tk === 'village' ||
+    fk === 'ruin' ||
+    tk === 'ruin' ||
+    fk === 'landmark' ||
+    tk === 'landmark'
+  ) {
+    return 3;
+  }
+
+  const isMajorHub = (k: SettlementEntity['kind'] | undefined): boolean =>
+    k === 'capital' || k === 'city' || k === 'port' || k === 'airport';
+
+  if ((fk === 'capital' && isMajorHub(tk)) || (tk === 'capital' && isMajorHub(fk))) {
+    return 1;
+  }
+
+  if (isMajorHub(fk) && isMajorHub(tk)) {
+    const crossRealm = Boolean(from?.realmId && to?.realmId && from.realmId !== to.realmId);
+    const degA = from ? (overlandDegreeById?.get(from.id) ?? 0) : 0;
+    const degB = to ? (overlandDegreeById?.get(to.id) ?? 0) : 0;
+    if (
+      crossRealm ||
+      ((from?.importance ?? 0) >= 4 && (to?.importance ?? 0) >= 4) ||
+      (degA >= 3 && degB >= 3)
+    ) {
+      return 1;
+    }
+  }
+
+  return 2;
+}
+
+/**
+ * Shared 3-tier road visual tokens (used 1:1 by Canvas 2D and SVG export).
+ */
+export function resolveRoadTierStyle(
+  tier: VisualRoadTier,
+  theme: ThemeTokens,
+): RoadTierStyle {
+  if (tier === 1) {
+    // Tier 1 · Imperial Highway / Trunk Road: warm-ochre double-lined Cased Highway
+    if (theme.id === 'dark-tactical') {
+      return {
+        casingColor: '#d9c39e',
+        coreColor: '#253447',
+        casingWidthFactor: 1.65,
+        coreWidthFactor: 0.78,
+        dash: [],
+        alpha: 0.96,
+        isCased: true,
+      };
+    }
+    if (theme.id === 'tracing-overlay') {
+      return {
+        casingColor: '#5c4328',
+        coreColor: '#fcf6e8',
+        casingWidthFactor: 1.62,
+        coreWidthFactor: 0.78,
+        dash: [],
+        alpha: 0.95,
+        isCased: true,
+      };
+    }
+    if (theme.id === 'modern-atlas') {
+      return {
+        casingColor: '#7a4b25',
+        coreColor: '#f8e9c6',
+        casingWidthFactor: 1.68,
+        coreWidthFactor: 0.82,
+        dash: [],
+        alpha: 0.96,
+        isCased: true,
+      };
+    }
+    // parchment-fantasy
+    return {
+      casingColor: '#6d431f',
+      coreColor: '#f5e4bc',
+      casingWidthFactor: 1.68,
+      coreWidthFactor: 0.8,
+      dash: [],
+      alpha: 0.96,
+      isCased: true,
+    };
+  }
+
+  if (tier === 3) {
+    // Tier 3 · Frontier Trail / Forest Track: delicate pale-brown hairline dotted track
+    return {
+      casingColor:
+        theme.id === 'dark-tactical'
+          ? '#8c9eb3'
+          : theme.id === 'tracing-overlay'
+            ? '#7c8b9c'
+            : theme.id === 'modern-atlas'
+              ? '#987c5d'
+              : '#9a7a57',
+      coreColor: 'none',
+      casingWidthFactor: 0.62,
+      coreWidthFactor: 0,
+      dash: [2.1, 4.4],
+      alpha: 0.68,
+      isCased: false,
+    };
+  }
+
+  // Tier 2 · Provincial / Intercity Road: refined medium warm-brown stroke
+  return {
+    casingColor:
+      theme.id === 'dark-tactical'
+        ? '#b8c4d4'
+        : theme.id === 'tracing-overlay'
+          ? '#637184'
+          : theme.id === 'modern-atlas'
+            ? '#845e3e'
+            : '#7c5636',
+    coreColor: 'none',
+    casingWidthFactor: 0.96,
+    coreWidthFactor: 0,
+    dash: [9.5, 3.4],
+    alpha: 0.86,
+    isCased: false,
+  };
+}
+
+/**
+ * Shared high-contrast cartographic railway visual tokens across ALL 4 themes.
+ * Guarantees instant cool charcoal/iron-grey + pale-ivory hue/texture separation
+ * from warm-ochre roads even at 100% continental panorama.
+ */
+export function resolveRailwayVisualStyle(theme: ThemeTokens): RailwayVisualStyle {
+  if (theme.id === 'dark-tactical') {
+    return {
+      ballastColor: '#070e1a',
+      trackColor: '#e2e8f0',
+      segmentColor: '#1e293b',
+      sleeperColor: '#cbd5e1',
+      stationRingColor: '#e2e8f0',
+      stationHaloColor: '#070e1a',
+      glowColor: '#94a3b8',
+    };
+  }
+  if (theme.id === 'tracing-overlay') {
+    return {
+      ballastColor: '#ffffff',
+      trackColor: '#0f172a',
+      segmentColor: '#ffffff',
+      sleeperColor: '#334155',
+      stationRingColor: '#0f172a',
+      stationHaloColor: '#ffffff',
+      glowColor: null,
+    };
+  }
+  if (theme.id === 'modern-atlas') {
+    return {
+      ballastColor: '#ffffff',
+      trackColor: '#18202c',
+      segmentColor: '#f8fafc',
+      sleeperColor: '#2d3748',
+      stationRingColor: '#18202c',
+      stationHaloColor: '#ffffff',
+      glowColor: null,
+    };
+  }
+  // parchment-fantasy: pale ivory ballast halo + cool iron-charcoal track + bold ivory segments
+  return {
+    ballastColor: '#fcf8ef',
+    trackColor: '#21262e',
+    segmentColor: '#f9f5eb',
+    sleeperColor: '#323944',
+    stationRingColor: '#21262e',
+    stationHaloColor: '#fcf8ef',
+    glowColor: null,
+  };
+}
+
+/**
+ * Shared world-consistent air-lane styling tokens:
+ * - `modern-atlas` (in modern/mixed/default era): crisp civil aviation blue + modern jetliner glyph
+ * - `parchment-fantasy`, `dark-tactical`, `tracing-overlay` (or non-modern era): refined antique
+ *   gold-ochre / muted ink-teal slender compass navigation arc + delicate airship / winged-compass emblem
+ */
+export function resolveAirLaneVisualStyle(
+  theme: ThemeTokens,
+  eraPreset?: string,
+): AirLaneVisualStyle {
+  const useModernJetliner =
+    theme.id === 'modern-atlas' && eraPreset !== 'fantasy' && eraPreset !== 'steam';
+
+  if (useModernJetliner) {
+    return {
+      useModernJetliner: true,
+      color: '#0284c7',
+      shadowColor: 'rgba(15, 23, 42, 0.16)',
+      lineWidth: 1.85,
+      dash: [10, 4.8],
+    };
+  }
+
+  if (theme.id === 'dark-tactical') {
+    return {
+      useModernJetliner: false,
+      color: '#c9a65e', // refined antique brass-gold (no neon cyan glare)
+      shadowColor: 'rgba(201, 166, 94, 0.18)',
+      lineWidth: 1.32,
+      dash: [7.5, 4.4, 1.8, 4.4],
+    };
+  }
+
+  if (theme.id === 'tracing-overlay') {
+    return {
+      useModernJetliner: false,
+      color: '#3c6b78', // muted drafting ink-teal
+      shadowColor: 'rgba(51, 65, 85, 0.15)',
+      lineWidth: 1.3,
+      dash: [7.5, 4.4, 1.8, 4.4],
+    };
+  }
+
+  // parchment-fantasy (or modern-atlas in fantasy/steam era): antique gold-ochre compass arc
+  return {
+    useModernJetliner: false,
+    color: '#94692c',
+    shadowColor: 'rgba(92, 68, 42, 0.15)',
+    lineWidth: 1.3,
+    dash: [7.5, 4.4, 1.8, 4.4],
+  };
+}
+
+function settlementRadiusForStation(kind: SettlementEntity['kind']): number {
+  switch (kind) {
+    case 'capital':
+      return 7.5;
+    case 'city':
+    case 'airport':
+      return 5.8;
+    case 'fortress':
+      return 5.6;
+    case 'port':
+      return 5.4;
+    case 'landmark':
+      return 5.0;
+    case 'ruin':
+      return 4.6;
+    case 'town':
+      return 4.5;
+    case 'village':
+      return 2.8;
+    default:
+      return 3.5;
+  }
+}
+
+/**
+ * Collects unique railway-served hub station locations for hollow ringed station collar markers.
+ */
+export function collectRailwayStationHubs(
+  routes: readonly RouteEntity[],
+  settlements?: readonly SettlementEntity[],
+): RailwayStationHub[] {
+  const railRoutes = routes.filter(
+    (r) => r.kind === 'railway' && r.waypoints && r.waypoints.length >= 2,
+  );
+  if (railRoutes.length === 0) return [];
+
+  const settleById = new Map<string, SettlementEntity>();
+  if (settlements) {
+    for (let i = 0; i < settlements.length; i += 1) {
+      settleById.set(settlements[i].id, settlements[i]);
+    }
+  }
+
+  const seenSettleIds = new Set<string>();
+  const hubs: RailwayStationHub[] = [];
+
+  const registerEndpoint = (id: string | null | undefined, pt: Vec2): void => {
+    let matched = id ? settleById.get(id) : undefined;
+    if (!matched && settlements && settlements.length > 0) {
+      let bestD2 = 16 * 16;
+      for (let i = 0; i < settlements.length; i += 1) {
+        const s = settlements[i];
+        const dx = s.position[0] - pt[0];
+        const dy = s.position[1] - pt[1];
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= bestD2) {
+          bestD2 = d2;
+          matched = s;
+        }
+      }
+    }
+    if (matched) {
+      if (seenSettleIds.has(matched.id)) return;
+      seenSettleIds.add(matched.id);
+      hubs.push({
+        position: matched.position,
+        radius: settlementRadiusForStation(matched.kind) + 2.5,
+        settlementId: matched.id,
+      });
+      return;
+    }
+
+    // Fallback when no settlements list was provided
+    for (let i = 0; i < hubs.length; i += 1) {
+      const dx = hubs[i].position[0] - pt[0];
+      const dy = hubs[i].position[1] - pt[1];
+      if (dx * dx + dy * dy <= 10 * 10) return;
+    }
+    hubs.push({
+      position: pt,
+      radius: 4.4,
+    });
+  };
+
+  for (let i = 0; i < railRoutes.length; i += 1) {
+    const r = railRoutes[i];
+    registerEndpoint(r.fromId, r.waypoints[0]);
+    registerEndpoint(r.toId, r.waypoints[r.waypoints.length - 1]);
+  }
+
+  return hubs;
 }
 
 const ROUTE_SCALE_COMP_AT_2 = Math.pow(2, -0.32);
@@ -316,83 +744,57 @@ function drawRailway(
   theme: ThemeTokens,
   scaleComp: number,
 ): void {
-  const baseW = theme.routes.railwayWidth * scaleComp;
-  const gauge = Math.max(2.6, baseW * 1.18);
-  const railW = Math.max(0.85, baseW * 0.34);
-  const tieSpacing = Math.max(5.5, gauge * 2.15);
-  const tieHalf = gauge * 0.92;
+  const style = resolveRailwayVisualStyle(theme);
+  const baseW = Math.max(2.2, theme.routes.railwayWidth * 1.08) * scaleComp;
+  const tieSpacing = Math.max(5.8, baseW * 2.35);
+  const tieHalf = baseW * 0.92;
 
   const isBuilding = route.status === 'building';
   const isDisrupted = route.status === 'disrupted';
 
-  const primaryColor = isDisrupted
+  const trackColor = isDisrupted
     ? theme.routes.disruptedColor
     : isBuilding
       ? theme.routes.buildingColor
-      : theme.routes.railwayColor;
-  const tieColor = isDisrupted
+      : style.trackColor;
+  const sleeperColor = isDisrupted
     ? theme.routes.disruptedColor
     : isBuilding
       ? theme.routes.buildingColor
-      : theme.routes.railwayTieColor;
+      : style.sleeperColor;
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
   if (isBuilding) {
-    ctx.globalAlpha = 0.72;
+    ctx.globalAlpha = 0.74;
   }
 
-  // Dark tactical corridor glow
-  if (theme.id === 'dark-tactical' && !isBuilding) {
+  // Dark tactical subtle steel corridor aura
+  if (style.glowColor && !isBuilding) {
     ctx.save();
-    ctx.strokeStyle = primaryColor;
-    ctx.globalAlpha = isDisrupted ? 0.24 : 0.2;
-    ctx.lineWidth = gauge * 2.5;
+    ctx.strokeStyle = isDisrupted ? theme.routes.disruptedColor : style.glowColor;
+    ctx.globalAlpha = isDisrupted ? 0.24 : 0.18;
+    ctx.lineWidth = baseW * 2.4;
     tracePolyline(ctx, smoothed);
     ctx.stroke();
     ctx.restore();
   }
 
-  if (theme.id === 'modern-atlas' && route.status === 'active') {
-    // Classic alternating black-and-white modern cartographic rail track
-    ctx.strokeStyle = theme.typography.haloColor;
-    ctx.globalAlpha = 0.75;
-    ctx.lineWidth = baseW + 1.8 * scaleComp;
-    tracePolyline(ctx, smoothed);
-    ctx.stroke();
-
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = primaryColor;
-    ctx.lineWidth = baseW;
-    tracePolyline(ctx, smoothed);
-    ctx.stroke();
-
-    ctx.strokeStyle = tieColor;
-    ctx.lineWidth = Math.max(1.1, baseW - 1.1 * scaleComp);
-    ctx.setLineDash([6.5 * scaleComp, 6.5 * scaleComp]);
-    ctx.lineCap = 'butt';
-    tracePolyline(ctx, smoothed);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.restore();
-    return;
-  }
-
-  // Subtle ballast bed halo
+  // 1. Crisp pale-ivory / white ballast bed halo (instant visual lift at 100% continental panorama)
   ctx.save();
-  ctx.strokeStyle = theme.typography.haloColor;
-  ctx.globalAlpha = isBuilding ? 0.35 : 0.55;
-  ctx.lineWidth = gauge + 2.2 * scaleComp;
+  ctx.strokeStyle = style.ballastColor;
+  ctx.globalAlpha = isBuilding ? 0.45 : 0.9;
+  ctx.lineWidth = baseW + 3.0 * scaleComp;
   tracePolyline(ctx, smoothed);
   ctx.stroke();
   ctx.restore();
 
-  // Perpendicular railway sleepers / ties
+  // 2. Rhythmic perpendicular iron sleepers / cross-ties
   const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
-  ctx.strokeStyle = tieColor;
-  ctx.lineWidth = Math.max(0.9, railW * 0.95);
+  ctx.strokeStyle = sleeperColor;
+  ctx.lineWidth = Math.max(0.85, baseW * 0.34);
   ctx.beginPath();
   for (let i = 0; i < ties.length; i += 1) {
     if (isDisrupted && i % 3 === 1) continue;
@@ -408,23 +810,30 @@ function drawRailway(
   }
   ctx.stroke();
 
-  // Parallel double rails
-  const leftRail = offsetPolyline(smoothed, gauge * 0.48);
-  const rightRail = offsetPolyline(smoothed, -gauge * 0.48);
-
-  ctx.strokeStyle = primaryColor;
-  ctx.lineWidth = railW;
+  // 3. Continuous charcoal / iron-grey main rail casing
+  ctx.strokeStyle = trackColor;
+  ctx.lineWidth = baseW;
   if (isBuilding) {
-    ctx.setLineDash([6 * scaleComp, 5 * scaleComp]);
+    ctx.setLineDash([6.5 * scaleComp, 5 * scaleComp]);
   } else if (isDisrupted) {
     ctx.setLineDash([9 * scaleComp, 8 * scaleComp]);
   }
-
-  tracePolyline(ctx, leftRail);
-  ctx.stroke();
-  tracePolyline(ctx, rightRail);
+  tracePolyline(ctx, smoothed);
   ctx.stroke();
   ctx.setLineDash([]);
+
+  // 4. Bold alternating light/dark track core segments (unmistakable cartographic rail signature across ALL themes!)
+  if (route.status === 'active') {
+    ctx.save();
+    ctx.strokeStyle = style.segmentColor;
+    ctx.lineWidth = Math.max(1.0, baseW * 0.48);
+    ctx.lineCap = 'butt';
+    ctx.setLineDash([6.4 * scaleComp, 6.4 * scaleComp]);
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
 
   if (isDisrupted) {
     const crossSpacing = Math.max(36, 46 * scaleComp);
@@ -441,14 +850,67 @@ function drawRailway(
   ctx.restore();
 }
 
+/**
+ * Draws crisp hollow ringed railway hub station collar markers at rail-served settlements.
+ */
+function drawRailwayHubMarkers(
+  ctx: CanvasRenderingContext2D,
+  hubs: readonly RailwayStationHub[],
+  theme: ThemeTokens,
+  scaleComp: number,
+): void {
+  if (hubs.length === 0) return;
+  const style = resolveRailwayVisualStyle(theme);
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  for (let i = 0; i < hubs.length; i += 1) {
+    const hub = hubs[i];
+    const [cx, cy] = hub.position;
+    const r = hub.radius * scaleComp;
+
+    // Pale-ivory outer ring halo
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = style.stationHaloColor;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = 3.0 * scaleComp;
+    ctx.stroke();
+
+    // Crisp hollow charcoal/iron-grey hub station collar + 4 subtle flange ticks
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    const tickIn = r - 0.5 * scaleComp;
+    const tickOut = r + 1.65 * scaleComp;
+    ctx.moveTo(cx - tickOut, cy);
+    ctx.lineTo(cx - tickIn, cy);
+    ctx.moveTo(cx + tickIn, cy);
+    ctx.lineTo(cx + tickOut, cy);
+    ctx.moveTo(cx, cy - tickOut);
+    ctx.lineTo(cx, cy - tickIn);
+    ctx.moveTo(cx, cy + tickIn);
+    ctx.lineTo(cx, cy + tickOut);
+    ctx.strokeStyle = style.stationRingColor;
+    ctx.globalAlpha = 0.94;
+    ctx.lineWidth = 1.35 * scaleComp;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
 function drawRoad(
   ctx: CanvasRenderingContext2D,
   smoothed: readonly Vec2[],
   route: RouteEntity,
   theme: ThemeTokens,
   scaleComp: number,
+  tier: VisualRoadTier = 2,
+  alphaScale = 1,
 ): void {
-  const width = theme.routes.roadWidth * scaleComp;
+  const tierStyle = resolveRoadTierStyle(tier, theme);
+  const baseW = theme.routes.roadWidth * scaleComp;
+  const width = baseW * tierStyle.casingWidthFactor;
   const isBuilding = route.status === 'building';
   const isDisrupted = route.status === 'disrupted';
 
@@ -456,31 +918,45 @@ function drawRoad(
     ? theme.routes.disruptedColor
     : isBuilding
       ? theme.routes.buildingColor
-      : theme.routes.roadColor;
+      : tierStyle.casingColor;
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  if (isBuilding) {
-    ctx.globalAlpha = 0.72;
-  }
 
-  // Soft casing for legibility over biomes and realms
+  // Soft casing halo for legibility over biomes & realms
   ctx.strokeStyle = theme.typography.haloColor;
-  ctx.globalAlpha = isBuilding ? 0.3 : 0.48;
-  ctx.lineWidth = width + 1.8 * scaleComp;
+  ctx.globalAlpha = (isBuilding ? 0.28 : tier === 1 ? 0.55 : tier === 3 ? 0.32 : 0.44) * alphaScale;
+  ctx.lineWidth = width + (tier === 1 ? 2.2 : tier === 3 ? 1.1 : 1.5) * scaleComp;
   tracePolyline(ctx, smoothed);
   ctx.stroke();
 
-  ctx.globalAlpha = isBuilding ? 0.78 : 0.92;
+  // Tier 1 active Imperial Highway: authoritative warm-ochre double-lined Cased Highway
+  if (tierStyle.isCased && route.status === 'active') {
+    ctx.globalAlpha = tierStyle.alpha * alphaScale;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+
+    ctx.globalAlpha = 0.95 * alphaScale;
+    ctx.strokeStyle = tierStyle.coreColor;
+    ctx.lineWidth = Math.max(0.85, baseW * tierStyle.coreWidthFactor);
+    tracePolyline(ctx, smoothed);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  ctx.globalAlpha = (isBuilding ? 0.72 : tierStyle.alpha) * alphaScale;
   ctx.strokeStyle = color;
   ctx.lineWidth = width;
   if (isBuilding) {
     ctx.setLineDash([4.5 * scaleComp, 5.5 * scaleComp]);
   } else if (isDisrupted) {
     ctx.setLineDash([6 * scaleComp, 7.5 * scaleComp]);
-  } else {
-    ctx.setLineDash([7 * scaleComp, 4.2 * scaleComp]);
+  } else if (tierStyle.dash.length > 0) {
+    ctx.setLineDash(tierStyle.dash.map((d) => d * scaleComp));
   }
 
   tracePolyline(ctx, smoothed);
@@ -729,6 +1205,61 @@ export function drawAirplaneGlyph(
   ctx.restore();
 }
 
+/**
+ * Draws a refined antique dirigible airship / winged-compass emblem oriented along `angleRad`
+ * for `parchment-fantasy`, `dark-tactical`, `tracing-overlay`, and non-modern eras.
+ */
+export function drawAirshipCompassGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  angleRad: number,
+  size: number,
+  fillColor: string,
+  haloColor: string,
+): void {
+  const s = Math.max(3.6, size);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angleRad);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  const traceAirshipCompass = (): void => {
+    ctx.beginPath();
+    // Tapered dirigible/compass hull + delicate twin tail fins + cross-wing compass star
+    ctx.moveTo(s * 1.08, 0);
+    ctx.quadraticCurveTo(s * 0.62, s * 0.34, s * 0.14, s * 0.34);
+    ctx.lineTo(-s * 0.02, s * 0.78);
+    ctx.lineTo(-s * 0.18, s * 0.32);
+    ctx.quadraticCurveTo(-s * 0.58, s * 0.28, -s * 0.88, s * 0.12);
+    ctx.lineTo(-s * 1.06, s * 0.38);
+    ctx.lineTo(-s * 0.96, 0);
+    ctx.lineTo(-s * 1.06, -s * 0.38);
+    ctx.lineTo(-s * 0.88, -s * 0.12);
+    ctx.quadraticCurveTo(-s * 0.58, -s * 0.28, -s * 0.18, -s * 0.32);
+    ctx.lineTo(-s * 0.02, -s * 0.78);
+    ctx.lineTo(s * 0.14, -s * 0.34);
+    ctx.quadraticCurveTo(s * 0.62, -s * 0.34, s * 1.08, 0);
+    ctx.closePath();
+  };
+
+  traceAirshipCompass();
+  ctx.strokeStyle = haloColor;
+  ctx.lineWidth = Math.max(1.7, s * 0.38);
+  ctx.stroke();
+
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+
+  // Subtle central compass pip highlight
+  ctx.beginPath();
+  ctx.arc(s * 0.06, 0, Math.max(0.9, s * 0.16), 0, Math.PI * 2);
+  ctx.fillStyle = haloColor;
+  ctx.fill();
+  ctx.restore();
+}
+
 export interface SlicedPolylineResult {
   built: Vec2[];
   planned: Vec2[];
@@ -876,7 +1407,12 @@ function drawAirLane(
   route: RouteEntity,
   theme: ThemeTokens,
   scaleComp: number,
-  options: { drawDisruptedMarks?: boolean; preArched?: boolean; skipGroundShadow?: boolean } = {},
+  options: {
+    drawDisruptedMarks?: boolean;
+    preArched?: boolean;
+    skipGroundShadow?: boolean;
+    eraPreset?: string;
+  } = {},
 ): void {
   const isPreArched = options.preArched === true;
   const geom: AirLaneGeometry = isPreArched
@@ -888,6 +1424,7 @@ function drawAirLane(
     : buildAirLaneGeometry(rawWaypoints);
   if (geom.airArc.length < 2) return;
 
+  const airStyle = resolveAirLaneVisualStyle(theme, options.eraPreset);
   const isBuilding = route.status === 'building';
   const isDisrupted = route.status === 'disrupted';
   const hasPartialProgress =
@@ -898,20 +1435,21 @@ function drawAirLane(
     route.progress > 0 &&
     route.progress < 1;
 
-  const activeSkyColor = theme.isDark
-    ? '#38bdf8'
-    : theme.id === 'parchment-fantasy'
-      ? '#0e7490'
-      : '#0284c7';
+  const activeSkyColor = airStyle.color;
   const primaryColor = isDisrupted
     ? theme.routes.disruptedColor
     : isBuilding && !hasPartialProgress
       ? theme.routes.buildingColor
       : activeSkyColor;
 
-  const shadowColor = theme.isDark
-    ? 'rgba(56, 189, 248, 0.22)'
-    : 'rgba(15, 23, 42, 0.18)';
+  const shadowColor = airStyle.shadowColor;
+  const drawEmblem = (cx: number, cy: number, ang: number, sz: number, col: string): void => {
+    if (airStyle.useModernJetliner) {
+      drawAirplaneGlyph(ctx, cx, cy, ang, sz, col, theme.typography.haloColor);
+    } else {
+      drawAirshipCompassGlyph(ctx, cx, cy, ang, sz * 0.94, col, theme.typography.haloColor);
+    }
+  };
 
   ctx.save();
   ctx.lineCap = 'round';
@@ -921,8 +1459,8 @@ function drawAirLane(
   if (!options.skipGroundShadow && geom.groundShadow.length >= 2) {
     ctx.save();
     ctx.strokeStyle = shadowColor;
-    ctx.globalAlpha = isBuilding ? 0.45 : 0.82;
-    ctx.lineWidth = Math.max(1.0, 1.35 * scaleComp);
+    ctx.globalAlpha = isBuilding ? 0.42 : 0.72;
+    ctx.lineWidth = Math.max(0.85, (airStyle.useModernJetliner ? 1.25 : 1.0) * scaleComp);
     ctx.setLineDash([4 * scaleComp, 6 * scaleComp]);
     tracePolyline(ctx, geom.groundShadow);
     ctx.stroke();
@@ -939,13 +1477,13 @@ function drawAirLane(
       ctx.save();
       ctx.strokeStyle = theme.typography.haloColor;
       ctx.globalAlpha = 0.28;
-      ctx.lineWidth = Math.max(2.2, 3.2 * scaleComp);
+      ctx.lineWidth = Math.max(2.0, (airStyle.lineWidth + 1.3) * scaleComp);
       tracePolyline(ctx, sliced.planned);
       ctx.stroke();
 
       ctx.globalAlpha = 0.65;
       ctx.strokeStyle = theme.routes.buildingColor;
-      ctx.lineWidth = Math.max(1.2, 1.65 * scaleComp);
+      ctx.lineWidth = Math.max(1.1, airStyle.lineWidth * 0.92 * scaleComp);
       ctx.setLineDash([5 * scaleComp, 6 * scaleComp]);
       tracePolyline(ctx, sliced.planned);
       ctx.stroke();
@@ -957,15 +1495,15 @@ function drawAirLane(
     if (sliced.built.length >= 2) {
       ctx.save();
       ctx.strokeStyle = theme.typography.haloColor;
-      ctx.globalAlpha = theme.id === 'tracing-overlay' ? 0.72 : 0.5;
-      ctx.lineWidth = Math.max(2.6, 3.8 * scaleComp);
+      ctx.globalAlpha = theme.id === 'tracing-overlay' ? 0.72 : 0.46;
+      ctx.lineWidth = Math.max(2.3, (airStyle.lineWidth + 1.6) * scaleComp);
       tracePolyline(ctx, sliced.built);
       ctx.stroke();
       ctx.restore();
 
-      ctx.globalAlpha = 0.94;
+      ctx.globalAlpha = 0.92;
       ctx.strokeStyle = activeSkyColor;
-      ctx.lineWidth = Math.max(1.45, 2.05 * scaleComp);
+      ctx.lineWidth = Math.max(1.25, airStyle.lineWidth * 1.06 * scaleComp);
       ctx.setLineDash([]);
       tracePolyline(ctx, sliced.built);
       ctx.stroke();
@@ -974,14 +1512,12 @@ function drawAirLane(
       const tip = sliced.built[sliced.built.length - 1];
       const builtMid = sampleRouteMidpoint(sliced.built);
       if (builtMid.sample && builtMid.totalLength >= 36) {
-        drawAirplaneGlyph(
-          ctx,
+        drawEmblem(
           tip[0],
           tip[1],
           builtMid.sample.angle,
-          5.8 * scaleComp,
+          5.6 * scaleComp,
           activeSkyColor,
-          theme.typography.haloColor,
         );
       }
     }
@@ -993,50 +1529,48 @@ function drawAirLane(
   // 2. Soft halo casing under the elevated flight arc for contrast over artwork/terrain
   ctx.save();
   ctx.strokeStyle = theme.typography.haloColor;
-  ctx.globalAlpha = isBuilding ? 0.34 : theme.id === 'tracing-overlay' ? 0.72 : 0.5;
-  ctx.lineWidth = Math.max(2.6, 3.8 * scaleComp);
+  ctx.globalAlpha = isBuilding ? 0.32 : theme.id === 'tracing-overlay' ? 0.7 : 0.45;
+  ctx.lineWidth = Math.max(2.2, (airStyle.lineWidth + 1.55) * scaleComp);
   tracePolyline(ctx, geom.airArc);
   ctx.stroke();
   ctx.restore();
 
-  // 3. Elevated parabolic flight corridor
-  ctx.globalAlpha = isBuilding ? 0.74 : 0.94;
+  // 3. Elevated parabolic flight / compass navigation arc
+  ctx.globalAlpha = isBuilding ? 0.72 : airStyle.useModernJetliner ? 0.92 : 0.88;
   ctx.strokeStyle = primaryColor;
-  ctx.lineWidth = Math.max(1.35, 1.95 * scaleComp);
+  ctx.lineWidth = Math.max(1.05, airStyle.lineWidth * scaleComp);
   ctx.setLineDash(
     isDisrupted
       ? [6 * scaleComp, 8 * scaleComp]
       : isBuilding
         ? [5 * scaleComp, 6 * scaleComp]
-        : [10 * scaleComp, 4.8 * scaleComp],
+        : airStyle.dash.map((d) => d * scaleComp),
   );
   tracePolyline(ctx, geom.airArc);
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // 4. Crisp mid-flight airplane silhouette at arc midpoint
+  // 4. Crisp mid-flight emblem (modern jetliner ONLY on modern-atlas; antique airship/winged-compass elsewhere)
   if (geom.midpoint && geom.totalLength >= 36) {
-    drawAirplaneGlyph(
-      ctx,
+    drawEmblem(
       geom.midpoint.point[0],
       geom.midpoint.point[1],
       geom.midpoint.angle,
-      6.4 * scaleComp,
+      (airStyle.useModernJetliner ? 6.2 : 5.8) * scaleComp,
       primaryColor,
-      theme.typography.haloColor,
     );
   }
 
-  // 5. Subtle directional flight chevrons on long corridors (skipping center occupied by aircraft)
+  // 5. Subtle directional navigation chevrons on long corridors (skipping center occupied by emblem)
   if (route.status === 'active' && geom.totalLength >= 220) {
     const chevrons = sampleRouteAlongArc(geom.airArc, 96 * scaleComp, 52 * scaleComp);
     const midDist = geom.totalLength * 0.5;
     ctx.strokeStyle = primaryColor;
-    ctx.lineWidth = Math.max(1.1, 1.45 * scaleComp);
-    ctx.globalAlpha = 0.78;
+    ctx.lineWidth = Math.max(0.95, (airStyle.useModernJetliner ? 1.35 : 1.1) * scaleComp);
+    ctx.globalAlpha = 0.74;
     for (const c of chevrons) {
       if (Math.abs(c.distance - midDist) < 28 * scaleComp) continue;
-      const sz = 4.0 * scaleComp;
+      const sz = (airStyle.useModernJetliner ? 3.8 : 3.2) * scaleComp;
       const backX = c.point[0] - Math.cos(c.angle) * sz;
       const backY = c.point[1] - Math.sin(c.angle) * sz;
       ctx.beginPath();
@@ -1238,42 +1772,76 @@ export function drawRoutes(
   const lodTier = options.lodTier ?? getZoomLodTier(zoom);
   const scaleComp = computeRouteScaleComp(zoom);
 
-  // Build major-hub ID set for world-tier air_lane LOD anti-spiderweb filtering
+  // Build settlement lookup, overland hub degree map, and major-hub ID set for 3-tier road & air LOD
+  const settlementById = new Map<string, SettlementEntity>();
   let hubSet: ReadonlySet<string> | null = options.hubSettlementIds ?? null;
-  if (!hubSet && options.settlements && options.settlements.length > 0) {
-    const derived = new Set<string>();
+  if (options.settlements && options.settlements.length > 0) {
+    const derived = hubSet ? null : new Set<string>();
     for (let i = 0; i < options.settlements.length; i += 1) {
       const s = options.settlements[i];
-      if (s.kind === 'capital' || s.kind === 'airport' || s.kind === 'city') {
+      settlementById.set(s.id, s);
+      if (derived && (s.kind === 'capital' || s.kind === 'airport' || s.kind === 'city')) {
         derived.add(s.id);
       }
     }
-    hubSet = derived;
+    if (derived) hubSet = derived;
+  }
+  const overlandDegrees = buildOverlandHubDegreeMap(routes);
+
+  const roadTierById = new Map<string, VisualRoadTier>();
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    if (r.kind === 'road') {
+      roadTierById.set(
+        r.id,
+        resolveRoadVisualTier(r, settlementById, overlandDegrees, options.settlements),
+      );
+    }
   }
 
-  const orderWeight = (kind: RouteEntity['kind']): number => {
-    if (kind === 'sea_lane') return 0;
-    if (kind === 'road') return 1;
-    if (kind === 'railway') return 2;
-    return 3; // air_lane highest in the sky
+  // Painter's order: sea lanes -> Tier 3 trails -> Tier 2 roads -> Tier 1 Imperial Highways -> railways -> air lanes
+  const orderWeight = (route: RouteEntity): number => {
+    if (route.kind === 'sea_lane') return 0;
+    if (route.kind === 'road') {
+      const tier = roadTierById.get(route.id) ?? 2;
+      return tier === 3 ? 1 : tier === 2 ? 2 : 3;
+    }
+    if (route.kind === 'railway') return 4;
+    return 5; // air_lane highest in the sky
   };
 
   const sorted = [...routes].sort(
-    (a, b) => orderWeight(a.kind) - orderWeight(b.kind),
+    (a, b) => orderWeight(a) - orderWeight(b),
   );
+
+  const renderedRailways: RouteEntity[] = [];
 
   for (const route of sorted) {
     if (!route.waypoints || route.waypoints.length < 2) continue;
 
     const isSelected = options.selectedEntityId === route.id;
     const isHighlighted = Boolean(options.highlightedEntityIds?.has(route.id));
+    const roadTier: VisualRoadTier =
+      route.kind === 'road' ? (roadTierById.get(route.id) ?? 2) : 2;
+    let roadAlphaScale = 1;
 
-    // World tier (`scale < 0.8`): spotlight trunk railways, sea lanes & major-hub air corridors
-    if (!options.disableLodFiltering && lodTier === 'world' && !isSelected && !isHighlighted) {
+    // 3-Tier Zoom LOD:
+    // - Tier 3 Frontier Trails hide gracefully at macro continental zoom (`scale < 0.85`)
+    // - Tier 2 Provincial Roads softly fade at deep world zoom (`scale < 0.8`)
+    // - Tier 1 Imperial Highways & Railways remain crisp across continental panoramas
+    if (!options.disableLodFiltering && !isSelected && !isHighlighted) {
       if (route.kind === 'road') {
-        continue;
+        if (roadTier === 3) {
+          if (zoom < 0.85) continue;
+          if (zoom < 1.1) {
+            roadAlphaScale = 0.42 + ((zoom - 0.85) / 0.25) * 0.58;
+          }
+        } else if (roadTier === 2 && lodTier === 'world') {
+          if (zoom < 0.62) continue;
+          roadAlphaScale = 0.55;
+        }
       }
-      if (route.kind === 'air_lane' && hubSet && hubSet.size > 0) {
+      if (lodTier === 'world' && route.kind === 'air_lane' && hubSet && hubSet.size > 0) {
         const hasEndpointRef = Boolean(route.fromId || route.toId);
         if (hasEndpointRef) {
           const fromIsHub = !route.fromId || hubSet.has(route.fromId);
@@ -1314,7 +1882,9 @@ export function drawRoutes(
       route.progress < 1;
 
     if (route.kind === 'air_lane') {
-      drawAirLane(ctx, route.waypoints, route, theme, scaleComp);
+      drawAirLane(ctx, route.waypoints, route, theme, scaleComp, {
+        eraPreset: options.eraPreset,
+      });
     } else if (hasSurfaceProgress) {
       const sliced = sliceRoutePolylineByArcLength(smoothed, route.progress!);
       if (sliced.planned.length >= 2) {
@@ -1323,7 +1893,7 @@ export function drawRoutes(
         } else if (route.kind === 'sea_lane') {
           drawSeaLane(ctx, sliced.planned, route, theme, scaleComp);
         } else {
-          drawRoad(ctx, sliced.planned, route, theme, scaleComp);
+          drawRoad(ctx, sliced.planned, route, theme, scaleComp, roadTier, roadAlphaScale);
         }
       }
       if (sliced.built.length >= 2) {
@@ -1333,15 +1903,23 @@ export function drawRoutes(
         } else if (route.kind === 'sea_lane') {
           drawSeaLane(ctx, sliced.built, builtRoute, theme, scaleComp);
         } else {
-          drawRoad(ctx, sliced.built, builtRoute, theme, scaleComp);
+          drawRoad(ctx, sliced.built, builtRoute, theme, scaleComp, roadTier, roadAlphaScale);
         }
       }
+      if (route.kind === 'railway') renderedRailways.push(route);
     } else if (route.kind === 'railway') {
       drawRailway(ctx, smoothed, route, theme, scaleComp);
+      renderedRailways.push(route);
     } else if (route.kind === 'sea_lane') {
       drawSeaLane(ctx, smoothed, route, theme, scaleComp);
     } else {
-      drawRoad(ctx, smoothed, route, theme, scaleComp);
+      drawRoad(ctx, smoothed, route, theme, scaleComp, roadTier, roadAlphaScale);
     }
+  }
+
+  // Hollow ringed railway hub station collars framing rail-served settlements
+  if (renderedRailways.length > 0) {
+    const stationHubs = collectRailwayStationHubs(renderedRailways, options.settlements);
+    drawRailwayHubMarkers(ctx, stationHubs, theme, scaleComp);
   }
 }

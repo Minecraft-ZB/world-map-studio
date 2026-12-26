@@ -198,7 +198,7 @@ function createMockCanvasContext(): CanvasRenderingContext2D {
 /* -------------------------------------------------------------------------- */
 
 describe('Phase 8 ①: Multi-level smoothed elevationContours & sampleTerrainAtPoint', () => {
-  it('generates 7 smoothed contour levels (100m..3500m) with index/minor flags & upright labelAnchors', () => {
+  it('generates dense 15-tier smoothed contour levels (>= 12 levels, >= 4 in 0-600m) with index/minor flags & upright labelAnchors', () => {
     clearEngineCaches();
     const doc = generateDocument('phase8-contours-alpha', {
       template: 'single-continent',
@@ -208,20 +208,31 @@ describe('Phase 8 ①: Multi-level smoothed elevationContours & sampleTerrainAtP
     });
     const scene = buildRenderScene(doc);
 
-    expect(ELEVATION_CONTOUR_LEVELS_METERS).toEqual([100, 300, 600, 1000, 1500, 2500, 3500]);
+    expect(ELEVATION_CONTOUR_LEVELS_METERS.length).toBeGreaterThanOrEqual(12);
+    expect(
+      ELEVATION_CONTOUR_LEVELS_METERS.filter((m) => m > 0 && m <= 600).length,
+    ).toBeGreaterThanOrEqual(4);
+    for (let i = 1; i < ELEVATION_CONTOUR_LEVELS_METERS.length; i += 1) {
+      expect(ELEVATION_CONTOUR_LEVELS_METERS[i]).toBeGreaterThan(
+        ELEVATION_CONTOUR_LEVELS_METERS[i - 1],
+      );
+    }
     expect(scene.elevationContours).toBeDefined();
-    expect(scene.elevationContours!.length).toBe(7);
+    expect(scene.elevationContours!.length).toBe(ELEVATION_CONTOUR_LEVELS_METERS.length);
 
     const byMeters = new Map(scene.elevationContours!.map((l) => [l.elevationMeters, l]));
-    for (const m of [600, 1500, 2500, 3500]) {
+    for (const m of [300, 900, 1800, 2650, 3700]) {
       expect(byMeters.get(m)?.isIndex, `${m}m should be index contour`).toBe(true);
     }
-    for (const m of [100, 300, 1000]) {
+    for (const m of [50, 120, 200, 420, 560, 720, 1150, 1450, 2200, 3150]) {
       expect(byMeters.get(m)?.isIndex, `${m}m should be minor contour`).toBe(false);
     }
 
     const populatedLevels = scene.elevationContours!.filter((l) => l.polylines.length > 0);
-    expect(populatedLevels.length).toBeGreaterThanOrEqual(4);
+    expect(populatedLevels.length).toBeGreaterThanOrEqual(12);
+    expect(
+      populatedLevels.filter((l) => l.elevationMeters > 0 && l.elevationMeters <= 600).length,
+    ).toBeGreaterThanOrEqual(4);
 
     let totalLabels = 0;
     for (const level of populatedLevels) {

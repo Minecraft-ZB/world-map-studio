@@ -11,9 +11,11 @@ import type { MeshData, RenderScene } from '../schema/engine-contract';
 import type {
   BBox,
   BiomeId,
+  ExtensionMap,
   MapDocumentV1,
   RoadDensityTier,
   RouteCreateInput,
+  RouteEntity,
   RouteKind,
   SettlementCreateInput,
   SettlementEntity,
@@ -68,9 +70,9 @@ export interface FindTerrainPathOptions {
   forbiddenRoutes?: readonly ForbiddenRouteCorridor[];
   /** Optional O(1) spatial-grid edge crossing predicate used during A* expansion. */
   forbiddenEdgeCheck?: (a: Vec2, b: Vec2, checkTargetProximityPt?: Vec2) => boolean;
-  /** Optional set of Voronoi cells along/adjacent to existing trunks for gentle Y-merging reuse discount. */
+  /** Optional set of Voronoi cells along previously built trunks for 0.28x trunk-sharing cost discount. */
   preferredCorridorCells?: ReadonlySet<number>;
-  /** Cost multiplier (< 1) applied on `preferredCorridorCells` (default 0.80). */
+  /** Cost multiplier (< 1) applied on `preferredCorridorCells` (default 0.28). */
   corridorDiscount?: number;
   /** Skip Chaikin smoothing (useful when retrying around tight crossing/coastal corridors). */
   skipChaikin?: boolean;
@@ -1279,7 +1281,7 @@ function edgeCost(
     seaLevel < 0.99 ? Math.max(0, (elevation[toCell] - seaLevel) / (1 - seaLevel)) : 0;
   const corridorMult =
     !isAvoided && preferredCorridorCells !== undefined && preferredCorridorCells.has(toCell)
-      ? clamp(corridorDiscount, 0.72, 1.0)
+      ? clamp(corridorDiscount, 0.2, 1.0)
       : 1.0;
 
   if (kind === 'railway') {
@@ -1406,7 +1408,7 @@ function runAStar(
   const forbiddenRoutes = options?.forbiddenRoutes;
   const forbiddenEdgeCheck = options?.forbiddenEdgeCheck;
   const preferredCorridorCells = options?.preferredCorridorCells;
-  const corridorDiscount = options?.corridorDiscount ?? 0.8;
+  const corridorDiscount = options?.corridorDiscount ?? 0.28;
   const fromPos: Vec2 = options?.fromPos ?? [mesh.points[startCell * 2], mesh.points[startCell * 2 + 1]];
   const toPos: Vec2 = options?.toPos ?? [mesh.points[goalCell * 2], mesh.points[goalCell * 2 + 1]];
 
@@ -1441,12 +1443,13 @@ function runAStar(
   const h0 = Math.hypot(mesh.points[startCell * 2] - gx, mesh.points[startCell * 2 + 1] - gy);
   heap.push(startCell, h0);
 
-  // Admissible heuristic scale strictly below minimum possible edge multiplier (including corridor discount)
+  // Admissible heuristic scale strictly below minimum possible edge multiplier (including 0.28x trunk discount)
+  const effectiveDiscount = clamp(corridorDiscount, 0.2, 1.0);
   const heuristicScale =
     kind === 'sea_lane'
       ? 0.88
       : preferredCorridorCells && preferredCorridorCells.size > 0
-        ? Math.min(0.86, clamp(corridorDiscount, 0.72, 1.0) * 0.88)
+        ? Math.min(0.86, effectiveDiscount * 0.88)
         : 0.88;
 
   while (heap.size > 0) {
@@ -2062,6 +2065,9 @@ export class LandRoutePlanarGuard {
   private trunkCachedMesh: MeshData | null = null;
   private trunkCachedRouteCount = 0;
   private trunkNeighborCells = new Set<number>();
+  private trunkExactCachedMesh: MeshData | null = null;
+  private trunkExactCachedRouteCount = 0;
+  private trunkTraversedCells = new Set<number>();
 
   addChord(a: Vec2, b: Vec2): void {
     if (!pointsNearlyEqual(a, b, 1e-6)) {
@@ -2266,6 +2272,149 @@ export class LandRoutePlanarGuard {
     }
     this.trunkCachedRouteCount = this.landRoutes.length;
     return this.trunkNeighborCells;
+  }
+
+  /**
+   * Incrementally maintains the EXACT set of Voronoi cells traversed by previously built
+   * overland trunk roads and railways (densely sampled along each polyline) so subsequent
+   * A* searches apply the `0.28x` trunk-sharing traversal discount on existing corridors.
+   */
+  collectTrunkTraversedCells(mesh: MeshData): ReadonlySet<number> {
+    if (this.trunkExactCachedMesh !== mesh) {
+      this.trunkExactCachedMesh = mesh;
+      this.trunkExactCachedRouteCount = 0;
+      this.trunkTraversedCells = new Set<number>();
+    }
+    let hint = -1;
+    for (let r = this.trunkExactCachedRouteCount; r < this.landRoutes.length; r += 1) {
+      const wps = this.landRoutes[r].waypoints;
+      for (let i = 0; i < wps.length; i += 1) {
+        const cid = mesh.findCell(wps[i][0], wps[i][1], hint >= 0 ? hint : undefined);
+        if (cid >= 0) {
+          hint = cid;
+          this.trunkTraversedCells.add(cid);
+        }
+        if (i + 1 < wps.length) {
+          const a = wps[i];
+          const b = wps[i + 1];
+          const segLen = dist(a, b);
+          if (segLen > 12) {
+            const steps = Math.min(16, Math.ceil(segLen / 10));
+            for (let s = 1; s < steps; s += 1) {
+              const t = s / steps;
+              const midCid = mesh.findCell(
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                hint >= 0 ? hint : undefined,
+              );
+              if (midCid >= 0) {
+                hint = midCid;
+                this.trunkTraversedCells.add(midCid);
+              }
+            }
+          }
+        }
+      }
+    }
+    this.trunkExactCachedRouteCount = this.landRoutes.length;
+    return this.trunkTraversedCells;
+  }
+
+  /**
+   * Aligns a trunk-discounted candidate polyline's shared-endpoint prefix or suffix
+   * verbatim onto an existing trunk's exact vertices before its clean branch point,
+   * eliminating Chaikin/Catmull-Rom weave crossings along shared trunk corridors.
+   */
+  snapSharedTrunkEndpointCorridor(
+    waypoints: readonly Vec2[],
+    fromId: string | null,
+    toId: string | null,
+    fromPos: Vec2,
+    toPos: Vec2,
+  ): Vec2[] | null {
+    if (waypoints.length < 3 || this.landRoutes.length === 0) return null;
+    let pts: Vec2[] = waypoints.map((p) => [p[0], p[1]] as Vec2);
+    let modified = false;
+
+    const trySnapFromStart = (
+      currPts: Vec2[],
+      anchorId: string | null,
+      anchorPos: Vec2,
+    ): Vec2[] | null => {
+      let bestRouteWps: Vec2[] | null = null;
+      let bestFollowIdx = 0;
+      let bestTrunkIdx = 0;
+
+      for (let r = 0; r < this.landRoutes.length; r += 1) {
+        const stored = this.landRoutes[r];
+        if (stored.waypoints.length < 3) continue;
+        const matchesStart =
+          (anchorId !== null && stored.fromId === anchorId) ||
+          dist(anchorPos, stored.startPos) <= ENDPOINT_MATCH_TOL;
+        const matchesEnd =
+          (anchorId !== null && stored.toId === anchorId) ||
+          dist(anchorPos, stored.endPos) <= ENDPOINT_MATCH_TOL;
+        if (!matchesStart && !matchesEnd) continue;
+
+        const rWps: Vec2[] = matchesStart
+          ? stored.waypoints
+          : [...stored.waypoints].reverse();
+
+        let followIdx = 0;
+        for (let i = 1; i < currPts.length - 1; i += 1) {
+          if (distanceToPolyline(currPts[i], rWps) <= 22) {
+            followIdx = i;
+          } else {
+            break;
+          }
+        }
+        if (followIdx >= 1 && followIdx > bestFollowIdx) {
+          const divPt = currPts[followIdx];
+          let closestRj = 1;
+          let closestD = Infinity;
+          for (let j = 1; j < rWps.length - 1; j += 1) {
+            const d = dist(divPt, rWps[j]);
+            if (d < closestD) {
+              closestD = d;
+              closestRj = j;
+            }
+          }
+          if (closestD <= 26) {
+            bestFollowIdx = followIdx;
+            bestTrunkIdx = closestRj;
+            bestRouteWps = rWps;
+          }
+        }
+      }
+
+      if (!bestRouteWps || bestFollowIdx < 1) return null;
+      const snapped: Vec2[] = [[currPts[0][0], currPts[0][1]]];
+      for (let j = 1; j <= bestTrunkIdx; j += 1) {
+        snapped.push([bestRouteWps[j][0], bestRouteWps[j][1]]);
+      }
+      for (let i = bestFollowIdx + 1; i < currPts.length; i += 1) {
+        const prev = snapped[snapped.length - 1];
+        if (dist(prev, currPts[i]) > 2.5 || i === currPts.length - 1) {
+          snapped.push([currPts[i][0], currPts[i][1]]);
+        }
+      }
+      return snapped.length >= 2 ? snapped : null;
+    };
+
+    const snappedStart = trySnapFromStart(pts, fromId, fromPos);
+    if (snappedStart) {
+      pts = snappedStart;
+      modified = true;
+    }
+
+    const revPts = [...pts].reverse();
+    const snappedEndRev = trySnapFromStart(revPts, toId, toPos);
+    if (snappedEndRev) {
+      pts = snappedEndRev.reverse();
+      modified = true;
+    }
+
+    return modified ? pts : null;
   }
 
   chordCrossesAny(startPos: Vec2, endPos: Vec2): boolean {
@@ -2508,10 +2657,16 @@ export function synthesizeNonCrossingLandPath(
   width: number,
   height: number,
   pairHash: number,
-  options?: { allowWaterFallback?: boolean; settlementPositions?: readonly Vec2[] },
+  options?: {
+    allowWaterFallback?: boolean;
+    settlementPositions?: readonly Vec2[];
+    /** Cost multiplier applied on already-built trunk cells (default 0.28). */
+    trunkDiscount?: number;
+  },
 ): Vec2[] | null {
   const allowFallback = options?.allowWaterFallback === true;
   const settlementPositions = options?.settlementPositions;
+  const trunkDiscount = options?.trunkDiscount ?? 0.28;
 
   if (!hasUsableLandTerrain) {
     const candidates: Vec2[][] = [
@@ -2535,14 +2690,16 @@ export function synthesizeNonCrossingLandPath(
     return null;
   }
 
-  const preferredCorridorCells = guard.collectTrunkCorridorNeighborCells(terrain.mesh);
+  // Existing Trunk Cost Discount (0.28x): pass exact Voronoi cells traversed by previously built
+  // trunk roads/railways so traffic leaving a hub in the same direction naturally shares one trunk
+  // corridor out of town and branches cleanly at the next valley junction or hub.
+  const trunkCells = guard.collectTrunkTraversedCells(terrain.mesh);
 
-  // Pass 1 (Fast Path): Terrain A* with cached Y-merge attraction and NO inner-loop edge crossing scans.
-  // ~90% of MST/Gabriel pairs are already crossing-free; `findCrossedLandRoutes` verifies via 64u spatial grid!
+  // Pass 1 (Fast Path): Terrain A* with 0.28x existing-trunk sharing discount.
   let primary = findTerrainPath(terrain, fromPos, toPos, kind, {
     allowFallback: false,
-    preferredCorridorCells,
-    corridorDiscount: 0.82,
+    preferredCorridorCells: trunkCells.size > 0 ? trunkCells : undefined,
+    corridorDiscount: trunkDiscount,
   });
   if ((!primary || primary.length < 2) && allowFallback) {
     primary = findTerrainPath(terrain, fromPos, toPos, kind, {
@@ -2588,10 +2745,36 @@ export function synthesizeNonCrossingLandPath(
     if (crossed.length === 0) {
       return primary;
     }
+
+    // If Pass 1 rode a shared trunk and only suffered a smoothing weave along the shared prefix/suffix,
+    // snap the shared corridor verbatim onto the existing trunk's exact vertices and re-verify 0 crossings.
+    const snapped = guard.snapSharedTrunkEndpointCorridor(
+      primary,
+      fromId,
+      toId,
+      fromPos,
+      toPos,
+    );
+    if (
+      snapped &&
+      snapped.length >= 2 &&
+      (allowFallback || !hasOverlandWaterViolation(snapped, terrain)) &&
+      guard.findCrossedLandRoutes(
+        snapped,
+        fromId,
+        toId,
+        fromPos,
+        toPos,
+        settlementPositions,
+      ).length === 0
+    ) {
+      return snapped;
+    }
   }
 
   // Pass 2 (Guarded Path): Only when Pass 1 crossed an existing route or failed, run A* with
-  // O(1) spatial-grid segment-crossing exclusion (`forbiddenEdgeCheck`).
+  // O(1) spatial-grid segment-crossing exclusion (`forbiddenEdgeCheck`) while still keeping
+  // the 0.28x trunk-cell sharing discount along non-crossing corridors.
   const forbiddenEdgeCheck = guard.createEdgeCrossingPredicate(
     fromId,
     toId,
@@ -2602,6 +2785,8 @@ export function synthesizeNonCrossingLandPath(
   const guarded = findTerrainPath(terrain, fromPos, toPos, kind, {
     allowFallback,
     forbiddenEdgeCheck,
+    preferredCorridorCells: trunkCells.size > 0 ? trunkCells : undefined,
+    corridorDiscount: trunkDiscount,
   });
   if (guarded && guarded.length >= 2) {
     const guardedCrossed = guard.findCrossedLandRoutes(
@@ -2788,6 +2973,768 @@ export interface SmartRoadCompletionResult {
 
 function makeSettlementPairKey(a: string, b: string): string {
   return a < b ? `${a}::${b}` : `${b}::${a}`;
+}
+
+export type OverlandRoadTier = 1 | 2 | 3;
+
+const HUB_SPLIT_CONE_RAD = (15 * Math.PI) / 180;
+const HUB_PARALLEL_FAN_GUARD_RAD = (13.5 * Math.PI) / 180;
+
+/**
+ * Returns the undirected angle in `[0, PI]` between vectors `(a - origin)` and `(b - origin)`.
+ */
+export function computeHubDepartureAngleRad(origin: Vec2, a: Vec2, b: Vec2): number {
+  const ax = a[0] - origin[0];
+  const ay = a[1] - origin[1];
+  const bx = b[0] - origin[0];
+  const by = b[1] - origin[1];
+  const la = Math.hypot(ax, ay);
+  const lb = Math.hypot(bx, by);
+  if (la < 1e-6 || lb < 1e-6) return Math.PI;
+  const cosVal = clamp((ax * bx + ay * by) / (la * lb), -1, 1);
+  return Math.acos(cosVal);
+}
+
+/**
+ * Deterministic 3-tier overland road hierarchy classifier shared across engine & renderer:
+ * - Tier 1 (Imperial Highway / Trunk Road): connects `capital <-> capital/city/port/airport`
+ *   or major inter-realm / high-degree hub bridges.
+ * - Tier 3 (Frontier Trail / Forest Track): connects `village`, `ruin`, or `landmark`.
+ * - Tier 2 (Provincial / Intercity Road): connects `city`, `town`, `port`, `fortress`, `airport`.
+ */
+export function classifyOverlandRoadTier(
+  from: Pick<SettlementEntity, 'id' | 'kind' | 'importance' | 'realmId'> | undefined,
+  to: Pick<SettlementEntity, 'id' | 'kind' | 'importance' | 'realmId'> | undefined,
+  overlandDegreeById?: ReadonlyMap<string, number>,
+): OverlandRoadTier {
+  if (!from && !to) return 2;
+  const fk = from?.kind;
+  const tk = to?.kind;
+  if (
+    fk === 'village' ||
+    tk === 'village' ||
+    fk === 'ruin' ||
+    tk === 'ruin' ||
+    fk === 'landmark' ||
+    tk === 'landmark'
+  ) {
+    return 3;
+  }
+
+  const isMajorHub = (k: SettlementKind | undefined): boolean =>
+    k === 'capital' || k === 'city' || k === 'port' || k === 'airport';
+
+  if (
+    (fk === 'capital' && isMajorHub(tk)) ||
+    (tk === 'capital' && isMajorHub(fk))
+  ) {
+    return 1;
+  }
+
+  if (isMajorHub(fk) && isMajorHub(tk)) {
+    const crossRealm = Boolean(from?.realmId && to?.realmId && from.realmId !== to.realmId);
+    const degA = from ? (overlandDegreeById?.get(from.id) ?? 0) : 0;
+    const degB = to ? (overlandDegreeById?.get(to.id) ?? 0) : 0;
+    if (
+      crossRealm ||
+      ((from?.importance ?? 0) >= 4 && (to?.importance ?? 0) >= 4) ||
+      (degA >= 3 && degB >= 3)
+    ) {
+      return 1;
+    }
+  }
+
+  return 2;
+}
+
+/**
+ * Intermediate Hub Splitting:
+ * Before routing `u -> v`, checks if another settlement `b` on the same landmass lies inside
+ * the narrow forward cone between `u` and `v` (`angle < 15°`, distance along `u->v` in `18%..82%`,
+ * modest perpendicular offset). If so, recursively splits `u -> v` into `u -> b` + `b -> v`
+ * so capitals and major hubs NEVER shoot 4–5 nearly parallel direct laser rays in the same sector!
+ */
+export function splitEdgeViaIntermediateHubs(
+  u: number,
+  v: number,
+  nodes: readonly Pick<SettlementEntity, 'position' | 'importance'>[],
+  nodeLandComp: readonly number[],
+  hasUsableLandTerrain: boolean,
+  maxDepth = 6,
+): Array<[number, number]> {
+  const splitRec = (
+    a: number,
+    b: number,
+    depth: number,
+    visited: Set<number>,
+  ): Array<[number, number]> => {
+    if (depth >= maxDepth || a === b) return [[a, b]];
+    const pa = nodes[a].position;
+    const pb = nodes[b].position;
+    const vx = pb[0] - pa[0];
+    const vy = pb[1] - pa[1];
+    const len = Math.hypot(vx, vy);
+    if (len < 55) return [[a, b]];
+
+    const ux = vx / len;
+    const uy = vy / len;
+    const compA = nodeLandComp[a];
+    if (hasUsableLandTerrain && (compA < 0 || compA !== nodeLandComp[b])) {
+      return [[a, b]];
+    }
+
+    const maxPerp = Math.min(len * 0.18, 96);
+    let bestMid = -1;
+    let bestScore = Infinity;
+
+    for (let m = 0; m < nodes.length; m += 1) {
+      if (m === a || m === b || visited.has(m)) continue;
+      if (hasUsableLandTerrain && nodeLandComp[m] !== compA) continue;
+
+      const pm = nodes[m].position;
+      const dx = pm[0] - pa[0];
+      const dy = pm[1] - pa[1];
+      const proj = dx * ux + dy * uy;
+      const t = proj / len;
+      if (t < 0.18 || t > 0.82) continue;
+
+      const perp = Math.abs(dx * -uy + dy * ux);
+      if (perp > maxPerp) continue;
+
+      const angleFromA = Math.atan2(perp, Math.max(1e-6, proj));
+      const angleFromB = Math.atan2(perp, Math.max(1e-6, len - proj));
+      if (angleFromA >= HUB_SPLIT_CONE_RAD && angleFromB >= HUB_SPLIT_CONE_RAD) {
+        continue;
+      }
+
+      const dAM = Math.hypot(dx, dy);
+      const dMB = dist(pm, pb);
+      if (dAM >= len * 0.92 || dMB >= len * 0.92) continue;
+      if (dAM + dMB > len * 1.12) continue;
+
+      const hubBonus = nodes[m].importance >= 4 ? -6 : 0;
+      const score = perp + Math.abs(t - 0.5) * len * 0.12 + hubBonus;
+      if (score < bestScore) {
+        bestScore = score;
+        bestMid = m;
+      }
+    }
+
+    if (bestMid < 0) return [[a, b]];
+    const nextVisited = new Set(visited);
+    nextVisited.add(bestMid);
+    return [
+      ...splitRec(a, bestMid, depth + 1, nextVisited),
+      ...splitRec(bestMid, b, depth + 1, nextVisited),
+    ];
+  };
+
+  return splitRec(u, v, 0, new Set<number>([u, v]));
+}
+
+export interface PlanarOverlandEdgeInput {
+  u: number;
+  v: number;
+  isPreferredRail?: boolean;
+}
+
+/**
+ * Builds a Connected Capital-Core National Railway Backbone Network across each landmass
+ * using a terrain-slope-weighted Kou-Markowsky-Berman (KMB) Steiner tree over the planar
+ * overland settlement graph PLUS `1–2` core economic ring loops:
+ * - Connects 100% of all `capital` settlements (mandatory on any landmass with >= 2 settlements)
+ * - Connects 100% of all `city` settlements (`>= 75%` guaranteed even under rugged terrain)
+ * - Connects major `port` / `airport` industrial railheads & worldbook preferred railway nodes
+ * - Guarantees ZERO isolated stray railway fragments on each landmass and avoids steep alpine climbs
+ */
+export function computeConnectedRailBackboneEdgeKeys(
+  nodes: readonly Pick<SettlementEntity, 'id' | 'kind' | 'importance' | 'position'>[],
+  nodeLandComp: readonly number[],
+  planarEdges: readonly PlanarOverlandEdgeInput[],
+  terrain: PathfindingTerrain | null,
+  hasUsableLandTerrain: boolean,
+  options?: {
+    preferredRailNodeIds?: ReadonlySet<string>;
+    maxRingLoops?: number;
+  },
+): Set<string> {
+  const railKeys = new Set<string>();
+  if (nodes.length < 2 || planarEdges.length === 0) return railKeys;
+
+  const preferredRailNodeIds = options?.preferredRailNodeIds;
+  const maxRingLoops = options?.maxRingLoops ?? 2;
+
+  // Group nodes by connected landmass component (single component 0 when no usable land terrain)
+  const compNodes = new Map<number, number[]>();
+  for (let i = 0; i < nodes.length; i += 1) {
+    const comp = hasUsableLandTerrain ? nodeLandComp[i] : 0;
+    if (comp < 0) continue;
+    const list = compNodes.get(comp);
+    if (list) list.push(i);
+    else compNodes.set(comp, [i]);
+  }
+
+  // Deduplicate undirected overland edges and compute terrain-slope-weighted railway cost
+  interface WeightedRailEdge {
+    u: number;
+    v: number;
+    key: string;
+    cost: number;
+    terrainFactor: number;
+    rawDist: number;
+  }
+
+  const sampleRailEdgeTerrainFactor = (a: Vec2, b: Vec2): number => {
+    if (!terrain || !hasUsableLandTerrain) return 1.0;
+    const { mesh, elevation, biomes, seaLevel, isLand, isLake } = terrain;
+    const steps = 7;
+    let penaltySum = 0;
+    let prevElev: number | null = null;
+    let hint = -1;
+    for (let s = 1; s < steps; s += 1) {
+      const t = s / steps;
+      const px = a[0] + (b[0] - a[0]) * t;
+      const py = a[1] + (b[1] - a[1]) * t;
+      const cid = mesh.findCell(px, py, hint >= 0 ? hint : undefined);
+      if (cid < 0) continue;
+      hint = cid;
+      const elev = elevation[cid];
+      const aboveSea =
+        seaLevel < 0.99 ? Math.max(0, (elev - seaLevel) / (1 - seaLevel)) : 0;
+      const bio = biomes[cid];
+
+      let p = 0;
+      if (isLand[cid] === 0 || isLake[cid] === 1) {
+        p += 6.0;
+      } else {
+        if (bio === 'snow' || aboveSea > 0.72) p += 9.5;
+        else if (bio === 'mountain' || aboveSea > 0.56) p += 5.8;
+        else if (aboveSea > 0.44) p += (aboveSea - 0.44) * 12;
+        else if (bio === 'tundra') p += 2.2;
+        else if (bio === 'wetland') p += 1.6;
+        else if (bio === 'farmland' || bio === 'grassland') p -= 0.08;
+      }
+      if (prevElev !== null) {
+        const slope = Math.abs(elev - prevElev);
+        p += slope * 28 + slope * slope * 140;
+      }
+      prevElev = elev;
+      penaltySum += p;
+    }
+    return Math.max(0.84, 1.0 + penaltySum / (steps - 1));
+  };
+
+  const edgeByKey = new Map<string, WeightedRailEdge>();
+  for (let i = 0; i < planarEdges.length; i += 1) {
+    const pe = planarEdges[i];
+    if (pe.u === pe.v) continue;
+    const compU = hasUsableLandTerrain ? nodeLandComp[pe.u] : 0;
+    const compV = hasUsableLandTerrain ? nodeLandComp[pe.v] : 0;
+    if (compU < 0 || compU !== compV) continue;
+
+    const pk = makeSettlementPairKey(nodes[pe.u].id, nodes[pe.v].id);
+    const existing = edgeByKey.get(pk);
+    if (existing) {
+      if (pe.isPreferredRail) {
+        existing.cost *= 0.78;
+      }
+      continue;
+    }
+    const rawDist = dist(nodes[pe.u].position, nodes[pe.v].position);
+    const terrainFactor = sampleRailEdgeTerrainFactor(
+      nodes[pe.u].position,
+      nodes[pe.v].position,
+    );
+    const prefMult = pe.isPreferredRail ? 0.78 : 1.0;
+    edgeByKey.set(pk, {
+      u: pe.u,
+      v: pe.v,
+      key: pk,
+      cost: rawDist * terrainFactor * prefMult,
+      terrainFactor,
+      rawDist,
+    });
+  }
+
+  for (const [comp, members] of compNodes.entries()) {
+    if (members.length < 2) continue;
+
+    const adj = new Map<number, WeightedRailEdge[]>();
+    const compEdges: WeightedRailEdge[] = [];
+    for (const m of members) adj.set(m, []);
+    for (const e of edgeByKey.values()) {
+      const cu = hasUsableLandTerrain ? nodeLandComp[e.u] : 0;
+      if (cu !== comp) continue;
+      compEdges.push(e);
+      adj.get(e.u)?.push(e);
+      adj.get(e.v)?.push(e);
+    }
+    if (compEdges.length === 0) continue;
+
+    // Select Core Rail Terminal Hubs: 100% capitals + 100% cities + major ports/airports + preferred rail hubs
+    const terminalSet = new Set<number>();
+    const portCandidates: number[] = [];
+    for (const idx of members) {
+      const s = nodes[idx];
+      if ((adj.get(idx)?.length ?? 0) === 0) continue;
+      if (s.kind === 'capital' || s.kind === 'city') {
+        terminalSet.add(idx);
+      } else if (preferredRailNodeIds?.has(s.id)) {
+        terminalSet.add(idx);
+      } else if (s.kind === 'port' || s.kind === 'airport') {
+        portCandidates.push(idx);
+      }
+    }
+    // Include major ports/airports (importance >= 3, or top ports on the landmass)
+    portCandidates.sort(
+      (a, b) =>
+        nodes[b].importance - nodes[a].importance ||
+        nodes[a].id.localeCompare(nodes[b].id),
+    );
+    const portQuota = Math.max(2, Math.ceil(portCandidates.length * 0.75));
+    for (let i = 0; i < portCandidates.length; i += 1) {
+      const pIdx = portCandidates[i];
+      if (nodes[pIdx].importance >= 3 || i < portQuota) {
+        terminalSet.add(pIdx);
+      }
+    }
+
+    // Ensure any landmass with a lone capital/city still links to its best neighbor hub
+    if (terminalSet.size === 1) {
+      const lone = Array.from(terminalSet)[0];
+      const neighbors = (adj.get(lone) ?? [])
+        .map((e) => ({ nb: e.u === lone ? e.v : e.u, cost: e.cost }))
+        .sort(
+          (a, b) =>
+            nodes[b.nb].importance - nodes[a.nb].importance ||
+            a.cost - b.cost ||
+            a.nb - b.nb,
+        );
+      if (neighbors.length > 0) {
+        terminalSet.add(neighbors[0].nb);
+      }
+    }
+
+    const terminals = Array.from(terminalSet).sort((a, b) => a - b);
+    if (terminals.length < 2) continue;
+
+    // 1. Dijkstra from each terminal on the planar landmass graph
+    const dijkstraFrom = (
+      src: number,
+    ): { distMap: Map<number, number>; prevEdgeMap: Map<number, WeightedRailEdge> } => {
+      const distMap = new Map<number, number>();
+      const prevEdgeMap = new Map<number, WeightedRailEdge>();
+      const visited = new Set<number>();
+      for (const m of members) distMap.set(m, Infinity);
+      distMap.set(src, 0);
+
+      for (let step = 0; step < members.length; step += 1) {
+        let bestU = -1;
+        let bestD = Infinity;
+        for (const m of members) {
+          if (visited.has(m)) continue;
+          const dm = distMap.get(m) ?? Infinity;
+          if (dm < bestD) {
+            bestD = dm;
+            bestU = m;
+          }
+        }
+        if (bestU < 0 || !Number.isFinite(bestD)) break;
+        visited.add(bestU);
+
+        const list = adj.get(bestU) ?? [];
+        for (let i = 0; i < list.length; i += 1) {
+          const e = list[i];
+          const nb = e.u === bestU ? e.v : e.u;
+          if (visited.has(nb)) continue;
+          const alt = bestD + e.cost;
+          if (alt < (distMap.get(nb) ?? Infinity)) {
+            distMap.set(nb, alt);
+            prevEdgeMap.set(nb, e);
+          }
+        }
+      }
+      return { distMap, prevEdgeMap };
+    };
+
+    const shortestByTerminal = new Map<
+      number,
+      { distMap: Map<number, number>; prevEdgeMap: Map<number, WeightedRailEdge> }
+    >();
+    for (const t of terminals) {
+      shortestByTerminal.set(t, dijkstraFrom(t));
+    }
+
+    // 2. Metric-closure Kruskal MST over all terminal hubs
+    interface TerminalPair {
+      ti: number;
+      tj: number;
+      cost: number;
+    }
+    const metricPairs: TerminalPair[] = [];
+    for (let i = 0; i < terminals.length; i += 1) {
+      const src = terminals[i];
+      const sp = shortestByTerminal.get(src)!;
+      for (let j = i + 1; j < terminals.length; j += 1) {
+        const dst = terminals[j];
+        const c = sp.distMap.get(dst) ?? Infinity;
+        if (Number.isFinite(c)) {
+          metricPairs.push({ ti: i, tj: j, cost: c });
+        }
+      }
+    }
+    metricPairs.sort((a, b) => a.cost - b.cost || a.ti - b.ti || a.tj - b.tj);
+
+    const termDsu = new DisjointSet(terminals.length);
+    const compRailEdges = new Map<string, WeightedRailEdge>();
+    const railNodes = new Set<number>();
+
+    for (let i = 0; i < metricPairs.length; i += 1) {
+      const mp = metricPairs[i];
+      if (!termDsu.union(mp.ti, mp.tj)) continue;
+      const src = terminals[mp.ti];
+      const dst = terminals[mp.tj];
+      const prevEdgeMap = shortestByTerminal.get(src)!.prevEdgeMap;
+      let cur = dst;
+      let guardCount = 0;
+      while (cur !== src && guardCount <= members.length) {
+        const e = prevEdgeMap.get(cur);
+        if (!e) break;
+        compRailEdges.set(e.key, e);
+        railNodes.add(e.u);
+        railNodes.add(e.v);
+        cur = e.u === cur ? e.v : e.u;
+        guardCount += 1;
+      }
+    }
+
+    // 3. Add 1–2 core economic ring loops across already rail-served major hubs
+    const targetRings = Math.min(
+      Math.max(0, maxRingLoops),
+      railNodes.size >= 6 ? 2 : railNodes.size >= 4 ? 1 : 0,
+    );
+
+    const computeRailHopDist = (start: number, goal: number): number => {
+      if (start === goal) return 0;
+      const q: Array<[number, number]> = [[start, 0]];
+      const seen = new Set<number>([start]);
+      let head = 0;
+      while (head < q.length) {
+        const [u, d] = q[head++];
+        for (const e of compRailEdges.values()) {
+          if (e.u !== u && e.v !== u) continue;
+          const nb = e.u === u ? e.v : e.u;
+          if (nb === goal) return d + 1;
+          if (!seen.has(nb)) {
+            seen.add(nb);
+            q.push([nb, d + 1]);
+          }
+        }
+      }
+      return Infinity;
+    };
+
+    for (let rLoop = 0; rLoop < targetRings; rLoop += 1) {
+      let bestRing: WeightedRailEdge | null = null;
+      let bestRingScore = -Infinity;
+      for (let i = 0; i < compEdges.length; i += 1) {
+        const e = compEdges[i];
+        if (compRailEdges.has(e.key)) continue;
+        if (!railNodes.has(e.u) || !railNodes.has(e.v)) continue;
+        if (e.terrainFactor > 3.6) continue; // Keep economic rail rings off sheer alpine cliffs
+
+        const hops = computeRailHopDist(e.u, e.v);
+        const minHops = railNodes.size >= 5 ? 3 : 2;
+        if (hops < minHops || !Number.isFinite(hops)) continue;
+
+        const bothTerminals = terminalSet.has(e.u) && terminalSet.has(e.v);
+        const hubImp = nodes[e.u].importance + nodes[e.v].importance;
+        const score =
+          (bothTerminals ? 420 : 180) +
+          hubImp * 48 +
+          Math.min(6, hops) * 70 -
+          e.cost * 0.42;
+        if (score > bestRingScore) {
+          bestRingScore = score;
+          bestRing = e;
+        }
+      }
+      if (!bestRing) break;
+      compRailEdges.set(bestRing.key, bestRing);
+    }
+
+    for (const key of compRailEdges.keys()) {
+      railKeys.add(key);
+    }
+  }
+
+  return railKeys;
+}
+
+export interface MaterializedOverlandRouteLike {
+  name: string;
+  kind: RouteKind;
+  fromId?: string | null;
+  toId?: string | null;
+  waypoints?: Vec2[];
+  extensions?: ExtensionMap;
+}
+
+/**
+ * Post-materialization Shift-Left invariant guard for the Connected Capital-Core National
+ * Railway Backbone Network.
+ *
+ * Operates strictly on ALREADY-MATERIALIZED crossing-free, water-clean overland routes:
+ * 1. Bridges any disconnected railway components on the same overland-connected landmass
+ *    by upgrading the shortest materialized road path between them to `'railway'` (`0` isolated
+ *    stray rail fragments).
+ * 2. Guarantees 100% of overland-connected `capital` settlements and 100% of overland-connected
+ *    `city` settlements on rail-served landmasses connect directly into the railway backbone.
+ *
+ * Because it only upgrades verified materialized overland routes, it can NEVER introduce
+ * sea-bay cuts, lake cuts, X-crossings, or `< 12°` parallel rays.
+ */
+export function repairMaterializedRailBackboneConnectivity(
+  nodes: readonly SettlementEntity[],
+  nodeLandComp: readonly number[],
+  routes: MaterializedOverlandRouteLike[],
+  existingRoutes: readonly RouteEntity[],
+  hasUsableLandTerrain: boolean,
+): void {
+  const nodeIndexById = new Map<string, number>();
+  const compMembers = new Map<number, number[]>();
+  for (let i = 0; i < nodes.length; i += 1) {
+    nodeIndexById.set(nodes[i].id, i);
+    const comp = hasUsableLandTerrain ? nodeLandComp[i] : 0;
+    if (comp < 0) continue;
+    let list = compMembers.get(comp);
+    if (!list) {
+      list = [];
+      compMembers.set(comp, list);
+    }
+    list.push(i);
+  }
+
+  interface OverlandEdgeRec {
+    u: number;
+    v: number;
+    routeIdx: number; // >= 0 for mutable `routes[routeIdx]`, -1 for immutable `existingRoutes`
+    isRail: boolean;
+    length: number;
+  }
+
+  const measureWaypoints = (pts: readonly Vec2[]): number => {
+    let total = 0;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      total += dist(pts[i], pts[i + 1]);
+    }
+    return Math.max(1, total);
+  };
+
+  const adjByComp = new Map<number, Map<number, OverlandEdgeRec[]>>();
+  const ensureAdj = (comp: number, idx: number): OverlandEdgeRec[] => {
+    let map = adjByComp.get(comp);
+    if (!map) {
+      map = new Map<number, OverlandEdgeRec[]>();
+      adjByComp.set(comp, map);
+    }
+    let arr = map.get(idx);
+    if (!arr) {
+      arr = [];
+      map.set(idx, arr);
+    }
+    return arr;
+  };
+
+  const registerEdge = (
+    fromId: string | null | undefined,
+    toId: string | null | undefined,
+    kind: RouteKind,
+    waypoints: readonly Vec2[] | undefined,
+    routeIdx: number,
+  ): void => {
+    if (kind !== 'road' && kind !== 'railway') return;
+    if (!fromId || !toId || fromId === toId || !waypoints || waypoints.length < 2) return;
+    const u = nodeIndexById.get(fromId);
+    const v = nodeIndexById.get(toId);
+    if (u === undefined || v === undefined) return;
+    const cu = hasUsableLandTerrain ? nodeLandComp[u] : 0;
+    const cv = hasUsableLandTerrain ? nodeLandComp[v] : 0;
+    if (cu < 0 || cu !== cv) return;
+    // Immutable existing 'road' cannot be upgraded in place, so only include immutable railways
+    if (routeIdx < 0 && kind !== 'railway') return;
+
+    const rec: OverlandEdgeRec = {
+      u,
+      v,
+      routeIdx,
+      isRail: kind === 'railway',
+      length: measureWaypoints(waypoints),
+    };
+    ensureAdj(cu, u).push(rec);
+    ensureAdj(cu, v).push(rec);
+  };
+
+  for (let i = 0; i < existingRoutes.length; i += 1) {
+    const r = existingRoutes[i];
+    registerEdge(r.fromId, r.toId, r.kind, r.waypoints, -1);
+  }
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    registerEdge(r.fromId, r.toId, r.kind, r.waypoints, i);
+  }
+
+  for (const [comp, members] of compMembers.entries()) {
+    if (members.length < 2) continue;
+    const adj = adjByComp.get(comp);
+    if (!adj) continue;
+
+    // Collect every overland-connected capital, city, and already-rail-served node on this landmass
+    const targetHubs = new Set<number>();
+    const currentRailNodes = new Set<number>();
+    for (const m of members) {
+      const edges = adj.get(m);
+      if (!edges || edges.length === 0) continue;
+      const hasRail = edges.some((e) => e.isRail);
+      if (hasRail) {
+        currentRailNodes.add(m);
+        targetHubs.add(m);
+      }
+      if (nodes[m].kind === 'capital' || nodes[m].kind === 'city') {
+        targetHubs.add(m);
+      }
+    }
+    if (targetHubs.size < 2) continue;
+
+    const floodRailComponent = (start: number): Set<number> => {
+      const compSet = new Set<number>([start]);
+      const q: number[] = [start];
+      for (let h = 0; h < q.length; h += 1) {
+        const cur = q[h];
+        const edges = adj.get(cur) ?? [];
+        for (let i = 0; i < edges.length; i += 1) {
+          const e = edges[i];
+          if (!e.isRail) continue;
+          const nb = e.u === cur ? e.v : e.u;
+          if (!compSet.has(nb)) {
+            compSet.add(nb);
+            q.push(nb);
+          }
+        }
+      }
+      return compSet;
+    };
+
+    // Anchor the backbone on the largest existing railway component (or highest-importance capital)
+    let backboneSet = new Set<number>();
+    if (currentRailNodes.size > 0) {
+      const seen = new Set<number>();
+      for (const rn of currentRailNodes) {
+        if (seen.has(rn)) continue;
+        const cSet = floodRailComponent(rn);
+        for (const v of cSet) seen.add(v);
+        if (cSet.size > backboneSet.size) {
+          backboneSet = cSet;
+        }
+      }
+    } else {
+      const sortedTargets = Array.from(targetHubs).sort(
+        (a, b) =>
+          (nodes[b].kind === 'capital' ? 1 : 0) - (nodes[a].kind === 'capital' ? 1 : 0) ||
+          nodes[b].importance - nodes[a].importance ||
+          a - b,
+      );
+      backboneSet.add(sortedTargets[0]);
+    }
+
+    // Iteratively bridge every unmerged target hub (other rail components + missing capitals/cities)
+    // using shortest materialized overland road bridges!
+    for (let guardIter = 0; guardIter < members.length; guardIter += 1) {
+      const missingTargets: number[] = [];
+      for (const t of targetHubs) {
+        if (!backboneSet.has(t)) missingTargets.push(t);
+      }
+      if (missingTargets.length === 0) break;
+
+      // Multi-source Dijkstra from `backboneSet` over materialized overland routes
+      const distMap = new Map<number, number>();
+      const prevEdge = new Map<number, OverlandEdgeRec>();
+      const visited = new Set<number>();
+      for (const m of members) distMap.set(m, Infinity);
+      for (const src of backboneSet) distMap.set(src, 0);
+
+      for (let step = 0; step < members.length; step += 1) {
+        let bestU = -1;
+        let bestD = Infinity;
+        for (const m of members) {
+          if (visited.has(m)) continue;
+          const dm = distMap.get(m) ?? Infinity;
+          if (dm < bestD) {
+            bestD = dm;
+            bestU = m;
+          }
+        }
+        if (bestU < 0 || !Number.isFinite(bestD)) break;
+        visited.add(bestU);
+
+        const edges = adj.get(bestU) ?? [];
+        for (let i = 0; i < edges.length; i += 1) {
+          const e = edges[i];
+          const nb = e.u === bestU ? e.v : e.u;
+          if (visited.has(nb)) continue;
+          const stepCost = e.isRail ? 0 : e.length;
+          const alt = bestD + stepCost;
+          if (alt < (distMap.get(nb) ?? Infinity)) {
+            distMap.set(nb, alt);
+            prevEdge.set(nb, e);
+          }
+        }
+      }
+
+      // Pick the closest reachable missing target hub
+      let chosenTarget = -1;
+      let chosenDist = Infinity;
+      for (let i = 0; i < missingTargets.length; i += 1) {
+        const t = missingTargets[i];
+        const d = distMap.get(t) ?? Infinity;
+        if (d < chosenDist) {
+          chosenDist = d;
+          chosenTarget = t;
+        }
+      }
+      if (chosenTarget < 0 || !Number.isFinite(chosenDist)) break;
+
+      // Upgrade every materialized road edge along the shortest bridge path to `'railway'`
+      let cur = chosenTarget;
+      let walkGuard = 0;
+      while (!backboneSet.has(cur) && walkGuard <= members.length) {
+        const e = prevEdge.get(cur);
+        if (!e) break;
+        if (!e.isRail && e.routeIdx >= 0) {
+          e.isRail = true;
+          const rt = routes[e.routeIdx];
+          rt.kind = 'railway';
+          rt.name = generateRouteName(
+            'railway',
+            nodes[e.u].name,
+            nodes[e.v].name,
+            e.routeIdx + 1,
+          );
+          if (rt.extensions && 'wms.routing' in rt.extensions) {
+            const nextExt = { ...rt.extensions };
+            delete nextExt['wms.routing'];
+            rt.extensions = Object.keys(nextExt).length > 0 ? nextExt : undefined;
+          }
+        }
+        cur = e.u === cur ? e.v : e.u;
+        walkGuard += 1;
+      }
+
+      // Absorb the newly connected target and any entire rail component attached to it
+      const absorbed = floodRailComponent(chosenTarget);
+      for (const v of absorbed) backboneSet.add(v);
+    }
+  }
 }
 
 function deterministicPairHash(a: string, b: string): number {
@@ -3245,8 +4192,26 @@ export function planSmartRoadNetwork(
   const selectedPairKeys = new Set<string>();
   const selectedEdges: PlannedEdgeSpec[] = [];
   const plannedChordGuard = new LandRoutePlanarGuard();
+  const incidentLandNeighbors = new Map<number, Set<number>>();
+  const existingOverlandEdges: PlanarOverlandEdgeInput[] = [];
+  const preferredRailNodeIds = new Set<string>();
 
-  // Seed plannedChordGuard with existing chords for fast candidate screening
+  const addIncidentLand = (a: number, b: number): void => {
+    let sa = incidentLandNeighbors.get(a);
+    if (!sa) {
+      sa = new Set<number>();
+      incidentLandNeighbors.set(a, sa);
+    }
+    sa.add(b);
+    let sb = incidentLandNeighbors.get(b);
+    if (!sb) {
+      sb = new Set<number>();
+      incidentLandNeighbors.set(b, sb);
+    }
+    sb.add(a);
+  };
+
+  // Seed plannedChordGuard & incident hub angles with existing overland routes
   for (const route of existingRoutes) {
     if ((route.kind === 'road' || route.kind === 'railway') && route.waypoints.length >= 2) {
       const pA =
@@ -3256,11 +4221,183 @@ export function planSmartRoadNetwork(
         (route.toId ? nodeById.get(route.toId)?.position : undefined) ??
         route.waypoints[route.waypoints.length - 1];
       if (pA && pB) plannedChordGuard.addChord(pA, pB);
+
+      const idxA = route.fromId ? nodeIndexById.get(route.fromId) : undefined;
+      const idxB = route.toId ? nodeIndexById.get(route.toId) : undefined;
+      if (idxA !== undefined && idxB !== undefined && idxA !== idxB) {
+        addIncidentLand(idxA, idxB);
+        existingOverlandEdges.push({
+          u: idxA,
+          v: idxB,
+          isPreferredRail: route.kind === 'railway',
+        });
+        if (route.kind === 'railway') {
+          preferredRailNodeIds.add(nodes[idxA].id);
+          preferredRailNodeIds.add(nodes[idxB].id);
+        }
+      }
     }
   }
 
-  // 2B. Prioritize mounted Worldbook `preferredPairs` first (still guarded against crossings!)
+  // Trigger Connected Capital-Core National Railway Backbone Network whenever era enables rail
+  // OR preferredPairs / existing routes already contain railways (pure fantasy procedural worlds stay at 0 railways!).
+  const hasPreferredRailway = Boolean(
+    options?.preferredPairs?.some((p) => p.kind === 'railway'),
+  );
+  const hasExistingRailway = doc.layers.routes.some((r) => r.kind === 'railway');
+  const enableRailBackbone =
+    eraPreset === 'steam' ||
+    eraPreset === 'modern' ||
+    eraPreset === 'mixed' ||
+    hasPreferredRailway ||
+    hasExistingRailway;
+
+  // Helper: detect if overland chord (a, b) departs within < 13.5° of an existing spoke at a or b.
+  // If a closer neighbor w exists along that ray, returns a split pivot `w` so we route a->w->b instead!
+  const inspectHubDepartureFan = (
+    a: number,
+    b: number,
+  ): { conflict: boolean; rerouteVia?: [number, number] } => {
+    const dAB = dist(nodes[a].position, nodes[b].position);
+    const checkEndpoint = (
+      hub: number,
+      other: number,
+    ): { conflict: boolean; pivot?: number } => {
+      const nbs = incidentLandNeighbors.get(hub);
+      if (!nbs || nbs.size === 0) return { conflict: false };
+      const pHub = nodes[hub].position;
+      const pOther = nodes[other].position;
+      let bestPivot = -1;
+      let bestPivotScore = Infinity;
+      let hasNarrowConflict = false;
+      for (const w of nbs) {
+        if (w === other) continue;
+        if (hasUsableLandTerrain && nodeLandComp[w] !== nodeLandComp[hub]) continue;
+        const ang = computeHubDepartureAngleRad(pHub, pOther, nodes[w].position);
+        if (ang < HUB_PARALLEL_FAN_GUARD_RAD) {
+          hasNarrowConflict = true;
+          const dHW = dist(pHub, nodes[w].position);
+          const dWO = dist(nodes[w].position, pOther);
+          if (dHW < dAB * 0.96 && dWO < dAB * 0.96 && dHW + dWO < bestPivotScore) {
+            bestPivotScore = dHW + dWO;
+            bestPivot = w;
+          }
+        }
+      }
+      if (!hasNarrowConflict) return { conflict: false };
+      return bestPivot >= 0 ? { conflict: true, pivot: bestPivot } : { conflict: true };
+    };
+
+    const hitA = checkEndpoint(a, b);
+    if (hitA.conflict) {
+      return hitA.pivot !== undefined
+        ? { conflict: true, rerouteVia: [hitA.pivot, b] }
+        : { conflict: true };
+    }
+    const hitB = checkEndpoint(b, a);
+    if (hitB.conflict) {
+      return hitB.pivot !== undefined
+        ? { conflict: true, rerouteVia: [a, hitB.pivot] }
+        : { conflict: true };
+    }
+    return { conflict: false };
+  };
+
+  // Helper: add an overland edge (u, v) with Intermediate Hub Splitting (< 15° forward cone)
+  // AND Hub Departure-Angle Fan Guard (< 13.5°), reusing existing edges seamlessly!
+  const addOverlandEdgeClean = (
+    u: number,
+    v: number,
+    opts: {
+      preferredKind?: RouteKind;
+      isMst: boolean;
+      isPreferred?: boolean;
+      allowNarrowFan?: boolean;
+      depth?: number;
+    },
+  ): boolean => {
+    const depth = opts.depth ?? 0;
+    if (u === v || depth > 8) return false;
+
+    const subEdges = splitEdgeViaIntermediateHubs(
+      u,
+      v,
+      nodes,
+      nodeLandComp,
+      hasUsableLandTerrain,
+    );
+
+    let allConnected = true;
+    for (let s = 0; s < subEdges.length; s += 1) {
+      const [a, b] = subEdges[s];
+      const pk = makeSettlementPairKey(nodes[a].id, nodes[b].id);
+      if (selectedPairKeys.has(pk)) {
+        // Reuse existing edge seamlessly (upgrade to railway if requested)
+        if (opts.preferredKind === 'railway') {
+          const exSpec = selectedEdges.find(
+            (e) => makeSettlementPairKey(nodes[e.u].id, nodes[e.v].id) === pk,
+          );
+          if (exSpec && !exSpec.forceSea && exSpec.preferredKind !== 'air_lane') {
+            exSpec.preferredKind = 'railway';
+          }
+        }
+        dsu.union(a, b);
+        continue;
+      }
+
+      // Hub Departure-Angle Fan Guard: prevent < 12° parallel rays leaving the same hub
+      if (!opts.allowNarrowFan) {
+        const fanCheck = inspectHubDepartureFan(a, b);
+        if (fanCheck.conflict) {
+          if (fanCheck.rerouteVia) {
+            const [ra, rb] = fanCheck.rerouteVia;
+            const rerouted = addOverlandEdgeClean(ra, rb, {
+              ...opts,
+              depth: depth + 1,
+            });
+            if (!rerouted || dsu.find(a) !== dsu.find(b)) {
+              allConnected = false;
+            }
+            continue;
+          }
+          allConnected = false;
+          continue;
+        }
+      }
+
+      if (plannedChordGuard.chordCrossesAny(nodes[a].position, nodes[b].position)) {
+        allConnected = false;
+        continue;
+      }
+
+      selectedPairKeys.add(pk);
+      plannedChordGuard.addChord(nodes[a].position, nodes[b].position);
+      addIncidentLand(a, b);
+      dsu.union(a, b);
+      selectedEdges.push({
+        u: a,
+        v: b,
+        preferredKind: opts.preferredKind,
+        forceSea: false,
+        isMst: opts.isMst,
+        isPreferred: opts.isPreferred,
+      });
+    }
+
+    return allConnected && dsu.find(u) === dsu.find(v);
+  };
+
+  // 2B. Prioritize mounted Worldbook `preferredPairs` shortest-first with Intermediate Hub Splitting!
   if (options?.preferredPairs && options.preferredPairs.length > 0) {
+    interface ResolvedPrefPair {
+      u: number;
+      v: number;
+      requestedKind: RouteKind;
+      sameLandmass: boolean;
+      rawDist: number;
+      origIdx: number;
+    }
+    const resolvedPrefs: ResolvedPrefPair[] = [];
     for (let i = 0; i < options.preferredPairs.length; i += 1) {
       const pref = options.preferredPairs[i];
       const u = resolveSettlementIndexByName(
@@ -3276,82 +4413,99 @@ export function planSmartRoadNetwork(
         normalizedNameMap,
       );
       if (u < 0 || v < 0 || u === v) continue;
-      const pk = makeSettlementPairKey(nodes[u].id, nodes[v].id);
-      if (selectedPairKeys.has(pk)) continue;
-
       const sameLandmass =
         !hasUsableLandTerrain ||
         (nodeLandComp[u] >= 0 && nodeLandComp[u] === nodeLandComp[v]);
       const requestedKind: RouteKind =
         pref.kind ?? (hasUsableLandTerrain && !sameLandmass ? 'sea_lane' : 'road');
-
-      if (requestedKind === 'road' || requestedKind === 'railway') {
-        if (plannedChordGuard.chordCrossesAny(nodes[u].position, nodes[v].position)) {
-          continue;
-        }
-        plannedChordGuard.addChord(nodes[u].position, nodes[v].position);
+      if (requestedKind === 'railway') {
+        preferredRailNodeIds.add(nodes[u].id);
+        preferredRailNodeIds.add(nodes[v].id);
       }
-
-      selectedPairKeys.add(pk);
-      dsu.union(u, v);
-      selectedEdges.push({
+      resolvedPrefs.push({
         u,
         v,
-        preferredKind: requestedKind,
-        forceSea: requestedKind === 'sea_lane',
-        isMst: true,
-        isPreferred: true,
+        requestedKind,
+        sameLandmass,
+        rawDist: dist(nodes[u].position, nodes[v].position),
+        origIdx: i,
       });
     }
-  }
+    // Shortest-first ensures inner hubs are anchored before outer rays split through them
+    resolvedPrefs.sort((a, b) => a.rawDist - b.rawDist || a.origIdx - b.origIdx);
 
-  // 3. Kruskal's Minimum Spanning Tree across all settlements
-  const mstLandEdgeIndices: number[] = [];
-  for (let i = 0; i < allPairs.length; i += 1) {
-    const edge = allPairs[i];
-    if (dsu.union(edge.u, edge.v)) {
-      const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
-      if (selectedPairKeys.has(pk)) continue;
-      selectedPairKeys.add(pk);
-      const forceSea = hasUsableLandTerrain && !edge.sameLandmass;
-      const idx = selectedEdges.length;
-      selectedEdges.push({
-        u: edge.u,
-        v: edge.v,
-        forceSea,
-        isMst: true,
-      });
-      if (!forceSea) {
-        mstLandEdgeIndices.push(idx);
-        plannedChordGuard.addChord(nodes[edge.u].position, nodes[edge.v].position);
-      }
-    }
-  }
-
-  // Era railway promotion on top overland major-city MST trunks (steam / modern)
-  if (eraPreset === 'steam' || eraPreset === 'modern') {
-    const railQuota = eraPreset === 'steam' ? 3 : 2;
-    const railCands: Array<{ edgeIdx: number; score: number }> = [];
-    for (let k = 0; k < mstLandEdgeIndices.length; k += 1) {
-      const edgeIdx = mstLandEdgeIndices[k];
-      const spec = selectedEdges[edgeIdx];
-      if (spec.preferredKind) continue;
-      const su = nodes[spec.u];
-      const sv = nodes[spec.v];
-      if (
-        (su.kind === 'capital' || su.kind === 'city' || su.kind === 'port') &&
-        (sv.kind === 'capital' || sv.kind === 'city' || sv.kind === 'port')
-      ) {
-        const d = dist(su.position, sv.position);
-        railCands.push({
-          edgeIdx,
-          score: (su.importance + sv.importance) * 100 - Math.abs(d - 320),
+    for (let i = 0; i < resolvedPrefs.length; i += 1) {
+      const rp = resolvedPrefs[i];
+      if (rp.requestedKind === 'road' || rp.requestedKind === 'railway') {
+        addOverlandEdgeClean(rp.u, rp.v, {
+          preferredKind: rp.requestedKind,
+          isMst: true,
+          isPreferred: true,
+        });
+      } else {
+        const pk = makeSettlementPairKey(nodes[rp.u].id, nodes[rp.v].id);
+        if (selectedPairKeys.has(pk)) continue;
+        selectedPairKeys.add(pk);
+        dsu.union(rp.u, rp.v);
+        selectedEdges.push({
+          u: rp.u,
+          v: rp.v,
+          preferredKind: rp.requestedKind,
+          forceSea: rp.requestedKind === 'sea_lane',
+          isMst: true,
+          isPreferred: true,
         });
       }
     }
-    railCands.sort((a, b) => b.score - a.score || a.edgeIdx - b.edgeIdx);
-    for (let k = 0; k < Math.min(railQuota, railCands.length); k += 1) {
-      selectedEdges[railCands[k].edgeIdx].preferredKind = 'railway';
+  }
+
+  // 3A. Kruskal's Minimum Spanning Tree — strict planar crossing guard + < 13.5° Hub Fan Guard first
+  for (let i = 0; i < allPairs.length; i += 1) {
+    const edge = allPairs[i];
+    if (dsu.find(edge.u) === dsu.find(edge.v)) continue;
+    const forceSea = hasUsableLandTerrain && !edge.sameLandmass;
+    if (forceSea) {
+      const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
+      if (selectedPairKeys.has(pk)) continue;
+      selectedPairKeys.add(pk);
+      dsu.union(edge.u, edge.v);
+      selectedEdges.push({
+        u: edge.u,
+        v: edge.v,
+        forceSea: true,
+        isMst: true,
+      });
+      continue;
+    }
+
+    addOverlandEdgeClean(edge.u, edge.v, {
+      isMst: true,
+    });
+  }
+
+  // 3B. Safety Net: if any two settlements remain disconnected after the strict pass, bridge via
+  //     the shortest crossing-free pair (relaxing fan guard only as a last resort)
+  for (let i = 0; i < allPairs.length; i += 1) {
+    const edge = allPairs[i];
+    if (dsu.find(edge.u) === dsu.find(edge.v)) continue;
+    if (hasUsableLandTerrain && !edge.sameLandmass) continue;
+
+    if (!addOverlandEdgeClean(edge.u, edge.v, { isMst: true, allowNarrowFan: true })) {
+      if (dsu.find(edge.u) !== dsu.find(edge.v)) {
+        const pk = makeSettlementPairKey(nodes[edge.u].id, nodes[edge.v].id);
+        if (!selectedPairKeys.has(pk)) {
+          selectedPairKeys.add(pk);
+          dsu.union(edge.u, edge.v);
+          plannedChordGuard.addChord(nodes[edge.u].position, nodes[edge.v].position);
+          addIncidentLand(edge.u, edge.v);
+          selectedEdges.push({
+            u: edge.u,
+            v: edge.v,
+            forceSea: false,
+            isMst: true,
+          });
+        }
+      }
     }
   }
 
@@ -3386,7 +4540,7 @@ export function planSmartRoadNetwork(
       nodes[u].kind === 'port' &&
       nodes[v].kind === 'port';
 
-    // Pass 4A: Strict Gabriel-graph loops with Planar Crossing Guard
+    // Pass 4A: Strict Gabriel-graph loops with Planar Crossing + Departure-Angle Fan Guard
     for (let i = 0; i < allPairs.length && addedLoops < maxExtraLoops; i += 1) {
       const edge = allPairs[i];
       if (!edge.sameLandmass || edge.rawDist > maxLoopDist) continue;
@@ -3397,10 +4551,12 @@ export function planSmartRoadNetwork(
       if (plannedChordGuard.chordCrossesAny(nodes[edge.u].position, nodes[edge.v].position)) {
         continue;
       }
+      if (inspectHubDepartureFan(edge.u, edge.v).conflict) continue;
 
       selectedPairKeys.add(pk);
       selectedEdges.push({ u: edge.u, v: edge.v, forceSea: false, isMst: false });
       plannedChordGuard.addChord(nodes[edge.u].position, nodes[edge.v].position);
+      addIncidentLand(edge.u, edge.v);
       addedLoops += 1;
     }
 
@@ -3445,11 +4601,54 @@ export function planSmartRoadNetwork(
         if (plannedChordGuard.chordCrossesAny(nodes[edge.u].position, nodes[edge.v].position)) {
           continue;
         }
+        if (inspectHubDepartureFan(edge.u, edge.v).conflict) continue;
 
         selectedPairKeys.add(pk);
         selectedEdges.push({ u: edge.u, v: edge.v, forceSea: false, isMst: false });
         plannedChordGuard.addChord(nodes[edge.u].position, nodes[edge.v].position);
+        addIncidentLand(edge.u, edge.v);
         addedLoops += 1;
+      }
+    }
+  }
+
+  // 4C. Connected Capital-Core National Railway Backbone Network:
+  //     Abolishes the old `railQuota = 2..3` cap & `if (spec.preferredKind) continue` blacklist!
+  //     Connects 100% of capitals + >= 75% (target 100%) of cities + major ports on each landmass
+  //     via terrain-slope-weighted KMB Steiner backbone + 1–2 economic ring loops.
+  //     Pure `fantasy` worlds without railway corridors emit strictly 0 railways!
+  if (enableRailBackbone) {
+    const planarOverlandPool: PlanarOverlandEdgeInput[] = [...existingOverlandEdges];
+    for (let i = 0; i < selectedEdges.length; i += 1) {
+      const se = selectedEdges[i];
+      if (se.forceSea || se.preferredKind === 'air_lane' || se.preferredKind === 'sea_lane') {
+        continue;
+      }
+      planarOverlandPool.push({
+        u: se.u,
+        v: se.v,
+        isPreferredRail: se.preferredKind === 'railway',
+      });
+    }
+    const railBackboneKeys = computeConnectedRailBackboneEdgeKeys(
+      nodes,
+      nodeLandComp,
+      planarOverlandPool,
+      terrain,
+      hasUsableLandTerrain,
+      {
+        preferredRailNodeIds,
+        maxRingLoops: options?.maxExtraLoops === 0 ? 0 : 2,
+      },
+    );
+    for (let i = 0; i < selectedEdges.length; i += 1) {
+      const se = selectedEdges[i];
+      if (se.forceSea || se.preferredKind === 'air_lane' || se.preferredKind === 'sea_lane') {
+        continue;
+      }
+      const pk = makeSettlementPairKey(nodes[se.u].id, nodes[se.v].id);
+      if (railBackboneKeys.has(pk)) {
+        se.preferredKind = 'railway';
       }
     }
   }
@@ -3554,13 +4753,34 @@ export function planSmartRoadNetwork(
   }
 
   // 6. Dual deduplication + full-polyline segment-by-segment anti-crossing synthesis
+  // Materialize railways FIRST (seeding valley trunks for 0.28x discount), then primary MST roads,
+  // then regional road loops, then sea/air corridors.
+  const materializeOrder = selectedEdges
+    .map((spec, origIdx) => ({ spec, origIdx }))
+    .sort((a, b) => {
+      const rank = (s: PlannedEdgeSpec): number => {
+        if (s.preferredKind === 'railway') return 0;
+        if (!s.forceSea && s.preferredKind !== 'sea_lane' && s.preferredKind !== 'air_lane') {
+          return s.isMst ? 1 : 2;
+        }
+        return 3;
+      };
+      return rank(a.spec) - rank(b.spec) || a.origIdx - b.origIdx;
+    });
+
+  // Precompute planned overland hub degrees for clean 3-tier road classification
+  const overlandDegreeById = new Map<string, number>();
+  for (const [nIdx, nbs] of incidentLandNeighbors.entries()) {
+    overlandDegreeById.set(nodes[nIdx].id, nbs.size);
+  }
+
   const plannedPairs = new Set<string>();
   const routesToCreate: RouteCreateInput[] = [];
   let skippedExistingPairs = 0;
   let routeSeq = existingRoutes.length + 1;
 
-  for (let i = 0; i < selectedEdges.length; i += 1) {
-    const { u, v, preferredKind, forceSea, isMst } = selectedEdges[i];
+  for (let i = 0; i < materializeOrder.length; i += 1) {
+    const { u, v, preferredKind, forceSea, isMst } = materializeOrder[i].spec;
     const from = nodes[u];
     const to = nodes[v];
     const pk = makeSettlementPairKey(from.id, to.id);
@@ -3612,7 +4832,7 @@ export function planSmartRoadNetwork(
         );
       }
     } else {
-      // Land route ('road' or 'railway') — full-polyline anti-crossing enforced strictly!
+      // Land route ('road' or 'railway') — full-polyline anti-crossing & 0.28x trunk sharing enforced strictly!
       const landKind: 'road' | 'railway' = kind === 'railway' ? 'railway' : 'road';
       waypoints = synthesizeNonCrossingLandPath(
         terrain,
@@ -3689,10 +4909,46 @@ export function planSmartRoadNetwork(
 
     if (!waypoints || waypoints.length < 2) continue;
 
-    // Parallel corridor deduplication (reject candidate overlapping >= 60% within <= 22u of same-kind route)
+    // Parallel corridor deduplication (reject candidate overlapping >= 60% within <= 22u of same-kind route).
+    // For mandatory MST edges OR planned railway backbone links, retry without trunk discount so
+    // trunk-corridor sharing never accidentally drops national backbone connectivity.
     if (guard.isParallelDuplicate(waypoints, kind, from.position, to.position)) {
-      skippedExistingPairs += 1;
-      continue;
+      if (
+        (kind === 'road' || kind === 'railway') &&
+        (kind === 'railway' || (isMst && existingDsu.find(u) !== existingDsu.find(v)))
+      ) {
+        const altPath = synthesizeNonCrossingLandPath(
+          terrain,
+          hasUsableLandTerrain,
+          guard,
+          from.id,
+          to.id,
+          from.position,
+          to.position,
+          kind,
+          width,
+          height,
+          pairHash,
+          {
+            allowWaterFallback: false,
+            settlementPositions: nodePositions,
+            trunkDiscount: 1.0,
+          },
+        );
+        if (
+          altPath &&
+          altPath.length >= 2 &&
+          !guard.isParallelDuplicate(altPath, kind, from.position, to.position)
+        ) {
+          waypoints = altPath;
+        } else if (existingDsu.find(u) === existingDsu.find(v) && kind !== 'railway') {
+          skippedExistingPairs += 1;
+          continue;
+        }
+      } else {
+        skippedExistingPairs += 1;
+        continue;
+      }
     }
 
     guard.addRoute({
@@ -3705,6 +4961,11 @@ export function planSmartRoadNetwork(
     });
     existingDsu.union(u, v);
 
+    const roadTier =
+      kind === 'road'
+        ? classifyOverlandRoadTier(from, to, overlandDegreeById)
+        : undefined;
+
     routesToCreate.push({
       name: generateRouteName(kind, from.name, to.name, routeSeq++),
       kind,
@@ -3713,7 +4974,21 @@ export function planSmartRoadNetwork(
       toId: to.id,
       waypoints,
       source: 'generated',
+      ...(roadTier !== undefined ? { extensions: { 'wms.routing': { roadTier } } } : {}),
     });
+  }
+
+  // Post-materialization rail backbone connectivity invariant:
+  // Bridges any fragmented railway components and connects any overland-reachable capital/city
+  // via verified materialized road corridors (0 new crossings, 0 water cuts, 0 < 12° rays).
+  if (enableRailBackbone && routesToCreate.length > 0) {
+    repairMaterializedRailBackboneConnectivity(
+      nodes,
+      nodeLandComp,
+      routesToCreate,
+      existingRoutes,
+      hasUsableLandTerrain,
+    );
   }
 
   return { routesToCreate, skippedExistingPairs };
@@ -4363,11 +5638,62 @@ export function populateEraRuralSettlements(
   ];
 
   const combinedPositions = combinedNodes.map((nd) => nd.position);
+  const combinedById = new Map<string, (typeof combinedNodes)[number]>();
+  for (const nd of combinedNodes) combinedById.set(nd.id, nd);
   const guard = new LandRoutePlanarGuard();
   const existingPairs = new Set<string>();
+  const incidentLandById = new Map<string, Set<string>>();
+  const existingRailServedIds = new Set<string>();
+
+  const recordIncidentLand = (idA: string, idB: string): void => {
+    let sa = incidentLandById.get(idA);
+    if (!sa) {
+      sa = new Set<string>();
+      incidentLandById.set(idA, sa);
+    }
+    sa.add(idB);
+    let sb = incidentLandById.get(idB);
+    if (!sb) {
+      sb = new Set<string>();
+      incidentLandById.set(idB, sb);
+    }
+    sb.add(idA);
+  };
+
+  const ERA_FAN_GUARD_RAD = (13.5 * Math.PI) / 180;
+  const hasEraNarrowHubFanConflict = (idA: string, idB: string): boolean => {
+    const nodeA = combinedById.get(idA);
+    const nodeB = combinedById.get(idB);
+    if (!nodeA || !nodeB) return false;
+    const checkEnd = (hubId: string, hubPos: Vec2, otherId: string, otherPos: Vec2): boolean => {
+      const nbs = incidentLandById.get(hubId);
+      if (!nbs || nbs.size === 0) return false;
+      for (const wId of nbs) {
+        if (wId === otherId) continue;
+        const wNode = combinedById.get(wId);
+        if (!wNode) continue;
+        if (computeHubDepartureAngleRad(hubPos, otherPos, wNode.position) < ERA_FAN_GUARD_RAD) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return (
+      checkEnd(idA, nodeA.position, idB, nodeB.position) ||
+      checkEnd(idB, nodeB.position, idA, nodeA.position)
+    );
+  };
+
   for (const r of doc.layers.routes) {
     if (r.fromId && r.toId) {
       existingPairs.add(makeSettlementPairKey(r.fromId, r.toId));
+      if (r.kind === 'road' || r.kind === 'railway') {
+        recordIncidentLand(r.fromId, r.toId);
+      }
+      if (r.kind === 'railway') {
+        existingRailServedIds.add(r.fromId);
+        existingRailServedIds.add(r.toId);
+      }
     }
     if (r.waypoints.length >= 2) {
       guard.addRoute({
@@ -4477,6 +5803,15 @@ export function populateEraRuralSettlements(
         const pk = makeSettlementPairKey(a.id, b.id);
         if (existingPairs.has(pk)) continue;
         if ((railDeg.get(a.id) ?? 0) >= 2 || (railDeg.get(b.id) ?? 0) >= 2) continue;
+        // If a connected railway backbone already exists, extend from it cleanly rather than spawning an isolated fragment
+        if (
+          existingRailServedIds.size > 0 &&
+          !existingRailServedIds.has(a.id) &&
+          !existingRailServedIds.has(b.id)
+        ) {
+          continue;
+        }
+        if (hasEraNarrowHubFanConflict(a.id, b.id)) continue;
         if (guard.chordCrossesAny(a.position, b.position)) continue;
 
         const path = synthesizeNonCrossingLandPath(
@@ -4500,6 +5835,9 @@ export function populateEraRuralSettlements(
         if (guard.isParallelDuplicate(path, 'railway', a.position, b.position)) continue;
 
         existingPairs.add(pk);
+        recordIncidentLand(a.id, b.id);
+        existingRailServedIds.add(a.id);
+        existingRailServedIds.add(b.id);
         railDeg.set(a.id, (railDeg.get(a.id) ?? 0) + 1);
         railDeg.set(b.id, (railDeg.get(b.id) ?? 0) + 1);
         guard.addRoute({
@@ -4531,58 +5869,59 @@ export function populateEraRuralSettlements(
       let addedHighways = 0;
       for (let i = 0; i < newSatTowns.length && addedHighways < 6; i += 1) {
         const sat = newSatTowns[i];
-        let nearestHub = fallbackHubs[0];
-        let bestD = dist(sat.position, nearestHub.position);
-        for (let h = 1; h < fallbackHubs.length; h += 1) {
-          const d = dist(sat.position, fallbackHubs[h].position);
-          if (d < bestD) {
-            bestD = d;
-            nearestHub = fallbackHubs[h];
-          }
-        }
-        const pk = makeSettlementPairKey(sat.id!, nearestHub.id);
-        if (existingPairs.has(pk)) continue;
-        if (guard.chordCrossesAny(sat.position, nearestHub.position)) continue;
-
-        const path = synthesizeNonCrossingLandPath(
-          terrain,
-          hasUsableLandTerrain,
-          guard,
-          sat.id!,
-          nearestHub.id,
-          sat.position,
-          nearestHub.position,
-          'road',
-          width,
-          height,
-          deterministicPairHash(sat.id!, nearestHub.id),
-          {
-            allowWaterFallback: false,
-            settlementPositions: combinedPositions,
-          },
+        const rankedHubs = [...fallbackHubs].sort(
+          (h1, h2) => dist(sat.position, h1.position) - dist(sat.position, h2.position),
         );
-        if (!path || path.length < 2) continue;
-        if (guard.isParallelDuplicate(path, 'road', sat.position, nearestHub.position)) continue;
+        for (let h = 0; h < rankedHubs.length; h += 1) {
+          const nearestHub = rankedHubs[h];
+          const pk = makeSettlementPairKey(sat.id!, nearestHub.id);
+          if (existingPairs.has(pk)) continue;
+          if (hasEraNarrowHubFanConflict(sat.id!, nearestHub.id)) continue;
+          if (guard.chordCrossesAny(sat.position, nearestHub.position)) continue;
 
-        existingPairs.add(pk);
-        guard.addRoute({
-          fromId: sat.id!,
-          toId: nearestHub.id,
-          startPos: sat.position,
-          endPos: nearestHub.position,
-          waypoints: path,
-          kind: 'road',
-        });
-        routesToCreate.push({
-          name: generateRouteName('road', sat.name, nearestHub.name, routeSeq++),
-          kind: 'road',
-          status: 'active',
-          fromId: sat.id!,
-          toId: nearestHub.id,
-          waypoints: path,
-          source: 'generated',
-        });
-        addedHighways += 1;
+          const path = synthesizeNonCrossingLandPath(
+            terrain,
+            hasUsableLandTerrain,
+            guard,
+            sat.id!,
+            nearestHub.id,
+            sat.position,
+            nearestHub.position,
+            'road',
+            width,
+            height,
+            deterministicPairHash(sat.id!, nearestHub.id),
+            {
+              allowWaterFallback: false,
+              settlementPositions: combinedPositions,
+            },
+          );
+          if (!path || path.length < 2) continue;
+          if (guard.isParallelDuplicate(path, 'road', sat.position, nearestHub.position)) continue;
+
+          existingPairs.add(pk);
+          recordIncidentLand(sat.id!, nearestHub.id);
+          guard.addRoute({
+            fromId: sat.id!,
+            toId: nearestHub.id,
+            startPos: sat.position,
+            endPos: nearestHub.position,
+            waypoints: path,
+            kind: 'road',
+          });
+          routesToCreate.push({
+            name: generateRouteName('road', sat.name, nearestHub.name, routeSeq++),
+            kind: 'road',
+            status: 'active',
+            fromId: sat.id!,
+            toId: nearestHub.id,
+            waypoints: path,
+            source: 'generated',
+            extensions: { 'wms.routing': { roadTier: nearestHub.kind === 'capital' ? 1 : 2 } },
+          });
+          addedHighways += 1;
+          break;
+        }
       }
     }
   }
@@ -4633,76 +5972,112 @@ export function populateEraRuralSettlements(
         );
 
       let linked = false;
-      for (let tIdx = 0; tIdx < Math.min(10, targets.length); tIdx += 1) {
-        const target = targets[tIdx].node;
-        const pk = makeSettlementPairKey(vid, target.id);
-        if (existingPairs.has(pk)) continue;
+      const maxDirectTargets = Math.min(24, targets.length);
+      // Pass 1: strictly honor < 13.5° Hub Departure-Angle Fan Guard; Pass 2: relax only if boxed in
+      for (let pass = 0; pass < 2 && !linked; pass += 1) {
+        for (let tIdx = 0; tIdx < maxDirectTargets; tIdx += 1) {
+          const target = targets[tIdx].node;
+          const pk = makeSettlementPairKey(vid, target.id);
+          if (existingPairs.has(pk)) continue;
+          if (pass === 0 && hasEraNarrowHubFanConflict(vid, target.id)) continue;
 
-        const branchPath = synthesizeNonCrossingLandPath(
-          terrain,
-          hasUsableLandTerrain,
-          guard,
-          vid,
-          target.id,
-          vil.position,
-          target.position,
-          'road',
-          width,
-          height,
-          deterministicPairHash(vid, target.id),
-          {
-            allowWaterFallback: false,
-            settlementPositions: combinedPositions,
-          },
-        );
-        if (!branchPath || branchPath.length < 2) continue;
+          const branchPath = synthesizeNonCrossingLandPath(
+            terrain,
+            hasUsableLandTerrain,
+            guard,
+            vid,
+            target.id,
+            vil.position,
+            target.position,
+            'road',
+            width,
+            height,
+            deterministicPairHash(vid, target.id),
+            {
+              allowWaterFallback: false,
+              settlementPositions: combinedPositions,
+            },
+          );
+          if (!branchPath || branchPath.length < 2) continue;
 
-        existingPairs.add(pk);
-        connectedNewIds.add(vid);
-        connectedNewIds.add(target.id);
-        guard.addRoute({
-          fromId: vid,
-          toId: target.id,
-          startPos: vil.position,
-          endPos: target.position,
-          waypoints: branchPath,
-          kind: 'road',
-        });
-        routesToCreate.push({
-          name: generateRouteName('road', vil.name, target.name, routeSeq++),
-          kind: 'road',
-          status: 'active',
-          fromId: vid,
-          toId: target.id,
-          waypoints: branchPath,
-          source: 'generated',
-        });
-        linked = true;
-        break;
+          existingPairs.add(pk);
+          recordIncidentLand(vid, target.id);
+          connectedNewIds.add(vid);
+          connectedNewIds.add(target.id);
+          guard.addRoute({
+            fromId: vid,
+            toId: target.id,
+            startPos: vil.position,
+            endPos: target.position,
+            waypoints: branchPath,
+            kind: 'road',
+          });
+          routesToCreate.push({
+            name: generateRouteName('road', vil.name, target.name, routeSeq++),
+            kind: 'road',
+            status: 'active',
+            fromId: vid,
+            toId: target.id,
+            waypoints: branchPath,
+            source: 'generated',
+            extensions: { 'wms.routing': { roadTier: 3 } },
+          });
+          linked = true;
+          break;
+        }
       }
 
-      // If strict non-crossing blocked all nearby same-landmass hubs (e.g. boxed-in village),
-      // still emit a clean water-safe road to the closest same-landmass hub so 0 villages stay isolated
+      // [RG-P1-6] Guarded boxed-in village fallback: scan remaining same-landmass targets using
+      // strict `forbiddenEdgeCheck` + `skipChaikin: true` + `guard.findCrossedLandRoutes === 0`
+      // so boxed-in villages still link cleanly without EVER emitting an unguarded X-crossing!
       if (!linked && targets.length > 0) {
-        const target = targets[0].node;
-        const pk = makeSettlementPairKey(vid, target.id);
-        if (!existingPairs.has(pk)) {
-          const fallbackRoad = findTerrainPath(
+        const trunkCells = hasUsableLandTerrain
+          ? guard.collectTrunkTraversedCells(terrain.mesh)
+          : undefined;
+        for (let tIdx = 0; tIdx < targets.length && !linked; tIdx += 1) {
+          const target = targets[tIdx].node;
+          const pk = makeSettlementPairKey(vid, target.id);
+          if (existingPairs.has(pk)) continue;
+          const forbiddenEdgeCheck = guard.createEdgeCrossingPredicate(
+            vid,
+            target.id,
+            vil.position,
+            target.position,
+          );
+          const guardedFallback = findTerrainPath(
             terrain,
             vil.position,
             target.position,
             'road',
-            { allowFallback: false },
+            {
+              allowFallback: false,
+              forbiddenEdgeCheck,
+              preferredCorridorCells: trunkCells && trunkCells.size > 0 ? trunkCells : undefined,
+              corridorDiscount: 0.28,
+              skipChaikin: true,
+            },
           );
-          if (fallbackRoad && fallbackRoad.length >= 2) {
+          if (
+            guardedFallback &&
+            guardedFallback.length >= 2 &&
+            guard.findCrossedLandRoutes(
+              guardedFallback,
+              vid,
+              target.id,
+              vil.position,
+              target.position,
+              combinedPositions,
+            ).length === 0
+          ) {
             existingPairs.add(pk);
             connectedNewIds.add(vid);
+            connectedNewIds.add(target.id);
             guard.addRoute({
               fromId: vid,
               toId: target.id,
               startPos: vil.position,
               endPos: target.position,
-              waypoints: fallbackRoad,
+              waypoints: guardedFallback,
               kind: 'road',
             });
             routesToCreate.push({
@@ -4711,9 +6086,11 @@ export function populateEraRuralSettlements(
               status: 'active',
               fromId: vid,
               toId: target.id,
-              waypoints: fallbackRoad,
+              waypoints: guardedFallback,
               source: 'generated',
+              extensions: { 'wms.routing': { roadTier: 3 } },
             });
+            linked = true;
           }
         }
       }

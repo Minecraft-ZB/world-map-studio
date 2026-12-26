@@ -35,24 +35,33 @@ export const BATHYMETRY_ZONE_THRESHOLDS: readonly number[] = [
 const BATHYMETRY_CONTOUR_DEPTHS: readonly number[] = [180, 600, 2800, 5500];
 
 export const ELEVATION_CONTOUR_LEVELS_METERS: readonly number[] = [
-  100,
+  50,
+  120,
+  200,
   300,
-  600,
-  1000,
-  1500,
-  2500,
-  3500,
+  420,
+  560,
+  720,
+  900,
+  1150,
+  1450,
+  1800,
+  2200,
+  2650,
+  3150,
+  3700,
 ];
 
-const ELEVATION_CONTOUR_INDEX_METERS = new Set<number>([600, 1500, 2500, 3500]);
+const ELEVATION_CONTOUR_INDEX_METERS = new Set<number>([300, 900, 1800, 2650, 3700]);
 
 const ELEVATION_MAX_METERS = 4200;
 
-const ELEVATION_CURVE_EXPONENT = 1.35;
+const ELEVATION_CURVE_EXPONENT = 1.28;
 
 /**
  * Maps normalized land elevation `[seaLevel .. 1]` to realistic meters `[0 .. 4,200 m]`
- * using a gentle lowland / dramatic alpine curve (`rel^1.35 * 4200`).
+ * with rich plain/foothill vertical resolution (`rel^1.28 * 4200`) while preserving
+ * `>= 3200m` alpine cordillera peaks.
  */
 export function normalizedElevationToMeters(
   elevation: number,
@@ -113,12 +122,11 @@ function samplePointAlongPolyline(
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 }
 
-function computeLocalDownhillAngle(
+function computeLocalElevationGradientVector(
   mesh: MeshData,
   elevation: Float64Array,
   pos: Vec2,
-  tangentAngle: number,
-): number | null {
+): [number, number] | null {
   const centerCell = mesh.findCell(pos[0], pos[1]);
   if (centerCell < 0 || centerCell >= mesh.cellCount) return null;
 
@@ -187,14 +195,29 @@ function computeLocalDownhillAngle(
       const gx = (syy * sxe - sxy * sye) / det;
       const gy = (sxx * sye - sxy * sxe) / det;
       if (Math.hypot(gx, gy) > 1e-8) {
-        // Strictly downhill direction: negative of weighted local elevation-plane gradient (gx, gy).
-        // Return directly so gentle slopes are never flipped uphill by noisy single-cell discrete probes.
-        return Math.atan2(-gy, -gx);
+        return [gx, gy];
       }
     }
   }
+  return null;
+}
+
+function computeLocalDownhillAngle(
+  mesh: MeshData,
+  elevation: Float64Array,
+  pos: Vec2,
+  tangentAngle: number,
+): number | null {
+  const grad = computeLocalElevationGradientVector(mesh, elevation, pos);
+  if (grad) {
+    return Math.atan2(-grad[1], -grad[0]);
+  }
+
+  const centerCell = mesh.findCell(pos[0], pos[1]);
+  if (centerCell < 0 || centerCell >= mesh.cellCount) return null;
 
   // Fallback ONLY when local plane fit is flat/degenerate: probe contour normals against Voronoi elevations
+  const avgCellSpacing = Math.sqrt((mesh.width * mesh.height) / Math.max(100, mesh.cellCount));
   const probeStep = Math.max(16, avgCellSpacing * 0.95);
   const sampleElevAlong = (ang: number, step: number): number | null => {
     const px = clamp(pos[0] + Math.cos(ang) * step, 1, mesh.width - 1);
@@ -472,14 +495,49 @@ function stitchAndSmoothElevationContours(
       }
     }
 
-    // Compute downhill hachure ticks (`示坡线`) on every index contour >= 600m using oriented
-    // Delaunay contour normal + strict terrain-field verification (100% strictly downhill, 0 inversions)
+    // Compute downhill hachure ticks (`示坡线`) on every index contour >= 300m using oriented
+    // Delaunay contour normal + closed-loop inside/outside peak check ([RG-P1-4]) +
+    // smooth gradient dot-product + strict discrete terrain probe verification (100% strictly downhill)
     const downhillHachures: Array<{ position: Vec2; downhillAngle: number }> = [];
-    if (isIndex && elevationMeters >= 600 && polylines.length > 0 && mesh && elevation) {
+    if (isIndex && elevationMeters >= 300 && polylines.length > 0 && mesh && elevation) {
       const minTickGapSq = 28 * 28;
       const minLabelClearanceSq = 20 * 20;
       const maxLevelTicks = 220;
       const placedTicks: Vec2[] = [];
+
+      const classifyClosedLoopAsPeak = (ring: readonly Vec2[]): boolean => {
+        // 1. Sample signed area in screen Y-down coordinates: Delaunay CW contours have signedArea > 0 around peaks
+        let signedArea2 = 0;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        const len = ring.length;
+        for (let k = 0; k < len - 1; k += 1) {
+          const a = ring[k];
+          const b = ring[k + 1];
+          signedArea2 += a[0] * b[1] - b[0] * a[1];
+          if (a[0] < minX) minX = a[0];
+          if (a[0] > maxX) maxX = a[0];
+          if (a[1] < minY) minY = a[1];
+          if (a[1] > maxY) maxY = a[1];
+        }
+        // 2. Verify directly against interior Voronoi cells (handles any Chaikin winding edge case)
+        let insideHigher = 0;
+        let insideLower = 0;
+        for (let i = 0; i < mesh.cellCount; i += 1) {
+          const cx = mesh.points[i * 2];
+          const cy = mesh.points[i * 2 + 1];
+          if (cx < minX || cx > maxX || cy < minY || cy > maxY) continue;
+          if (!pointInPolygon([cx, cy], ring)) continue;
+          if (elevation[i] >= normalizedElevation) insideHigher += 1;
+          else insideLower += 1;
+        }
+        if (insideHigher !== insideLower) {
+          return insideHigher > insideLower;
+        }
+        return signedArea2 >= 0;
+      };
 
       for (let p = 0; p < polylines.length && downhillHachures.length < maxLevelTicks; p += 1) {
         const line = polylines[p];
@@ -494,6 +552,7 @@ function stitchAndSmoothElevationContours(
         if (totalLen < 48) continue;
 
         const isClosed = polylineIsClosed[p];
+        const isClosedPeak = isClosed ? classifyClosedLoopAsPeak(line) : false;
         const tickCount = clamp(Math.floor(totalLen / 62), isClosed ? 3 : 2, 18);
         const edgeMargin = isClosed ? 0 : Math.min(24, totalLen * 0.14);
         const span = Math.max(10, totalLen - edgeMargin * 2);
@@ -537,10 +596,34 @@ function stitchAndSmoothElevationContours(
           const tangentAngle = Math.atan2(pNext[1] - pPrev[1], pNext[0] - pPrev[0]);
 
           // Analytical downhill normal of CW-oriented Delaunay contour is tangentAngle - PI/2.
-          // Verify strictly against the terrain field at step=10/16 so 0 inverted ticks can ever emit.
+          // Verify strictly against closed-polygon inside/outside normal ([RG-P1-4]),
+          // smooth local elevation gradient dot product, AND discrete step=10/16 terrain probes.
           const analyticalNormal = tangentAngle - Math.PI * 0.5;
           const oppNormal = tangentAngle + Math.PI * 0.5;
-          const localGrad = computeLocalDownhillAngle(mesh, elevation, pos, tangentAngle);
+          const localGradVec = computeLocalElevationGradientVector(mesh, elevation, pos);
+          const localGrad = localGradVec
+            ? Math.atan2(-localGradVec[1], -localGradVec[0])
+            : computeLocalDownhillAngle(mesh, elevation, pos, tangentAngle);
+
+          const passesAllDownhillGuards = (ang: number): boolean => {
+            if (!Number.isFinite(ang)) return false;
+            const hx = Math.cos(ang);
+            const hy = Math.sin(ang);
+            // 1. Closed-loop inside/outside guard ([RG-P1-4]): peak ticks MUST point outward, depression ticks inward
+            if (isClosed) {
+              const probeIn: Vec2 = [pos[0] + hx * 3.5, pos[1] + hy * 3.5];
+              const pointsInside = pointInPolygon(probeIn, line);
+              if (isClosedPeak && pointsInside) return false;
+              if (!isClosedPeak && !pointsInside) return false;
+            }
+            // 2. Smooth weighted plane gradient guard (dot(grad, hachureVec) < 0)
+            if (localGradVec) {
+              const dot = localGradVec[0] * hx + localGradVec[1] * hy;
+              if (dot >= -1e-9) return false;
+            }
+            // 3. Discrete terrain-field step probe guard (matches contract verifier)
+            return isStrictlyDownhillAngle(pos, ang);
+          };
 
           let downhillAngle: number | null = null;
           const candidates: number[] = [analyticalNormal];
@@ -550,7 +633,7 @@ function stitchAndSmoothElevationContours(
           candidates.push(oppNormal);
 
           for (let c = 0; c < candidates.length; c += 1) {
-            if (isStrictlyDownhillAngle(pos, candidates[c])) {
+            if (passesAllDownhillGuards(candidates[c])) {
               downhillAngle = candidates[c];
               break;
             }
@@ -572,7 +655,7 @@ function stitchAndSmoothElevationContours(
       isIndex,
       polylines,
       labelAnchors,
-      ...(isIndex && elevationMeters >= 600 ? { downhillHachures } : {}),
+      ...(isIndex && elevationMeters >= 300 ? { downhillHachures } : {}),
     });
   }
 
@@ -666,9 +749,12 @@ export function buildBathymetryAndContours(
     const canExtractLandContours = landCellCount > 0 && seaLevel < 0.99;
     const landScalar = new Float64Array(n);
     const bathyScalar = new Float64Array(n);
+    const coastalWaterFloor = Math.max(0, seaLevel - 0.008);
     for (let i = 0; i < n; i += 1) {
+      // Clamp water cells just below seaLevel so coastal low-tier contours (50m..300m) spread
+      // cleanly across coastal triangles instead of compressing/stacking against deep ocean cliffs.
       landScalar[i] =
-        isLand[i] === 1 ? elevation[i] : Math.min(elevation[i], seaLevel - 1e-4);
+        isLand[i] === 1 ? elevation[i] : coastalWaterFloor;
       bathyScalar[i] = isOcean[i] === 1 && waterDepthNormalized[i] >= 0 ? waterDepthNormalized[i] : 0;
     }
 

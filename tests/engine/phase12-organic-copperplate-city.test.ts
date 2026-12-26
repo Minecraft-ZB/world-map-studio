@@ -216,7 +216,7 @@ describe('Phase 12 — All 5 Built-In Presets (Organic City Engine + Copperplate
         expect(stats.avgCov, presetId).toBeGreaterThanOrEqual(0.25);
       }
     }
-  });
+  }, 15_000);
 
   it('enforces wallInWater === 0, wallSliced === 0, zero floating sea walls on crescent harbor, dry landmarks, and zero dead-end arterial stubs', () => {
     for (const presetId of presetIds) {

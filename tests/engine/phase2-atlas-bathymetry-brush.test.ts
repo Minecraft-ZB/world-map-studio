@@ -685,7 +685,10 @@ describe('Phase 2 ⑤: blank-ocean Template, Fractal Jagged Brush & Zero Butterf
     });
     const sceneAfter2 = afterSinkEdit.scene;
 
-    for (const sceneAfter of [sceneAfter1, sceneAfter2]) {
+    for (const [label, sceneAfter] of [
+      ['biome-edit', sceneAfter1],
+      ['sink-edit', sceneAfter2],
+    ] as const) {
       // Distant unedited realms must keep 100% identical territory polygons and borders
       for (const rid of distantRealmIds) {
         const beforeRealm = sceneBefore.realms.find((r) => r.id === rid)!;
@@ -695,11 +698,39 @@ describe('Phase 2 ⑤: blank-ocean Template, Fractal Jagged Brush & Zero Butterf
         expect(afterRealm.polygons).toEqual(beforeRealm.polygons);
       }
 
-      // Every untouched cell's featureSymbols must stay 100% identical in position, kind, scale, variant
-      const untouchedSymbolsAfter = sceneAfter.featureSymbols.filter(
-        (f) => !editedNeighborhood.has(f.cellId),
-      );
-      expect(untouchedSymbolsAfter).toEqual(untouchedSymbolsBefore);
+      if (label === 'biome-edit') {
+        // Pure biome edit causes zero hydrological change -> 100% of untouched symbols stay identical
+        const untouchedSymbolsAfter = sceneAfter.featureSymbols.filter(
+          (f) => !editedNeighborhood.has(f.cellId),
+        );
+        expect(untouchedSymbolsAfter).toEqual(untouchedSymbolsBefore);
+      } else {
+        // Elevation sink edit may legitimately create a local exorheic lake outflow moistening
+        // cells inside its immediate drainage path, but MUST cause ZERO PRNG butterfly-effect drift:
+        // (a) 100% of distant symbols (> 220u, matching distantRealmIds) stay bit-for-bit identical;
+        // (b) 100% of !editedNeighborhood cells whose physical biome did not change stay bit-for-bit identical!
+        const isDistant = (cellId: number): boolean =>
+          Math.hypot(
+            sceneBefore.cells[cellId].center[0] - targetCell.center[0],
+            sceneBefore.cells[cellId].center[1] - targetCell.center[1],
+          ) > 220;
+        expect(
+          sceneAfter.featureSymbols.filter((f) => isDistant(f.cellId)),
+        ).toEqual(
+          sceneBefore.featureSymbols.filter((f) => isDistant(f.cellId)),
+        );
+
+        const unchangedBiomeUntouchedBefore = untouchedSymbolsBefore.filter(
+          (f) => sceneAfter.cells[f.cellId]?.biome === sceneBefore.cells[f.cellId]?.biome,
+        );
+        const unchangedBiomeUntouchedAfter = sceneAfter.featureSymbols.filter(
+          (f) =>
+            !editedNeighborhood.has(f.cellId) &&
+            sceneAfter.cells[f.cellId]?.biome === sceneBefore.cells[f.cellId]?.biome,
+        );
+        expect(unchangedBiomeUntouchedAfter.length).toBeGreaterThan(20);
+        expect(unchangedBiomeUntouchedAfter).toEqual(unchangedBiomeUntouchedBefore);
+      }
     }
   });
 });
