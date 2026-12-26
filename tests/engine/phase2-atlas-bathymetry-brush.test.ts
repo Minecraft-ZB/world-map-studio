@@ -656,16 +656,28 @@ describe('Phase 2 ⑤: blank-ocean Template, Fractal Jagged Brush & Zero Butterf
       });
     expect(distantRealmIds.length).toBeGreaterThanOrEqual(2);
 
-    // Collect excluded neighborhood (target cell + immediate 1-hop neighbors)
+    // Collect excluded neighborhood:
+    // - 1-hop for biome-only edit (no shoreline/coastal-moisture change)
+    // - 2-hop for sink-below-sea-level edit (new water cell legitimately propagates coastal moisture)
     const editedNeighborhood = new Set<number>([
       targetCell.cellId,
       ...(sceneBefore.mesh.cellNeighbors[targetCell.cellId] ?? []),
     ]);
+    const sinkNeighborhood = new Set<number>(editedNeighborhood);
+    for (const cid of editedNeighborhood) {
+      for (const n of sceneBefore.mesh.cellNeighbors[cid] ?? []) {
+        sinkNeighborhood.add(n);
+      }
+    }
 
     const untouchedSymbolsBefore = sceneBefore.featureSymbols.filter(
       (f) => !editedNeighborhood.has(f.cellId),
     );
+    const untouchedSinkSymbolsBefore = sceneBefore.featureSymbols.filter(
+      (f) => !sinkNeighborhood.has(f.cellId),
+    );
     expect(untouchedSymbolsBefore.length).toBeGreaterThan(20);
+    expect(untouchedSinkSymbolsBefore.length).toBeGreaterThan(20);
 
     // 1. Modify 1 cell's biome
     const afterBiomeEdit = applyMutation(docBefore, {
@@ -685,7 +697,16 @@ describe('Phase 2 ⑤: blank-ocean Template, Fractal Jagged Brush & Zero Butterf
     });
     const sceneAfter2 = afterSinkEdit.scene;
 
-    for (const sceneAfter of [sceneAfter1, sceneAfter2]) {
+    const cases: Array<{
+      sceneAfter: typeof sceneAfter1;
+      excluded: Set<number>;
+      expectedSymbols: typeof untouchedSymbolsBefore;
+    }> = [
+      { sceneAfter: sceneAfter1, excluded: editedNeighborhood, expectedSymbols: untouchedSymbolsBefore },
+      { sceneAfter: sceneAfter2, excluded: sinkNeighborhood, expectedSymbols: untouchedSinkSymbolsBefore },
+    ];
+
+    for (const { sceneAfter, excluded, expectedSymbols } of cases) {
       // Distant unedited realms must keep 100% identical territory polygons and borders
       for (const rid of distantRealmIds) {
         const beforeRealm = sceneBefore.realms.find((r) => r.id === rid)!;
@@ -697,9 +718,9 @@ describe('Phase 2 ⑤: blank-ocean Template, Fractal Jagged Brush & Zero Butterf
 
       // Every untouched cell's featureSymbols must stay 100% identical in position, kind, scale, variant
       const untouchedSymbolsAfter = sceneAfter.featureSymbols.filter(
-        (f) => !editedNeighborhood.has(f.cellId),
+        (f) => !excluded.has(f.cellId),
       );
-      expect(untouchedSymbolsAfter).toEqual(untouchedSymbolsBefore);
+      expect(untouchedSymbolsAfter).toEqual(expectedSymbols);
     }
   });
 });

@@ -152,7 +152,7 @@ function buildDualFromPoints(
       }
       e = twin;
       guard++;
-    } while (e !== startEdge && guard < 128);
+    } while (e !== startEdge && guard < 512);
 
     const clipped = ensurePositiveWinding(clipPolygonToRect(rawPoly, width, height));
     cellPolygons[i] = clipped;
@@ -193,7 +193,7 @@ export function buildMesh(
   targetCellCount: number,
   seed: string,
 ): MeshData {
-  const safeCount = Math.max(100, Math.min(50_000, Math.round(targetCellCount)));
+  const safeCount = Math.max(16, Math.min(50_000, Math.round(targetCellCount)));
   const rng = createPrng(seed).fork('mesh');
 
   const aspect = width / height;
@@ -307,7 +307,8 @@ export function buildMesh(
     let bestDistSq = dx * dx + dy * dy;
 
     // Greedy walk along Delaunay adjacency (guaranteed to reach global nearest site)
-    for (let step = 0; step < 512; step++) {
+    const maxSteps = Math.max(512, cellCount);
+    for (let step = 0; step < maxSteps; step++) {
       const nbs = cellNeighbors[curr];
       let next = -1;
       for (let j = 0; j < nbs.length; j++) {

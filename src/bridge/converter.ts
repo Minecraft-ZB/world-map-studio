@@ -605,6 +605,45 @@ export function baseMapToMapDocument(
     if (options?.themeId !== undefined) {
       restored.view.themeId = options.themeId;
     }
+
+    // Merge host-added places & updated place/region names back into restored MapDocumentV1 (BRG-04)
+    const existingSettlementById = new Map(
+      restored.layers.settlements.map((s) => [s.id, s]),
+    );
+    for (let i = 0; i < baseMap.places.length; i++) {
+      const bp = baseMap.places[i];
+      const existing = existingSettlementById.get(bp.placeId);
+      if (existing) {
+        existing.name = bp.name;
+        existing.position = [bp.coord[0], bp.coord[1]];
+      } else {
+        const kind = normalizeSettlementKind(bp.kind);
+        restored.layers.settlements.push({
+          id: bp.placeId,
+          name: bp.name,
+          kind,
+          status: kind === 'ruin' ? 'ruined' : 'thriving',
+          position: [bp.coord[0], bp.coord[1]] as Vec2,
+          realmId: null,
+          importance: kind === 'capital' ? 5 : kind === 'city' ? 4 : 3,
+          source: 'manual' as const,
+        });
+      }
+    }
+
+    const realmById = new Map(restored.layers.realms.map((r) => [r.id, r]));
+    const zoneById = new Map(restored.layers.regions.map((r) => [r.id, r]));
+    for (let i = 0; i < baseMap.regions.length; i++) {
+      const br = baseMap.regions[i];
+      if (br.regionId.startsWith('reg::realm::')) {
+        const realm = realmById.get(br.regionId.slice('reg::realm::'.length));
+        if (realm) realm.name = br.name;
+      } else if (br.regionId.startsWith('reg::zone::')) {
+        const zone = zoneById.get(br.regionId.slice('reg::zone::'.length));
+        if (zone) zone.name = br.name;
+      }
+    }
+
     return restored;
   }
 
@@ -703,7 +742,7 @@ function mapStudioRouteStatus(status: RouteEntity['status']): BridgeRouteStatus 
 }
 
 function mapTerrainModifyOp(mut: TerrainModifyMutation): TerrainMutationOp {
-  switch (mut.mode) {
+  switch (mut.mode as string) {
     case 'raise':
       return 'uplift';
     case 'lower':
@@ -711,6 +750,9 @@ function mapTerrainModifyOp(mut: TerrainModifyMutation): TerrainMutationOp {
     case 'set_biome':
       return 'biome_change';
     case 'set_elevation':
+    case 'smooth':
+      return 'terraforming';
+    default:
       return 'terraforming';
   }
 }
@@ -806,16 +848,16 @@ export function mapDocumentToSnapshotAtTick(
 
   const activeSnap = orderedSnapshots[activeSnapshotIdx];
   const computedTick = originTick + activeSnapshotIdx * tickStep;
-  const maxSnapTick = originTick + (orderedSnapshots.length - 1) * tickStep;
   const tick = options?.tick ?? computedTick;
-  const clockTick = options?.clockTick ?? Math.max(tick, maxSnapTick);
+  // BRG-09: Default clockTick to active `tick` (never leak future maxSnapTick in blind-play!)
+  const clockTick = options?.clockTick ?? tick;
   const clockLabel =
     options?.clockLabel ??
     (activeSnap?.era && activeSnap.era.trim().length > 0
       ? `${activeSnap.era} · ${activeSnap.label}`
       : activeSnap?.label);
 
-  // Build faction roster across current + historical snapshots (mark vanished realms dissolved)
+  // Build faction roster across snapshots with exact foundedAtTick / dissolvedAtTick metadata
   const totalRealmArea = Math.max(
     1,
     scene.realms.reduce((sum, r) => sum + r.area, 0),
@@ -825,48 +867,82 @@ export function mapDocumentToSnapshotAtTick(
     areaByRealmId.set(scene.realms[i].id, scene.realms[i].area);
   }
 
+  const realmFirstTick = new Map<string, number>();
+  const realmDissolvedTick = new Map<string, number>();
+  const seenRealmRecords = new Map<string, RealmEntity>();
+  let prevRealmIds = new Set<string>();
+
+  for (let s = 0; s < orderedSnapshots.length; s++) {
+    const snapTick = originTick + s * tickStep;
+    const snapRealms = orderedSnapshots[s].state.layers.realms;
+    const currIds = new Set<string>();
+    for (let r = 0; r < snapRealms.length; r++) {
+      const realm = snapRealms[r];
+      currIds.add(realm.id);
+      seenRealmRecords.set(realm.id, realm);
+      if (!realmFirstTick.has(realm.id)) {
+        realmFirstTick.set(realm.id, snapTick);
+      }
+      if (realmDissolvedTick.has(realm.id)) {
+        realmDissolvedTick.delete(realm.id);
+      }
+    }
+    if (s > 0) {
+      for (const prevId of prevRealmIds) {
+        if (!currIds.has(prevId) && !realmDissolvedTick.has(prevId)) {
+          realmDissolvedTick.set(prevId, snapTick);
+        }
+      }
+    }
+    prevRealmIds = currIds;
+  }
+
   const currentRealmIds = new Set<string>(doc.layers.realms.map((r) => r.id));
   const factionById = new Map<string, MapFactionInfo>();
 
-  const upsertFaction = (realm: RealmEntity, dissolved: boolean) => {
+  const upsertFaction = (realm: RealmEntity, dissolvedNow: boolean) => {
     const areaRatio = (areaByRealmId.get(realm.id) ?? 0) / totalRealmArea;
     const regionId = makeRealmRegionId(realm.id);
+    const foundedAtTick = realmFirstTick.get(realm.id) ?? originTick;
+    const dissolvedAtTick = realmDissolvedTick.get(realm.id);
     const info: MapFactionInfo = {
       orgId: realm.id,
       name: realm.name,
       color: realm.color,
       scaleTier: inferScaleTier(realm.type, areaRatio),
       scaleWeight: Number(areaRatio.toFixed(4)),
-      dissolved,
-      territoryIds: dissolved ? [] : [regionId],
+      dissolved: dissolvedAtTick !== undefined ? tick >= dissolvedAtTick : dissolvedNow,
+      foundedAtTick,
+      territoryIds: foundedAtTick <= originTick && !dissolvedNow ? [regionId] : [],
     };
+    if (dissolvedAtTick !== undefined) {
+      info.dissolvedAtTick = dissolvedAtTick;
+    }
     if (worldKey !== undefined) {
       info.worldKey = worldKey;
     }
     factionById.set(realm.id, info);
   };
 
-  for (let s = 0; s < orderedSnapshots.length; s++) {
-    const snapRealms = orderedSnapshots[s].state.layers.realms;
-    for (let r = 0; r < snapRealms.length; r++) {
-      const realm = snapRealms[r];
-      if (!currentRealmIds.has(realm.id) && !factionById.has(realm.id)) {
-        upsertFaction(realm, true);
-      }
+  for (const [realmId, realm] of seenRealmRecords.entries()) {
+    if (!currentRealmIds.has(realmId) && !factionById.has(realmId)) {
+      upsertFaction(realm, true);
     }
   }
   for (let r = 0; r < doc.layers.realms.length; r++) {
     upsertFaction(doc.layers.realms[r], false);
   }
 
-  // Emit territory control deltas & route deltas across timeline snapshots (plus current doc state)
+  // Emit territory control deltas & route deltas (with deletion tombstones!) across snapshots
   const territories: TerritoryControlDelta[] = [];
   const routes: RouteDelta[] = [];
+  let prevRoutesById = new Map<string, RouteEntity>();
 
   const appendStateLayers = (
     layers: MapDocumentV1['layers'],
     stateTick: number,
     suffix: string,
+    emitTombstones: boolean,
   ) => {
     for (let r = 0; r < layers.realms.length; r++) {
       const realm = layers.realms[r];
@@ -883,8 +959,10 @@ export function mapDocumentToSnapshotAtTick(
       territories.push(delta);
     }
 
+    const currRoutesById = new Map<string, RouteEntity>();
     for (let k = 0; k < layers.routes.length; k++) {
       const route = layers.routes[k];
+      currRoutesById.set(route.id, route);
       const status = mapStudioRouteStatus(route.status);
       const waypoints = route.waypoints.map((pt, idx) => {
         const wp: RouteDelta['waypoints'][number] = {
@@ -900,6 +978,15 @@ export function mapDocumentToSnapshotAtTick(
         }
         return wp;
       });
+      const rawProg = (route as RouteEntity & { progress?: number }).progress;
+      const progress =
+        status === 'planned'
+          ? 0
+          : status === 'building'
+            ? typeof rawProg === 'number' && Number.isFinite(rawProg)
+              ? Math.max(0, Math.min(1, rawProg))
+              : 0.5
+            : 1;
       const routeDelta: RouteDelta = {
         id: `route::${suffix}::${route.id}`,
         routeId: route.id,
@@ -908,23 +995,47 @@ export function mapDocumentToSnapshotAtTick(
         name: route.name,
         waypoints,
         status,
-        progress: status === 'building' ? 0.5 : 1,
+        progress,
         visibility: 'public',
         playerVisible: true,
       };
       if (worldKey !== undefined) routeDelta.worldKey = worldKey;
       routes.push(routeDelta);
     }
+
+    // BRG-04: Emit deletion tombstones for routes removed since previous snapshot
+    if (emitTombstones) {
+      for (const [prevId, prevRoute] of prevRoutesById.entries()) {
+        if (!currRoutesById.has(prevId)) {
+          const tombstone: RouteDelta = {
+            id: `route::removed::${suffix}::${prevId}`,
+            routeId: prevId,
+            tick: stateTick,
+            kind: prevRoute.kind,
+            name: prevRoute.name,
+            waypoints: [],
+            status: 'abandoned',
+            progress: 0,
+            removed: true,
+            visibility: 'public',
+            playerVisible: true,
+          };
+          if (worldKey !== undefined) tombstone.worldKey = worldKey;
+          routes.push(tombstone);
+        }
+      }
+    }
+    prevRoutesById = currRoutesById;
   };
 
   if (orderedSnapshots.length > 1) {
     for (let s = 0; s < orderedSnapshots.length; s++) {
       const snap = orderedSnapshots[s];
       const snapTick = originTick + s * tickStep;
-      appendStateLayers(snap.state.layers, snapTick, snap.id);
+      appendStateLayers(snap.state.layers, snapTick, snap.id, s > 0);
     }
   } else {
-    appendStateLayers(doc.layers, originTick, 'current');
+    appendStateLayers(doc.layers, originTick, 'current', false);
   }
 
   // Terrain mutations from event log

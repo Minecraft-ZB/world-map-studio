@@ -56,11 +56,20 @@ export function deepClone<T>(value: T): T {
  */
 export function darkenHexColor(hex: string, factor = 0.68): string {
   const clean = hex.trim();
-  const match = /^#([0-9a-fA-F]{6})$/.exec(clean);
-  if (!match) {
-    return '#3B322C';
+  let rgbHex = '';
+  const match6 = /^#([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?$/.exec(clean);
+  if (match6) {
+    rgbHex = match6[1];
+  } else {
+    const match3 = /^#([0-9a-fA-F]{3})$/.exec(clean);
+    if (match3) {
+      const s = match3[1];
+      rgbHex = `${s[0]}${s[0]}${s[1]}${s[1]}${s[2]}${s[2]}`;
+    } else {
+      return '#3B322C';
+    }
   }
-  const num = parseInt(match[1], 16);
+  const num = parseInt(rgbHex, 16);
   const r = Math.max(0, Math.min(255, Math.round(((num >> 16) & 255) * factor)));
   const g = Math.max(0, Math.min(255, Math.round(((num >> 8) & 255) * factor)));
   const b = Math.max(0, Math.min(255, Math.round((num & 255) * factor)));

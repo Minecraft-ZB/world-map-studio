@@ -206,6 +206,7 @@ let supportsSubRectCrop = true;
 let scratchCanvas: OffscreenCanvas | null = null;
 let scratchCtx: OffscreenCanvasRenderingContext2D | null = null;
 let messageQueue: Promise<void> = Promise.resolve();
+let workerDisposed = false;
 
 function closeBitmap(bitmap: ImageBitmap | null | undefined): void {
   if (!bitmap) return;
@@ -245,13 +246,10 @@ async function encodeTileCanvas(
   quality: number,
   isTopLevel: boolean,
 ): Promise<Blob | null> {
-  const candidates = isTopLevel
-    ? preferredMime === 'image/png'
-      ? ['image/png']
-      : [preferredMime, 'image/png']
-    : preferredMime === 'image/png'
-      ? ['image/png']
-      : [preferredMime, 'image/jpeg', 'image/png'];
+  // Preserve transparency by falling back strictly to lossless PNG (never alpha-stripping JPEG!)
+  const candidates =
+    preferredMime === 'image/png' ? ['image/png'] : [preferredMime, 'image/png'];
+  void isTopLevel;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const mime = candidates[i];
@@ -426,6 +424,7 @@ async function handleSliceBatch(msg: TileSliceWorkerBatchMessage): Promise<void>
 }
 
 function handleDispose(): void {
+  workerDisposed = true;
   closeBitmap(sourceBitmap);
   sourceBitmap = null;
   sourceFile = null;
@@ -448,7 +447,11 @@ if (
 
     messageQueue = messageQueue.then(async () => {
       try {
+        if (workerDisposed && msg.type !== 'dispose') {
+          return;
+        }
         if (msg.type === 'init') {
+          workerDisposed = false;
           await handleInit(msg);
         } else if (msg.type === 'sliceBatch') {
           await handleSliceBatch(msg);

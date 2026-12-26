@@ -10,15 +10,13 @@
  * - Non-native overwrite & unsaved-snapshot-switch confirmation guards
  */
 
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { buildThemeCssVariables, useMapStudio } from './state';
 import {
-  AiExtractModal,
   AtlasBreadcrumb,
-  CityBlueprintModal,
   ConfirmDialog,
+  ErrorBoundary,
   GenerateDrawer,
-  ImportExportModal,
   InspectorDrawer,
   LayersSearchDrawer,
   MapViewport,
@@ -31,6 +29,16 @@ import {
   TopBar,
   ZLayerElevator,
 } from './ui';
+
+const AiExtractModal = lazy(() =>
+  import('./ui/AiExtractModal').then((m) => ({ default: m.AiExtractModal })),
+);
+const CityBlueprintModal = lazy(() =>
+  import('./ui/CityBlueprintModal').then((m) => ({ default: m.CityBlueprintModal })),
+);
+const ImportExportModal = lazy(() =>
+  import('./ui/ImportExportModal').then((m) => ({ default: m.ImportExportModal })),
+);
 
 export function App() {
   const studio = useMapStudio();
@@ -55,7 +63,9 @@ export function App() {
       data-mode={studio.mode}
     >
       {/* 100% Full-Bleed Dual-Layer Map Canvas + Synchronized SVG Overlay */}
-      <MapViewport studio={studio} />
+      <ErrorBoundary scopeLabel="地图画布">
+        <MapViewport studio={studio} />
+      </ErrorBoundary>
 
       {/* Studio Chrome (Strictly hidden in embed mode) */}
       {!studio.isEmbed && (
@@ -69,9 +79,11 @@ export function App() {
           <ToolDock studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <TimelineBar studio={studio} hiddenOnMobile={mobileSheetExpanded} />
           <MobileSheet studio={studio} onExpandedChange={setMobileSheetExpanded} />
-          <ImportExportModal studio={studio} />
-          <CityBlueprintModal studio={studio} />
-          <AiExtractModal studio={studio} />
+          <Suspense fallback={null}>
+            {studio.importExportOpen && <ImportExportModal studio={studio} />}
+            {studio.cityBlueprintModalState.open && <CityBlueprintModal studio={studio} />}
+            {studio.aiExtractOpen && <AiExtractModal studio={studio} />}
+          </Suspense>
           <ScaleCalibratePopover studio={studio} />
           <ConfirmDialog
             open={studio.pendingRegenerate !== null}

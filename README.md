@@ -7,18 +7,13 @@
 
 它不仅能生成大尺度架空世界、导入 14K 超高清自定义底图并进行多边形描图与 AI 视觉提取，还支持从世界地图一键钻取进入百万人口级帝国首都——自动生成 **4 级毛细血管街巷路网、6 大城市形态分区、深屋檐临街建筑群与 2400% 丝滑 3 级 LOD 铜版画渲染**；同时内置面向外部网页、游戏与 **SillyTavern / WorldLoom** 的四层时序活地图桥接契约与独立零 React 离线运行时。
 
-> [!WARNING]
-> **公开已知缺陷与 `v0.2.0` 严苛审计公示（Known Issues & Full Audit）**
-> 本项目坚持**完全透明的开源工程标准**。经 6 组代码/几何审计蜂群与 108 步实机浏览器巡检，当前 `v0.2.0` 共公示 **65 项实证缺陷（`P0` 19 项 / `P1` 26 项 / `P2` 14 项 / `P3` 6 项）**，主要包括：
-> - **非预设聚落落差**：大世界上非首都预设的普通小镇、村庄、空港、废墟子地图目前仍落入简陋的 6 栋方盒占位模板；北/东/西岸普通海港进入子地图后海湾仍硬编码在正南方；
-> - **跨尺度与水陆拟合瑕疵**：部分贴岸道路经样条平滑后切入海湾、92.7% 河口超出平滑海岸线、魔棒吸取环形疆域会丢弃内洞且自定义多边形疆域暂无法点击拾取；
-> - **导出、存档与离线运行时脱节**：城市全图 SVG / 4x PNG 导出暂锁在 `LOD 1` 宏观层；未改大世界直接重摇会无提示清空已展开子地图；`world-map-runtime.mjs` 离线渲染器及 `.worldmap.zip` 解压上限仍待加固。
->
-> 👉 **在评估、集成或二次开发前，请务必查阅完整实测数据与精确行号清单：[docs/AUDIT-v0.2.0.md](./docs/AUDIT-v0.2.0.md)**。
+> [!NOTE]
+> **`v0.3.0` 审计修复与实机验证现状（`2026-12-26`）**：
+> 基于 `v0.2.0` 公开审计报告（历史汇总 `65` 项；Wave 0/1 细化追踪 `72` 项），`v0.3.0` 已闭环全部 **`24/24` 项 `P0` 缺陷**，完成 Wave 0–3 模块拆分与安全/UI/矩阵测试套件（**43 套件 / 442 项测试全绿**，含 `jsdom` + RTL UI 与对抗安全测试），并通过 **Studio 生产构建与 SillyTavern 1.15.0 实机零额外 API 调用验收**。详情请参见 [docs/AUDIT-v0.2.0.md](./docs/AUDIT-v0.2.0.md) 顶部增补说明与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ---
 
-## 核心特性（v0.2.0）
+## 核心特性（v0.3.0）
 
 ### 1. 大世界地形、铜版画浮雕与活地图演进
 - **确定性程序化世界生成**：基于 Voronoi / Delaunay 对偶拓扑与域分离 PRNG（`cyrb128` + `xoshiro128**`），支持海平面、起伏度、气候湿度、多势力与村镇密度调控，同 Seed + 参数跨端 100% 复现。
@@ -68,10 +63,24 @@ npm run dev
 
 打开浏览器访问终端输出的地址即可开始制作地图。
 
-运行全套质量门禁（TypeScript 类型检查 + ESLint 架构边界检查 + 355 项单元测试 + 开源卫生扫描 + 生产构建与独立运行时打包）：
+运行全套质量门禁（TypeScript 类型检查 + ESLint 架构边界检查 + 442 项单元测试 + 开源卫生扫描 + 应用/独立运行时/无头 SDK 构建）：
 
 ```bash
 npm run check
+```
+
+### SillyTavern 零额外 API 扩展安装
+
+1. 运行 `npm run build:runtime`（自动将零 React 的 `world-map-runtime.{mjs,css}` 复制到 `sillytavern-extension/runtime/`）。
+2. 将 `sillytavern-extension/` 整个文件夹复制为 SillyTavern 的 `public/scripts/extensions/third-party/world-map-studio/`（或 `data/default-user/extensions/world-map-studio/`）。
+3. 刷新 SillyTavern，在扩展面板中打开 **World Map Studio**，或直接执行 `/worldmap open | close | focus <placeId> | tick <n> | brief`。
+4. 支持在设置面板导入本地 `.worldmap.json` / `BaseMapDocument`、一键切换大世界/有机城池演示与主题预设；启用「自动注入本地地理简报」仅调用本地 `setExtensionPrompt()`，**零后台/额外 LLM API 请求**。
+
+### 无头 Node.js / ESM SDK 使用
+
+```bash
+npm run build:sdk
+node -e "import('./dist/world-map-sdk.mjs').then(m => console.log(Object.keys(m).length))"
 ```
 
 也可直接从 [GitHub Releases](https://github.com/Minecraft-ZB/world-map-studio/releases) 下载编译好的：
@@ -104,7 +113,8 @@ world-map-studio/
 │   ├── ui/                         # [React + Tailwind CSS v4] 画布优先工作台、城市蓝图与活地图面板
 │   ├── sdk.ts                      # 统一纯 TS SDK 聚合入口
 │   └── main.tsx                    # 独立工作台应用入口
-└── tests/                          # Vitest 离线单元测试与几何/视觉左移契约测试（33 套件 / 355 用例）
+├── sillytavern-extension/          # 零额外 LLM API 的 SillyTavern 第三方扩展
+└── tests/                          # Vitest 离线单元测试、jsdom/RTL UI、对抗安全与几何契约测试（43 套件 / 442 用例）
 ```
 
 ---

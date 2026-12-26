@@ -21,27 +21,40 @@ import {
   DEFAULT_WORLD_KEY,
   normalizeWorldKey,
   type BaseMapDocument,
+  type BaseMapPlace,
   type BridgeRouteKind,
+  type BridgeRouteStatus,
   type MapActivityPinKind,
   type MapBindingTable,
+  type RouteDelta,
   type TerrainMutationOp,
   type WorldMapLocationQuery,
   type WorldMapSnapshotAtTick,
 } from './map-bridge-contract';
 import { isWmsBaseMapGeometry } from './converter';
 import {
-  evaluateWorldAtTick,
+  evaluateWorldInternal,
+  getBaseMapLookup,
   type ResolvedActivityPin,
-  type ResolvedRoute,
   type ResolvedTerrainMutation,
   type ResolvedTerritoryControl,
 } from './evaluator';
-import { filterSnapshotForSpoilers } from './spoilers';
+import { selectVisibleSnapshotItems } from './spoilers';
 
 export interface DescribeLocationOptions {
   locale?: 'zh' | 'en';
   spoilers?: boolean;
   bindings?: MapBindingTable;
+}
+
+function cleanBriefText(value: string, maxLen = 64): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? ' ' : value[i];
+  }
+  const trimmed = out.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen)}…` : trimmed;
 }
 
 const DEFAULT_QUERY_RADIUS = 180;
@@ -138,7 +151,7 @@ function inferQueryWorldKey(
     }
     for (let i = 0; i < baseMaps.length; i++) {
       const bm = baseMaps[i];
-      if (bm.places.some((p) => p.placeId === query.placeId)) {
+      if (getBaseMapLookup(bm).placeById.has(query.placeId)) {
         return normalizeWorldKey(bm.worldKey);
       }
     }
@@ -146,7 +159,7 @@ function inferQueryWorldKey(
   if (query.regionId !== undefined) {
     for (let i = 0; i < baseMaps.length; i++) {
       const bm = baseMaps[i];
-      if (bm.regions.some((r) => r.regionId === query.regionId)) {
+      if (getBaseMapLookup(bm).regionById.has(query.regionId)) {
         return normalizeWorldKey(bm.worldKey);
       }
     }
@@ -235,12 +248,12 @@ function formatControlClauseEn(control: ResolvedTerritoryControl | undefined): s
   }
 }
 
-function formatRouteStatusZh(route: ResolvedRoute): string {
-  switch (route.status) {
+function formatRouteStatusZh(status: BridgeRouteStatus, progress: number): string {
+  switch (status) {
     case 'planned':
       return '规划中';
     case 'building':
-      return `修建中（${Math.round(route.progress * 100)}%）`;
+      return `修建中（${Math.round(progress * 100)}%）`;
     case 'active':
       return '畅通';
     case 'damaged':
@@ -252,12 +265,12 @@ function formatRouteStatusZh(route: ResolvedRoute): string {
   }
 }
 
-function formatRouteStatusEn(route: ResolvedRoute): string {
-  switch (route.status) {
+function formatRouteStatusEn(status: BridgeRouteStatus, progress: number): string {
+  switch (status) {
     case 'planned':
       return 'planned';
     case 'building':
-      return `under construction (${Math.round(route.progress * 100)}%)`;
+      return `under construction (${Math.round(progress * 100)}%)`;
     case 'active':
       return 'active';
     case 'damaged':
@@ -302,25 +315,256 @@ function mutationMatchesLocation(
   return false;
 }
 
-function routeMatchesLocation(
-  route: ResolvedRoute,
+interface CachedRouteBriefMeta {
+  routeWk: string;
+  wpCount: number;
+  firstX: number;
+  firstY: number;
+  lastX: number;
+  lastY: number;
+  midX: number;
+  midY: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  hasPlaceOverride: boolean;
+  placeIds: Set<string> | null;
+}
+
+const routeBriefMetaCache = new WeakMap<RouteDelta, CachedRouteBriefMeta>();
+
+function getRouteBriefMeta(route: RouteDelta): CachedRouteBriefMeta {
+  const wps = route.waypoints;
+  const wpCount = wps.length;
+  const firstWp = wpCount > 0 ? wps[0] : undefined;
+  const lastWp = wpCount > 0 ? wps[wpCount - 1] : undefined;
+  const midWp = wpCount > 2 ? wps[wpCount >> 1] : firstWp;
+  const firstX = firstWp ? firstWp.coord[0] : 0;
+  const firstY = firstWp ? firstWp.coord[1] : 0;
+  const lastX = lastWp ? lastWp.coord[0] : 0;
+  const lastY = lastWp ? lastWp.coord[1] : 0;
+  const midX = midWp ? midWp.coord[0] : 0;
+  const midY = midWp ? midWp.coord[1] : 0;
+
+  const cached = routeBriefMetaCache.get(route);
+  if (
+    cached &&
+    cached.wpCount === wpCount &&
+    cached.firstX === firstX &&
+    cached.firstY === firstY &&
+    cached.lastX === lastX &&
+    cached.lastY === lastY &&
+    cached.midX === midX &&
+    cached.midY === midY
+  ) {
+    return cached;
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let placeIds: Set<string> | null = null;
+  for (let w = 0; w < wpCount; w++) {
+    const wp = wps[w];
+    const cx = wp.coord[0];
+    const cy = wp.coord[1];
+    if (cx < minX) minX = cx;
+    if (cy < minY) minY = cy;
+    if (cx > maxX) maxX = cx;
+    if (cy > maxY) maxY = cy;
+    if (wp.placeId !== undefined) {
+      if (placeIds === null) placeIds = new Set<string>();
+      placeIds.add(wp.placeId);
+    }
+  }
+  const meta: CachedRouteBriefMeta = {
+    routeWk: normalizeWorldKey(route.worldKey),
+    wpCount,
+    firstX,
+    firstY,
+    lastX,
+    lastY,
+    midX,
+    midY,
+    minX,
+    minY,
+    maxX,
+    maxY,
+    hasPlaceOverride: placeIds !== null,
+    placeIds,
+  };
+  routeBriefMetaCache.set(route, meta);
+  return meta;
+}
+
+function matchLatestRouteDeltasZeroAlloc(
+  routes: readonly RouteDelta[],
+  activeWorldKey: string,
+  targetTick: number,
   resolvedPlaceId: string | undefined,
   anchorCoord: [number, number] | undefined,
   radius: number,
-): { matched: boolean; distance: number } {
-  if (
-    resolvedPlaceId !== undefined &&
-    route.waypoints.some((wp) => wp.placeId === resolvedPlaceId)
-  ) {
-    return { matched: true, distance: 0 };
-  }
-  if (anchorCoord && route.polyline.length > 0) {
-    const d = distanceToPolyline(anchorCoord, route.polyline);
-    if (d <= radius) {
-      return { matched: true, distance: d };
+  placeById: ReadonlyMap<string, BaseMapPlace> | undefined,
+  bindings: MapBindingTable | undefined,
+): Array<{ routeId: string; name: string; kind: BridgeRouteKind; status: BridgeRouteStatus; progress: number; distance: number }> {
+  if (routes.length === 0) return [];
+  const latestById = new Map<string, { route: RouteDelta; meta: CachedRouteBriefMeta; order: number }>();
+  for (let i = 0; i < routes.length; i++) {
+    const r = routes[i];
+    if (r.tick > targetTick) continue;
+    const meta = getRouteBriefMeta(r);
+    let touches = meta.routeWk === activeWorldKey || r.kind === 'cross_world_bridge';
+    if (!touches) {
+      const wps = r.waypoints;
+      for (let w = 0; w < wps.length; w++) {
+        const wwk = wps[w].worldKey;
+        if (wwk !== undefined && normalizeWorldKey(wwk) === activeWorldKey) {
+          touches = true;
+          break;
+        }
+      }
+    }
+    if (!touches) continue;
+    const existing = latestById.get(r.routeId);
+    if (
+      !existing ||
+      r.tick > existing.route.tick ||
+      (r.tick === existing.route.tick && i > existing.order)
+    ) {
+      latestById.set(r.routeId, { route: r, meta, order: i });
     }
   }
-  return { matched: false, distance: Infinity };
+
+  const placeBindings = bindings?.placeBindings;
+  const radiusSq = radius * radius;
+  const ax = anchorCoord ? anchorCoord[0] : 0;
+  const ay = anchorCoord ? anchorCoord[1] : 0;
+  const matched: Array<{
+    routeId: string;
+    name: string;
+    kind: BridgeRouteKind;
+    status: BridgeRouteStatus;
+    progress: number;
+    distance: number;
+  }> = [];
+
+  for (const { route, meta } of latestById.values()) {
+    if (route.removed === true || meta.wpCount === 0) continue;
+
+    const hitPlace =
+      resolvedPlaceId !== undefined && meta.placeIds !== null && meta.placeIds.has(resolvedPlaceId);
+
+    let distance = Infinity;
+    let isMatched = hitPlace;
+    if (hitPlace) {
+      distance = 0;
+    } else if (anchorCoord) {
+      // Whole-route AABB fast rejection when no placeId overrides can move coords
+      const canRejectByBBox =
+        !meta.hasPlaceOverride || (placeBindings === undefined && placeById === undefined);
+      if (
+        canRejectByBBox &&
+        (ax < meta.minX - radius ||
+          ax > meta.maxX + radius ||
+          ay < meta.minY - radius ||
+          ay > meta.maxY + radius)
+      ) {
+        continue;
+      }
+
+      const wps = route.waypoints;
+      const wpCount = meta.wpCount;
+      const routeWk = meta.routeWk;
+      let prevX = 0;
+      let prevY = 0;
+      let bestDistSq = Infinity;
+      for (let w = 0; w < wpCount; w++) {
+        const wp = wps[w];
+        let cx = wp.coord[0];
+        let cy = wp.coord[1];
+        if (wp.placeId !== undefined) {
+          const wpWk = wp.worldKey !== undefined ? normalizeWorldKey(wp.worldKey) : routeWk;
+          const b = placeBindings ? placeBindings[wp.placeId] : undefined;
+          if (b && (!b.worldKey || b.worldKey.trim().length === 0 || b.worldKey === wpWk)) {
+            cx = b.coord[0];
+            cy = b.coord[1];
+          } else {
+            const p = placeById?.get(wp.placeId);
+            if (p) {
+              cx = p.coord[0];
+              cy = p.coord[1];
+            }
+          }
+        }
+        if (w === 0) {
+          const dx = ax - cx;
+          const dy = ay - cy;
+          const dSq = dx * dx + dy * dy;
+          if (dSq < bestDistSq) bestDistSq = dSq;
+        } else {
+          // Fast segment AABB pre-rejection before exact segment distance
+          const minX = prevX < cx ? prevX : cx;
+          const maxX = prevX > cx ? prevX : cx;
+          const minY = prevY < cy ? prevY : cy;
+          const maxY = prevY > cy ? prevY : cy;
+          if (
+            ax >= minX - radius &&
+            ax <= maxX + radius &&
+            ay >= minY - radius &&
+            ay <= maxY + radius
+          ) {
+            const vx = cx - prevX;
+            const vy = cy - prevY;
+            const lenSq = vx * vx + vy * vy;
+            const t =
+              lenSq > 0
+                ? Math.max(0, Math.min(1, ((ax - prevX) * vx + (ay - prevY) * vy) / lenSq))
+                : 0;
+            const px = prevX + t * vx;
+            const py = prevY + t * vy;
+            const dx = ax - px;
+            const dy = ay - py;
+            const dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) bestDistSq = dSq;
+          }
+        }
+        prevX = cx;
+        prevY = cy;
+      }
+      if (bestDistSq <= radiusSq) {
+        isMatched = true;
+        distance = Math.sqrt(bestDistSq);
+      }
+    }
+
+    if (isMatched) {
+      const progress =
+        route.status === 'planned'
+          ? 0
+          : route.status === 'building'
+            ? Math.max(0, Math.min(1, route.progress ?? 0))
+            : route.progress !== undefined
+              ? Math.max(0, Math.min(1, route.progress))
+              : 1;
+      matched.push({
+        routeId: route.routeId,
+        name: route.name,
+        kind: route.kind,
+        status: route.status,
+        progress,
+        distance,
+      });
+    }
+  }
+
+  if (matched.length > 1) {
+    matched.sort(
+      (a, b) => a.distance - b.distance || a.routeId.localeCompare(b.routeId),
+    );
+  }
+  return matched.length > 3 ? matched.slice(0, 3) : matched;
 }
 
 function pinMatchesLocation(
@@ -361,18 +605,25 @@ export function describeLocationAtTick(
   const effectiveSpoilers = options?.spoilers ?? snapshot.spoilers;
   const bindings = options?.bindings;
 
-  // Hard anti-spoiler gate: MUST execute first before any spatial or semantic lookup
-  const safeSnapshot = filterSnapshotForSpoilers(snapshot, tick, effectiveSpoilers);
+  // Hard anti-spoiler gate: MUST execute first before any spatial or semantic lookup (zero redundant double-filter)
+  const safeSelected = selectVisibleSnapshotItems(snapshot, tick, effectiveSpoilers);
   const activeWorldKey = inferQueryWorldKey(baseMaps, query, bindings);
 
-  const evaluated = evaluateWorldAtTick(baseMaps, safeSnapshot, {
-    targetTick: tick,
-    spoilers: effectiveSpoilers,
-    activeWorldKey,
-    bindings,
-  });
+  const evaluated = evaluateWorldInternal(
+    baseMaps,
+    snapshot,
+    {
+      targetTick: tick,
+      spoilers: effectiveSpoilers,
+      activeWorldKey,
+      bindings,
+    },
+    safeSelected,
+    true,
+  );
 
   const baseMap = evaluated.baseMap;
+  const baseLookup = baseMap ? getBaseMapLookup(baseMap) : null;
   const radius =
     query.radius !== undefined && Number.isFinite(query.radius) && query.radius > 0
       ? query.radius
@@ -391,7 +642,7 @@ export function describeLocationAtTick(
     const bindingMatches =
       binding !== undefined &&
       (binding.worldKey === undefined || binding.worldKey === activeWorldKey);
-    const basePlace = baseMap?.places.find((p) => p.placeId === resolvedPlaceId);
+    const basePlace = baseLookup?.placeById.get(resolvedPlaceId);
 
     placeName = (bindingMatches ? binding?.label : undefined) ?? basePlace?.name;
     if (!anchorCoord) {
@@ -408,7 +659,7 @@ export function describeLocationAtTick(
   }
 
   if (resolvedRegionId !== undefined) {
-    const reg = baseMap?.regions.find((r) => r.regionId === resolvedRegionId);
+    const reg = baseLookup?.regionById.get(resolvedRegionId);
     regionName = reg?.name ?? evaluated.territoryByRegionId[resolvedRegionId]?.regionName;
     if (!anchorCoord && reg) {
       anchorCoord = [reg.center[0], reg.center[1]];
@@ -440,7 +691,7 @@ export function describeLocationAtTick(
         resolvedPlaceId !== undefined ? radius * 1.5 : radius,
       );
       if (resolvedRegionId !== undefined) {
-        const reg = baseMap?.regions.find((r) => r.regionId === resolvedRegionId);
+        const reg = baseLookup?.regionById.get(resolvedRegionId);
         regionName = reg?.name ?? evaluated.territoryByRegionId[resolvedRegionId]?.regionName;
       }
     }
@@ -476,8 +727,8 @@ export function describeLocationAtTick(
   const clockPrefix =
     evaluated.clockLabel && evaluated.clockLabel.trim().length > 0
       ? locale === 'en'
-        ? `[${evaluated.clockLabel.trim()}] `
-        : `【${evaluated.clockLabel.trim()}】`
+        ? `[${cleanBriefText(evaluated.clockLabel, 48)}] `
+        : `【${cleanBriefText(evaluated.clockLabel, 48)}】`
       : '';
 
   const sentences: string[] = [];
@@ -487,31 +738,36 @@ export function describeLocationAtTick(
     sentences.push(`${clockPrefix}${locationLabel}${formatControlClauseZh(control)}。`);
   }
 
-  // 2. Sentence 2: Nearby Terrain Mutations + Nearby Routes
+  // 2. Sentence 2: Nearby Terrain Mutations (sorted newest tick first, deterministic ID tie-break) + Nearby Routes
   const matchedMutations = evaluated.activeTerrainMutations
     .filter((m) => mutationMatchesLocation(m, resolvedRegionId, anchorCoord, radius))
-    .slice(-3)
-    .reverse();
+    .sort((a, b) => b.tick - a.tick || a.id.localeCompare(b.id))
+    .slice(0, 3);
 
-  const matchedRoutes = evaluated.routes
-    .map((r) => ({ route: r, ...routeMatchesLocation(r, resolvedPlaceId, anchorCoord, radius) }))
-    .filter((entry) => entry.matched)
-    .sort((a, b) => a.distance - b.distance)
-    .slice(0, 3)
-    .map((entry) => entry.route);
+  const matchedRoutes = matchLatestRouteDeltasZeroAlloc(
+    safeSelected.routes,
+    activeWorldKey,
+    Number.isFinite(tick) ? tick : 0,
+    resolvedPlaceId,
+    anchorCoord,
+    radius,
+    baseLookup?.placeById,
+    bindings,
+  );
 
   const envClauses: string[] = [];
   if (matchedMutations.length > 0) {
     if (locale === 'en') {
       const items = matchedMutations.map((m) => {
-        const opText = TERRAIN_OP_LABELS_EN[m.op];
-        return m.label.trim().length > 0 ? `${opText} "${m.label.trim()}"` : opText;
+        const opText = TERRAIN_OP_LABELS_EN[m.op] ?? 'terrain change';
+        const trimmedLabel = cleanBriefText(m.label ?? '', 48);
+        return trimmedLabel.length > 0 ? `${opText} "${trimmedLabel}"` : opText;
       });
       envClauses.push(`Nearby terrain changes: ${items.join(', ')}`);
     } else {
       const items = matchedMutations.map((m) => {
-        const opText = TERRAIN_OP_LABELS_ZH[m.op];
-        const trimmedLabel = m.label.trim();
+        const opText = TERRAIN_OP_LABELS_ZH[m.op] ?? '地形变动';
+        const trimmedLabel = cleanBriefText(m.label ?? '', 48);
         if (trimmedLabel.length === 0) return opText;
         return trimmedLabel.includes(opText) ? `「${trimmedLabel}」` : `${opText}「${trimmedLabel}」`;
       });
@@ -522,16 +778,16 @@ export function describeLocationAtTick(
   if (matchedRoutes.length > 0) {
     if (locale === 'en') {
       const items = matchedRoutes.map((r) => {
-        const kindLabel = ROUTE_KIND_LABELS_EN[r.kind];
-        const statusLabel = formatRouteStatusEn(r);
-        return `${r.name} (${kindLabel}, ${statusLabel})`;
+        const kindLabel = ROUTE_KIND_LABELS_EN[r.kind] ?? 'route';
+        const statusLabel = formatRouteStatusEn(r.status, r.progress);
+        return `${cleanBriefText(r.name, 48)} (${kindLabel}, ${statusLabel})`;
       });
       envClauses.push(`Nearby routes: ${items.join(', ')}`);
     } else {
       const items = matchedRoutes.map((r) => {
-        const kindLabel = ROUTE_KIND_LABELS_ZH[r.kind];
-        const statusLabel = formatRouteStatusZh(r);
-        return `${r.name}（${kindLabel}·${statusLabel}）`;
+        const kindLabel = ROUTE_KIND_LABELS_ZH[r.kind] ?? '线路';
+        const statusLabel = formatRouteStatusZh(r.status, r.progress);
+        return `${cleanBriefText(r.name, 48)}（${kindLabel}·${statusLabel}）`;
       });
       envClauses.push(`周边线路：${items.join('、')}`);
     }
@@ -550,16 +806,17 @@ export function describeLocationAtTick(
       (a, b) =>
         b.importance - a.importance ||
         PIN_KIND_PRIORITY[b.kind] - PIN_KIND_PRIORITY[a.kind] ||
-        a.tickLo - b.tickLo,
+        a.tickLo - b.tickLo ||
+        a.pinId.localeCompare(b.pinId),
     )
     .slice(0, 3);
 
   if (matchedPins.length > 0) {
     if (locale === 'en') {
-      const items = matchedPins.map((p) => `${PIN_KIND_LABELS_EN[p.kind]} "${p.title}"`);
+      const items = matchedPins.map((p) => `${PIN_KIND_LABELS_EN[p.kind] ?? 'event'} "${cleanBriefText(p.title, 48)}"`);
       sentences.push(`Active developments: ${items.join(', ')}.`);
     } else {
-      const items = matchedPins.map((p) => `${PIN_KIND_LABELS_ZH[p.kind]}「${p.title}」`);
+      const items = matchedPins.map((p) => `${PIN_KIND_LABELS_ZH[p.kind] ?? '事件'}「${cleanBriefText(p.title, 48)}」`);
       sentences.push(`当前正发生${items.join('、')}。`);
     }
   }

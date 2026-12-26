@@ -123,7 +123,8 @@ export function createPrng(seed: string): Prng {
     return copy;
   };
 
-  const fork = (domain: string): Prng => createPrng(`${normalizedSeed}::${domain}`);
+  const fork = (domain: string): Prng =>
+    createPrng(`${normalizedSeed.length}:${normalizedSeed}::${domain}`);
 
   return {
     seed: normalizedSeed,

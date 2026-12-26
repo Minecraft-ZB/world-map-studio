@@ -50,22 +50,29 @@ import {
   type WorldTimeline,
 } from './types';
 
+import {
+  UNSAFE_OBJECT_KEYS,
+  isSafeAssetUrl,
+  isSafePreviewUrl,
+  isUnsafeObjectKey,
+  sanitizeUnsafeObject,
+  type SanitizeResult,
+} from './sanitize';
+
+export {
+  UNSAFE_OBJECT_KEYS,
+  isSafeAssetUrl,
+  isSafePreviewUrl,
+  isUnsafeObjectKey,
+  sanitizeUnsafeObject,
+  type SanitizeResult,
+};
+
 /* -------------------------------------------------------------------------- */
 /* 1. Prototype Pollution Sanitization & Security Helpers                     */
 /* -------------------------------------------------------------------------- */
 
-const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export const MAX_DOCUMENT_JSON_BYTES = 20 * 1024 * 1024; // 20 MB DoS guard for light-shell JSON
-const SAFE_DATA_IMAGE_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
-const SAFE_HTTP_OR_RELATIVE_URL_REGEX = /^(https?:\/\/|\/|\.\.?\/)/i;
-const SAFE_BLOB_PREVIEW_URL_REGEX = /^blob:(?:https?:\/\/|null\/|nodedata:)[^\s<>"']+$/i;
-const DANGEROUS_SCHEME_REGEX =
-  /^\s*(javascript|vbscript|data:text\/html|data:application\/|data:image\/svg\+xml)/i;
-
-export interface SanitizeResult<T = unknown> {
-  value: T;
-  strippedPaths: string[];
-}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -73,61 +80,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   }
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-/**
- * Deeply clones an arbitrary parsed value while stripping any own
- * `__proto__`, `constructor`, or `prototype` keys at every nesting depth.
- */
-export function sanitizeUnsafeObject<T = unknown>(input: T): SanitizeResult<T> {
-  const strippedPaths: string[] = [];
-
-  const walk = (node: unknown, currentPath: string): unknown => {
-    if (Array.isArray(node)) {
-      return node.map((item, idx) => walk(item, `${currentPath}[${idx}]`));
-    }
-    if (isPlainRecord(node)) {
-      const clean: Record<string, unknown> = {};
-      for (const key of Object.getOwnPropertyNames(node)) {
-        const nextPath = currentPath ? `${currentPath}.${key}` : key;
-        if (UNSAFE_OBJECT_KEYS.has(key)) {
-          strippedPaths.push(nextPath);
-          continue;
-        }
-        const descriptor = Object.getOwnPropertyDescriptor(node, key);
-        if (!descriptor || !descriptor.enumerable) {
-          continue;
-        }
-        Object.defineProperty(clean, key, {
-          value: walk(descriptor.value, nextPath),
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-      return clean;
-    }
-    return node;
-  };
-
-  return {
-    value: walk(input, '') as T,
-    strippedPaths,
-  };
-}
-
-export function isSafeAssetUrl(url: string): boolean {
-  if (DANGEROUS_SCHEME_REGEX.test(url)) {
-    return false;
-  }
-  return SAFE_DATA_IMAGE_URL_REGEX.test(url) || SAFE_HTTP_OR_RELATIVE_URL_REGEX.test(url);
-}
-
-function isSafePreviewUrl(url: string): boolean {
-  if (DANGEROUS_SCHEME_REGEX.test(url)) {
-    return false;
-  }
-  return isSafeAssetUrl(url) || SAFE_BLOB_PREVIEW_URL_REGEX.test(url);
 }
 
 function utf8ByteLength(text: string): number {
@@ -166,6 +118,20 @@ function measureInlineDataUrlBytes(rawDoc: Record<string, unknown>): number {
     view.backdrop.previewUrl.startsWith('data:')
   ) {
     total += view.backdrop.previewUrl.length;
+  }
+  const zLayers = rawDoc.zLayers;
+  if (Array.isArray(zLayers)) {
+    for (let i = 0; i < zLayers.length; i += 1) {
+      const zl = zLayers[i];
+      if (
+        isPlainRecord(zl) &&
+        isPlainRecord(zl.backdrop) &&
+        typeof zl.backdrop.previewUrl === 'string' &&
+        zl.backdrop.previewUrl.startsWith('data:')
+      ) {
+        total += zl.backdrop.previewUrl.length;
+      }
+    }
   }
   return total;
 }
@@ -418,6 +384,7 @@ const routeEntitySchema = z
     fromId: z.string().nullable().optional(),
     toId: z.string().nullable().optional(),
     waypoints: z.array(vec2Schema).min(2),
+    progress: finiteNumber.min(0).max(1).optional(),
     summary: z.string().optional(),
     source: entitySourceSchema,
     locked: z.boolean().optional(),
@@ -1011,7 +978,158 @@ function formatZodIssues(error: z.ZodError): ValidationIssue[] {
 }
 
 function deepCloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown): unknown => {
+    if (node === null || typeof node !== 'object') {
+      return node;
+    }
+    if (seen.has(node)) {
+      return undefined;
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        return node.map((item) => walk(item));
+      }
+      if (isPlainRecord(node)) {
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(node)) {
+          const val = node[key];
+          if (val !== undefined) {
+            out[key] = walk(val);
+          }
+        }
+        return out;
+      }
+      return node;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  return walk(value) as T;
+}
+
+function isValidReservedStreetLayoutShape(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  return (
+    typeof raw.settlementKind === 'string' &&
+    (raw.style === 'walled_city' ||
+      raw.style === 'port_city' ||
+      raw.style === 'rural_village') &&
+    Array.isArray(raw.waterFeatures) &&
+    Array.isArray(raw.streets) &&
+    Array.isArray(raw.blocks)
+  );
+}
+
+function isStreetLayoutRefShape(raw: unknown): boolean {
+  return (
+    isPlainRecord(raw) &&
+    typeof raw.$refLayer === 'string' &&
+    raw.$refLayer.length > 0
+  );
+}
+
+function sanitizeReservedExtensions(
+  doc: MapDocumentV1,
+  warnings: ValidationIssue[],
+): void {
+  const exts = doc.extensions;
+  if (!isPlainRecord(exts)) return;
+
+  if (Object.hasOwn(exts, 'wms.streetLayout')) {
+    const raw = exts['wms.streetLayout'];
+    if (!isValidReservedStreetLayoutShape(raw) && !isStreetLayoutRefShape(raw)) {
+      delete exts['wms.streetLayout'];
+      warnings.push({
+        path: 'extensions.wms.streetLayout',
+        code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+        severity: 'warning',
+        message: '检测到损坏的 wms.streetLayout 扩展数据，已安全剥离以避免渲染崩溃。',
+      });
+    }
+  }
+
+  if (Object.hasOwn(exts, 'wms.streetLayoutsByLayer')) {
+    const rawMap = exts['wms.streetLayoutsByLayer'];
+    if (!isPlainRecord(rawMap)) {
+      delete exts['wms.streetLayoutsByLayer'];
+      warnings.push({
+        path: 'extensions.wms.streetLayoutsByLayer',
+        code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+        severity: 'warning',
+        message: '检测到损坏的 wms.streetLayoutsByLayer 扩展数据，已安全剥离。',
+      });
+    } else {
+      for (const layerId of Object.keys(rawMap)) {
+        const entry = rawMap[layerId];
+        if (!isValidReservedStreetLayoutShape(entry) && !isStreetLayoutRefShape(entry)) {
+          delete rawMap[layerId];
+          warnings.push({
+            path: `extensions.wms.streetLayoutsByLayer.${layerId}`,
+            code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+            severity: 'warning',
+            message: `图层 "${layerId}" 的街道布局数据损坏，已安全剥离。`,
+          });
+        }
+      }
+    }
+  }
+
+  if (Object.hasOwn(exts, 'wms.cityBlueprint')) {
+    const bp = exts['wms.cityBlueprint'];
+    if (
+      !isPlainRecord(bp) ||
+      typeof bp.stackMode !== 'string' ||
+      !Array.isArray(bp.tiers) ||
+      !Array.isArray(bp.landmarks) ||
+      !Array.isArray(bp.namedStreets)
+    ) {
+      delete exts['wms.cityBlueprint'];
+      warnings.push({
+        path: 'extensions.wms.cityBlueprint',
+        code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+        severity: 'warning',
+        message: '检测到损坏的 wms.cityBlueprint 扩展数据，已安全剥离。',
+      });
+    }
+  }
+
+  if (Object.hasOwn(exts, 'wms.geography')) {
+    const geo = exts['wms.geography'];
+    if (!isPlainRecord(geo)) {
+      delete exts['wms.geography'];
+      warnings.push({
+        path: 'extensions.wms.geography',
+        code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+        severity: 'warning',
+        message: '检测到损坏的 wms.geography 扩展数据，已安全剥离。',
+      });
+    } else {
+      if (geo.rivers !== undefined && !Array.isArray(geo.rivers)) {
+        delete geo.rivers;
+        warnings.push({
+          path: 'extensions.wms.geography.rivers',
+          code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+          severity: 'warning',
+          message: '检测到损坏的 wms.geography.rivers，已剥离。',
+        });
+      }
+      if (geo.lakes !== undefined && !Array.isArray(geo.lakes)) {
+        delete geo.lakes;
+        warnings.push({
+          path: 'extensions.wms.geography.lakes',
+          code: 'INVALID_RESERVED_EXTENSION_STRIPPED',
+          severity: 'warning',
+          message: '检测到损坏的 wms.geography.lakes，已剥离。',
+        });
+      }
+    }
+  }
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function buildDefaultTimeline(
@@ -1070,6 +1188,11 @@ export function migrateDocument(raw: unknown): {
   if (isPlainRecord(copy.view) && isPlainRecord(copy.view.layerVisibility)) {
     const defaults = createDefaultLayerVisibility();
     const merged: LayerVisibility = { ...defaults };
+    for (const [k, v] of Object.entries(copy.view.layerVisibility)) {
+      if (typeof v === 'boolean') {
+        (merged as Record<string, boolean>)[k] = v;
+      }
+    }
     for (const layerId of ALL_LAYER_IDS) {
       const candidate = copy.view.layerVisibility[layerId];
       if (typeof candidate === 'boolean') {
@@ -1243,10 +1366,26 @@ export function validateDocument(input: unknown): DocumentValidationResult {
     (data.timeline as WorldTimeline | undefined) ??
     buildDefaultTimeline(data.overrides, data.layers, data.meta.createdAt);
 
+  const activeValid =
+    timeline.activeSnapshotId === 'base' ||
+    timeline.activeSnapshotId === timeline.base.id ||
+    timeline.snapshots.some((s) => s.id === timeline.activeSnapshotId);
+  if (!activeValid) {
+    warnings.push({
+      path: 'timeline.activeSnapshotId',
+      code: 'ACTIVE_SNAPSHOT_FALLBACK',
+      severity: 'warning',
+      message: `活跃快照 "${timeline.activeSnapshotId}" 不存在，已自动回退至 "${timeline.base.id}"。`,
+    });
+    timeline.activeSnapshotId = timeline.base.id;
+  }
+
   const document: MapDocumentV1 = {
     ...(data as Omit<MapDocumentV1, 'timeline'>),
     timeline,
   };
+
+  sanitizeReservedExtensions(document, warnings);
 
   return {
     ok: true,
@@ -1500,6 +1639,45 @@ export function validateAtlasManifest(rawInput: unknown): AtlasManifestValidatio
     };
   }
 
+  if (data.nodes[data.rootNodeId].parentNodeId !== null) {
+    return {
+      ok: false,
+      warnings,
+      errors: [
+        {
+          path: `nodes.${data.rootNodeId}.parentNodeId`,
+          code: 'ROOT_HAS_PARENT',
+          severity: 'error',
+          message: `图谱根节点 "${data.rootNodeId}" 的 parentNodeId 必须为 null。`,
+        },
+      ],
+    };
+  }
+
+  // Detect any parentNodeId cycle (e.g. A -> B -> A)
+  for (const startKey of Object.keys(data.nodes)) {
+    const visited = new Set<string>();
+    let curr: string | null = startKey;
+    while (curr !== null && Object.prototype.hasOwnProperty.call(data.nodes, curr)) {
+      if (visited.has(curr)) {
+        return {
+          ok: false,
+          warnings,
+          errors: [
+            {
+              path: `nodes.${curr}.parentNodeId`,
+              code: 'CYCLIC_PARENT_NODE',
+              severity: 'error',
+              message: `图谱清单存在循环父子引用（涉及节点 "${curr}"），已拒绝加载。`,
+            },
+          ],
+        };
+      }
+      visited.add(curr);
+      curr = data.nodes[curr].parentNodeId;
+    }
+  }
+
   let activeNodeId = data.activeNodeId;
   if (!Object.prototype.hasOwnProperty.call(data.nodes, activeNodeId)) {
     warnings.push({
@@ -1612,7 +1790,7 @@ function sortObjectKeysDeep<T>(value: T): T {
   }
   if (isPlainRecord(value)) {
     const out: Record<string, unknown> = {};
-    const keys = Object.keys(value).sort((a, b) => a.localeCompare(b));
+    const keys = Object.keys(value).sort(compareCodeUnits);
     for (const key of keys) {
       const child = value[key];
       if (child === undefined) {
@@ -1626,7 +1804,7 @@ function sortObjectKeysDeep<T>(value: T): T {
 }
 
 function sortById<T extends { id: string }>(items: readonly T[]): T[] {
-  return [...items].sort((a, b) => a.id.localeCompare(b.id));
+  return [...items].sort((a, b) => compareCodeUnits(a.id, b.id));
 }
 
 function canonicalizeLayers(layers: MapDocumentV1['layers']): MapDocumentV1['layers'] {
@@ -1658,8 +1836,8 @@ export function canonicalizeDocument(doc: MapDocumentV1): MapDocumentV1 {
   if (Array.isArray(cloned.verticalPortals)) {
     cloned.verticalPortals = sortById(cloned.verticalPortals);
   }
-  cloned.extensionsUsed = Array.from(new Set(cloned.extensionsUsed)).sort((a, b) =>
-    a.localeCompare(b),
+  cloned.extensionsUsed = Array.from(new Set(cloned.extensionsUsed)).sort(
+    compareCodeUnits,
   );
   cloned.timeline = {
     ...cloned.timeline,

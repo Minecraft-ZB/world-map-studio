@@ -28,8 +28,8 @@ export function ToastBanner({
   const iconClass =
     toast.tone === 'error'
       ? 'text-[var(--wms-danger)]'
-      : toast.tone === 'success'
-        ? 'text-[var(--wms-accent)]'
+      : toast.tone === 'warning'
+        ? 'text-[var(--wms-warning)]'
         : 'text-[var(--wms-accent)]';
 
   return (
@@ -37,7 +37,7 @@ export function ToastBanner({
       role="status"
       aria-live="polite"
       data-offset-breadcrumb={offsetForBreadcrumb ? 'true' : 'false'}
-      className="pointer-events-none fixed bottom-20 left-4 z-40 flex max-w-[calc(100vw-2rem)] justify-start sm:bottom-24 sm:left-5 sm:max-w-md"
+      className="pointer-events-none fixed bottom-[156px] left-4 z-[60] flex max-w-[calc(100vw-2rem)] justify-start sm:bottom-24 sm:left-5 sm:max-w-md md:bottom-[72px] md:left-[72px]"
     >
       <div className="wms-glass-elevated pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl py-2 pl-3 pr-2 text-[13px] text-[var(--wms-text)] sm:max-w-md sm:rounded-full sm:pl-3.5">
         <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />

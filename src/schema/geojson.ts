@@ -65,15 +65,22 @@ function resolveProjectionBounds(
   return doc.coordinateSystem.geoProjection.bounds;
 }
 
+function clampCoord(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return value < min ? min : value > max ? max : value;
+}
+
 function projectPoint(
   point: Vec2,
   width: number,
   height: number,
   bounds: BBox,
 ): GeoJsonPosition {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 1;
   const [west, south, east, north] = bounds;
-  const lon = west + (point[0] / width) * (east - west);
-  const lat = north - (point[1] / height) * (north - south);
+  const lon = clampCoord(west + (point[0] / safeW) * (east - west), -180, 180);
+  const lat = clampCoord(north - (point[1] / safeH) * (north - south), -90, 90);
   return [roundCoord(lon), roundCoord(lat)];
 }
 
@@ -132,7 +139,7 @@ function projectPolygonRings(
         idx > 0,
       ),
     )
-    .filter((ring) => ring.length >= 4);
+    .filter((ring) => ring.length >= 4 && Math.abs(signedRingArea2(ring)) > 1e-12);
 }
 
 function extendBBox(bbox: [number, number, number, number], pt: GeoJsonPosition): void {
@@ -442,6 +449,25 @@ export function exportToGeoJSON(
         geometry,
         properties: props,
       });
+    }
+  }
+
+  const localScaleMeta =
+    doc.scaleKind && doc.scaleKind !== 'world'
+      ? {
+          scaleKind: doc.scaleKind,
+          units: doc.coordinateSystem.scale.units,
+          unitsPerLogicalUnit: doc.coordinateSystem.scale.unitsPerLogicalUnit,
+          width,
+          height,
+        }
+      : undefined;
+
+  if (localScaleMeta) {
+    for (const feature of features) {
+      if (feature.properties.localScale === undefined) {
+        feature.properties.localScale = localScaleMeta;
+      }
     }
   }
 

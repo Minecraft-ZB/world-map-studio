@@ -8,6 +8,8 @@
 
 import type { AssetAdapter, AssetRef } from '../schema';
 import { StorageAdapterError } from './errors';
+import { inspectImageBlobHeader } from './imageTilePyramid';
+import { computeBlobHash } from './indexedDbStorage';
 
 export const ALLOWED_ASSET_MIME_TYPES = new Set([
   'image/png',
@@ -29,15 +31,6 @@ interface StoredAssetEntry {
   ref: AssetRef;
   blob: Blob;
   objectUrl?: string;
-}
-
-function fnv1aHex(bytes: Uint8Array): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i += 1) {
-    hash ^= bytes[i];
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -81,27 +74,26 @@ export class MemoryAssetAdapter implements AssetAdapter {
       );
     }
 
-    const mimeType = (file.type || 'image/png').toLowerCase().trim();
-    if (!ALLOWED_ASSET_MIME_TYPES.has(mimeType)) {
+    const header = await inspectImageBlobHeader(file);
+    const declaredMime = (file.type || '').toLowerCase().split(';')[0].trim();
+    const mimeType = header?.mimeType || declaredMime;
+    if (!mimeType || !ALLOWED_ASSET_MIME_TYPES.has(mimeType)) {
       throw new StorageAdapterError(
         'INVALID_ASSET',
-        `不支持的资源 MIME 类型 "${mimeType}"，仅允许安全位图格式（PNG/JPEG/WebP/GIF）。`,
+        `不支持的资源 MIME 类型 "${mimeType || 'unknown'}"，仅允许安全位图格式（PNG/JPEG/WebP/GIF）。`,
       );
     }
 
-    const buffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-    const hash = `fnv1a_${fnv1aHex(bytes)}_${bytes.length}`;
-
+    const hash = await computeBlobHash(file);
     this.counter += 1;
-    const id = `asset_${this.counter}_${fnv1aHex(bytes)}`;
+    const id = `asset_${this.counter}_${hash.slice(0, 12)}`;
 
     const ref: AssetRef = {
       id,
       mimeType,
       filename: meta?.filename,
       purpose: meta?.purpose ?? 'overlay',
-      size: bytes.length,
+      size: file.size,
       hash,
     };
 

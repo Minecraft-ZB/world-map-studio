@@ -7,7 +7,7 @@
  * NEVER split on delimiters (e.g. `::`, `:`, `.`, `/`, `-`) and NEVER coerce to numbers.
  */
 
-import { sanitizeUnsafeObject } from '../schema/validate';
+import { sanitizeUnsafeObject } from '../schema/sanitize';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Canonical Enumerations & Constants                                      */
@@ -146,6 +146,8 @@ export interface MapFactionInfo {
   scaleTier?: OrgScaleTier;
   scaleWeight?: number;
   dissolved?: boolean;
+  foundedAtTick?: number;
+  dissolvedAtTick?: number;
   territoryIds?: string[];
 }
 
@@ -178,6 +180,7 @@ export interface RouteDelta {
   waypoints: RouteWaypoint[];
   status: BridgeRouteStatus;
   progress?: number;
+  removed?: boolean;
   controllerOrgId?: string;
   sourceOccurrenceId?: string;
   visibility?: MapVisibility;
@@ -413,6 +416,19 @@ export type BridgeValidationResult<T> =
 
 const RESERVED_UNSAFE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_OPAQUE_ID_LENGTH = 512;
+const MAX_HIGHLIGHTED_IDS = 500;
+const MAX_WAYPOINTS_PER_ROUTE = 2000;
+const SAFE_COLOR_REGEX =
+  /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg|rad|turn)?\s*,\s*\d{1,3}(?:\.\d+)?%\s*,\s*\d{1,3}(?:\.\d+)?%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-zA-Z]{3,20})$/;
+const MAX_ABS_COORD = 1e7;
+
+export function isSafeCssColor(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return false;
+  if (/^(?:javascript|vbscript|expression|url)/i.test(trimmed)) return false;
+  return SAFE_COLOR_REGEX.test(trimmed);
+}
 
 const ORG_SCALE_TIER_SET: ReadonlySet<string> = new Set(ALL_ORG_SCALE_TIERS);
 const MAP_VISIBILITY_SET: ReadonlySet<string> = new Set(ALL_MAP_VISIBILITIES);
@@ -449,7 +465,9 @@ function isCoordTuple(value: unknown): value is [number, number] {
     Array.isArray(value) &&
     value.length === 2 &&
     isFiniteNumber(value[0]) &&
-    isFiniteNumber(value[1])
+    isFiniteNumber(value[1]) &&
+    Math.abs(value[0]) <= MAX_ABS_COORD &&
+    Math.abs(value[1]) <= MAX_ABS_COORD
   );
 }
 
@@ -899,8 +917,16 @@ export function validateSnapshotAtTick(
         errors.push({ path: `${basePath}.name`, code: 'INVALID_NAME', message: 'Faction name must be a non-empty string.' });
         continue;
       }
-      if (item.color !== undefined && typeof item.color !== 'string') {
-        errors.push({ path: `${basePath}.color`, code: 'INVALID_COLOR', message: 'Faction color must be a string.' });
+      if (item.color !== undefined && !isSafeCssColor(item.color)) {
+        errors.push({ path: `${basePath}.color`, code: 'INVALID_COLOR', message: 'Faction color must be a safe CSS color string.' });
+        continue;
+      }
+      if (item.foundedAtTick !== undefined && !isFiniteNumber(item.foundedAtTick)) {
+        errors.push({ path: `${basePath}.foundedAtTick`, code: 'INVALID_TICK', message: 'foundedAtTick must be a finite number.' });
+        continue;
+      }
+      if (item.dissolvedAtTick !== undefined && !isFiniteNumber(item.dissolvedAtTick)) {
+        errors.push({ path: `${basePath}.dissolvedAtTick`, code: 'INVALID_TICK', message: 'dissolvedAtTick must be a finite number.' });
         continue;
       }
       if (
@@ -947,6 +973,8 @@ export function validateSnapshotAtTick(
       if (item.scaleTier !== undefined) faction.scaleTier = item.scaleTier as OrgScaleTier;
       if (item.scaleWeight !== undefined) faction.scaleWeight = item.scaleWeight;
       if (item.dissolved !== undefined) faction.dissolved = item.dissolved;
+      if (item.foundedAtTick !== undefined) faction.foundedAtTick = item.foundedAtTick;
+      if (item.dissolvedAtTick !== undefined) faction.dissolvedAtTick = item.dissolvedAtTick;
       if (territoryIds !== undefined) faction.territoryIds = territoryIds;
       factions.push(faction);
     }
@@ -1219,8 +1247,12 @@ export function validateSnapshotAtTick(
         });
         continue;
       }
-      if (!Array.isArray(item.waypoints)) {
-        errors.push({ path: `${basePath}.waypoints`, code: 'INVALID_WAYPOINTS', message: 'waypoints must be an array.' });
+      if (!Array.isArray(item.waypoints) || item.waypoints.length > MAX_WAYPOINTS_PER_ROUTE) {
+        errors.push({ path: `${basePath}.waypoints`, code: 'INVALID_WAYPOINTS', message: `waypoints must be an array with at most ${MAX_WAYPOINTS_PER_ROUTE} entries.` });
+        continue;
+      }
+      if (item.removed !== true && item.waypoints.length < 2) {
+        errors.push({ path: `${basePath}.waypoints`, code: 'INVALID_WAYPOINTS', message: 'Active/non-removed route must contain at least 2 waypoints.' });
         continue;
       }
       const waypoints: RouteWaypoint[] = [];
@@ -1255,8 +1287,12 @@ export function validateSnapshotAtTick(
       }
       if (!wpValid) continue;
 
-      if (item.progress !== undefined && !isFiniteNumber(item.progress)) {
-        errors.push({ path: `${basePath}.progress`, code: 'INVALID_NUMBER', message: 'progress must be a finite number.' });
+      if (item.progress !== undefined && (!isFiniteNumber(item.progress) || item.progress < 0 || item.progress > 1)) {
+        errors.push({ path: `${basePath}.progress`, code: 'INVALID_NUMBER', message: 'progress must be a finite number in [0, 1].' });
+        continue;
+      }
+      if (item.removed !== undefined && typeof item.removed !== 'boolean') {
+        errors.push({ path: `${basePath}.removed`, code: 'INVALID_BOOLEAN', message: 'removed must be a boolean.' });
         continue;
       }
       if (item.controllerOrgId !== undefined && !isOpaqueIdValid(item.controllerOrgId)) {
@@ -1285,6 +1321,7 @@ export function validateSnapshotAtTick(
       };
       if (item.worldKey !== undefined) route.worldKey = item.worldKey;
       if (item.progress !== undefined) route.progress = item.progress;
+      if (item.removed !== undefined) route.removed = item.removed;
       if (item.controllerOrgId !== undefined) route.controllerOrgId = item.controllerOrgId;
       if (item.sourceOccurrenceId !== undefined) route.sourceOccurrenceId = item.sourceOccurrenceId;
       if (visibility !== undefined) route.visibility = visibility;
@@ -1419,12 +1456,13 @@ export function validateSnapshotAtTick(
   if (raw.highlightedEntityIds !== undefined) {
     if (
       !Array.isArray(raw.highlightedEntityIds) ||
+      raw.highlightedEntityIds.length > MAX_HIGHLIGHTED_IDS ||
       !raw.highlightedEntityIds.every((eid) => isOpaqueIdValid(eid))
     ) {
       errors.push({
         path: 'highlightedEntityIds',
         code: 'INVALID_OPAQUE_ID',
-        message: 'highlightedEntityIds must be an array of valid opaque strings.',
+        message: `highlightedEntityIds must be an array of at most ${MAX_HIGHLIGHTED_IDS} valid opaque strings.`,
       });
     } else {
       highlightedEntityIds = [...raw.highlightedEntityIds];

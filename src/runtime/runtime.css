@@ -8,24 +8,25 @@
  */
 
 .wm-root {
-  --wm-bg: #070e18;
-  --wm-surface: rgba(13, 21, 34, 0.88);
-  --wm-surface-solid: #111b2c;
-  --wm-surface-hover: rgba(30, 45, 68, 0.92);
-  --wm-border: rgba(148, 163, 184, 0.24);
-  --wm-border-strong: rgba(56, 189, 248, 0.55);
-  --wm-text: #eef2f7;
+  --wm-bg: #0f141b;
+  --wm-surface: rgba(19, 26, 36, 0.92);
+  --wm-surface-solid: #1b2432;
+  --wm-surface-hover: rgba(45, 59, 78, 0.85);
+  --wm-border: #2d3b4e;
+  --wm-border-strong: rgba(56, 189, 248, 0.58);
+  --wm-text: #e2e8f0;
   --wm-text-muted: #94a3b8;
-  --wm-accent: #38bdf8;
-  --wm-accent-fg: #071320;
-  --wm-accent-soft: rgba(56, 189, 248, 0.16);
+  --wm-accent: #e5a93c;
+  --wm-accent-fg: #2a1800;
+  --wm-accent-soft: rgba(229, 169, 60, 0.16);
+  --wm-accent-2: #38bdf8;
   --wm-warn: #f59e0b;
   --wm-danger: #f43f5e;
   --wm-success: #34d399;
-  --wm-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  --wm-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
   --wm-radius: 10px;
-  --wm-font: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --wm-mono: 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
+  --wm-font: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --wm-mono: 'Source Code Pro', 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
 
   position: relative;
   width: 100%;
@@ -46,21 +47,22 @@
 
 .wm-root[data-wm-theme='light'] {
   color-scheme: light;
-  --wm-bg: #9ab2b9;
-  --wm-surface: rgba(250, 243, 228, 0.96);
-  --wm-surface-solid: #faf3e4;
-  --wm-surface-hover: rgba(140, 74, 39, 0.14);
-  --wm-border: rgba(92, 62, 36, 0.36);
-  --wm-border-strong: rgba(140, 74, 39, 0.72);
-  --wm-text: #2b1e12;
-  --wm-text-muted: #4a3520;
+  --wm-bg: #f3e7d3;
+  --wm-surface: rgba(248, 239, 224, 0.92);
+  --wm-surface-solid: #fdf8ee;
+  --wm-surface-hover: #e9d6be;
+  --wm-border: #c7b293;
+  --wm-border-strong: #8c4a27;
+  --wm-text: #2a1e14;
+  --wm-text-muted: #6b5744;
   --wm-accent: #8c4a27;
   --wm-accent-fg: #fdf9f0;
-  --wm-accent-soft: rgba(140, 74, 39, 0.14);
+  --wm-accent-soft: #e9d6be;
+  --wm-accent-2: #3a6285;
   --wm-warn: #b45309;
   --wm-danger: #b91c1c;
   --wm-success: #047857;
-  --wm-shadow: 0 8px 22px rgba(58, 38, 21, 0.2);
+  --wm-shadow: 0 4px 14px rgba(42, 30, 20, 0.14);
 }
 
 /* Explicit high-contrast ink overrides on light parchment to stay immune to dark host page rules */
@@ -116,6 +118,67 @@
 .wm-root[data-wm-theme='light'] .wm-badge {
   background: #b45309;
   color: #fffbeb;
+}
+
+/* Modern Atlas crisp editorial chrome (Stitch DESIGN.md — zero warm parchment bleed!) */
+.wm-root[data-wm-style='modern-atlas'] {
+  color-scheme: light;
+  --wm-bg: #f7f9fc;
+  --wm-surface: rgba(255, 255, 255, 0.92);
+  --wm-surface-solid: #f8fafc;
+  --wm-surface-hover: #e0ecf5;
+  --wm-border: #cbd5e1;
+  --wm-border-strong: #1b4965;
+  --wm-text: #1e293b;
+  --wm-text-muted: #475569;
+  --wm-accent: #1b4965;
+  --wm-accent-fg: #ffffff;
+  --wm-accent-soft: #e0ecf5;
+  --wm-accent-2: #4a94c4;
+  --wm-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
+}
+
+.wm-root[data-wm-style='modern-atlas'] .wm-pill-group,
+.wm-root[data-wm-style='modern-atlas'] .wm-timeline,
+.wm-root[data-wm-style='modern-atlas'] .wm-panel,
+.wm-root[data-wm-style='modern-atlas'] .wm-mode-banner,
+.wm-root[data-wm-style='modern-atlas'] .wm-tooltip,
+.wm-root[data-wm-style='modern-atlas'] .wm-toast,
+.wm-root[data-wm-style='modern-atlas'] .wm-legend-card,
+.wm-root[data-wm-style='modern-atlas'] .wm-btn,
+.wm-root[data-wm-style='modern-atlas'] .wm-pill,
+.wm-root[data-wm-style='modern-atlas'] .wm-chip,
+.wm-root[data-wm-style='modern-atlas'] .wm-btn-secondary,
+.wm-root[data-wm-style='modern-atlas'] .wm-tab,
+.wm-root[data-wm-style='modern-atlas'] .wm-unbound-item,
+.wm-root[data-wm-style='modern-atlas'] .wm-panel-close,
+.wm-root[data-wm-style='modern-atlas'] .wm-tooltip-close,
+.wm-root[data-wm-style='modern-atlas'] .wm-timeline-clock,
+.wm-root[data-wm-style='modern-atlas'] .wm-panel-title,
+.wm-root[data-wm-style='modern-atlas'] .wm-check-item,
+.wm-root[data-wm-style='modern-atlas'] .wm-input,
+.wm-root[data-wm-style='modern-atlas'] .wm-select {
+  color: #1e293b;
+}
+
+.wm-root[data-wm-style='modern-atlas'] .wm-timeline-tick,
+.wm-root[data-wm-style='modern-atlas'] .wm-field-label,
+.wm-root[data-wm-style='modern-atlas'] .wm-hint,
+.wm-root[data-wm-style='modern-atlas'] .wm-unbound-id,
+.wm-root[data-wm-style='modern-atlas'] .wm-tooltip-sub {
+  color: #475569;
+}
+
+.wm-root[data-wm-style='modern-atlas'] .wm-btn:not(.wm-active):not(.wm-btn-primary):hover,
+.wm-root[data-wm-style='modern-atlas'] .wm-tab:not(.wm-active):hover {
+  background: #e0ecf5;
+  color: #0f172a;
+}
+
+.wm-root[data-wm-style='modern-atlas'] .wm-btn.wm-active,
+.wm-root[data-wm-style='modern-atlas'] .wm-btn-primary {
+  background: #1b4965;
+  color: #ffffff;
 }
 
 /* Tracing-overlay light chrome: calm neutral paper & crisp slate ink without harsh glare */
@@ -257,6 +320,10 @@
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.wm-pill-group[hidden] {
+  display: none !important;
 }
 
 .wm-pill-group::-webkit-scrollbar {
@@ -730,6 +797,121 @@
 }
 
 .wm-toast[hidden] {
+  display: none !important;
+}
+
+/* Compact Zoom % / LOD Readout & Segmented Z-Layer Controls */
+.wm-zoom-readout {
+  font-family: var(--wm-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 7px;
+  color: var(--wm-text);
+  white-space: nowrap;
+}
+
+.wm-btn.wm-zoom-readout {
+  min-width: 72px;
+  justify-content: center;
+}
+
+.wm-lod-tag {
+  font-family: var(--wm-font);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--wm-text-muted);
+  padding-left: 3px;
+}
+
+.wm-btn.wm-active .wm-lod-tag {
+  color: var(--wm-accent-fg);
+  opacity: 0.9;
+}
+
+/* Bottom-right Collapsible Legend Capsule (default collapsed to keep 75%+ map clear) */
+.wm-legend-wrap {
+  position: absolute;
+  right: 12px;
+  bottom: var(--wm-legend-bottom, 12px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: auto;
+  z-index: 4;
+}
+
+.wm-legend-card {
+  width: min(228px, calc(100vw - 28px));
+  padding: 8px 10px;
+  border-radius: var(--wm-radius);
+  background: var(--wm-surface);
+  border: 1px solid var(--wm-border);
+  box-shadow: var(--wm-shadow);
+  backdrop-filter: blur(8px);
+  color: var(--wm-text);
+  font-size: 11px;
+}
+
+.wm-legend-card[hidden] {
+  display: none !important;
+}
+
+.wm-legend-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+  font-size: 11px;
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--wm-border);
+}
+
+.wm-legend-band {
+  height: 8px;
+  width: 100%;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  margin-bottom: 4px;
+}
+
+.wm-legend-scale {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--wm-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: var(--wm-text-muted);
+  margin-bottom: 6px;
+}
+
+.wm-legend-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+}
+
+.wm-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--wm-text);
+}
+
+.wm-legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  border: 1px solid rgba(15, 23, 42, 0.22);
+}
+
+.wm-timeline[hidden] {
   display: none !important;
 }
 

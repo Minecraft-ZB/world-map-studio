@@ -10,6 +10,8 @@
 
 import {
   BRIDGE_SCHEMA_VERSION,
+  isOpaqueIdValid,
+  isSafeCssColor,
   validateSnapshotAtTick,
   type MapActivityPin,
   type MapBindingTable,
@@ -23,6 +25,7 @@ import {
   type WorldMapLayerMask,
   type WorldMapLocationQuery,
 } from '../bridge';
+import { sanitizeUnsafeObject } from '../schema/sanitize';
 import type { MessageEventLike, MessagePortTarget, WindowLike } from './hostBridge';
 import { isOriginAllowed, parseAllowedOrigins } from './protocol';
 import { normalizeOrigin } from './urlMode';
@@ -30,6 +33,7 @@ import { normalizeOrigin } from './urlMode';
 export const BRIDGE_TRANSPORT_PROTOCOL = 'world-map-bridge/v1' as const;
 
 export type BridgeCommandType =
+  | 'bridge:init'
   | 'bridge:setSnapshot'
   | 'bridge:setTimeCursor'
   | 'bridge:focusTarget'
@@ -95,18 +99,113 @@ export interface BridgePostMessageTransport {
   destroy(): void;
 }
 
-function isBridgeCommandEnvelope(value: unknown): value is BridgeCommandEnvelope {
+const VALID_LAYER_MASK_KEYS = new Set<keyof WorldMapLayerMask>([
+  'terrain',
+  'terrainMutations',
+  'territories',
+  'routes',
+  'places',
+  'pins',
+  'labels',
+  'grid',
+  'decorations',
+]);
+const VALID_FOCUS_ID_KEYS = new Set([
+  'placeId',
+  'regionId',
+  'orgId',
+  'entityId',
+  'routeId',
+  'pinId',
+  'worldKey',
+]);
+const MAX_BRIDGE_HIGHLIGHTS = 500;
+const MAX_BRIDGE_BINDINGS = 2000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const rec = value as Record<string, unknown>;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isFiniteCoord(value: unknown): value is [number, number] {
   return (
-    rec.protocol === BRIDGE_TRANSPORT_PROTOCOL &&
-    rec.kind === 'command' &&
-    typeof rec.id === 'string' &&
-    typeof rec.type === 'string' &&
-    rec.type.startsWith('bridge:') &&
-    rec.payload !== null &&
-    typeof rec.payload === 'object'
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === 'number' &&
+    Number.isFinite(value[0]) &&
+    Math.abs(value[0]) <= 1e7 &&
+    typeof value[1] === 'number' &&
+    Number.isFinite(value[1]) &&
+    Math.abs(value[1]) <= 1e7
   );
+}
+
+function isBridgeCommandEnvelope(value: unknown): value is BridgeCommandEnvelope {
+  if (!isPlainRecord(value)) return false;
+  return (
+    value.protocol === BRIDGE_TRANSPORT_PROTOCOL &&
+    value.kind === 'command' &&
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    value.id.length <= 256 &&
+    typeof value.type === 'string' &&
+    value.type.startsWith('bridge:') &&
+    isPlainRecord(value.payload)
+  );
+}
+
+function validateBindingsTable(raw: unknown): MapBindingTable | null {
+  const cleaned = sanitizeUnsafeObject(raw).value;
+  if (!isPlainRecord(cleaned)) return null;
+  const out: MapBindingTable = {
+    placeBindings: Object.create(null) as MapBindingTable['placeBindings'],
+    orgBindings: Object.create(null) as MapBindingTable['orgBindings'],
+  };
+  if (cleaned.placeBindings !== undefined) {
+    if (!isPlainRecord(cleaned.placeBindings)) return null;
+    const keys = Object.keys(cleaned.placeBindings);
+    if (keys.length > MAX_BRIDGE_BINDINGS) return null;
+    for (const k of keys) {
+      if (!isOpaqueIdValid(k)) return null;
+      const entry = cleaned.placeBindings[k];
+      if (!isPlainRecord(entry) || !isFiniteCoord(entry.coord)) return null;
+      if (entry.regionId !== undefined && !isOpaqueIdValid(entry.regionId)) return null;
+      if (entry.worldKey !== undefined && !isOpaqueIdValid(entry.worldKey)) return null;
+      if (entry.label !== undefined && typeof entry.label !== 'string') return null;
+      if (entry.kind !== undefined && typeof entry.kind !== 'string') return null;
+      out.placeBindings[k] = {
+        coord: [entry.coord[0], entry.coord[1]],
+        ...(entry.regionId !== undefined ? { regionId: entry.regionId } : {}),
+        ...(entry.worldKey !== undefined ? { worldKey: entry.worldKey } : {}),
+        ...(entry.label !== undefined ? { label: entry.label } : {}),
+        ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
+      };
+    }
+  }
+  if (cleaned.orgBindings !== undefined) {
+    if (!isPlainRecord(cleaned.orgBindings)) return null;
+    const keys = Object.keys(cleaned.orgBindings);
+    if (keys.length > MAX_BRIDGE_BINDINGS) return null;
+    for (const k of keys) {
+      if (!isOpaqueIdValid(k)) return null;
+      const entry = cleaned.orgBindings[k];
+      if (!isPlainRecord(entry)) return null;
+      if (entry.color !== undefined && !isSafeCssColor(entry.color)) return null;
+      if (entry.borderColor !== undefined && !isSafeCssColor(entry.borderColor)) return null;
+      if (entry.label !== undefined && typeof entry.label !== 'string') return null;
+      if (entry.emblem !== undefined && typeof entry.emblem !== 'string') return null;
+      if (entry.worldKey !== undefined && !isOpaqueIdValid(entry.worldKey)) return null;
+      out.orgBindings[k] = {
+        ...(entry.color !== undefined ? { color: entry.color } : {}),
+        ...(entry.borderColor !== undefined ? { borderColor: entry.borderColor } : {}),
+        ...(entry.label !== undefined ? { label: entry.label } : {}),
+        ...(entry.emblem !== undefined ? { emblem: entry.emblem } : {}),
+        ...(entry.worldKey !== undefined ? { worldKey: entry.worldKey } : {}),
+      };
+    }
+  }
+  return out;
 }
 
 /**
@@ -191,14 +290,40 @@ export function createBridgePostMessageTransport(
     if (!isBridgeCommandEnvelope(event.data)) return;
 
     if (lockedOrigin === null) {
+      // BRG-11: Require explicit `bridge:init` handshake before locking host origin!
+      if (event.data.type !== 'bridge:init') {
+        return;
+      }
       lockedOrigin = origin;
     }
 
-    const { id, type, payload } = event.data;
+    const { id, type } = event.data;
+    const sanitizedPayload = sanitizeUnsafeObject(event.data.payload).value;
+    if (!isPlainRecord(sanitizedPayload)) {
+      reply(id, type, origin, false, {
+        code: 'INVALID_PAYLOAD',
+        message: 'payload must be a plain object.',
+      });
+      return;
+    }
+    const payload = sanitizedPayload;
     const ctrl = options.controller;
 
     try {
       switch (type) {
+        case 'bridge:init': {
+          reply(id, type, origin, true, { schemaVersion: BRIDGE_SCHEMA_VERSION, ok: true });
+          safePost(
+            {
+              protocol: BRIDGE_TRANSPORT_PROTOCOL,
+              kind: 'event',
+              type: 'bridge:ready',
+              payload: { schemaVersion: BRIDGE_SCHEMA_VERSION },
+            } satisfies BridgeEventEnvelope,
+            origin,
+          );
+          return;
+        }
         case 'bridge:setSnapshot': {
           const check = validateSnapshotAtTick(payload.snapshot);
           if (!check.ok) {
@@ -218,20 +343,76 @@ export function createBridgePostMessageTransport(
             reply(id, type, origin, false, { code: 'INVALID_TICK', message: 'tick must be a finite number.' });
             return;
           }
-          const opts = payload.opts as SetTimeCursorOptions | undefined;
+          let opts: SetTimeCursorOptions | undefined;
+          if (payload.opts !== undefined) {
+            if (!isPlainRecord(payload.opts)) {
+              reply(id, type, origin, false, { code: 'INVALID_OPTS', message: 'opts must be a plain object.' });
+              return;
+            }
+            opts = {};
+            if (typeof payload.opts.silent === 'boolean') opts.silent = payload.opts.silent;
+            if (typeof payload.opts.animate === 'boolean') opts.animate = payload.opts.animate;
+          }
           ctrl.setTimeCursor(tick, opts);
           reply(id, type, origin, true, { tick });
           return;
         }
         case 'bridge:focusTarget': {
-          ctrl.focusTarget((payload.target ?? payload) as WorldMapFocusTarget);
+          const rawTarget = payload.target ?? payload;
+          if (!isPlainRecord(rawTarget)) {
+            reply(id, type, origin, false, { code: 'INVALID_TARGET', message: 'focus target must be a plain object.' });
+            return;
+          }
+          const cleanTarget: WorldMapFocusTarget = {};
+          if (rawTarget.coord !== undefined) {
+            const c = rawTarget.coord;
+            if (
+              !Array.isArray(c) ||
+              c.length !== 2 ||
+              typeof c[0] !== 'number' ||
+              typeof c[1] !== 'number' ||
+              !Number.isFinite(c[0]) ||
+              !Number.isFinite(c[1])
+            ) {
+              reply(id, type, origin, false, {
+                code: 'INVALID_COORD',
+                message: 'coord must be a pair of finite numbers.',
+              });
+              return;
+            }
+          }
+          for (const key of VALID_FOCUS_ID_KEYS) {
+            const v = rawTarget[key];
+            if (v === undefined) continue;
+            if (!isOpaqueIdValid(v)) {
+              reply(id, type, origin, false, { code: 'INVALID_OPAQUE_ID', message: `Invalid ${key} in focusTarget.` });
+              return;
+            }
+            cleanTarget[key as keyof WorldMapFocusTarget] = v;
+          }
+          ctrl.focusTarget(cleanTarget);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setHighlightEntities': {
-          const ids = Array.isArray(payload.entityIds)
-            ? payload.entityIds.filter((x): x is string => typeof x === 'string')
-            : [];
+          if (!Array.isArray(payload.entityIds) || payload.entityIds.length > MAX_BRIDGE_HIGHLIGHTS) {
+            reply(id, type, origin, false, {
+              code: 'INVALID_HIGHLIGHTS',
+              message: `entityIds must be an array of at most ${MAX_BRIDGE_HIGHLIGHTS} valid opaque IDs.`,
+            });
+            return;
+          }
+          const ids: string[] = [];
+          for (const x of payload.entityIds) {
+            if (!isOpaqueIdValid(x)) {
+              reply(id, type, origin, false, {
+                code: 'INVALID_OPAQUE_ID',
+                message: 'All entityIds must be valid opaque strings.',
+              });
+              return;
+            }
+            ids.push(x);
+          }
           ctrl.setHighlightEntities(ids);
           reply(id, type, origin, true, { count: ids.length });
           return;
@@ -246,27 +427,90 @@ export function createBridgePostMessageTransport(
           return;
         }
         case 'bridge:setLayerVisibility': {
-          ctrl.setLayerVisibility((payload.mask ?? {}) as Partial<WorldMapLayerMask>);
+          if (!isPlainRecord(payload.mask)) {
+            reply(id, type, origin, false, { code: 'INVALID_MASK', message: 'mask must be a plain object.' });
+            return;
+          }
+          const cleanMask: Partial<WorldMapLayerMask> = {};
+          for (const k of VALID_LAYER_MASK_KEYS) {
+            const v = payload.mask[k];
+            if (v === undefined) continue;
+            if (typeof v !== 'boolean') {
+              reply(id, type, origin, false, { code: 'INVALID_MASK', message: `mask.${k} must be boolean.` });
+              return;
+            }
+            cleanMask[k] = v;
+          }
+          ctrl.setLayerVisibility(cleanMask);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setActiveWorld': {
-          if (typeof payload.worldKey === 'string') {
-            ctrl.setActiveWorld?.(payload.worldKey);
+          if (!isOpaqueIdValid(payload.worldKey)) {
+            reply(id, type, origin, false, { code: 'INVALID_OPAQUE_ID', message: 'worldKey must be a valid opaque string.' });
+            return;
           }
+          ctrl.setActiveWorld?.(payload.worldKey);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:setBindings': {
-          if (payload.bindings && typeof payload.bindings === 'object') {
-            ctrl.setBindings?.(payload.bindings as MapBindingTable);
+          const cleanBindings = validateBindingsTable(payload.bindings);
+          if (!cleanBindings) {
+            reply(id, type, origin, false, { code: 'INVALID_BINDINGS', message: 'Invalid bindings table.' });
+            return;
           }
+          ctrl.setBindings?.(cleanBindings);
           reply(id, type, origin, true, { ok: true });
           return;
         }
         case 'bridge:describeLocationAtTick': {
-          const tick = typeof payload.tick === 'number' ? payload.tick : ctrl.getState?.().tick ?? 0;
-          const query = (payload.query ?? {}) as WorldMapLocationQuery;
+          const tick = payload.tick !== undefined ? payload.tick : ctrl.getState?.().tick ?? 0;
+          if (typeof tick !== 'number' || !Number.isFinite(tick)) {
+            reply(id, type, origin, false, { code: 'INVALID_TICK', message: 'tick must be a finite number.' });
+            return;
+          }
+          const rawQuery = payload.query ?? {};
+          if (!isPlainRecord(rawQuery)) {
+            reply(id, type, origin, false, { code: 'INVALID_QUERY', message: 'query must be a plain object.' });
+            return;
+          }
+          const query: WorldMapLocationQuery = {};
+          if (rawQuery.regionId !== undefined) {
+            if (!isOpaqueIdValid(rawQuery.regionId)) {
+              reply(id, type, origin, false, { code: 'INVALID_OPAQUE_ID', message: 'Invalid regionId.' });
+              return;
+            }
+            query.regionId = rawQuery.regionId;
+          }
+          if (rawQuery.placeId !== undefined) {
+            if (!isOpaqueIdValid(rawQuery.placeId)) {
+              reply(id, type, origin, false, { code: 'INVALID_OPAQUE_ID', message: 'Invalid placeId.' });
+              return;
+            }
+            query.placeId = rawQuery.placeId;
+          }
+          if (rawQuery.worldKey !== undefined) {
+            if (!isOpaqueIdValid(rawQuery.worldKey)) {
+              reply(id, type, origin, false, { code: 'INVALID_OPAQUE_ID', message: 'Invalid worldKey.' });
+              return;
+            }
+            query.worldKey = rawQuery.worldKey;
+          }
+          if (rawQuery.coord !== undefined) {
+            if (!isFiniteCoord(rawQuery.coord)) {
+              reply(id, type, origin, false, { code: 'INVALID_COORD', message: 'Invalid coord.' });
+              return;
+            }
+            query.coord = [rawQuery.coord[0], rawQuery.coord[1]];
+          }
+          if (rawQuery.radius !== undefined) {
+            if (typeof rawQuery.radius !== 'number' || !Number.isFinite(rawQuery.radius) || rawQuery.radius <= 0) {
+              reply(id, type, origin, false, { code: 'INVALID_RADIUS', message: 'radius must be a positive finite number.' });
+              return;
+            }
+            query.radius = rawQuery.radius;
+          }
           const summary = ctrl.describeLocationAtTick(tick, query);
           reply(id, type, origin, true, { summary });
           return;

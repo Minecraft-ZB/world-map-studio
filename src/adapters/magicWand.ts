@@ -24,11 +24,15 @@ export interface MagicWandOptions {
   simplifyEpsilon?: number;
   /** Minimum connected pixel count required to return a polygon (default 16). */
   minAreaPixels?: number;
+  /** Hard safety ceiling on raw pixel buffer size (default 4,194,304 = 2048x2048). */
+  maxPixels?: number;
 }
 
 export interface MagicWandPolygon {
-  /** Closed polygon ring in logical world coordinates (`ring[0]` equals `ring[ring.length - 1]`). */
+  /** Closed outer polygon ring in logical world coordinates (`ring[0]` equals `ring[ring.length - 1]`). */
   ring: Vec2[];
+  /** Interior hole loops (opposite winding, closed) contained strictly inside `ring`. */
+  holes?: Vec2[][];
   /** Connected pixel count inside the sampled raster mask. */
   pixelCount: number;
   /** Sampled RGB color of the seed pixel. */
@@ -37,12 +41,19 @@ export interface MagicWandPolygon {
   bbox: BBox;
 }
 
+export interface MagicWandMultiPolygonResult extends MagicWandPolygon {
+  outer: Vec2[];
+  holes: Vec2[][];
+  islands: Array<{ outer: Vec2[]; holes: Vec2[][] }>;
+}
+
 export type MagicWandResult = MagicWandPolygon | null;
 
 const DEFAULT_TOLERANCE = 24;
 const DEFAULT_MAX_SAMPLE_EDGE = 1024;
 const DEFAULT_SIMPLIFY_EPSILON = 1.8;
 const DEFAULT_MIN_AREA_PIXELS = 16;
+const DEFAULT_MAX_PIXELS = 4_194_304; // 2048 x 2048 safety guard against 600MB+ heap spikes
 
 // Direction vectors in screen pixel coordinates (X right, Y down):
 // 0 = East (+1, 0), 1 = South (0, +1), 2 = West (-1, 0), 3 = North (0, -1)
@@ -152,9 +163,73 @@ function simplifyOpenDouglasPeucker(
   return out;
 }
 
+function segmentsProperlyIntersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
+  const orient = (p: Vec2, q: Vec2, r: Vec2) =>
+    (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const o1 = orient(a, b, c);
+  const o2 = orient(a, b, d);
+  const o3 = orient(c, d, a);
+  const o4 = orient(c, d, b);
+  return ((o1 > 1e-9 && o2 < -1e-9) || (o1 < -1e-9 && o2 > 1e-9)) &&
+    ((o3 > 1e-9 && o4 < -1e-9) || (o3 < -1e-9 && o4 > 1e-9));
+}
+
+function hasRingSelfIntersection(ring: readonly Vec2[]): boolean {
+  const n = ring.length;
+  if (n < 4 || n > 600) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      if (segmentsProperlyIntersect(a, b, ring[j], ring[(j + 1) % n])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pointInSimpleRing(pt: Vec2, ring: readonly Vec2[]): boolean {
+  const [px, py] = pt;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const hit =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi || 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+function ringCentroidApprox(ring: readonly Vec2[]): Vec2 {
+  const n = ring.length;
+  if (n === 0) return [0, 0];
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sx += ring[i][0];
+    sy += ring[i][1];
+  }
+  return [sx / n, sy / n];
+}
+
+function pickInteriorSamplePoint(ring: readonly Vec2[]): Vec2 {
+  const n = ring.length;
+  if (n >= 3) {
+    // Midpoint of a small inward nudge from first edge (always valid for simple grid loops)
+    const a = ring[0];
+    const b = ring[1];
+    return [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+  }
+  return ringCentroidApprox(ring);
+}
+
 /**
  * Simplifies an open ring representing a closed loop without introducing start-vertex seam artifacts
- * by splitting at two diametrically extreme vertices before running Douglas-Peucker.
+ * or self-intersections (falls back cleanly to unsimplified ring if DP crosses an edge).
  */
 function simplifyClosedRing(openRing: readonly Vec2[], epsilon: number): Vec2[] {
   const n = openRing.length;
@@ -209,18 +284,28 @@ function simplifyClosedRing(openRing: readonly Vec2[], epsilon: number): Vec2[] 
     merged.push(simp2[i]);
   }
 
-  if (merged.length < 3 || Math.abs(signedArea2(merged)) <= 1e-6) {
+  if (
+    merged.length < 3 ||
+    Math.abs(signedArea2(merged)) <= 1e-6 ||
+    hasRingSelfIntersection(merged)
+  ) {
     return openRing.map((pt): Vec2 => [pt[0], pt[1]]);
   }
   return merged;
 }
 
+interface ExtractedMaskContours {
+  outer: Vec2[];
+  holes: Vec2[][];
+  islands: Array<{ outer: Vec2[]; holes: Vec2[][] }>;
+}
+
 /**
- * Extracts the unique outer boundary ring of a 4-connected binary mask using exact pixel-grid
- * directed edges. Preferring left turns at diagonal pinch corners guarantees zero self-crossings
- * and isolates interior holes into negative-area loops separate from the positive-area outer loop.
+ * Extracts outer boundary loop(s) AND ALL interior hole loops (`area2 < 0`) of a 4-connected
+ * binary mask using exact pixel-grid directed edges. Preserving negative-area loops ensures
+ * annular realms around lakes/enclaves never fill their holes solid (ADP-03).
  */
-function extractOuterContourFromMask(
+function extractContoursFromMask(
   mask: Uint8Array,
   width: number,
   height: number,
@@ -229,7 +314,7 @@ function extractOuterContourFromMask(
   maxPxX: number,
   maxPxY: number,
   pixelCount: number,
-): Vec2[] | null {
+): ExtractedMaskContours | null {
   const boxW = maxPxX - minPxX + 1;
   const boxH = maxPxY - minPxY + 1;
   const stride = boxW + 1;
@@ -262,8 +347,8 @@ function extractOuterContourFromMask(
     }
   }
 
-  let bestOuterRing: Vec2[] | null = null;
-  let bestOuterArea2 = 0;
+  const outerLoops: Array<{ ring: Vec2[]; area2: number }> = [];
+  const holeLoops: Array<{ ring: Vec2[]; absArea2: number }> = [];
   const maxSteps = pixelCount * 4 + 16;
 
   for (let sy = 0; sy <= boxH; sy += 1) {
@@ -271,7 +356,6 @@ function extractOuterContourFromMask(
     for (let sx = 0; sx <= boxW; sx += 1) {
       const startVid = rowBase + sx;
       while (outMask[startVid] !== 0) {
-        // Pick first available outgoing direction at start vertex
         let firstDir = 0;
         const startBits = outMask[startVid];
         while (firstDir < 4 && (startBits & (1 << firstDir)) === 0) {
@@ -295,7 +379,6 @@ function extractOuterContourFromMask(
             available |= 1 << firstDir;
           }
 
-          // Prefer left turn -> straight -> right turn -> reverse so outside stays strictly on left
           let nextDir = -1;
           const dLeft = (prevDir + 3) & 3;
           const dStraight = prevDir;
@@ -310,7 +393,6 @@ function extractOuterContourFromMask(
           if (nextDir < 0) break;
 
           if (atStart && nextDir === firstDir) {
-            // Closed back cleanly onto starting edge; remove collinear start midpoint if needed
             if (prevDir === firstDir && ring.length > 3) {
               ring.shift();
             }
@@ -329,16 +411,43 @@ function extractOuterContourFromMask(
 
         if (ring.length >= 3) {
           const area2 = signedArea2(ring);
-          if (area2 > bestOuterArea2) {
-            bestOuterArea2 = area2;
-            bestOuterRing = ring;
+          if (area2 > 1e-6) {
+            outerLoops.push({ ring, area2 });
+          } else if (area2 < -1e-6) {
+            holeLoops.push({ ring, absArea2: -area2 });
           }
         }
       }
     }
   }
 
-  return bestOuterRing;
+  if (outerLoops.length === 0) return null;
+
+  // Largest outer loop first (primary continent/region); any smaller outer loops are kept as islands
+  outerLoops.sort((a, b) => b.area2 - a.area2);
+  const islands = outerLoops.map((o) => ({ outer: o.ring, holes: [] as Vec2[][] }));
+
+  // Assign each negative-area hole loop to its smallest enclosing positive-area outer loop
+  for (const hole of holeLoops) {
+    const sample = pickInteriorSamplePoint(hole.ring);
+    let assignedIdx = 0;
+    let bestEnclosingArea = Infinity;
+    for (let i = 0; i < outerLoops.length; i += 1) {
+      const candidate = outerLoops[i];
+      if (candidate.area2 <= hole.absArea2) continue;
+      if (candidate.area2 < bestEnclosingArea && pointInSimpleRing(sample, candidate.ring)) {
+        bestEnclosingArea = candidate.area2;
+        assignedIdx = i;
+      }
+    }
+    islands[assignedIdx].holes.push(hole.ring);
+  }
+
+  return {
+    outer: islands[0].outer,
+    holes: islands[0].holes,
+    islands,
+  };
 }
 
 /**
@@ -406,7 +515,16 @@ export function extractMagicWandPolygonFromPixels(
     return null;
   }
 
+  const maxPixels = Math.max(
+    16,
+    Math.round(
+      Number.isFinite(options?.maxPixels) ? options!.maxPixels! : DEFAULT_MAX_PIXELS,
+    ),
+  );
   const totalPixels = width * height;
+  if (totalPixels > maxPixels) {
+    return null;
+  }
   const mask = new Uint8Array(totalPixels);
   const queue = new Int32Array(totalPixels);
   let qHead = 0;
@@ -455,7 +573,7 @@ export function extractMagicWandPolygonFromPixels(
     return null;
   }
 
-  const rawOuter = extractOuterContourFromMask(
+  const contours = extractContoursFromMask(
     mask,
     width,
     height,
@@ -465,12 +583,7 @@ export function extractMagicWandPolygonFromPixels(
     maxPxY,
     pixelCount,
   );
-  if (!rawOuter || rawOuter.length < 3) {
-    return null;
-  }
-
-  const simplified = simplifyClosedRing(rawOuter, simplifyEpsilon);
-  if (simplified.length < 3) {
+  if (!contours || contours.outer.length < 3) {
     return null;
   }
 
@@ -478,29 +591,76 @@ export function extractMagicWandPolygonFromPixels(
   const scaleX = (bMaxX - bMinX) / width;
   const scaleY = (bMaxY - bMinY) / height;
 
+  const toClosedWorldRing = (rawRing: readonly Vec2[]): Vec2[] | null => {
+    const simplified = simplifyClosedRing(rawRing, simplifyEpsilon);
+    if (simplified.length < 3) return null;
+    const out: Vec2[] = new Array(simplified.length + 1);
+    for (let i = 0; i < simplified.length; i += 1) {
+      out[i] = [bMinX + simplified[i][0] * scaleX, bMinY + simplified[i][1] * scaleY];
+    }
+    out[simplified.length] = [out[0][0], out[0][1]];
+    return out;
+  };
+
+  const worldRing = toClosedWorldRing(contours.outer);
+  if (!worldRing) {
+    return null;
+  }
+
   let rMinX = Infinity;
   let rMinY = Infinity;
   let rMaxX = -Infinity;
   let rMaxY = -Infinity;
-
-  const worldRing: Vec2[] = new Array(simplified.length + 1);
-  for (let i = 0; i < simplified.length; i += 1) {
-    const wx = bMinX + simplified[i][0] * scaleX;
-    const wy = bMinY + simplified[i][1] * scaleY;
-    worldRing[i] = [wx, wy];
+  for (let i = 0; i < worldRing.length - 1; i += 1) {
+    const [wx, wy] = worldRing[i];
     if (wx < rMinX) rMinX = wx;
     if (wy < rMinY) rMinY = wy;
     if (wx > rMaxX) rMaxX = wx;
     if (wy > rMaxY) rMaxY = wy;
   }
-  // Explicitly close ring (`ring[0]` === `ring[ring.length - 1]`)
-  worldRing[simplified.length] = [worldRing[0][0], worldRing[0][1]];
+
+  const worldHoles: Vec2[][] = [];
+  for (const rawHole of contours.holes) {
+    const wh = toClosedWorldRing(rawHole);
+    if (wh) worldHoles.push(wh);
+  }
 
   return {
     ring: worldRing,
+    ...(worldHoles.length > 0 ? { holes: worldHoles } : {}),
     pixelCount,
     seedRgb: [seedR, seedG, seedB],
     bbox: [rMinX, rMinY, rMaxX, rMaxY],
+  };
+}
+
+/**
+ * Extracts full multi-polygon geometry (outer loop + all interior holes + secondary islands)
+ * from an RGBA buffer in headless Node or browser runtimes.
+ */
+export function extractMagicWandMultiPolygonFromPixels(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  seedPx: Vec2,
+  backdropBounds: BBox,
+  options?: MagicWandOptions,
+): MagicWandMultiPolygonResult | null {
+  const base = extractMagicWandPolygonFromPixels(
+    pixels,
+    width,
+    height,
+    seedPx,
+    backdropBounds,
+    options,
+  );
+  if (!base) return null;
+  const holes = base.holes ?? [];
+  return {
+    ...base,
+    outer: base.ring,
+    holes,
+    islands: [{ outer: base.ring, holes }],
   };
 }
 
@@ -572,10 +732,15 @@ function sampleImageToPixels(
   }
 
   try {
+    // Avoid blurry bilinear resampling when copying 1:1 (ADP-22)
+    ctx.imageSmoothingEnabled = scale < 0.999;
+    if (scale < 0.999 && 'imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = 'high';
+    }
     ctx.clearRect(0, 0, sampleW, sampleH);
     ctx.drawImage(source, 0, 0, sampleW, sampleH);
     const imageData = ctx.getImageData(0, 0, sampleW, sampleH);
-    if (isImmutableBitmap) {
+    if (isImmutableBitmap && sampleW * sampleH <= 4_194_304) {
       immutableBitmapSampleCache.set(source, {
         key: cacheKey,
         width: sampleW,

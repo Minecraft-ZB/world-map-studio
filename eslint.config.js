@@ -4,7 +4,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**'],
+    ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'sillytavern-extension/runtime/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -63,8 +63,10 @@ export default tseslint.config(
   {
     // Core architectural boundary: core layers MUST stay 100% pure TypeScript with zero React dependency.
     files: [
+      'src/sdk.ts',
       'src/schema/**/*.ts',
       'src/engine/**/*.ts',
+      'src/generators/**/*.ts',
       'src/bridge/**/*.ts',
       'src/runtime/**/*.ts',
       'src/renderer/**/*.ts',
@@ -101,8 +103,8 @@ export default tseslint.config(
     },
   },
   {
-    // Extra headless guarantee: schema, engine & bridge must never touch browser globals directly.
-    files: ['src/schema/**/*.ts', 'src/engine/**/*.ts', 'src/bridge/**/*.ts'],
+    // Extra headless guarantee: schema, engine, generators & bridge must never touch browser globals directly.
+    files: ['src/schema/**/*.ts', 'src/engine/**/*.ts', 'src/generators/**/*.ts', 'src/bridge/**/*.ts'],
     languageOptions: {
       globals: {
         ...globals.es2022,

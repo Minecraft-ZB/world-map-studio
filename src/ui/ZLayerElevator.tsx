@@ -159,6 +159,8 @@ export function ZLayerElevator({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setAddMenuOpen(false);
         setOnionPopoverOpen(false);
         setMobileOpen(false);
@@ -276,7 +278,11 @@ export function ZLayerElevator({
                   setActiveZLayer(layer.id);
                   setAddMenuOpen(false);
                 }}
-                aria-label={`切换到${layer.label}层`}
+                aria-label={
+                  layer.label.endsWith('层')
+                    ? `切换到${layer.label}`
+                    : `切换到${layer.label}层`
+                }
                 aria-pressed={active}
                 title={`${layer.label}${active ? '（当前层）' : ''}`}
                 className={`flex h-8 w-8 items-center justify-center rounded-xl transition-colors duration-150 ${
@@ -564,18 +570,31 @@ export function ZLayerElevator({
                       </button>
                     </>
                   ) : (
-                    disabledWorldTemplates.map((tpl) => (
-                      <button
-                        key={tpl.kind}
-                        type="button"
-                        onClick={() => enableZLayer(tpl.kind, tpl.label)}
-                        aria-label={`开启${tpl.label}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px] hover:bg-[var(--wms-surface-hover)]"
-                      >
-                        <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
-                        {tpl.label}
-                      </button>
-                    ))
+                    <>
+                      {isStreetCityMap && (
+                        <button
+                          type="button"
+                          onClick={() => handleAddFloor(nextUpperFloorLabel, false)}
+                          aria-label={`新增一层 ${nextUpperFloorLabel}`}
+                          className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[var(--wms-accent)]/40 bg-[var(--wms-accent-soft)]/60 px-2 py-1 text-[11px] font-medium text-[var(--wms-accent)]"
+                        >
+                          <Plus className="h-3 w-3" />
+                          扩为多层城（+ {nextUpperFloorLabel}）
+                        </button>
+                      )}
+                      {disabledWorldTemplates.map((tpl) => (
+                        <button
+                          key={tpl.kind}
+                          type="button"
+                          onClick={() => enableZLayer(tpl.kind, tpl.label)}
+                          aria-label={`开启${tpl.label}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1 text-[11px] hover:bg-[var(--wms-surface-hover)]"
+                        >
+                          <Plus className="h-3 w-3 text-[var(--wms-accent)]" />
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </>
                   )}
                 </div>
               )}

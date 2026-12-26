@@ -12,7 +12,7 @@
  * preventing keystroke-by-keystroke Undo stack & event log flooding.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -564,9 +564,16 @@ function LocationBriefingSection({
   const { generateLocationBriefing, revision, showToast } = studio;
   const [open, setOpen] = useState(defaultOpen);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setCopied(false);
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
   }, [entityId, layer, revision]);
 
   const briefingText = useMemo(() => {
@@ -581,7 +588,11 @@ function LocationBriefingSection({
         () => {
           setCopied(true);
           showToast('已复制地理局势简报，可直接粘贴至世界书或剧情上下文', 'success');
-          setTimeout(() => setCopied(false), 1800);
+          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = setTimeout(() => {
+            copyTimerRef.current = null;
+            setCopied(false);
+          }, 1800);
         },
         () => {
           showToast('浏览器未授权剪贴板，请直接选中上方文字复制', 'warning');
@@ -889,7 +900,26 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
             ? {
                 title: `${stl.name}室内平面`,
                 scaleKind: 'interior',
-                generatorId: 'child-skeleton',
+                generatorId: 'interior-floorplan',
+                ...(landmarkCategory
+                  ? {
+                      cityBlueprint: {
+                        title: stl.name,
+                        stackMode: 'single' as const,
+                        tiers: [{ id: 'floor-1f', zIndex: 0, label: '一层', shortCode: '1F' }],
+                        landmarks: [
+                          {
+                            id: stl.id,
+                            name: stl.name,
+                            category: landmarkCategory,
+                            tierId: 'floor-1f',
+                            ...(landmarkSize ? { size: landmarkSize } : {}),
+                          },
+                        ],
+                        namedStreets: [],
+                      },
+                    }
+                  : {}),
               }
             : {
                 title: `${stl.name}街道图`,
@@ -2266,7 +2296,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
     );
   }
 
-  /* ---- 5. Region Inspector (Geographic Regions + 0-Cost AI Briefing) ---- */
+  /* ---- 5. Region Inspector (Editable Geographic Regions + 0-Cost AI Briefing) ---- */
   if (selection.layer === 'regions') {
     const reg = doc.layers.regions.find((r) => r.id === selection.entityId);
     if (!reg) {
@@ -2277,21 +2307,110 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
       );
     }
 
+    const updateReg = (patch: Partial<typeof reg>, summary: string) => {
+      runMutation(
+        {
+          type: 'region:upsert',
+          region: {
+            ...reg,
+            ...patch,
+          },
+        },
+        { actor: 'user', summary },
+      );
+    };
+
     return (
       <div className="flex flex-col gap-3 text-[13px] text-[var(--wms-text)]">
-        <div className="font-semibold text-[15px]">{reg.name}</div>
-        <div className="text-[var(--wms-text-muted)]">
-          地理区域 · {REGION_KIND_LABELS[reg.kind]}
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">区域名称</label>
+          <DebouncedTextInput
+            disabled={isReadOnly}
+            value={reg.name}
+            ariaLabel="地理区域名称"
+            onCommit={(nextName) => {
+              const trimmed = nextName.trim();
+              if (trimmed && trimmed !== reg.name) {
+                updateReg({ name: trimmed }, `重命名地理区域为「${trimmed}」`);
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          />
         </div>
-        {reg.summary && <p className="m-0 leading-relaxed">{reg.summary}</p>}
-        <button
-          type="button"
-          onClick={() => focusEntity('regions', reg.id, { animate: true })}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[13px] hover:bg-[var(--wms-surface-hover)]"
-        >
-          <Crosshair className="h-3.5 w-3.5" />
-          定位至该区域
-        </button>
+
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">地貌类型</label>
+          <select
+            disabled={isReadOnly}
+            aria-label="地理区域类型"
+            value={reg.kind}
+            onChange={(e) => {
+              const nextKind = e.target.value as typeof reg.kind;
+              if (nextKind !== reg.kind) {
+                updateReg({ kind: nextKind }, `修改「${reg.name}」地貌类型`);
+              }
+            }}
+            className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          >
+            {(Object.keys(REGION_KIND_LABELS) as Array<keyof typeof REGION_KIND_LABELS>).map(
+              (k) => (
+                <option key={k} value={k}>
+                  {REGION_KIND_LABELS[k]}
+                </option>
+              ),
+            )}
+          </select>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label className="text-[var(--wms-text-muted)]">区域简介</label>
+          <DebouncedTextArea
+            disabled={isReadOnly}
+            rows={3}
+            value={reg.summary ?? ''}
+            ariaLabel="地理区域简介"
+            placeholder="补充该山脉、林海或海域的地理与设定描述..."
+            onCommit={(nextSummary) => {
+              const trimmed = nextSummary.trim();
+              if (trimmed !== (reg.summary ?? '')) {
+                updateReg(
+                  { summary: trimmed || undefined },
+                  `更新「${reg.name}」区域简介`,
+                );
+              }
+            }}
+            className="resize-y rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--wms-accent)] disabled:opacity-70"
+          />
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => focusEntity('regions', reg.id, { animate: true })}
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-3 py-2 text-[13px] hover:bg-[var(--wms-surface-hover)]"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            定位至该区域
+          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                runMutation(
+                  { type: 'region:remove', id: reg.id },
+                  { actor: 'user', summary: `移除地理区域「${reg.name}」` },
+                );
+                setSelection(null);
+                showToast(`已移除地理区域「${reg.name}」`, 'info');
+              }}
+              aria-label={`删除地理区域「${reg.name}」`}
+              className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--wms-danger-soft)] px-3 py-2 text-[13px] font-medium text-[var(--wms-danger)]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              删除
+            </button>
+          )}
+        </div>
 
         <LocationBriefingSection
           studio={studio}
@@ -2353,8 +2472,10 @@ const LAYER_TITLE_MAP = {
   overlays: '动态活地图棋子',
 } as const;
 
-export function InspectorDrawer({ studio }: InspectorDrawerProps) {
-  const { selection, setSelection, panelsHidden } = studio;
+export const InspectorDrawer = memo(function InspectorDrawer({
+  studio,
+}: InspectorDrawerProps) {
+  const { selection, setSelection, panelsHidden, layersSearchOpen } = studio;
 
   if (panelsHidden || !selection) {
     return null;
@@ -2363,7 +2484,9 @@ export function InspectorDrawer({ studio }: InspectorDrawerProps) {
   return (
     <aside
       aria-label="实体属性检查器"
-      className="wms-glass pointer-events-auto fixed bottom-16 right-4 top-[68px] z-20 hidden w-[288px] flex-col overflow-hidden rounded-2xl md:flex"
+      className={`wms-glass pointer-events-auto fixed bottom-16 top-[68px] z-20 flex-col overflow-hidden rounded-2xl transition-[right] duration-150 ${
+        layersSearchOpen ? 'hidden xl:right-[348px] xl:flex' : 'right-4 hidden md:flex'
+      } w-[288px]`}
     >
       <div className="flex items-center justify-between border-b border-[var(--wms-border)] px-4 py-3">
         <h2 className="m-0 text-[14px] font-semibold text-[var(--wms-text)]">
@@ -2391,4 +2514,4 @@ export function InspectorDrawer({ studio }: InspectorDrawerProps) {
       </div>
     </aside>
   );
-}
+});

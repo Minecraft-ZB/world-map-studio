@@ -125,7 +125,8 @@ function edgeCost(
   if (biome === 'snow' || aboveSea > 0.74) mult += 7.5;
   else if (biome === 'mountain' || aboveSea > 0.56) mult += 5.0;
   else if (biome === 'wetland') mult += 2.1;
-  else if (biome === 'desert' || biome === 'tropical_forest') mult += 1.4;
+  else if (biome === 'desert' || biome === 'tropical_forest' || biome === 'tundra') mult += 1.5;
+  else if (biome === 'taiga') mult += 0.8;
   else if (biome === 'farmland' || biome === 'grassland') mult *= 0.94;
   return d * (mult + extraAvoid);
 }
@@ -188,7 +189,7 @@ function runAStar(
 
       // Always permit stepping directly into the destination cell (e.g. a coastal port for sea_lane)
       const isGoal = nb === goalCell;
-      const step = isGoal
+      let step = isGoal
         ? Math.hypot(
             mesh.points[nb * 2] - mesh.points[curr * 2],
             mesh.points[nb * 2 + 1] - mesh.points[curr * 2 + 1],
@@ -204,6 +205,25 @@ function runAStar(
           );
 
       if (!Number.isFinite(step)) continue;
+
+      // Penalize sharp hairpin turns for railways (`ENG-26`)
+      if (kind === 'railway' && !isGoal) {
+        const prev = cameFrom[curr];
+        if (prev >= 0) {
+          const ax = mesh.points[curr * 2] - mesh.points[prev * 2];
+          const ay = mesh.points[curr * 2 + 1] - mesh.points[prev * 2 + 1];
+          const bx = mesh.points[nb * 2] - mesh.points[curr * 2];
+          const by = mesh.points[nb * 2 + 1] - mesh.points[curr * 2 + 1];
+          const la = Math.hypot(ax, ay);
+          const lb = Math.hypot(bx, by);
+          if (la > 1e-4 && lb > 1e-4) {
+            const cosTheta = (ax * bx + ay * by) / (la * lb);
+            if (cosTheta < 0.72) {
+              step += lb * (0.72 - cosTheta) * 1.45;
+            }
+          }
+        }
+      }
 
       const tentativeG = baseG + step;
       if (tentativeG < gScore[nb]) {

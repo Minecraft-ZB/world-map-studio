@@ -6,5 +6,7 @@
 export * from './types';
 export * from './atlas';
 export * from './engine-contract';
+export * from './sanitize';
+export * from './revision';
 export * from './validate';
 export * from './geojson';

@@ -11,6 +11,7 @@ export type StorageAdapterErrorCode =
   | 'REVISION_CONFLICT'
   | 'INVALID_DOCUMENT'
   | 'UNSUPPORTED_ENVIRONMENT'
+  | 'QUOTA_EXCEEDED'
   | 'IO_ERROR'
   | 'FILE_CANCELLED'
   | 'FILE_TOO_LARGE'
@@ -30,6 +31,13 @@ export class StorageAdapterError extends Error {
 }
 
 export function cloneDocument<T>(value: T): T {
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fall back to JSON clone for non-cloneable wrappers
+    }
+  }
   return JSON.parse(JSON.stringify(value)) as T;
 }
 

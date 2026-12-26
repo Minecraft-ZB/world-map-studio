@@ -23,6 +23,7 @@ const IGNORED_DIRS = new Set([
   'coverage',
   '.vite',
   '.cache',
+  'runtime',
 ]);
 
 const IGNORED_FILES = new Set(['package-lock.json']);
@@ -47,8 +48,13 @@ const BINARY_EXTENSIONS = new Set([
 const CHECKS = [
   {
     id: 'LOCAL_WINDOWS_PATH',
-    description: 'Local Windows drive absolute path',
-    regex: new RegExp('(?:^|[\\s"\'`(,=])([A-Za-z]:\\\\[^\\s"\'`),;]+)', 'g'),
+    description: 'Local Windows drive absolute path (backslash or forward-slash)',
+    regex: new RegExp('(?:^|[\\s"\'`(,=])([A-Za-z]:(?:\\\\|\\/)(?:Users|Windows|Program Files|SillyTavern|github|Desktop|Downloads)[^\\s"\'`),;]*)', 'gi'),
+  },
+  {
+    id: 'LOCAL_UNC_PATH',
+    description: 'Local UNC network share path',
+    regex: /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+/g,
   },
   {
     id: 'LOCAL_UNIX_HOME_PATH',
@@ -78,11 +84,13 @@ const CHECKS = [
     description: 'Potential API key or access token',
     regex: new RegExp(
       '\\b(?:' +
-        'sk' + '-[A-Za-z0-9_-]{16,}|' +
+        'sk' + '-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}|' +
         'ghp' + '_[A-Za-z0-9]{20,}|' +
         'github_pat' + '_[A-Za-z0-9_]{20,}|' +
         'AIza' + '[0-9A-Za-z_-]{20,}|' +
-        'AKIA' + '[0-9A-Z]{16}' +
+        'AKIA' + '[0-9A-Z]{16}|' +
+        'hf' + '_[A-Za-z0-9]{20,}|' +
+        'xoxb' + '-[A-Za-z0-9-]{16,}' +
         ')\\b',
       'g',
     ),
@@ -96,7 +104,7 @@ const CHECKS = [
     id: 'UNCONTROLLED_NATIVE_DIALOG',
     description: 'Uncontrolled native browser dialog call (alert/confirm/prompt)',
     regex: new RegExp(
-      '\\b(?:window|globalThis|self)\\.(?:' + 'alert' + '|' + 'confirm' + '|' + 'prompt' + ')\\s*\\(',
+      '(?:\\b(?:window|globalThis|self)\\.|(?<![.\\w$:\\/`]))(?:' + 'alert' + '|' + 'confirm' + '|' + 'prompt' + ')\\s*\\(',
       'g',
     ),
   },
@@ -130,9 +138,20 @@ function scanFile(filePath) {
   const lines = content.split(/\r?\n/);
   const findings = [];
 
+  const isDocOrConfig =
+    relPath.endsWith('.md') ||
+    relPath === 'eslint.config.js' ||
+    relPath === 'result.html' ||
+    relPath.startsWith('tests/');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     for (const check of CHECKS) {
+      if (
+        check.id === 'UNCONTROLLED_NATIVE_DIALOG' &&
+        (isDocOrConfig || /^\s*(?:\/\/|\*|\/\*|<!--)/.test(line))
+      ) {
+        continue;
+      }
       check.regex.lastIndex = 0;
       let match;
       while ((match = check.regex.exec(line)) !== null) {

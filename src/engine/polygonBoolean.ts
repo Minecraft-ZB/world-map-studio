@@ -77,6 +77,88 @@ export function signedRingArea(ring: readonly Vec2[]): number {
   return sum * 0.5;
 }
 
+function ringEdgesProperlyIntersect(
+  a1: Vec2,
+  a2: Vec2,
+  b1: Vec2,
+  b2: Vec2,
+): boolean {
+  const o1 = (a2[0] - a1[0]) * (b1[1] - a1[1]) - (a2[1] - a1[1]) * (b1[0] - a1[0]);
+  const o2 = (a2[0] - a1[0]) * (b2[1] - a1[1]) - (a2[1] - a1[1]) * (b2[0] - a1[0]);
+  const o3 = (b2[0] - b1[0]) * (a1[1] - b1[1]) - (b2[1] - b1[1]) * (a1[0] - b1[0]);
+  const o4 = (b2[0] - b1[0]) * (a2[1] - b1[1]) - (b2[1] - b1[1]) * (a2[0] - b1[0]);
+  const eps = 1e-9;
+  return (
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+    ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+  );
+}
+
+function hasRingSelfIntersectionFast(openRing: readonly Vec2[]): boolean {
+  const n = openRing.length;
+  if (n < 4) return false;
+  // Cap quadratic check on ultra-dense rings (>512) to keep normal rasterized rings O(1)
+  if (n > 512) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a1 = openRing[i];
+    const a2 = openRing[(i + 1) % n];
+    const aMinX = a1[0] < a2[0] ? a1[0] : a2[0];
+    const aMaxX = a1[0] > a2[0] ? a1[0] : a2[0];
+    const aMinY = a1[1] < a2[1] ? a1[1] : a2[1];
+    const aMaxY = a1[1] > a2[1] ? a1[1] : a2[1];
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      const b1 = openRing[j];
+      const b2 = openRing[(j + 1) % n];
+      if (
+        (b1[0] < b2[0] ? b1[0] : b2[0]) > aMaxX ||
+        (b1[0] > b2[0] ? b1[0] : b2[0]) < aMinX ||
+        (b1[1] < b2[1] ? b1[1] : b2[1]) > aMaxY ||
+        (b1[1] > b2[1] ? b1[1] : b2[1]) < aMinY
+      ) {
+        continue;
+      }
+      if (ringEdgesProperlyIntersect(a1, a2, b1, b2)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function repairSelfIntersectingRing(
+  openRing: readonly Vec2[],
+  expectClockwise: boolean,
+): Vec2[] | null {
+  const bbox = ringBBox(openRing);
+  const grid = createLocalRasterGrid(bbox, 256);
+  if (!grid) return null;
+  const totalPixels = grid.gridW * grid.gridH;
+  const mask = new Uint8Array(totalPixels);
+  const rowBuf = new Uint8Array(grid.gridW);
+  rasterizePolygonIntoMask([openRing], grid, mask, rowBuf);
+  const extracted = extractPolygonsFromMask(mask, grid, 0.8, 1e-3, 1e-3);
+  if (extracted.length === 0) return null;
+  // Pick the largest repaired outer contour
+  let best = extracted[0][0];
+  let bestArea = Math.abs(signedRingArea(best));
+  for (let i = 1; i < extracted.length; i += 1) {
+    const a = Math.abs(signedRingArea(extracted[i][0]));
+    if (a > bestArea) {
+      bestArea = a;
+      best = extracted[i][0];
+    }
+  }
+  const open = best.slice(0, best.length - 1);
+  if (open.length < 3) return null;
+  const area = signedRingArea(open);
+  if ((expectClockwise && area < 0) || (!expectClockwise && area > 0)) {
+    open.reverse();
+  }
+  open.push([open[0][0], open[0][1]]);
+  return open;
+}
+
 function cleanAndOrientRing(
   rawRing: readonly Vec2[],
   expectClockwise: boolean,
@@ -116,6 +198,10 @@ function cleanAndOrientRing(
 
   if (open.length < 3) {
     return null;
+  }
+
+  if (hasRingSelfIntersectionFast(open)) {
+    return repairSelfIntersectingRing(open, expectClockwise);
   }
 
   const area = signedRingArea(open);
@@ -279,16 +365,18 @@ function createLocalRasterGrid(bbox: BBox, maxGridDim: number): LocalRasterGrid 
 
   const innerW = Math.max(4, Math.min(innerMax, Math.round(worldW * baseScale)));
   const innerH = Math.max(4, Math.min(innerMax, Math.round(worldH * baseScale)));
+  // Keep isotropic pitch on slivers by centering the narrower dimension in its rounded pixel span
+  const isoScale = Math.min(innerW / worldW, innerH / worldH);
 
   return {
     minX,
     minY,
     maxX,
     maxY,
-    scaleX: innerW / worldW,
-    scaleY: innerH / worldH,
-    gridW: innerW + padPx * 2,
-    gridH: innerH + padPx * 2,
+    scaleX: isoScale,
+    scaleY: isoScale,
+    gridW: Math.max(innerW, Math.ceil(worldW * isoScale)) + padPx * 2,
+    gridH: Math.max(innerH, Math.ceil(worldH * isoScale)) + padPx * 2,
     padPx,
   };
 }

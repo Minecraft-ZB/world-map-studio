@@ -1036,7 +1036,7 @@
         }
 
         function renderSnapshotPills(timeline) {
-          snapshotPills.innerHTML = '';
+          snapshotPills.textContent = '';
           var allSnaps = [timeline.base].concat(timeline.snapshots || []);
           allSnaps.forEach(function (snap) {
             var btn = document.createElement('button');
@@ -1603,7 +1603,7 @@
           handleExport('geojson');
         });
         btnClearLog.addEventListener('click', function () {
-          eventLogEl.innerHTML = '';
+          eventLogEl.textContent = '';
         });
 
         /* ---- 严格 Origin + Source 校验的消息接收器 ---- */
@@ -1782,11 +1782,27 @@
             });
         }
 
+        var probeAttempts = 0;
+        var MAX_PROBE_ATTEMPTS = 25;
         iframe.addEventListener('load', function () {
           appendLog('cmd', 'iframe:load', '嵌入页面加载完成，开始双向防竞态握手...');
+          probeAttempts = 0;
           sendInitProbe();
           if (!isReady && !probeTimer) {
-            probeTimer = setInterval(sendInitProbe, 600);
+            probeTimer = setInterval(function () {
+              probeAttempts += 1;
+              if (isReady || probeAttempts >= MAX_PROBE_ATTEMPTS) {
+                clearInterval(probeTimer);
+                probeTimer = null;
+                if (!isReady) {
+                  statusPill.className = 'status-pill error';
+                  statusText.textContent = '握手超时';
+                  appendLog('err', 'TIMEOUT', '超过 ' + MAX_PROBE_ATTEMPTS + ' 次握手探测未收到响应，已停止轮询。');
+                }
+                return;
+              }
+              sendInitProbe();
+            }, 600);
           }
         });
 

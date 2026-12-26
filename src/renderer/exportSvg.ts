@@ -13,7 +13,6 @@
  */
 
 import {
-  createDefaultLayerVisibility,
   type AnnotationEntity,
   type ExportSvgOptions,
   type LayerVisibility,
@@ -26,6 +25,7 @@ import {
   type TransientOverlayPin,
   type Vec2,
 } from '../schema';
+import { createDefaultLayerVisibility } from '../schema/types';
 import { getThemeTokens } from '../themes';
 import { resolveBackdropBounds } from './backdropRenderer';
 import {
@@ -36,8 +36,6 @@ import {
   resolveCellBathymetryZone,
   resolveElevationContourColor,
   resolveHypsometricBandIndex,
-  resolveLabelColor,
-  resolveLabelFontFamily,
 } from './canvasRenderer';
 import {
   buildAirLaneGeometry,
@@ -45,14 +43,16 @@ import {
   sampleRouteAlongArc,
   smoothRoutePolyline,
 } from './drawRoutes';
+import { getStreetLayoutBackdropColor } from './drawStreetLayout';
+import { buildStreetLayoutSvgParts } from './drawStreetLayoutSvg';
 import {
-  buildStreetLayoutSvg,
-  getStreetLayoutBackdropColor,
-} from './drawStreetLayout';
-import {
+  escapeXmlSafe,
   filterStreetLayoutBoundaryAnchors,
   filterStreetLayoutRoutes,
-} from './overlayModel';
+  resolveLabelColor,
+  resolveLabelFontFamily,
+  sanitizeSvgIdSafe,
+} from './renderShared';
 import {
   CLASSICAL_SERIF_FONT,
   solveStreetLayoutBoundaryAnchorPlaques,
@@ -96,6 +96,11 @@ export const SVG_LAYER_IDS = [
   'layer-labels',
 ] as const;
 
+export const OPTIONAL_SVG_LAYER_IDS = [
+  'layer-street-layout',
+  'layer-relief-stamps',
+] as const;
+
 export type SvgLayerId = (typeof SVG_LAYER_IDS)[number];
 
 const SAFE_COLOR_REGEX =
@@ -105,12 +110,7 @@ const SAFE_COLOR_REGEX =
  * Escapes all 5 XML special characters safely for text content and attribute values.
  */
 export function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+  return escapeXmlSafe(value);
 }
 
 function sanitizeColor(color: string | undefined, fallback: string): string {
@@ -123,8 +123,7 @@ function sanitizeColor(color: string | undefined, fallback: string): string {
 }
 
 function sanitizeId(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return /^[a-zA-Z_]/.test(cleaned) ? cleaned : `id_${cleaned}`;
+  return sanitizeSvgIdSafe(raw);
 }
 
 function createFormatter(precision: number): (n: number) => string {
@@ -351,6 +350,15 @@ function buildRouteSvg(
     parts.push(
       `<path d="${centerPath}" fill="none" stroke="${color}" stroke-opacity="0.82" stroke-width="${fmt(theme.routes.seaLaneWidth)}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
+    if (route.status === 'active') {
+      const beads = sampleRouteAlongArc(smoothed, 44, 22);
+      const beadR = fmt(Math.max(1.2, theme.routes.seaLaneWidth * 0.9));
+      for (const b of beads) {
+        parts.push(
+          `<circle cx="${fmt(b.point[0])}" cy="${fmt(b.point[1])}" r="${beadR}" fill="${color}" fill-opacity="0.82"/>`,
+        );
+      }
+    }
   } else if (route.kind === 'air_lane' && airGeom) {
     const color = sanitizeColor(
       isDisrupted
@@ -393,6 +401,23 @@ function buildRouteSvg(
           fmt,
         ),
       );
+    }
+    if (route.status === 'active' && airGeom.totalLength >= 220) {
+      const chevrons = sampleRouteAlongArc(airGeom.airArc, 96, 52);
+      const midDist = airGeom.totalLength * 0.5;
+      let chevD = '';
+      for (const c of chevrons) {
+        if (Math.abs(c.distance - midDist) < 28) continue;
+        const sz = 4.0;
+        const backX = c.point[0] - Math.cos(c.angle) * sz;
+        const backY = c.point[1] - Math.sin(c.angle) * sz;
+        chevD += `M${fmt(backX + c.normal[0] * sz * 0.65)},${fmt(backY + c.normal[1] * sz * 0.65)}L${fmt(c.point[0])},${fmt(c.point[1])}L${fmt(backX - c.normal[0] * sz * 0.65)},${fmt(backY - c.normal[1] * sz * 0.65)}`;
+      }
+      if (chevD) {
+        parts.push(
+          `<path d="${chevD}" fill="none" stroke="${color}" stroke-opacity="0.78" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`,
+        );
+      }
     }
   } else {
     // road
@@ -813,15 +838,16 @@ export function exportToSvg(
     activeZLayerId !== 'surface'
       ? doc.zLayers?.find((l) => l.id === activeZLayerId) ?? null
       : null;
-  const isFloorZLayer = activeZLayer?.kind === 'floor';
-  const effectiveRoutes = isFloorZLayer
-    ? activeZLayer.routes ?? []
+  const activeZKind = activeZLayer?.kind ?? 'surface';
+  const isNonSurfaceZLayer = activeZKind !== 'surface';
+  const effectiveRoutes = isNonSurfaceZLayer
+    ? activeZLayer?.routes ?? []
     : scene.routes;
-  const effectiveSettlements = isFloorZLayer
-    ? activeZLayer.settlements ?? []
+  const effectiveSettlements = isNonSurfaceZLayer
+    ? activeZLayer?.settlements ?? []
     : scene.settlements;
-  const effectiveAnnotations = isFloorZLayer
-    ? activeZLayer.annotations ?? []
+  const effectiveAnnotations = isNonSurfaceZLayer
+    ? activeZLayer?.annotations ?? []
     : scene.annotations;
   const streetLandmarkEntityIds = new Set<string>(
     (scene.streetLayout?.landmarks ?? []).map((lm) => lm.entityId),
@@ -835,7 +861,25 @@ export function exportToSvg(
   /* 1. layer-background                                                    */
   /* ---------------------------------------------------------------------- */
   const bgParts: string[] = [];
-  if (isBackdropTracingSvg) {
+  if (activeZKind === 'subterranean' || activeZKind === 'bathymetry' || activeZKind === 'sky') {
+    const zBg =
+      activeZKind === 'bathymetry'
+        ? '#071130'
+        : activeZKind === 'subterranean'
+          ? '#141219'
+          : activeTheme.isDark
+            ? '#0a162e'
+            : '#d8ecff';
+    if (background === 'theme') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${zBg}"/>`,
+      );
+    } else if (background !== 'transparent') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, zBg)}"/>`,
+      );
+    }
+  } else if (isBackdropTracingSvg) {
     // Tracing-overlay with external artwork backdrop: emit clean vector paper/transparent
     // canvas + safe metadata attributes (zero <image> elements!)
     if (background === 'theme') {
@@ -1032,7 +1076,25 @@ export function exportToSvg(
         : isBackdropTracingSvg
           ? '0.36'
           : '1';
-      if (isBackdropTracingSvg) {
+      if (activeZKind === 'subterranean' || activeZKind === 'bathymetry' || activeZKind === 'sky') {
+    const zBg =
+      activeZKind === 'bathymetry'
+        ? '#071130'
+        : activeZKind === 'subterranean'
+          ? '#141219'
+          : activeTheme.isDark
+            ? '#0a162e'
+            : '#d8ecff';
+    if (background === 'theme') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${zBg}"/>`,
+      );
+    } else if (background !== 'transparent') {
+      bgParts.push(
+        `<rect x="0" y="0" width="${fmt(width)}" height="${fmt(height)}" fill="${sanitizeColor(background, zBg)}"/>`,
+      );
+    }
+  } else if (isBackdropTracingSvg) {
         const bathyPalette = getBathymetryZonePalette(activeTheme, 'hypsometric');
         const oceanOpacity = subtleBackdropContourWash ? '0.16' : '0.24';
         const byZone = new Map<string, string[]>();
@@ -1323,12 +1385,17 @@ export function exportToSvg(
     hasBackdrop: hasBackdropMeta,
     themeId: activeTheme.id,
     hasStreetLayout,
-  });
+  }) && (!hasBackdropMeta || Boolean(scene.hasSculptedTerrain));
+  const reliefStampsClipAttr = hasBackdropMeta
+    ? 'clip-path="url(#wms-backdrop-clip)"'
+    : landmassCombinedD
+      ? 'clip-path="url(#wms-landmass-clip)"'
+      : undefined;
   const reliefStampsSvg = reliefStampsActive
     ? buildReliefStampsSvg(buildReliefStampLayout(scene), activeTheme, {
         precision: options.precision ?? 2,
         includeVegetation: visibility.vegetation !== false,
-        clipPathAttr: hasBackdropMeta ? 'clip-path="url(#wms-backdrop-clip)"' : undefined,
+        clipPathAttr: reliefStampsClipAttr,
       })
     : '';
 
@@ -1380,9 +1447,24 @@ export function exportToSvg(
           : polyD;
 
       if (borderD) {
+        const realmClipId = `wms-realm-clip-${sanitizeId(realm.id)}`;
+        if (polyD) {
+          defsParts.push(`<clipPath id="${realmClipId}"><path d="${polyD}"/></clipPath>`);
+        }
+        const innerClipAttr = polyD ? ` clip-path="url(#${realmClipId})"` : '';
         if (activeTheme.id === 'modern-atlas' || activeTheme.id === 'tracing-overlay') {
           rPieces.push(
-            `<path d="${borderD}" fill="none" stroke="${fill}" stroke-opacity="${fmt(activeTheme.realms.innerGlowOpacity ?? 0.36)}" stroke-width="${fmt(activeTheme.realms.innerBorderWidth ?? 6)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<path d="${borderD}" fill="none" stroke="${fill}" stroke-opacity="${fmt(activeTheme.realms.innerGlowOpacity ?? 0.36)}" stroke-width="${fmt(activeTheme.realms.innerBorderWidth ?? 6)}" stroke-linecap="round" stroke-linejoin="round"${innerClipAttr}/>`,
+          );
+        } else if (activeTheme.id === 'parchment-fantasy') {
+          const outerFringeW = activeTheme.realms.innerBorderWidth ?? 11;
+          rPieces.push(
+            `<path d="${borderD}" fill="none" stroke="${stroke}" stroke-opacity="${fmt(Math.min(0.24, (activeTheme.realms.innerGlowOpacity ?? 0.34) * 0.6))}" stroke-width="${fmt(outerFringeW)}" stroke-linecap="round" stroke-linejoin="round"${innerClipAttr}/>`,
+            `<path d="${borderD}" fill="none" stroke="${stroke}" stroke-opacity="${fmt(Math.min(0.42, activeTheme.realms.innerGlowOpacity ?? 0.36))}" stroke-width="${fmt(outerFringeW * 0.45)}" stroke-linecap="round" stroke-linejoin="round"${innerClipAttr}/>`,
+          );
+        } else if (activeTheme.id === 'dark-tactical') {
+          rPieces.push(
+            `<path d="${borderD}" fill="none" stroke="${stroke}" stroke-opacity="${fmt(activeTheme.realms.innerGlowOpacity ?? 0.42)}" stroke-width="${fmt(activeTheme.realms.innerBorderWidth ?? 9)}" stroke-linecap="round" stroke-linejoin="round"${innerClipAttr}/>`,
           );
         }
         rPieces.push(
@@ -1447,15 +1529,19 @@ export function exportToSvg(
 
   /* ---------------------------------------------------------------------- */
   /* 4c. layer-street-layout (settlement / rural village cartographic plan) */
+  /*     Default lodZoom 3.6 unlocks full architectural detail (REND-01).   */
+  /*     Labels are split out into <g id="layer-labels"> (REND-13).         */
   /* ---------------------------------------------------------------------- */
-  const streetLayoutSvg =
+  const streetLayoutSvgParts =
     hasStreetLayout && scene.streetLayout
-      ? buildStreetLayoutSvg(scene.streetLayout, activeTheme, fmt, {
+      ? buildStreetLayoutSvgParts(scene.streetLayout, activeTheme, fmt, {
           landmarkNameOverrides,
           sceneWidth: width,
           sceneHeight: height,
+          lodZoom: options.lodZoom ?? 3.6,
+          showLabels: visibility.labels,
         })
-      : '';
+      : null;
 
   /* ---------------------------------------------------------------------- */
   /* 5. layer-water (lakes, flow-tapered rivers, crisp coastline ink)       */
@@ -1623,36 +1709,51 @@ export function exportToSvg(
   }
 
   if (showTitle && doc.meta.title.trim()) {
-    const boxW = Math.min(width * 0.48, Math.max(240, doc.meta.title.length * 22 + 64));
-    const boxH = 46;
+    const subtitle = doc.meta.description?.trim() || '';
+    const titleFont =
+      activeTheme.id === 'parchment-fantasy'
+        ? activeTheme.typography.serifFamily
+        : activeTheme.typography.sansFamily;
+    const estTitleW = estimateTextWidth(doc.meta.title, 21);
+    const maxBoxW = width * 0.56;
+    const boxW = Math.min(maxBoxW, Math.max(240, estTitleW + 64));
+    const titleFontSize = estTitleW + 52 > maxBoxW ? Math.max(12, Math.round((21 * (maxBoxW - 52)) / Math.max(1, estTitleW))) : 21;
+    const boxH = subtitle ? 64 : 46;
     const bx = (width - boxW) * 0.5;
     const by = 24;
     const frameStroke = sanitizeColor(activeTheme.decorations.frameStroke, '#6a4c32');
     decorationParts.push(
       `<rect x="${fmt(bx)}" y="${fmt(by)}" width="${fmt(boxW)}" height="${fmt(boxH)}" fill="${activeTheme.isDark ? '#0d1522' : '#fdf9f0'}" fill-opacity="0.9" stroke="${frameStroke}" stroke-width="1.5"/>`,
+      `<rect x="${fmt(bx + 3)}" y="${fmt(by + 3)}" width="${fmt(boxW - 6)}" height="${fmt(boxH - 6)}" fill="none" stroke="${frameStroke}" stroke-opacity="0.55" stroke-width="0.75"/>`,
     );
-    const titleFont =
-      activeTheme.id === 'parchment-fantasy'
-        ? activeTheme.typography.serifFamily
-        : activeTheme.typography.sansFamily;
     decorationTextParts.push(
-      `<text x="${fmt(bx + boxW * 0.5)}" y="${fmt(by + boxH * 0.5)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(titleFont)}" font-size="21" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">${escapeXml(doc.meta.title)}</text>`,
+      `<text x="${fmt(bx + boxW * 0.5)}" y="${fmt(by + (subtitle ? 24 : boxH * 0.5))}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(titleFont)}" font-size="${fmt(titleFontSize)}" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">${escapeXml(doc.meta.title)}</text>`,
     );
+    if (subtitle) {
+      decorationTextParts.push(
+        `<text x="${fmt(bx + boxW * 0.5)}" y="${fmt(by + 46)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11.5" font-weight="500" fill="${sanitizeColor(activeTheme.ui.textSecondary, '#6b553e')}">${escapeXml(subtitle)}</text>`,
+      );
+    }
   }
 
   if (showLegend) {
     const shownRealms = visibility.realms ? scene.realms.slice(0, 5) : [];
     const lx = 30;
-    const ly = showTitle ? 92 : 30;
-    const boxW = 186;
-    const boxH = 26 + (3 + shownRealms.length) * 19;
+    const ly = showTitle ? 98 : 30;
+    let maxRealmW = 112;
+    for (const r of shownRealms) {
+      const rw = estimateTextWidth(r.name, 11);
+      if (rw > maxRealmW) maxRealmW = rw;
+    }
+    const boxW = Math.max(186, Math.min(320, Math.ceil(54 + maxRealmW)));
+    const boxH = 26 + (4 + shownRealms.length) * 19;
     const frameStroke = sanitizeColor(activeTheme.decorations.frameStroke, '#6a4c32');
     const textFill = sanitizeColor(activeTheme.typography.settlementColor, '#2a1b0f');
     const legendParts: string[] = [
       `<rect x="${fmt(lx)}" y="${fmt(ly)}" width="${fmt(boxW)}" height="${fmt(boxH)}" fill="${activeTheme.isDark ? '#0d1522' : '#fdf9f0'}" fill-opacity="0.88" stroke="${frameStroke}" stroke-width="1.2"/>`,
     ];
     decorationTextParts.push(
-      `<text x="${fmt(lx + 12)}" y="${fmt(ly + 16)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="12" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">LEGEND</text>`,
+      `<text x="${fmt(lx + 12)}" y="${fmt(ly + 16)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="12" font-weight="700" fill="${sanitizeColor(activeTheme.typography.realmColor, '#3c2615')}">图例 / LEGEND</text>`,
     );
 
     let cy = ly + 36;
@@ -1663,15 +1764,20 @@ export function exportToSvg(
       `<polygon points="${capStar}" fill="${sanitizeColor(activeTheme.settlements.capitalFill, '#d8a23a')}" stroke="${sanitizeColor(activeTheme.settlements.capitalStroke, '#3a2211')}" stroke-width="1"/>`,
     );
     decorationTextParts.push(
-      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Capital</text>`,
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">首都 / Capital</text>`,
     );
 
     cy += 19;
+    let tiesSvg = '';
+    for (let tx = lx + 15; tx <= lx + 31; tx += 5) {
+      tiesSvg += `M${fmt(tx)},${fmt(cy - 3.5)}L${fmt(tx)},${fmt(cy + 3.5)}`;
+    }
     legendParts.push(
       `<line x1="${fmt(lx + 12)}" y1="${fmt(cy)}" x2="${fmt(lx + 34)}" y2="${fmt(cy)}" stroke="${sanitizeColor(activeTheme.routes.railwayColor, '#3a2617')}" stroke-width="2.4"/>`,
+      `<path d="${tiesSvg}" fill="none" stroke="${sanitizeColor(activeTheme.routes.railwayTieColor, '#5c3f28')}" stroke-width="1.2"/>`,
     );
     decorationTextParts.push(
-      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Railway</text>`,
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">铁路 / Railway</text>`,
     );
 
     cy += 19;
@@ -1679,7 +1785,15 @@ export function exportToSvg(
       `<line x1="${fmt(lx + 12)}" y1="${fmt(cy)}" x2="${fmt(lx + 34)}" y2="${fmt(cy)}" stroke="${sanitizeColor(activeTheme.routes.roadColor, '#6f4e33')}" stroke-width="1.6" stroke-dasharray="4 3"/>`,
     );
     decorationTextParts.push(
-      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">Road</text>`,
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">公路 / Road</text>`,
+    );
+
+    cy += 19;
+    legendParts.push(
+      `<line x1="${fmt(lx + 12)}" y1="${fmt(cy)}" x2="${fmt(lx + 34)}" y2="${fmt(cy)}" stroke="${sanitizeColor(activeTheme.routes.seaLaneColor, '#486c7d')}" stroke-width="1.5" stroke-dasharray="2 4"/>`,
+    );
+    decorationTextParts.push(
+      `<text x="${fmt(lx + 42)}" y="${fmt(cy)}" text-anchor="start" dominant-baseline="central" font-family="${escapeXml(activeTheme.typography.sansFamily)}" font-size="11" fill="${textFill}">航线 / Sea Lane</text>`,
     );
 
     shownRealms.forEach((realm, idx) => {
@@ -1736,9 +1850,14 @@ export function exportToSvg(
         );
       }
     } else {
+      const placedNorthSpans: Array<[number, number]> = [];
+      const placedSouthSpans: Array<[number, number]> = [];
+      const placedWestSpans: Array<[number, number]> = [];
+      const placedEastSpans: Array<[number, number]> = [];
       for (const anchor of filteredAnchors) {
         const label = formatBoundaryAnchorText(anchor);
-        const pillW = Math.min(width * 0.32, Math.max(82, label.length * 10.5 + 22));
+        const estW = estimateTextWidth(label, 11);
+        const pillW = Math.min(width * 0.32, Math.max(82, estW + 22));
         const pillH = 22;
         const edgeInset = 18;
         const northEdgeInset = Math.min(Math.max(82, height * 0.082), height * 0.22);
@@ -1754,20 +1873,44 @@ export function exportToSvg(
         if (anchor.edge === 'north') {
           cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
           cy = northEdgeInset + pillH * 0.5;
+          const minX = cx - pillW * 0.5 - 4;
+          const maxX = cx + pillW * 0.5 + 4;
+          let tier = 0;
+          for (const [s0, s1] of placedNorthSpans) {
+            if (!(maxX <= s0 || minX >= s1)) tier += 1;
+          }
+          if (tier > 0) cy += tier * (pillH + 6);
+          placedNorthSpans.push([minX, maxX]);
           edgePtX = cx;
           edgePtY = 0;
           stubEndX = cx;
-          stubEndY = northEdgeInset + pillH + 26;
+          stubEndY = cy + pillH * 0.5 + 26;
         } else if (anchor.edge === 'south') {
           cx = Math.max(pillW * 0.5 + 10, Math.min(width - pillW * 0.5 - 10, rawX));
           cy = height - edgeInset - pillH * 0.5;
+          const minX = cx - pillW * 0.5 - 4;
+          const maxX = cx + pillW * 0.5 + 4;
+          let tier = 0;
+          for (const [s0, s1] of placedSouthSpans) {
+            if (!(maxX <= s0 || minX >= s1)) tier += 1;
+          }
+          if (tier > 0) cy -= tier * (pillH + 6);
+          placedSouthSpans.push([minX, maxX]);
           edgePtX = cx;
           edgePtY = height;
           stubEndX = cx;
-          stubEndY = height - edgeInset - pillH - 26;
+          stubEndY = cy - pillH * 0.5 - 26;
         } else if (anchor.edge === 'west') {
           cx = edgeInset + pillW * 0.5;
           cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+          const minY = cy - pillH * 0.5 - 4;
+          const maxY = cy + pillH * 0.5 + 4;
+          let tier = 0;
+          for (const [s0, s1] of placedWestSpans) {
+            if (!(maxY <= s0 || minY >= s1)) tier += 1;
+          }
+          if (tier > 0) cy = Math.min(height - pillH * 0.5 - 14, cy + tier * (pillH + 6));
+          placedWestSpans.push([cy - pillH * 0.5 - 4, cy + pillH * 0.5 + 4]);
           edgePtX = 0;
           edgePtY = cy;
           stubEndX = edgeInset + pillW + 26;
@@ -1775,6 +1918,14 @@ export function exportToSvg(
         } else {
           cx = width - edgeInset - pillW * 0.5;
           cy = Math.max(northEdgeInset + pillH * 0.5, Math.min(height - pillH * 0.5 - 14, rawY));
+          const minY = cy - pillH * 0.5 - 4;
+          const maxY = cy + pillH * 0.5 + 4;
+          let tier = 0;
+          for (const [s0, s1] of placedEastSpans) {
+            if (!(maxY <= s0 || minY >= s1)) tier += 1;
+          }
+          if (tier > 0) cy = Math.min(height - pillH * 0.5 - 14, cy + tier * (pillH + 6));
+          placedEastSpans.push([cy - pillH * 0.5 - 4, cy + pillH * 0.5 + 4]);
           edgePtX = width;
           edgePtY = cy;
           stubEndX = width - edgeInset - pillW - 26;
@@ -1793,8 +1944,15 @@ export function exportToSvg(
                   : activeTheme.routes.roadColor,
           '#4b3420',
         );
+        const dotSvg =
+          anchor.edge === 'north'
+            ? `<circle cx="${fmt(edgePtX)}" cy="3.2" r="3" fill="${anchorStroke}" fill-opacity="0.85"/>`
+            : anchor.edge === 'south'
+              ? `<circle cx="${fmt(edgePtX)}" cy="${fmt(Math.max(3, height - 3.2))}" r="3" fill="${anchorStroke}" fill-opacity="0.85"/>`
+              : '';
         anchorShapes.push(
           `<line x1="${fmt(edgePtX)}" y1="${fmt(edgePtY)}" x2="${fmt(stubEndX)}" y2="${fmt(stubEndY)}" stroke="${anchorStroke}" stroke-opacity="0.58" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>`,
+          dotSvg,
           `<rect x="${fmt(cx - pillW * 0.5)}" y="${fmt(cy - pillH * 0.5)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="10" fill="${pillBg}" fill-opacity="0.92" stroke="${anchorStroke}" stroke-width="1.2"/>`,
         );
         decorationTextParts.push(
@@ -1812,7 +1970,7 @@ export function exportToSvg(
   /* ---------------------------------------------------------------------- */
   const labelParts: string[] = [];
   if (visibility.labels) {
-    const sourceLabels = isFloorZLayer
+    const sourceLabels = isNonSurfaceZLayer
       ? [
           ...effectiveSettlements
             .filter((s) => !streetLandmarkEntityIds.has(s.id))
@@ -1927,6 +2085,11 @@ export function exportToSvg(
     }
   }
 
+  // Consolidate street-layout typography cleanly inside <g id="layer-labels"> (REND-13)
+  if (visibility.labels && streetLayoutSvgParts?.labelsSvg) {
+    labelParts.push(streetLayoutSvgParts.labelsSvg);
+  }
+
   // Place decoration text cleanly inside layer-labels so 100% of <text> nodes sit in layer-labels
   labelParts.push(...decorationTextParts);
 
@@ -1942,6 +2105,14 @@ export function exportToSvg(
   const backdropAttrs = doc.view.backdrop
     ? ` data-backdrop-asset="${escapeXml(doc.view.backdrop.assetId)}" data-backdrop-size="${fmt(doc.view.backdrop.width)}x${fmt(doc.view.backdrop.height)}"`
     : '';
+  const showDecorationsLayer =
+    showDecorations ||
+    showFrame ||
+    showCompass ||
+    showScaleBar ||
+    showTitle ||
+    showLegend ||
+    filteredAnchors.length > 0;
 
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1951,8 +2122,8 @@ export function exportToSvg(
     `  <g id="layer-background">${bgParts.join('')}</g>`,
     `  ${biomeGroupOpen}${biomeParts.join('')}</g>`,
     `  <g id="layer-terrain"${visibility.terrain || contoursActive ? '' : ' display="none"'}${backdropClipAttr}>${terrainParts.join('')}</g>`,
-    ...(hasStreetLayout
-      ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(scene.streetLayout!.style)}">${streetLayoutSvg}</g>`]
+    ...(hasStreetLayout && streetLayoutSvgParts
+      ? [`  <g id="layer-street-layout" data-street-style="${escapeXml(scene.streetLayout!.style)}">${streetLayoutSvgParts.geometrySvg}</g>`]
       : []),
     `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}${backdropClipAttr}>${realmParts.join('')}</g>`,
     `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}${backdropClipAttr}>${provinceParts.join('')}</g>`,
@@ -1961,7 +2132,7 @@ export function exportToSvg(
     `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,
     `  <g id="layer-settlements"${visibility.settlements ? '' : ' display="none"'}>${settlementParts.join('')}</g>`,
     `  <g id="layer-annotations"${visibility.annotations || options.includeOverlays ? '' : ' display="none"'}>${annotationParts.join('')}</g>`,
-    `  <g id="layer-decorations"${showDecorations || showFrame || showTitle || showLegend ? '' : ' display="none"'}>${decorationParts.join('')}</g>`,
+    `  <g id="layer-decorations"${showDecorationsLayer ? '' : ' display="none"'}>${decorationParts.join('')}</g>`,
     `  <g id="layer-labels"${visibility.labels || decorationTextParts.length > 0 ? '' : ' display="none"'}>${labelParts.join('')}</g>`,
     '</svg>',
   ];

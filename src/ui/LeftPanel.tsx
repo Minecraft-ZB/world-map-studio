@@ -11,7 +11,7 @@
  * Exports `GenerateTabContent`, `LayersTabContent`, and `LayersAndSearchContent` for `MobileSheet`.
  */
 
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   BookOpen,
   Building2,
@@ -546,7 +546,7 @@ function BackdropImportTabContent({
                 type="range"
                 aria-label="比例尺校准滑杆"
                 min={0.05}
-                max={20}
+                max={Math.max(20, Math.ceil(calibratedUnits))}
                 step={0.05}
                 value={Math.min(20, Math.max(0.05, calibratedUnits))}
                 disabled={isReadOnly}
@@ -966,6 +966,65 @@ export function GenerateTabContent({
               >
                 <FileUp className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
                 导入世界书 (.json/.txt)
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Active Custom City Image Backdrop Controls (visible whenever a backdrop is mounted) */}
+        {activeBackdrop && (
+          <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-[12.5px] font-semibold text-[var(--wms-text)]">
+                当前城图底图
+              </span>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  onClick={studio.removeBackdropImage}
+                  aria-label="移除当前底图图片"
+                  className="shrink-0 rounded-lg bg-[var(--wms-danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--wms-danger)] hover:opacity-90"
+                >
+                  移除底图
+                </button>
+              )}
+            </div>
+            <SliderField
+              id="wms-city-backdrop-opacity"
+              label="底图透明度"
+              valueDisplay={`${Math.round(activeBackdrop.opacity * 100)}%`}
+              min={0.1}
+              max={1}
+              step={0.02}
+              value={activeBackdrop.opacity}
+              disabled={isReadOnly}
+              onChange={(v) => studio.updateBackdropConfig({ opacity: v })}
+              onCommit={(v) => studio.updateBackdropConfig({ opacity: v })}
+            />
+            <SliderField
+              id="wms-city-backdrop-brightness"
+              label="底图明暗度"
+              valueDisplay={`${Math.round(activeBackdrop.brightness * 100)}%`}
+              min={0.4}
+              max={1.4}
+              step={0.05}
+              value={activeBackdrop.brightness}
+              disabled={isReadOnly}
+              onChange={(v) => studio.updateBackdropConfig({ brightness: v })}
+              onCommit={(v) => studio.updateBackdropConfig({ brightness: v })}
+            />
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  setGenerateDrawerOpen(false);
+                  studio.openAiExtract();
+                }}
+                aria-label="打开 AI 智能识图"
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--wms-accent-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--wms-accent)] hover:opacity-90"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                AI 识图提取城内要素
               </button>
             )}
           </div>
@@ -2127,7 +2186,7 @@ export function LayersAndSearchContent({
 /**
  * On-demand Desktop Generate / Backdrop Drawer (closed by default).
  */
-export function GenerateDrawer({ studio }: LeftPanelProps) {
+export const GenerateDrawer = memo(function GenerateDrawer({ studio }: LeftPanelProps) {
   const { generateDrawerOpen, setGenerateDrawerOpen, isReadOnly, panelsHidden } =
     studio;
 
@@ -2164,12 +2223,12 @@ export function GenerateDrawer({ studio }: LeftPanelProps) {
       </div>
     </aside>
   );
-}
+});
 
 /**
  * Default-collapsed Desktop Layers & Quick Entity Search (`Ctrl+K`) Drawer.
  */
-export function LayersSearchDrawer({ studio }: LeftPanelProps) {
+export const LayersSearchDrawer = memo(function LayersSearchDrawer({ studio }: LeftPanelProps) {
   const {
     layersSearchOpen,
     setLayersSearchOpen,
@@ -2216,7 +2275,7 @@ export function LayersSearchDrawer({ studio }: LeftPanelProps) {
       </div>
     </aside>
   );
-}
+});
 
 /**
  * Compatibility wrapper rendering both on-demand drawers cleanly.

@@ -8,8 +8,6 @@
  *   - `dist/world-map-runtime.css`
  */
 
-import './runtime.css';
-
 export {
   mountWorldMap,
   type RuntimeMountOptions,

@@ -11,6 +11,7 @@
  */
 
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -425,7 +426,7 @@ export function TimelineManagerContent({
   );
 }
 
-export function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps) {
+export const TimelineBar = memo(function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps) {
   const {
     document: doc,
     isReadOnly,
@@ -483,6 +484,8 @@ export function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps
     if (popoverMode === 'none') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setPopoverMode('none');
       }
     };
@@ -1043,4 +1046,4 @@ export function TimelineBar({ studio, hiddenOnMobile = false }: TimelineBarProps
       )}
     </div>
   );
-}
+});

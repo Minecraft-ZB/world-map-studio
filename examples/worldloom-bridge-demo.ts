@@ -62,7 +62,7 @@ function buildDemoBaseMaps(): {
     schemaVersion: '1.0.0',
     mapId: 'map::w_aether::mirror/v1',
     worldKey: 'w_aether::mirror',
-    title: '以太镜像界 (geometry: null)',
+    title: '以太镜像界',
     originTick: 0,
     bounds: { width: 1600, height: 1000 },
     geometry: null,
@@ -175,6 +175,7 @@ function createInitialLedger(mainBase: BaseMapDocument) {
       color: '#f59e0b',
       scaleTier: 'regional',
       dissolved: true,
+      dissolvedAtTick: 6000,
       territoryIds: [r4],
     },
     {
@@ -856,6 +857,11 @@ focusMirrorBtn.addEventListener('click', () => {
 
 lifecycleBtn.addEventListener('click', () => {
   if (controller) {
+    if (playRafId !== null) {
+      cancelAnimationFrame(playRafId);
+      playRafId = null;
+      playBtn.textContent = '播放演进';
+    }
     controller.destroy();
     controller = null;
     lifecycleBtn.textContent = '重新挂载 mountWorldMap()';
@@ -864,6 +870,14 @@ lifecycleBtn.addEventListener('click', () => {
     mountDemoRuntime();
     appendLog('[lifecycle] 已重新挂载全新 WorldMapController 实例。');
   }
+});
+
+window.addEventListener('beforeunload', () => {
+  if (playRafId !== null) {
+    cancelAnimationFrame(playRafId);
+    playRafId = null;
+  }
+  controller?.destroy();
 });
 
 acceptProposalsBtn.addEventListener('click', () => {

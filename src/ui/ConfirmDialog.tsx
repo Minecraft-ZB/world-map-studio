@@ -10,6 +10,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, BookmarkPlus, Save, Trash2 } from 'lucide-react';
 import type { CreateSnapshotInput } from '../schema';
 import type { PendingSnapshotSwitchState } from '../state';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -30,6 +31,7 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(open);
   if (!open) return null;
 
   return (
@@ -42,6 +44,7 @@ export function ConfirmDialog({
       onClick={onCancel}
     >
       <div
+        ref={dialogRef}
         className="wms-glass-elevated w-full max-w-md rounded-2xl p-5 text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -103,6 +106,7 @@ export function SnapshotSwitchGuardDialog({
   const [saveNewExpanded, setSaveNewExpanded] = useState(false);
   const [newLabel, setNewLabel] = useState(defaultNewLabel);
   const [newEra, setNewEra] = useState('');
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(pending !== null);
 
   useEffect(() => {
     if (pending) {
@@ -133,6 +137,7 @@ export function SnapshotSwitchGuardDialog({
       onClick={onCancel}
     >
       <div
+        ref={dialogRef}
         className="wms-glass-elevated w-full max-w-md rounded-2xl p-5 text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >

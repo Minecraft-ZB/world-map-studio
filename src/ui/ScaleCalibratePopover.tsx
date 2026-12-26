@@ -11,10 +11,11 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Compass, Globe2, Ruler, X } from 'lucide-react';
-import { computeScaleFromTotalWidth, computeTotalMapMetrics } from '../engine';
+import { computeScaleFromTotalWidth, computeTotalMapMetrics, scaleUnitToMeters } from '../engine';
 import type { MapScaleUnit } from '../schema';
 import type { UseMapStudioReturn } from '../state';
 import { SCALE_UNIT_LABELS, SCALE_UNIT_SHORT_LABELS } from './labelsZh';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 interface ScaleCalibratePopoverProps {
   studio: UseMapStudioReturn;
@@ -183,6 +184,8 @@ export function ScaleCalibratePopover({ studio }: ScaleCalibratePopoverProps) {
     unitsDraft,
   ]);
 
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(scalePopoverOpen);
+
   if (!scalePopoverOpen) {
     return null;
   }
@@ -218,12 +221,13 @@ export function ScaleCalibratePopover({ studio }: ScaleCalibratePopoverProps) {
 
   const handleUnitChange = (nextUnit: MapScaleUnit) => {
     if (nextUnit === unitsDraft) return;
-    // Keep physical width intuitive when toggling between m and km
+    // Convert physical width via canonical meters across all 4 supported units
     if (isWidthValid) {
-      if (unitsDraft === 'km' && nextUnit === 'm') {
-        setWidthDraft(String(Math.round(parsedWidth * 1000 * 100) / 100));
-      } else if (unitsDraft === 'm' && nextUnit === 'km') {
-        setWidthDraft(String(Math.round((parsedWidth / 1000) * 1000) / 1000));
+      const meters = parsedWidth * scaleUnitToMeters(unitsDraft);
+      const nextValue = meters / scaleUnitToMeters(nextUnit);
+      if (Number.isFinite(nextValue) && nextValue > 0) {
+        const precision = nextValue >= 100 ? 100 : nextValue >= 1 ? 1000 : 10000;
+        setWidthDraft(String(Math.round(nextValue * precision) / precision));
       }
     }
     setUnitsDraft(nextUnit);
@@ -243,6 +247,7 @@ export function ScaleCalibratePopover({ studio }: ScaleCalibratePopoverProps) {
       onClick={closeScalePopover}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="调整世界大小与比例尺"

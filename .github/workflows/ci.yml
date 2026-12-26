@@ -36,5 +36,10 @@ jobs:
       - name: Open-source hygiene check
         run: npm run hygiene
 
-      - name: Production build
+      - name: Production build (app, runtime, ST extension & headless SDK)
         run: npm run build
+
+      - name: Node headless SDK & runtime bundle smoke test
+        run: |
+          node -e "import('./dist/world-map-sdk.mjs').then((m) => { if (typeof m.generateDocument !== 'function' || typeof m.evaluateWorldAtTick !== 'function') process.exit(1); console.log('SDK smoke OK:', Object.keys(m).length, 'exports'); })"
+          node -e "const fs = require('node:fs'); if (fs.existsSync('dist/world-map-runtime.mjs.map')) { console.error('Unexpected default runtime sourcemap'); process.exit(1); } const rt = fs.readFileSync('dist/world-map-runtime.mjs', 'utf8'); if (rt.includes('__SECRET_INTERNALS') || rt.includes('ZodError')) { console.error('Forbidden React/Zod leak in runtime bundle'); process.exit(1); } if (!fs.existsSync('sillytavern-extension/runtime/world-map-runtime.mjs')) { console.error('Missing ST extension runtime bundle'); process.exit(1); } console.log('Runtime smoke OK:', rt.length, 'bytes');"

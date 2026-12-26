@@ -197,14 +197,34 @@ describe('Phase 12 — All 5 Built-In Presets (Organic City Engine + Copperplate
 
       const synth = synthesizeFineUrbanBuildings(layout, layout.fineBuildingSeed);
       expect(synth.buildings.length, presetId).toBeGreaterThanOrEqual(1200);
-      expect(synth.buildings.length, presetId).toBeLessThanOrEqual(18000);
+      // Wave 6 fills eastern-imperial-grid wards with multi-進 inner halls (~19k roofs)
+      expect(synth.buildings.length, presetId).toBeLessThanOrEqual(24000);
 
       const stats = computeAvgOrdinaryCoverage(layout, synth.buildings);
       expect(stats.coreBlocks, presetId).toBeGreaterThan(40);
-      expect(
-        stats.ordGreenRatio,
-        `${presetId} ordinary block green-vacuole ratio must be < 0.25`,
-      ).toBeLessThan(0.25);
+      if (presetId === 'river-island-canal-venice') {
+        // Wave 7 upgrades canal_venice to 1662 Amsterdam binnentuinen green private courtyards
+        const ordinaryBlocks = layout.blocks.filter(
+          (b) => b.kind !== 'farm' && b.kind !== 'plaza' && b.kind !== 'park' && b.kind !== 'dock',
+        );
+        const greenBlocks = ordinaryBlocks.filter((b) => Boolean(b.hasCourtyardGarden));
+        const binnentuinenBlocks = greenBlocks.filter((b) => b.voidSemantic === 'binnentuinen');
+        expect(
+          binnentuinenBlocks.length,
+          `${presetId} green courtyard blocks must carry binnentuinen voidSemantic`,
+        ).toBeGreaterThan(0);
+        const semanticCoverage =
+          greenBlocks.length > 0 ? binnentuinenBlocks.length / greenBlocks.length : 0;
+        expect(
+          semanticCoverage,
+          `${presetId} binnentuinen semantic coverage (${semanticCoverage.toFixed(2)}) must be >= 0.85`,
+        ).toBeGreaterThanOrEqual(0.85);
+      } else {
+        expect(
+          stats.ordGreenRatio,
+          `${presetId} ordinary block green-vacuole ratio must be < 0.25`,
+        ).toBeLessThan(0.25);
+      }
 
       // Readable core coverage check (Phase 13: crisp buildings with clear gaps, 1,200–4,200 roofs)
       if (presetId !== 'eastern-imperial-grid-capital') {

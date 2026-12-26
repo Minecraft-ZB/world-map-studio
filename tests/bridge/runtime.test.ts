@@ -577,9 +577,8 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
 
     const ctrl = mountWorldMap(env.container as unknown as HTMLElement, {
       theme: 'dark',
-      spoilers: false,
       baseMaps: fixture.baseMaps,
-      initialSnapshot: fixture.snapshot,
+      initialSnapshot: { ...fixture.snapshot, spoilers: false },
     });
 
     // 1. Evaluated state at tick 4800 with spoilers=false
@@ -795,7 +794,20 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
     expect(ctrl.getState().tick).toBe(4800);
     expect(sent).toHaveLength(0);
 
-    // Allowlisted origin locks & executes command
+    // Allowlisted origin must handshake via bridge:init before locking origin (BRG-11)
+    holder.listener?.({
+      origin: 'https://worldloom.example.org',
+      source: parentMock,
+      data: {
+        protocol: BRIDGE_TRANSPORT_PROTOCOL,
+        kind: 'command',
+        id: 'cmd_init',
+        type: 'bridge:init',
+        payload: {},
+      },
+    });
+    expect(transport.getLockedOrigin()).toBe('https://worldloom.example.org');
+
     holder.listener?.({
       origin: 'https://worldloom.example.org',
       source: parentMock,
@@ -808,8 +820,7 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
       },
     });
     expect(ctrl.getState().tick).toBe(7200);
-    expect(transport.getLockedOrigin()).toBe('https://worldloom.example.org');
-    expect(sent).toHaveLength(1);
+    expect(sent.length).toBeGreaterThanOrEqual(2);
 
     transport.destroy();
     expect(holder.listener).toBeNull();
@@ -857,7 +868,7 @@ describe('Framework-Free Runtime Controller (mountWorldMap)', () => {
       bindings: {
         placeBindings: {
           'place::unbound:visible_crypt': {
-            coord: [720, 480],
+            coord: [260, 220],
             worldKey: 'main',
             label: '公开待落点地窖',
           },

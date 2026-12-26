@@ -687,7 +687,9 @@ export async function renderRuledReferenceImage(
     edgeLimit: number | undefined,
     startQuality: number,
   ): Promise<Blob> => {
-    // Strictly preserve 1:1 native pixels when edgeLimit is undefined!
+    // Strictly preserve 1:1 native pixels when edgeLimit is undefined, guarded against browser
+    // maximum Canvas pixel-area limit (16.7M px on Safari / mobile WebViews, ADP-17).
+    const MAX_CANVAS_AREA_PX = 16_777_216;
     let drawW = sw;
     let drawH = sh;
     if (edgeLimit !== undefined && Number.isFinite(edgeLimit) && edgeLimit > 0) {
@@ -698,6 +700,12 @@ export async function renderRuledReferenceImage(
         drawW = Math.max(1, Math.round(drawW * ratio));
         drawH = Math.max(1, Math.round(drawH * ratio));
       }
+    }
+    const projectedArea = (drawW + margin * 2) * (drawH + margin * 2);
+    if (projectedArea > MAX_CANVAS_AREA_PX) {
+      const safeScale = Math.sqrt((MAX_CANVAS_AREA_PX * 0.96) / projectedArea);
+      drawW = Math.max(64, Math.floor(drawW * safeScale));
+      drawH = Math.max(64, Math.floor(drawH * safeScale));
     }
 
     const canvasW = drawW + margin * 2;
@@ -1068,6 +1076,9 @@ function makeEocd(
   centralDirSize: number,
   centralDirOffset: number,
 ): Uint8Array<ArrayBuffer> {
+  if (entryCount > 0xffff) {
+    throw new Error(`切片归档条目数量（${entryCount}）超过标准 ZIP32 上限（65,535）。`);
+  }
   const buf = new ArrayBuffer(22);
   const view = new DataView(buf);
   view.setUint32(0, EOCD_SIGNATURE, true);
@@ -1088,6 +1099,7 @@ function makeEocd(
 export async function exportAiChunksZip(
   chunks: Array<{ filename: string; blob: Blob }>,
 ): Promise<Blob> {
+  const MAX_ZIP32_BYTES = 0xfffffffe;
   const encoder = new TextEncoder();
   const { dosTime, dosDate } = encodeDosNow();
   const parts: BlobPart[] = [];
@@ -1116,6 +1128,18 @@ export async function exportAiChunksZip(
     const crc = await computeBlobCrc32Streaming(item.blob);
     const size = item.blob.size;
 
+    const lfh = makeStoreLfh({
+      nameBytes,
+      dosTime,
+      dosDate,
+      crc,
+      size,
+      localHeaderOffset: offset,
+    });
+    if (offset + lfh.byteLength + size > MAX_ZIP32_BYTES) {
+      throw new Error('切片压缩包总体积超过标准 ZIP32（4GB）上限，请分批导出。');
+    }
+
     const record: StoreZipEntry = {
       nameBytes,
       dosTime,
@@ -1125,7 +1149,6 @@ export async function exportAiChunksZip(
       localHeaderOffset: offset,
     };
 
-    const lfh = makeStoreLfh(record);
     parts.push(lfh, item.blob);
     offset += lfh.byteLength + size;
     entries.push(record);
@@ -1135,6 +1158,9 @@ export async function exportAiChunksZip(
   let centralDirSize = 0;
   for (const entry of entries) {
     const cdfh = makeStoreCdfh(entry);
+    if (offset + centralDirSize + cdfh.byteLength + 22 > MAX_ZIP32_BYTES) {
+      throw new Error('切片压缩包总体积超过标准 ZIP32（4GB）上限，请分批导出。');
+    }
     parts.push(cdfh);
     centralDirSize += cdfh.byteLength;
   }
@@ -1487,8 +1513,40 @@ function stripJsonCommentsAndTrailingCommas(text: string): string {
     i += 1;
   }
 
-  // Strip trailing commas before ] or }
-  return out.replace(/,\s*([}\]])/g, '$1');
+  // Strip trailing commas ONLY outside quoted string literals (ADP-08)!
+  let result = '';
+  inString = false;
+  escaped = false;
+  for (let k = 0; k < out.length; k += 1) {
+    const ch = out[k];
+    if (inString) {
+      result += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      result += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = k + 1;
+      while (j < out.length && (out[j] === ' ' || out[j] === '\t' || out[j] === '\r' || out[j] === '\n')) {
+        j += 1;
+      }
+      if (out[j] === '}' || out[j] === ']') {
+        continue;
+      }
+    }
+    result += ch;
+  }
+  return result;
 }
 
 function tryJsonParseTolerant(candidate: string): unknown | null {
@@ -1505,15 +1563,14 @@ function tryJsonParseTolerant(candidate: string): unknown | null {
   }
 }
 
-function extractBalancedJsonObject(raw: string): string | null {
-  const firstOpen = raw.indexOf('{');
-  if (firstOpen < 0) return null;
-
-  let depth = 0;
+function extractAllBalancedJsonObjects(raw: string): string[] {
+  const results: string[] = [];
   let inString = false;
   let escaped = false;
+  let depth = 0;
+  let start = -1;
 
-  for (let i = firstOpen; i < raw.length; i += 1) {
+  for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
     if (inString) {
       if (escaped) {
@@ -1529,21 +1586,27 @@ function extractBalancedJsonObject(raw: string): string | null {
     if (ch === '"') {
       inString = true;
     } else if (ch === '{') {
+      if (depth === 0) start = i;
       depth += 1;
     } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return raw.slice(firstOpen, i + 1);
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          results.push(raw.slice(start, i + 1));
+          start = -1;
+        }
       }
     }
   }
 
-  // Fallback to outermost first `{` .. last `}`
-  const lastClose = raw.lastIndexOf('}');
-  if (lastClose > firstOpen) {
-    return raw.slice(firstOpen, lastClose + 1);
+  if (results.length === 0) {
+    const firstOpen = raw.indexOf('{');
+    const lastClose = raw.lastIndexOf('}');
+    if (firstOpen >= 0 && lastClose > firstOpen) {
+      results.push(raw.slice(firstOpen, lastClose + 1));
+    }
   }
-  return null;
+  return results;
 }
 
 function extractJsonCandidates(rawText: string): string[] {
@@ -1556,20 +1619,20 @@ function extractJsonCandidates(rawText: string): string[] {
     }
   }
 
-  // Prefer fenced blocks containing expected top-level keys first
-  candidates.sort((a, b) => {
-    const score = (s: string) =>
-      (s.includes('"settlements"') ? 2 : 0) +
-      (s.includes('"realms"') ? 2 : 0) +
-      (s.includes('"provinces"') ? 2 : 0) +
-      (s.includes('"routes"') ? 1 : 0);
-    return score(b) - score(a);
-  });
-
-  const balanced = extractBalancedJsonObject(rawText);
-  if (balanced) {
-    candidates.push(balanced);
+  const balancedAll = extractAllBalancedJsonObjects(rawText);
+  for (const b of balancedAll) {
+    candidates.push(b);
   }
+
+  // Prefer fenced/balanced objects containing expected top-level keys first (avoids stray `{示例}` prose!)
+  const score = (s: string) =>
+    (s.includes('"settlements"') ? 3 : 0) +
+    (s.includes('"realms"') ? 3 : 0) +
+    (s.includes('"provinces"') ? 2 : 0) +
+    (s.includes('"routes"') ? 2 : 0) +
+    (s.includes('"elevationAnchors"') ? 2 : 0) +
+    (s.includes('"biomeZones"') ? 2 : 0);
+  candidates.sort((a, b) => score(b) - score(a));
 
   const trimmed = rawText.trim();
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -1636,6 +1699,22 @@ function parseRawVec2(raw: unknown): Vec2 | null {
   return null;
 }
 
+const MAX_EXTRACT_REALMS = 120;
+const MAX_EXTRACT_PROVINCES = 240;
+const MAX_EXTRACT_SETTLEMENTS = 600;
+const MAX_EXTRACT_ROUTES = 600;
+const MAX_EXTRACT_RING_VERTICES = 256;
+
+function ringSignedArea2(ring: readonly Vec2[]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length; i += 1) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum;
+}
+
 function validateAndClampPoint(
   pt: Vec2,
   bounds: BBox,
@@ -1643,8 +1722,8 @@ function validateAndClampPoint(
   const [minX, minY, maxX, maxY] = bounds;
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1, maxY - minY);
-  const padX = Math.max(40, spanX * 0.25);
-  const padY = Math.max(40, spanY * 0.25);
+  const padX = Math.max(24, spanX * 0.1);
+  const padY = Math.max(24, spanY * 0.1);
 
   if (
     pt[0] < minX - padX ||
@@ -1673,6 +1752,7 @@ function parsePointRing(
   let wildAny = false;
 
   for (const item of rawRing) {
+    if (points.length >= MAX_EXTRACT_RING_VERTICES) break;
     const pt = parseRawVec2(item);
     if (!pt) continue;
     const checked = validateAndClampPoint(pt, bounds);
@@ -1700,7 +1780,8 @@ function parsePointRing(
     }
   }
 
-  if (points.length < 3) {
+  // Reject degenerate zero-area rings (ADP-18)
+  if (points.length < 3 || Math.abs(ringSignedArea2(points)) < 1) {
     return { ring: null, clampedAny, wildAny };
   }
   return { ring: points, clampedAny, wildAny };
@@ -1724,8 +1805,10 @@ export function parseAiMapExtractResponse(
     };
   }
 
+  // Strip reasoning-model `<think>...</think>` blocks BEFORE extracting JSON (ADP-08)
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   const bounds = normalizeBBox(worldBounds);
-  const candidates = extractJsonCandidates(rawText);
+  const candidates = extractJsonCandidates(withoutThink);
   let parsedRaw: unknown = null;
 
   for (const cand of candidates) {
@@ -1746,10 +1829,14 @@ export function parseAiMapExtractResponse(
   }
 
   const safeObj = sanitizeJsonValue(parsedRaw) as Record<string, unknown>;
-  const rawRealms = Array.isArray(safeObj.realms) ? safeObj.realms : [];
-  const rawProvinces = Array.isArray(safeObj.provinces) ? safeObj.provinces : [];
-  const rawSettlements = Array.isArray(safeObj.settlements) ? safeObj.settlements : [];
-  const rawRoutes = Array.isArray(safeObj.routes) ? safeObj.routes : [];
+  const rawRealms = Array.isArray(safeObj.realms) ? safeObj.realms.slice(0, MAX_EXTRACT_REALMS) : [];
+  const rawProvinces = Array.isArray(safeObj.provinces)
+    ? safeObj.provinces.slice(0, MAX_EXTRACT_PROVINCES)
+    : [];
+  const rawSettlements = Array.isArray(safeObj.settlements)
+    ? safeObj.settlements.slice(0, MAX_EXTRACT_SETTLEMENTS)
+    : [];
+  const rawRoutes = Array.isArray(safeObj.routes) ? safeObj.routes.slice(0, MAX_EXTRACT_ROUTES) : [];
 
   const realms: AiExtractedRealm[] = [];
   const provinces: AiExtractedProvince[] = [];
@@ -2598,6 +2685,7 @@ export function planAiExtractMergeMutations(
   /* ---- Phase 3: Routes (Endpoint Resolution & Deduplication) ---- */
   const existingEndpointKeys = new Set<string>();
   const existingRouteNameKeys = new Set<string>();
+  const existingAnonEndpoints: Array<{ kind: RouteKind; a: Vec2; b: Vec2 }> = [];
 
   for (const r of doc.layers.routes) {
     if (r.fromId && r.toId) {
@@ -2607,7 +2695,32 @@ export function planAiExtractMergeMutations(
     if (r.name.trim()) {
       existingRouteNameKeys.add(`${normalizeNameKey(r.name)}::${r.kind}`);
     }
+    if ((!r.fromId || !r.toId) && r.waypoints.length >= 2) {
+      existingAnonEndpoints.push({
+        kind: r.kind,
+        a: r.waypoints[0],
+        b: r.waypoints[r.waypoints.length - 1],
+      });
+    }
   }
+
+  const isDuplicateAnonRoute = (kind: RouteKind, pts: readonly Vec2[]): boolean => {
+    if (pts.length < 2) return false;
+    const p0 = pts[0];
+    const p1 = pts[pts.length - 1];
+    const tol = Math.max(16, proximityThreshold);
+    for (const prev of existingAnonEndpoints) {
+      if (prev.kind !== kind) continue;
+      const direct =
+        Math.hypot(p0[0] - prev.a[0], p0[1] - prev.a[1]) <= tol &&
+        Math.hypot(p1[0] - prev.b[0], p1[1] - prev.b[1]) <= tol;
+      const reversed =
+        Math.hypot(p0[0] - prev.b[0], p0[1] - prev.b[1]) <= tol &&
+        Math.hypot(p1[0] - prev.a[0], p1[1] - prev.a[1]) <= tol;
+      if (direct || reversed) return true;
+    }
+    return false;
+  };
 
   const allowTerrainAutoPath =
     !doc.view.backdrop && scene.landmasses.length > 0;
@@ -2707,7 +2820,8 @@ export function planAiExtractMergeMutations(
 
     if (
       (endpointKey && existingEndpointKeys.has(endpointKey)) ||
-      (explicitName && existingRouteNameKeys.has(nameKindKey))
+      (explicitName && existingRouteNameKeys.has(nameKindKey)) ||
+      (!endpointKey && isDuplicateAnonRoute(kind, waypoints))
     ) {
       stats.routesSkippedDuplicate += 1;
       continue;
@@ -2738,6 +2852,13 @@ export function planAiExtractMergeMutations(
 
     if (endpointKey) existingEndpointKeys.add(endpointKey);
     existingRouteNameKeys.add(nameKindKey);
+    if (!endpointKey && waypoints.length >= 2) {
+      existingAnonEndpoints.push({
+        kind,
+        a: waypoints[0],
+        b: waypoints[waypoints.length - 1],
+      });
+    }
   }
 
   /* ---- Build Human-Readable Summary & Single Atomic `world:batch` ---- */

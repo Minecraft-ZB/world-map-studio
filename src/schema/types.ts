@@ -340,6 +340,8 @@ export interface RouteEntity {
   fromId?: string | null;
   toId?: string | null;
   waypoints: Vec2[];
+  /** Optional construction/travel completion progress in [0, 1]. */
+  progress?: number;
   summary?: string;
   source: EntitySource;
   locked?: boolean;
@@ -438,16 +440,17 @@ export interface CustomGeographyExtension {
 /* Living World: Unified WorldMutation Protocol                               */
 /* -------------------------------------------------------------------------- */
 
-export type TerrainModifyCoreMode = 'raise' | 'lower' | 'set_elevation' | 'set_biome';
-export type TerrainModifyMode = TerrainModifyCoreMode | 'smooth';
+export type TerrainModifyCoreMode =
+  | 'raise'
+  | 'lower'
+  | 'set_elevation'
+  | 'set_biome'
+  | 'smooth';
+export type TerrainModifyMode = TerrainModifyCoreMode;
 
 export interface TerrainModifyMutation {
   type: 'terrain:modify';
-  /**
-   * Core bridge-compatible terrain brush modes (`'smooth'` is accepted at runtime by
-   * `validate.ts`, `mutations.ts`, and `createTerrainSmoothMutation` while keeping
-   * frozen `src/bridge/converter.ts` exhaustiveness intact).
-   */
+  /** Terrain brush mode (includes `'smooth'` natively without type casts). */
   mode: TerrainModifyCoreMode;
   /** Coordinate brush target (resolved against Voronoi mesh by engine). */
   center?: Vec2;
@@ -480,7 +483,7 @@ export function createTerrainSmoothMutation(
 ): TerrainModifyMutation {
   return {
     type: 'terrain:modify',
-    mode: 'smooth' as unknown as TerrainModifyCoreMode,
+    mode: 'smooth',
     ...input,
   };
 }

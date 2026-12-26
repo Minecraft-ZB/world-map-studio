@@ -83,6 +83,7 @@ import {
   generateRandomSeed,
   type UseMapStudioReturn,
 } from '../state';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 interface CityBlueprintModalProps {
   studio: UseMapStudioReturn;
@@ -127,7 +128,185 @@ const CITY_MORPHOLOGY_OPTIONS: Record<CityMorphology, { label: string; desc: str
   river_metropolis: { label: '穿城大河都城', desc: '大河蜿蜒穿城，石桥连通两岸繁华区' },
   crescent_harbor: { label: '弯月海湾港都', desc: '环抱海湾的阶梯港口与远洋栈桥' },
   canal_venice: { label: '纵横运河水城', desc: '河心岛与交错运河网构成的水上商都' },
+  haussmann_baroque: {
+    label: '巴洛克/奥斯曼轴线都城',
+    desc: '星形环岛、林荫大道斜切、曼萨德切角街墙与几何园池',
+  },
+  japanese_castletown: {
+    label: '日式城下町/空虚中心',
+    desc: '螺旋护城河、镇守之森绿核、错位丁字街与町屋',
+  },
+  soviet_mikrorayon: {
+    label: '苏联现代主义微区',
+    desc: '人车分流外环道、公园弧形板楼、圆心湖与高塔点锚',
+  },
+  modern_metropolis: {
+    label: '现代垂直大都会',
+    desc: '摩天长阴影集群、中央公园巨肺或细胞绿广场',
+  },
 };
+
+const WAVE7_MORPHOLOGY_PRESETS: readonly CityBlueprintPreset[] = [
+  {
+    id: 'haussmann-star-boulevard-capital',
+    name: '星环林荫帝都',
+    subtitle: '巴洛克/奥斯曼 · 星形环岛 · 曼萨德切角街墙',
+    description: '12 条放射林荫大道交汇于凯旋星形环岛，连续共墙曼萨德街屋与几何倒影园池构成经典欧陆帝都。',
+    samplePrompt:
+      '一座巴洛克奥斯曼星形环岛帝都，有林荫大道斜切放射与几何皇家园池。核心有凯旋星环广场、歌剧院与大教堂；周边有议会大厦、皇家图书馆、林荫大道商街与左岸学院。',
+    blueprint: {
+      title: '星环林荫帝都',
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology: 'haussmann_baroque',
+      wallRings: 0,
+      waterFeatureMode: 'through_river',
+      cityScale: 'grand_city',
+      prosperity: 'metropolis',
+      presetId: 'haussmann-star-boulevard-capital',
+      rawPrompt:
+        '一座巴洛克奥斯曼星形环岛帝都，有林荫大道斜切放射与几何皇家园池。核心有凯旋星环广场、歌剧院与大教堂；周边有议会大厦、皇家图书馆、林荫大道商街与左岸学院。',
+      districts: ['星环中枢区', '皇家园池区', '歌剧大道坊', '左岸学院区', '南岸商贸区', '外环住宅区'],
+      districtZones: {
+        星环中枢区: 'royal_civic',
+        皇家园池区: 'noble_wealthy',
+        歌剧大道坊: 'commercial_bustling',
+        左岸学院区: 'residential_middle',
+        南岸商贸区: 'commercial_bustling',
+        外环住宅区: 'residential_middle',
+      },
+      tiers: [{ id: 'floor-1f', zIndex: 0, label: '1F 星环大道全景', shortCode: '1F', role: 'outer', radiusRatio: 1.0 }],
+      landmarks: [
+        { id: 'lm_hb_palace', name: '凯旋星环殿', category: 'palace', tierId: 'floor-1f', size: 'monumental', districtHint: 'core', ringHint: 'palace', summary: '放射林荫大道的视觉与礼仪焦点。' },
+        { id: 'lm_hb_cathedral', name: '圣光大教堂', category: 'cathedral', tierId: 'floor-1f', size: 'large', districtHint: 'core', ringHint: 'inner', summary: '对称轴线端的双塔圣殿。' },
+        { id: 'lm_hb_academy', name: '左岸人文学院', category: 'academy', tierId: 'floor-1f', size: 'large', districtHint: 'residential', ringHint: 'middle', summary: '沿林荫广场展开的石砌学院。' },
+        { id: 'lm_hb_market', name: '大拱廊市集', category: 'market', tierId: 'floor-1f', size: 'large', districtHint: 'commercial', ringHint: 'middle', summary: '切角街墙合围的玻璃拱廊商业大厅。' },
+      ],
+      namedStreets: [],
+    },
+  },
+  {
+    id: 'edo-pine-moat-castletown',
+    name: '苍松水堀城下町',
+    subtitle: '日式城下町 · 螺旋护城河 · 镇守之森绿核',
+    description: '深苍松针林海与内堀拱卫空虚中心天守本丸，外围错位丁字街、武家屋敷与窄深町屋层层环绕。',
+    samplePrompt:
+      '一座日式江户城下町，拥有螺旋护城河与镇守之森苍松绿核。核心是天守阁本丸；中环为武家屋敷与神社林；外围为错位丁字街、町屋商街、渔港与宿场驿站。',
+    blueprint: {
+      title: '苍松城下町',
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology: 'japanese_castletown',
+      morphologySubtype: 'edo_spiral',
+      wallRings: 2,
+      waterFeatureMode: 'moat_ring',
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
+      presetId: 'edo-pine-moat-castletown',
+      rawPrompt:
+        '一座日式江户城下町，拥有螺旋护城河与镇守之森苍松绿核。核心是天守阁本丸；中环为武家屋敷与神社林；外围为错位丁字街、町屋商街、渔港与宿场驿站。',
+      districts: ['本丸苍松核', '武家屋敷街', '东城町屋坊', '西町商市街', '南岸鱼市坊', '外堀宿场区'],
+      districtZones: {
+        本丸苍松核: 'royal_civic',
+        武家屋敷街: 'noble_wealthy',
+        东城町屋坊: 'residential_middle',
+        西町商市街: 'commercial_bustling',
+        南岸鱼市坊: 'workshop_harbor',
+        外堀宿场区: 'residential_middle',
+      },
+      tiers: [{ id: 'floor-1f', zIndex: 0, label: '1F 城下町全景', shortCode: '1F', role: 'outer', radiusRatio: 1.0 }],
+      landmarks: [
+        { id: 'lm_jp_keep', name: '苍松天守本丸', category: 'palace', tierId: 'floor-1f', size: 'monumental', districtHint: 'core', ringHint: 'palace', summary: '隐映于深绿松海与石垣水堀中的主天守。' },
+        { id: 'lm_jp_market', name: '通町市集', category: 'market', tierId: 'floor-1f', size: 'large', districtHint: 'commercial', ringHint: 'middle', summary: '町屋连檐的繁华商市。' },
+        { id: 'lm_jp_guard', name: '大手门番所', category: 'guardhouse', tierId: 'floor-1f', size: 'medium', districtHint: 'gate', ringHint: 'inner', summary: '把守内堀正门的枡形虎口哨城。' },
+        { id: 'lm_jp_harbor', name: '川岸鱼港', category: 'harbor', tierId: 'floor-1f', size: 'medium', districtHint: 'waterfront', ringHint: 'outer', summary: '连通外堀水路的渔货码头。' },
+      ],
+      namedStreets: [],
+    },
+  },
+  {
+    id: 'morning-star-mikrorayon',
+    name: '晨星圆环微区',
+    subtitle: '苏联微区 · 人车分流外环 · 公园弧形板楼',
+    description: '外环车道将机动车隔绝在外，宽阔绿园内核散布弧形预制板楼、16 层角隅点塔、中心湖池与运动操场。',
+    samplePrompt:
+      '一座苏联现代主义圆环微区，人车分流外环车道包围中央公园绿核。内部有弧形板楼、16层高层点塔、圆心喷泉湖池、砖红跑道运动场、中央校舍与社区文化宫。',
+    blueprint: {
+      title: '晨星圆环微区',
+      settlementKind: 'city',
+      stackMode: 'single',
+      morphology: 'soviet_mikrorayon',
+      wallRings: 0,
+      waterFeatureMode: 'none',
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
+      presetId: 'morning-star-mikrorayon',
+      rawPrompt:
+        '一座苏联现代主义圆环微区，人车分流外环车道包围中央公园绿核。内部有弧形板楼、16层高层点塔、圆心喷泉湖池、砖红跑道运动场、中央校舍与社区文化宫。',
+      districts: ['圆心湖景区', '北环板楼组团', '东环高塔组团', '南环学校运动场', '西环林园住宅', '外环服务带'],
+      districtZones: {
+        圆心湖景区: 'royal_civic',
+        北环板楼组团: 'residential_middle',
+        东环高塔组团: 'residential_middle',
+        南环学校运动场: 'workshop_harbor',
+        西环林园住宅: 'residential_middle',
+        外环服务带: 'commercial_bustling',
+      },
+      tiers: [{ id: 'floor-1f', zIndex: 0, label: '1F 微区全景', shortCode: '1F', role: 'outer', radiusRatio: 1.0 }],
+      landmarks: [
+        { id: 'lm_su_academy', name: '晨星中学与礼堂', category: 'academy', tierId: 'floor-1f', size: 'large', districtHint: 'core', ringHint: 'inner', summary: '位于步行绿核中央的低层公共校舍。' },
+        { id: 'lm_su_library', name: '人民文化宫图书馆', category: 'library', tierId: 'floor-1f', size: 'medium', districtHint: 'core', ringHint: 'middle', summary: '面向中心湖池的现代主义文化中心。' },
+        { id: 'lm_su_market', name: '环路百货公社', category: 'market', tierId: 'floor-1f', size: 'large', districtHint: 'commercial', ringHint: 'outer', summary: '临外环车道的综合社区商业体。' },
+        { id: 'lm_su_station', name: '电车枢纽站', category: 'station', tierId: 'floor-1f', size: 'medium', districtHint: 'gate', ringHint: 'outer', summary: '衔接外环干道的有轨电车总站。' },
+      ],
+      namedStreets: [],
+    },
+  },
+  {
+    id: 'central-park-metropolis',
+    name: '中央公园摩天都',
+    subtitle: '现代大都会 · 摩天长阴影 · 巨型中央公园',
+    description: '高密度垂直摩天楼墙环抱起伏落叶林海与深蓝水库的中央公园巨肺，退台塔冠与长阴影彰显现代都会气势。',
+    samplePrompt:
+      '一座现代垂直大都会，曼哈顿式高密度摩天大楼墙围绕巨型中央公园绿肺。核心有金融中心摩天塔、中央公园湖区与大都会艺术馆；周边有中央车站、商业大道与现代住宅区。',
+    blueprint: {
+      title: '中央公园摩天都',
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology: 'modern_metropolis',
+      morphologySubtype: 'manhattan_cliff',
+      wallRings: 0,
+      waterFeatureMode: 'through_river',
+      cityScale: 'megacity',
+      prosperity: 'metropolis',
+      presetId: 'central-park-metropolis',
+      rawPrompt:
+        '一座现代垂直大都会，曼哈顿式高密度摩天大楼墙围绕巨型中央公园绿肺。核心有金融中心摩天塔、中央公园湖区与大都会艺术馆；周边有中央车站、商业大道与现代住宅区。',
+      districts: ['中央金融核', '中央公园绿肺', '中城商业走廊', '东岸住宅区', '西岸港口区', '南端枢纽区'],
+      districtZones: {
+        中央金融核: 'royal_civic',
+        中央公园绿肺: 'noble_wealthy',
+        中城商业走廊: 'commercial_bustling',
+        东岸住宅区: 'residential_middle',
+        西岸港口区: 'workshop_harbor',
+        南端枢纽区: 'commercial_bustling',
+      },
+      tiers: [{ id: 'floor-1f', zIndex: 0, label: '1F 都会全景', shortCode: '1F', role: 'outer', radiusRatio: 1.0 }],
+      landmarks: [
+        { id: 'lm_mm_tower', name: '天穹金融中心', category: 'palace', tierId: 'floor-1f', size: 'monumental', districtHint: 'core', ringHint: 'palace', summary: '退台塔冠与长阴影统治天际线的地标摩天楼。' },
+        { id: 'lm_mm_library', name: '大都会艺术图书馆', category: 'library', tierId: 'floor-1f', size: 'large', districtHint: 'core', ringHint: 'inner', summary: '毗邻公园东缘的现代文化地标。' },
+        { id: 'lm_mm_station', name: '中央枢纽总站', category: 'station', tierId: 'floor-1f', size: 'large', districtHint: 'commercial', ringHint: 'middle', summary: '地下铁与城际轨道交汇的巨型枢纽。' },
+        { id: 'lm_mm_harbor', name: '西岸客运码头', category: 'harbor', tierId: 'floor-1f', size: 'large', districtHint: 'waterfront', ringHint: 'outer', summary: '面向大河两岸的现代化轮渡码头。' },
+      ],
+      namedStreets: [],
+    },
+  },
+];
+
+const ALL_CITY_BLUEPRINT_PRESETS: readonly CityBlueprintPreset[] = [
+  ...CITY_BLUEPRINT_PRESETS,
+  ...WAVE7_MORPHOLOGY_PRESETS,
+];
 
 const CITY_WALL_RING_OPTIONS: Record<CityWallRingCount, { label: string; desc: string }> = {
   0: { label: '无城墙开放', desc: '无围墙，自由向外延展街区与郊野' },
@@ -204,9 +383,9 @@ const QUICK_ADD_LANDMARK_CHIPS: ReadonlyArray<{
 const SYSTEM_WORLDBOOK_TITLE_RE =
   /(?:状态栏|属性栏|提示词|写作规则|输出格式|规则说明|更新日志|思维链|系统提示|变量|正则|前端|美化|mvu|ooc|system|prompt|rules?|template|regex)/i;
 
-const BUILTIN_PRESET_ID_SET = new Set(CITY_BLUEPRINT_PRESETS.map((p) => p.id));
+const BUILTIN_PRESET_ID_SET = new Set(ALL_CITY_BLUEPRINT_PRESETS.map((p) => p.id));
 const BUILTIN_PRESET_LANDMARK_NAMES = new Set(
-  CITY_BLUEPRINT_PRESETS.flatMap((p) => p.blueprint.landmarks.map((l) => l.name.trim())),
+  ALL_CITY_BLUEPRINT_PRESETS.flatMap((p) => p.blueprint.landmarks.map((l) => l.name.trim())),
 );
 
 function isBuiltInOrUntailoredBlueprint(
@@ -650,6 +829,15 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
 
   const aiAbortRef = useRef<AbortController | null>(null);
   const worldbookInputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(isOpen && !studio.aiExtractOpen);
+
+  // Abort any in-flight AI request if the modal unmounts unexpectedly
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+    };
+  }, []);
 
   // Initialize modal state cleanly every time it opens
   useEffect(() => {
@@ -903,17 +1091,19 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         };
       }
 
-      const adjustedTiers = prev.tiers.map((t, idx) => ({
-        ...t,
-        radiusRatio:
-          nextMode === 'stacked_decks'
-            ? 0.96
-            : t.zIndex < 0
-              ? 0.85
-              : t.zIndex === 0
-                ? 1
-                : Math.max(0.4, Math.round((1 - idx * 0.22) * 100) / 100),
-      }));
+      let aboveRank = 0;
+      const adjustedTiers = prev.tiers.map((t) => {
+        if (nextMode === 'stacked_decks') {
+          return { ...t, radiusRatio: 0.96 };
+        }
+        if (t.zIndex < 0) {
+          return { ...t, radiusRatio: 0.85 };
+        }
+        const ratio =
+          aboveRank === 0 ? 1 : Math.max(0.4, Math.round((1 - aboveRank * 0.22) * 100) / 100);
+        aboveRank += 1;
+        return { ...t, radiusRatio: ratio };
+      });
       return {
         ...prev,
         stackMode: nextMode,
@@ -1147,11 +1337,17 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
           message: res.message,
         });
       }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setPlannerNotice({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'AI 城池规划请求失败，请稍后重试。',
+      });
     } finally {
       if (aiAbortRef.current === controller) {
         aiAbortRef.current = null;
+        setAiPlanning(false);
       }
-      setAiPlanning(false);
     }
   };
 
@@ -1356,6 +1552,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       await generateCityFromBlueprint(finalSpec, {
         seed: customSeed.trim() || undefined,
       });
+    } catch (err) {
+      setPlannerNotice({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '生成城池失败，请检查参数后重试。',
+      });
     } finally {
       setSubmitting(false);
     }
@@ -1370,6 +1571,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       onClick={closeCityBlueprintModal}
     >
       <div
+        ref={dialogRef}
         className="wms-glass-elevated flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -1549,7 +1751,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 <div
                   role="group"
                   aria-label="选择城市骨架形态"
-                  className="flex flex-wrap gap-1.5"
+                  className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3"
                 >
                   {ALL_CITY_MORPHOLOGIES.map((morph) => {
                     const info = CITY_MORPHOLOGY_OPTIONS[morph];
@@ -1561,15 +1763,30 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                         aria-pressed={active}
                         title={info.desc}
                         onClick={() =>
-                          setBlueprint((prev) => ({ ...prev, morphology: morph }))
+                          setBlueprint((prev) => ({
+                            ...prev,
+                            morphology: morph,
+                            morphologySubtype: 'default',
+                          }))
                         }
-                        className={`min-h-[30px] whitespace-nowrap rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        className={`flex min-h-[34px] flex-col items-start justify-center rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
                           active
                             ? 'border-[var(--wms-accent)] bg-[var(--wms-accent)] text-[var(--wms-accent-text)] shadow-xs'
                             : 'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]'
                         }`}
                       >
-                        {info.label}
+                        <span className="w-full truncate text-[12px] font-semibold">
+                          {info.label}
+                        </span>
+                        <span
+                          className={`w-full truncate text-[10.5px] ${
+                            active
+                              ? 'text-[var(--wms-accent-text)]/85'
+                              : 'text-[var(--wms-text-muted)]'
+                          }`}
+                        >
+                          {info.desc}
+                        </span>
                       </button>
                     );
                   })}
@@ -1717,13 +1934,13 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               </div>
             </div>
 
-            {/* One-Click RPG Preset Buttons (5 Phase 7 Megacity / Multi-Tier Presets) */}
+            {/* One-Click RPG Preset Buttons (9 Morphologies incl. Wave 7 Cross-Civilization Presets) */}
             <div className="flex flex-col gap-1.5 pt-0.5">
               <span className="text-[11.5px] font-medium text-[var(--wms-text-muted)]">
                 一键开箱 RPG 预设（点击立刻填入示例描述并同步全部骨架与蓝图）：
               </span>
               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                {CITY_BLUEPRINT_PRESETS.map((preset) => {
+                {ALL_CITY_BLUEPRINT_PRESETS.map((preset) => {
                   const isActivePreset = blueprint.presetId === preset.id;
                   return (
                     <button
@@ -2417,7 +2634,9 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                   ? '确认重塑该城并进入'
                   : isReshapeCurrent
                     ? '确认重塑当前城池'
-                    : '开始生成多层城池'}
+                    : blueprint.tiers.length > 1
+                      ? '开始生成多层城池'
+                      : '开始生成城池'}
             </button>
           </div>
         </div>

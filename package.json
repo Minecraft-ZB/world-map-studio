@@ -1,8 +1,19 @@
 {
   "name": "world-map-studio",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Open-source interactive fictional world map generator, copperplate megacity atlas, and living-world studio.",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/sdk.ts",
+      "import": "./dist/world-map-sdk.mjs"
+    },
+    "./runtime": {
+      "types": "./src/runtime/index.ts",
+      "import": "./dist/world-map-runtime.mjs"
+    },
+    "./runtime.css": "./dist/world-map-runtime.css"
+  },
   "license": "MIT",
   "homepage": "https://github.com/Minecraft-ZB/world-map-studio",
   "repository": {
@@ -23,12 +34,15 @@
   ],
   "scripts": {
     "dev": "vite",
-    "build": "vite build && npm run build:runtime",
-    "build:runtime": "vite build --config vite.runtime.config.ts",
+    "build": "vite build && npm run build:runtime && npm run build:sdk",
+    "build:runtime": "vite build --config vite.runtime.config.ts && npm run build:st-ext",
+    "build:sdk": "vite build --config vite.sdk.config.ts",
+    "build:st-ext": "node -e \"const fs=require('node:fs');fs.mkdirSync('sillytavern-extension/runtime',{recursive:true});fs.copyFileSync('dist/world-map-runtime.mjs','sillytavern-extension/runtime/world-map-runtime.mjs');fs.copyFileSync('dist/world-map-runtime.css','sillytavern-extension/runtime/world-map-runtime.css');\"",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:domains": "vitest run tests/ui tests/security tests/engine/settlement-matrix.test.ts tests/engine/engine-hardening.test.ts tests/renderer/export-lod-parity.test.ts tests/adapters/adapter-hardening.test.ts",
     "test:watch": "vitest",
     "hygiene": "node scripts/check-hygiene.mjs",
     "check": "npm run typecheck && npm run lint && npm test && npm run hygiene && npm run build"
@@ -43,6 +57,8 @@
   "devDependencies": {
     "@eslint/js": "^9.27.0",
     "@tailwindcss/vite": "^4.1.7",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.3",
     "@types/delaunator": "^5.0.2",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.5",
@@ -50,6 +66,7 @@
     "@vitejs/plugin-react": "^4.5.0",
     "eslint": "^9.27.0",
     "globals": "^16.1.0",
+    "jsdom": "^26.1.0",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.32.1",
