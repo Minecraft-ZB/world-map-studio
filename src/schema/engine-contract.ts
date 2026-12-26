@@ -177,8 +177,50 @@ export const ALL_CITY_MORPHOLOGIES = [
   'river_metropolis',
   'crescent_harbor',
   'canal_venice',
+  'haussmann_baroque',
+  'japanese_castletown',
+  'soviet_mikrorayon',
+  'modern_metropolis',
 ] as const;
 export type CityMorphology = (typeof ALL_CITY_MORPHOLOGIES)[number];
+
+export const ALL_BUILDING_ROOF_STYLES = [
+  'gable',
+  'hip',
+  'mansard',
+  'flat_stepped',
+  'curved_slab',
+  'courtyard_wing',
+  'matouqiang',
+  'pagoda_eave',
+] as const;
+export type BuildingRoofStyle = (typeof ALL_BUILDING_ROOF_STYLES)[number];
+
+export const ALL_BLOCK_VOID_SEMANTICS = [
+  'kitchen_garden',
+  'binnentuinen',
+  'lightwell',
+  'bosquets',
+  'pine_forest_core',
+  'gravel_forecourt',
+  'mikrorayon_park',
+  'central_park',
+  'cellular_square',
+  'athletic_field',
+] as const;
+export type BlockVoidSemantic = (typeof ALL_BLOCK_VOID_SEMANTICS)[number];
+
+export const ALL_CITY_MORPHOLOGY_SUBTYPES = [
+  'default',
+  'manhattan_cliff',
+  'riverbend_cbd',
+  'cellular_squares',
+  'amsterdam_ring',
+  'jiangnan_watertown',
+  'edo_spiral',
+  'kyoto_basin',
+] as const;
+export type CityMorphologySubtype = (typeof ALL_CITY_MORPHOLOGY_SUBTYPES)[number];
 
 export const ALL_CITY_WALL_RING_COUNTS = [0, 1, 2, 3] as const;
 export type CityWallRingCount = (typeof ALL_CITY_WALL_RING_COUNTS)[number];
@@ -232,6 +274,10 @@ export interface StreetBuildingFootprint {
   ringRole?: CityLandmarkRingHint;
   ridgeAngle?: number;
   zoneArchetype?: CityUrbanZoneArchetype;
+  roofStyle?: BuildingRoofStyle;
+  heightFloors?: number;
+  crownPoly?: Vec2[];
+  toneShift?: number;
 }
 
 export interface StreetBlockZone {
@@ -245,6 +291,10 @@ export interface StreetBlockZone {
   /** True when the interior courtyard should render lush green lawn / garden shading. */
   hasCourtyardGarden?: boolean;
   zoneArchetype?: CityUrbanZoneArchetype;
+  /** Semantic fill hint describing how the block interior void should be rendered. */
+  voidSemantic?: BlockVoidSemantic;
+  /** True for deliberate urban breathing lungs (parks, forest cores, plazas, mikrorayon lakes). */
+  intentionalMacroVoid?: boolean;
 }
 
 export interface StreetWallGate {
@@ -408,6 +458,7 @@ export interface CityBlueprintSpec {
   rawPrompt?: string;
   presetId?: string;
   morphology?: CityMorphology;
+  morphologySubtype?: CityMorphologySubtype;
   wallRings?: CityWallRingCount;
   waterFeatureMode?: CityWaterFeatureMode;
   cityScale?: CityScaleTier;
@@ -474,6 +525,163 @@ export interface StreetSegment {
   connectsTo?: string;
   elevated?: boolean;
   summary?: string;
+  /** True when rendered as a boulevard lined with twin avenue tree rows. */
+  treeAllee?: boolean;
+}
+
+export interface StreetJunctionHint {
+  id: string;
+  position: Vec2;
+  degree: number;
+  kind: 'turn' | 'tee' | 'cross' | 'multi' | 'cul_de_sac';
+  /** Recommended curb fillet radius in logical scene units. */
+  filletRadius: number;
+  /** Half-width of the widest incident road at this junction. */
+  maxHalfWidth: number;
+  /** Outgoing unit tangent angles (radians) sorted ascending. */
+  branchAngles: number[];
+  /** Optional radius for a cul-de-sac turnaround head when `kind === 'cul_de_sac'`. */
+  turnaroundRadius?: number;
+}
+
+export interface StreetCulDeSacHint {
+  id: string;
+  position: Vec2;
+  radius: number;
+  /** Approach angle (radians) pointing from the dead-end head back along the street. */
+  approachAngle: number;
+}
+
+export type InteriorRoomKind =
+  | 'main_hall'
+  | 'corridor'
+  | 'nave'
+  | 'transept'
+  | 'sanctuary'
+  | 'cloister'
+  | 'throne_room'
+  | 'council'
+  | 'courtyard'
+  | 'garden'
+  | 'dining'
+  | 'bar'
+  | 'kitchen'
+  | 'guest_room'
+  | 'cellar'
+  | 'reading_rotunda'
+  | 'archive'
+  | 'lecture'
+  | 'gatehouse'
+  | 'armory'
+  | 'barracks'
+  | 'training_yard'
+  | 'market_hall'
+  | 'office'
+  | 'storage'
+  | 'shop_front'
+  | 'workshop'
+  | 'chamber'
+  | 'stairwell'
+  | 'restroom';
+
+export type InteriorFloorMaterial =
+  | 'stone'
+  | 'marble'
+  | 'wood'
+  | 'carpet'
+  | 'tile'
+  | 'garden'
+  | 'dirt'
+  | 'slate';
+
+export type InteriorFurnitureKind =
+  | 'throne'
+  | 'altar'
+  | 'long_table'
+  | 'round_table'
+  | 'bar_counter'
+  | 'fireplace'
+  | 'bed'
+  | 'bookshelf'
+  | 'desk'
+  | 'weapon_rack'
+  | 'crate'
+  | 'barrel'
+  | 'anvil'
+  | 'cauldron'
+  | 'fountain'
+  | 'pillar'
+  | 'pew_row'
+  | 'statue'
+  | 'carpet_runner'
+  | 'bed_infirmary';
+
+export interface InteriorRoomSpec {
+  id: string;
+  name: string;
+  kind: InteriorRoomKind;
+  polygon: Vec2[];
+  floorMaterial: InteriorFloorMaterial;
+  labelPosition?: Vec2;
+  areaSqm?: number;
+  elevationLevel?: number;
+  summary?: string;
+}
+
+export interface InteriorWallSpec {
+  id: string;
+  from: Vec2;
+  to: Vec2;
+  thickness: number;
+  isExterior: boolean;
+}
+
+export interface InteriorOpeningSpec {
+  id: string;
+  kind: 'door' | 'double_door' | 'arch' | 'window';
+  position: Vec2;
+  angle: number;
+  width: number;
+  wallThickness?: number;
+  swingSign?: 1 | -1;
+  fromRoomId?: string;
+  toRoomId?: string;
+}
+
+export interface InteriorStairSpec {
+  id: string;
+  polygon: Vec2[];
+  directionAngle: number;
+  steps: number;
+  label?: string;
+  leadsTo?: 'up' | 'down';
+}
+
+export interface InteriorFurnitureSpec {
+  id: string;
+  kind: InteriorFurnitureKind;
+  position: Vec2;
+  width: number;
+  height: number;
+  angle: number;
+  label?: string;
+  roomId?: string;
+}
+
+export interface InteriorFloorplanSpec {
+  buildingName: string;
+  category: string;
+  floorLabel?: string;
+  envelope: Vec2[];
+  widthMeters: number;
+  heightMeters: number;
+  wallThickness: number;
+  rooms: InteriorRoomSpec[];
+  walls: InteriorWallSpec[];
+  openings: InteriorOpeningSpec[];
+  stairs: InteriorStairSpec[];
+  pillars: Array<{ position: Vec2; radius: number }>;
+  furniture: InteriorFurnitureSpec[];
 }
 
 export interface StreetLayoutScene {
@@ -481,6 +689,7 @@ export interface StreetLayoutScene {
   style: 'walled_city' | 'port_city' | 'rural_village';
   groundTint?: string;
   morphology?: CityMorphology;
+  morphologySubtype?: CityMorphologySubtype;
   metersPerUnit?: number;
   fineBuildingSeed?: string;
   cityScale?: CityScaleTier;
@@ -499,6 +708,12 @@ export interface StreetLayoutScene {
   verticalLinks?: StreetVerticalLink[];
   microContours?: StreetMicroContourLevel[];
   coreCenter?: Vec2;
+  /** Optional RoadGraph junction hints for curb-fillet and intersection apron rendering. */
+  junctions?: StreetJunctionHint[];
+  /** Optional dead-end turnaround heads emitted by RoadGraph. */
+  culDeSacs?: StreetCulDeSacHint[];
+  /** Optional architectural interior floorplan rendered when scaleKind === 'interior'. */
+  interiorPlan?: InteriorFloorplanSpec;
 }
 
 export interface FineUrbanBuildingSynthesisResult {
@@ -846,6 +1061,8 @@ export interface ExportSvgOptions {
   /** Coordinate decimal precision (default 2). */
   precision?: number;
   includeOverlays?: boolean;
+  /** Optional explicit zoom level for street-layout LOD selection (defaults to high detail on SVG export). */
+  lodZoom?: number;
 }
 
 export interface ExportGeoJsonOptions {

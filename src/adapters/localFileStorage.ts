@@ -41,7 +41,7 @@ import {
   encodeImageBlobToWebp,
   fitDimensionsWithinEdge,
 } from './imageTilePyramid';
-import type { BinaryBlobStore } from './indexedDbStorage';
+import { computeBlobHash, type BinaryBlobBatchEntry, type BinaryBlobStore } from './indexedDbStorage';
 import {
   extensionFromMimeType,
   isZipFileBlob,
@@ -352,13 +352,14 @@ export function downloadBlob(blob: Blob, filename: string): void {
     link.click();
   } finally {
     document.body.removeChild(link);
+    const revokeDelayMs = blob.size > 10 * 1024 * 1024 ? 30_000 : 5_000;
     setTimeout(() => {
       try {
         URL.revokeObjectURL(objectUrl);
       } catch {
         // Ignore revoke errors
       }
-    }, 1000);
+    }, revokeDelayMs);
   }
 }
 
@@ -399,9 +400,17 @@ export function triggerJsonFileOpen(options?: {
     document.body.appendChild(input);
 
     let settled = false;
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = (): void => {
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer);
+        focusTimer = null;
+      }
       input.removeEventListener('change', onChange);
       input.removeEventListener('cancel', onCancel);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+      }
       if (input.parentNode) {
         input.parentNode.removeChild(input);
       }
@@ -412,6 +421,15 @@ export function triggerJsonFileOpen(options?: {
       settled = true;
       cleanup();
       reject(new StorageAdapterError('FILE_CANCELLED', '已取消选择地图文件。'));
+    };
+
+    const onWindowFocus = (): void => {
+      if (settled) return;
+      focusTimer = setTimeout(() => {
+        if (!settled && (!input.files || input.files.length === 0)) {
+          onCancel();
+        }
+      }, 600);
     };
 
     const onChange = (): void => {
@@ -428,6 +446,9 @@ export function triggerJsonFileOpen(options?: {
 
     input.addEventListener('change', onChange);
     input.addEventListener('cancel', onCancel);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus, { once: true });
+    }
     input.click();
   });
 }
@@ -1051,15 +1072,41 @@ export async function importWorldMapFile(
     try {
       const unpacked = await unpackWorldMapZip(file, {
         maxJsonEntryBytes: options?.maxJsonBytes,
-        verifyAssetCrc: options?.verifyAssetCrc,
+        verifyAssetCrc: options?.verifyAssetCrc !== false,
       });
 
       if (options?.blobStore) {
+        const verifiedEntries: BinaryBlobBatchEntry[] = [];
         for (const [hash, assetBlob] of unpacked.assets.entries()) {
-          await options.blobStore.putBlob(hash, assetBlob, {
-            mimeType: assetBlob.type || 'application/octet-stream',
-            byteSize: assetBlob.size,
+          // ADP-02: Always recompute real SHA-256 before writing into shared IndexedDB blobs pool!
+          const actualHash = await computeBlobHash(assetBlob);
+          if (actualHash !== hash.toLowerCase()) {
+            throw new StorageAdapterError(
+              'INVALID_ASSET',
+              `归档资产 "${hash}" SHA-256 内容校验不匹配（实际为 ${actualHash.slice(0, 12)}…），已拒绝写入共享资产池以防哈希投毒。`,
+              { expectedHash: hash, actualHash },
+            );
+          }
+          verifiedEntries.push({
+            hash: actualHash,
+            blob: assetBlob,
+            meta: {
+              mimeType: assetBlob.type || 'application/octet-stream',
+              byteSize: assetBlob.size,
+            },
           });
+        }
+
+        const BATCH_SIZE = 48;
+        for (let i = 0; i < verifiedEntries.length; i += BATCH_SIZE) {
+          const chunk = verifiedEntries.slice(i, i + BATCH_SIZE);
+          if (typeof options.blobStore.putBlobsBatch === 'function') {
+            await options.blobStore.putBlobsBatch(chunk);
+          } else {
+            for (const entry of chunk) {
+              await options.blobStore.putBlob(entry.hash, entry.blob, entry.meta);
+            }
+          }
         }
       }
 
@@ -1166,9 +1213,17 @@ export function triggerWorldMapFileOpen(
     document.body.appendChild(input);
 
     let settled = false;
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = (): void => {
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer);
+        focusTimer = null;
+      }
       input.removeEventListener('change', onChange);
       input.removeEventListener('cancel', onCancel);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+      }
       if (input.parentNode) {
         input.parentNode.removeChild(input);
       }
@@ -1179,6 +1234,15 @@ export function triggerWorldMapFileOpen(
       settled = true;
       cleanup();
       reject(new StorageAdapterError('FILE_CANCELLED', '已取消选择地图文件。'));
+    };
+
+    const onWindowFocus = (): void => {
+      if (settled) return;
+      focusTimer = setTimeout(() => {
+        if (!settled && (!input.files || input.files.length === 0)) {
+          onCancel();
+        }
+      }, 600);
     };
 
     const onChange = (): void => {
@@ -1195,6 +1259,9 @@ export function triggerWorldMapFileOpen(
 
     input.addEventListener('change', onChange);
     input.addEventListener('cancel', onCancel);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus, { once: true });
+    }
     input.click();
   });
 }
@@ -1291,7 +1358,7 @@ export async function createLightweightSyncBundle(
   };
 
   for (const [nodeId, doc] of Object.entries(subsetNodes)) {
-    // Strip ephemeral blob: previewUrl and heavy per-tile pyramid maps
+    // Strip ephemeral blob: previewUrl and heavy per-tile pyramid maps on both surface AND all zLayers
     if (doc.view.backdrop) {
       if (doc.view.backdrop.previewUrl?.startsWith('blob:')) {
         delete doc.view.backdrop.previewUrl;
@@ -1304,6 +1371,23 @@ export async function createLightweightSyncBundle(
             tiles: {},
           })),
         };
+      }
+    }
+    if (Array.isArray(doc.zLayers)) {
+      for (const zLayer of doc.zLayers) {
+        if (!zLayer?.backdrop) continue;
+        if (zLayer.backdrop.previewUrl?.startsWith('blob:')) {
+          delete zLayer.backdrop.previewUrl;
+        }
+        if (zLayer.backdrop.tilePyramid) {
+          zLayer.backdrop.tilePyramid = {
+            ...zLayer.backdrop.tilePyramid,
+            levels: zLayer.backdrop.tilePyramid.levels.map((lvl) => ({
+              ...lvl,
+              tiles: {},
+            })),
+          };
+        }
       }
     }
 

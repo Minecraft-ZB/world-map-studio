@@ -5,6 +5,34 @@ All notable changes to **World Map Studio** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+全维度对抗式审计修复、架构解耦、性能飞跃与零额外 LLM API 调用的 SillyTavern 第三方扩展里程碑版本。
+
+### Added
+- **SillyTavern 零额外 API 扩展 (`sillytavern-extension/`)**：路径无关 `globalThis.SillyTavern?.getContext?.()` 接入、`[popover]` 顶层互动地图弹窗、本地 `.worldmap.json` / `BaseMapDocument` 文件导入器、主题切换、大世界与真实米制 `StreetLayoutScene` 有机城池演示（`银锚王都`：双城墙护城河、穿城河三桥、南港四码头、16 街 27 块 4 地标，离线运行时动态合成 197 栋铜版画建筑）、`/worldmap` 斜杠命令及 `setExtensionPrompt` 零成本本地地理简报（经本地 SillyTavern 1.15.0 实机多轮验证，每轮严格 1 次对话 LLM 调用、0 额外请求）。
+- **Node 安全无头 SDK 构建 (`vite.sdk.config.ts`)**：新增 `npm run build:sdk` 产出零 React、零 CSS 的 `dist/world-map-sdk.mjs`，并在 `package.json` 暴露 `.` / `./runtime` / `./runtime.css` 出口。
+- **架构解耦与模块拆分**：新增 `src/schema/sanitize.ts`（零 Zod）、`src/engine/streetLayoutRef.ts`（多楼层 `$refLayer` 指针去重）、`src/generators/buildingSynthesizer.ts`、`src/renderer/renderShared.ts`、`src/renderer/drawStreetLayoutSvg.ts` 与 `src/runtime/entry.ts`。
+
+### Fixed
+- 修复 Wave 0/1 全部 `24` 项 `P0` 缺陷（详见 `docs/AUDIT-v0.2.0.md` 顶部 v0.3.0 增补说明）：
+  - **存储与安全**：`.worldmap.zip` DEFLATE/STORE/总膨胀量/中央目录炸弹、`__proto__` 污染与 SHA-256 校验加固；`indexedDbStorage` 改为脏节点增量保存（`dirtyNodeIds`）并显式提示配额错误；统一 `worldbookParser` 过滤 `disable: true` 与 `{{macro}}`。
+  - **桥接与防剧透**：锁定显式 `spoilers: false`、封堵非有限 Tick/未来势力/高亮 ID 泄漏、修复 `converter.ts` `clockTick` 篡改与 `planned` 路线进度、消除 `briefing.ts` 双重过滤并支持确定性排序；离线运行时默认拦截远端 `http(s)://` 底图与 SVG `data:` URL。
+  - **城市、大世界与导出**：补齐独立 `town`/`airport`/`ruin` 模板与四向海岸海港；解锁巨都 SVG / PNG `LOD 2/3` 导出；修复 `0×0` `[popover]` 初次挂载自适应（`needsInitialFit`）；`sillytavern-extension` 修复切换聊天（`CHAT_CHANGED`）后关闭再重开 `#wms-st-map-popover` 卡在 `hidden=""` 的生命周期缺陷并幂等重试 `APP_READY`。
+- **性能实测（Node `v26.15.0 --expose-gc` · Wave 3 终测 `bench-final.json` 对比未改基线 `a48f2ff`）**：
+  - 50 步撤销冗余字节 `29.15 MB -> 0 B`、堆增量 `94.77 MB -> 654.1 KB`（`144.89x`）；
+  - 多层城池 `1F` 重复存储 `301.9 KB -> 27 B`（`11,180.30x`）；
+  - O(1) 修订号 `5.47 ms -> 0.0002 ms`（`27,355x`）、带撤销突变 `21.40 ms -> 0.0266 ms`（`804.40x`）；
+  - 巨都 `buildRenderScene` 未变更命中 `11.61 ms -> 0.0001 ms`（`116,070x`）、冷建 `23.45 ms -> 8.84 ms`（`2.65x`）；
+  - 大世界冷建 `74.40 ms -> 57.90 ms`（`1.29x`）、巨都冷建 `121.08 ms -> 97.61 ms`（`1.24x`）、建筑合成 `115.19 ms -> 72.80 ms`（`1.58x`）；
+  - 1,000 次空间 `hitTest` `25.91 ms -> 3.29 ms`（`7.89x`）、10 步图集自动保存 `26.09 MB -> 5.87 MB`（`4.44x`）、100 Tick 桥接求值与简报 `27.16 ms -> 12.37 ms` 冷跑（`2.20x`）、世界书索引 `18.01 ms -> 14.13 ms`（`1.28x`）、3 节点 `.worldmap.zip` 往返 `263.98 ms -> 137.16 ms`（`1.92x`）。
+  - `dist/world-map-runtime.mjs` 剔除 Zod / `organicCityEngine` / React 后为 `808.6 KB`（gzip `220.3 KB`），默认 `.map` 从 `4.07 MB` 降至 `0 B`。
+- **Wave 3 测试矩阵**：新增 9 份域级/对抗测试（`tests/ui/*`, `tests/security/*`, `settlement-matrix`, `engine-hardening`, `export-lod-parity`, `adapter-hardening`，共 79 用例），全仓共 **43 套件 / 442 用例**，新增 `npm run test:domains`。
+
+### Changed
+- `vite.config.ts` 分块升级为严格有向无环图（`wms-foundation <- wms-core <- wms-renderer <- wms-platform`）。
+- `.github/workflows/ci.yml` 增加 Node 无头 SDK 与离线运行时产物的冒烟导入校验。
+
 ## [0.2.0] - 2026-12-22
 
 首个里程碑公开版本，完成从程序化活地图工作台、14K 底图切片与 AI 视觉提取，到**百万人口级有机帝国首都引擎**与 **WorldLoom 四层时序双向桥接**的端到端交付。

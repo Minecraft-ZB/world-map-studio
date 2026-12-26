@@ -55,6 +55,11 @@ import {
   type AiReferenceImageMimeType,
   type AiRoadPassSettlementSummary,
 } from './aiMapExtract';
+import {
+  extractSillyTavernEntryObjects,
+  isWorldbookEntryDisabled,
+  parseWorldbookText,
+} from './worldbookParser';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Contract Constants & Types                                       */
@@ -245,6 +250,8 @@ export interface AiStepImageRenderRequest {
   maxBytes?: number;
   /** Current sub-chunk split depth (`0` = primary chunk, `1` = 2×2 sub-chunk). */
   splitDepth?: number;
+  /** Optional abort signal so mid-render cancellations stop immediately. */
+  signal?: AbortSignal;
 }
 
 export type AiStepImageRenderer = (
@@ -389,14 +396,50 @@ function sanitizeConfigObject(raw: unknown): AiVisionProviderConfig {
   };
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+
+function isBlockedSsrfHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'metadata.google.internal' || h === '169.254.169.254') return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^10\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  const m172 = /^172\.(\d{1,3})\./.exec(h);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 function isValidHttpUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    if (!parsed.hostname) return false;
+    if (isBlockedSsrfHost(parsed.hostname)) return false;
+    if (parsed.protocol === 'https:') return true;
+    // Allow plaintext http:// strictly for loopback local dev relays (ADP-05)
+    if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) return true;
+    return false;
   } catch {
     return false;
+  }
+}
+
+function stripApiKeyQueryParams(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.delete('key');
+    parsed.searchParams.delete('api_key');
+    parsed.searchParams.delete('apikey');
+    return parsed.toString();
+  } catch {
+    return rawUrl;
   }
 }
 
@@ -435,8 +478,14 @@ function redactSecrets(text: string, knownKey?: string): string {
     .replace(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, '$1[REDACTED]');
 
   const trimmedKey = knownKey?.trim() ?? '';
-  if (trimmedKey.length >= 6 && out.includes(trimmedKey)) {
-    out = out.split(trimmedKey).join('[REDACTED]');
+  if (trimmedKey.length >= 4) {
+    if (out.includes(trimmedKey)) {
+      out = out.split(trimmedKey).join('[REDACTED]');
+    }
+    const encodedKey = encodeURIComponent(trimmedKey);
+    if (encodedKey !== trimmedKey && out.includes(encodedKey)) {
+      out = out.split(encodedKey).join('[REDACTED]');
+    }
   }
   return out;
 }
@@ -532,6 +581,28 @@ function normalizeNameKey(name: string): string {
 /* 3. Isolated Local BYOK Storage (`localStorage` Only)                       */
 /* -------------------------------------------------------------------------- */
 
+export type AiVisionStorageMode = 'session' | 'memory' | 'local';
+
+function resolveBrowserSessionStorage(): AiVisionStorageLike | null {
+  try {
+    if (typeof globalThis !== 'undefined' && 'sessionStorage' in globalThis) {
+      const candidate = (globalThis as unknown as { sessionStorage?: AiVisionStorageLike })
+        .sessionStorage;
+      if (
+        candidate &&
+        typeof candidate.getItem === 'function' &&
+        typeof candidate.setItem === 'function' &&
+        typeof candidate.removeItem === 'function'
+      ) {
+        return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function resolveBrowserLocalStorage(): AiVisionStorageLike | null {
   try {
     if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
@@ -553,18 +624,31 @@ function resolveBrowserLocalStorage(): AiVisionStorageLike | null {
 }
 
 /**
- * Loads BYOK vision API config from isolated browser `localStorage` (`AI_VISION_STORAGE_KEY`).
- * Gracefully degrades to `DEFAULT_AI_VISION_CONFIG` in headless / private / restricted environments.
+ * Resolves default BYOK storage backend — defaults to `sessionStorage` so keys never persist
+ * permanently in plaintext `localStorage` across sessions (ADP-05).
+ */
+function resolveDefaultAiVisionStorage(mode: AiVisionStorageMode = 'session'): AiVisionStorageLike | null {
+  if (mode === 'memory') return null;
+  if (mode === 'local') return resolveBrowserLocalStorage();
+  return resolveBrowserSessionStorage() ?? resolveBrowserLocalStorage();
+}
+
+/**
+ * Loads BYOK vision API config from `sessionStorage` (default) with seamless read migration
+ * from legacy `localStorage`. Degrades gracefully in headless / restricted environments.
  */
 export function loadAiVisionConfig(
   storage?: AiVisionStorageLike | null,
 ): AiVisionProviderConfig {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const target = storage === undefined ? resolveDefaultAiVisionStorage('session') : storage;
   if (!target) {
     return { ...DEFAULT_AI_VISION_CONFIG };
   }
   try {
-    const raw = target.getItem(AI_VISION_STORAGE_KEY);
+    let raw = target.getItem(AI_VISION_STORAGE_KEY);
+    if (!raw && storage === undefined) {
+      raw = resolveBrowserLocalStorage()?.getItem(AI_VISION_STORAGE_KEY) ?? null;
+    }
     if (!raw) {
       return { ...DEFAULT_AI_VISION_CONFIG };
     }
@@ -576,15 +660,15 @@ export function loadAiVisionConfig(
 }
 
 /**
- * Persists BYOK vision API config strictly in isolated `localStorage` (`AI_VISION_STORAGE_KEY`),
- * clamping `concurrency` to `1..3` and degrading gracefully without throwing if storage is unavailable.
+ * Persists BYOK vision API config (defaults to `sessionStorage` for safer credential lifetime,
+ * clamping `concurrency` to `1..3`).
  */
 export function saveAiVisionConfig(
   config: AiVisionProviderConfig,
   storage?: AiVisionStorageLike | null,
 ): boolean {
   const sanitized = sanitizeConfigObject(config);
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
+  const target = storage === undefined ? resolveDefaultAiVisionStorage('session') : storage;
   if (!target) return false;
   try {
     target.setItem(AI_VISION_STORAGE_KEY, JSON.stringify(sanitized));
@@ -595,17 +679,29 @@ export function saveAiVisionConfig(
 }
 
 /**
- * Clears the stored BYOK vision API config from `localStorage` without throwing in restricted environments.
+ * Clears the stored BYOK vision API config from both session and local storage without throwing.
  */
 export function clearAiVisionConfig(storage?: AiVisionStorageLike | null): boolean {
-  const target = storage === undefined ? resolveBrowserLocalStorage() : storage;
-  if (!target) return false;
-  try {
-    target.removeItem(AI_VISION_STORAGE_KEY);
-    return true;
-  } catch {
-    return false;
+  if (storage !== undefined) {
+    if (!storage) return false;
+    try {
+      storage.removeItem(AI_VISION_STORAGE_KEY);
+      return true;
+    } catch {
+      return false;
+    }
   }
+  let cleared = false;
+  for (const store of [resolveBrowserSessionStorage(), resolveBrowserLocalStorage()]) {
+    if (!store) continue;
+    try {
+      store.removeItem(AI_VISION_STORAGE_KEY);
+      cleared = true;
+    } catch {
+      // Ignore restricted environment error
+    }
+  }
+  return cleared;
 }
 
 function sanitizeSavedProfile(raw: unknown): SavedAiVisionProfile | null {
@@ -828,7 +924,9 @@ export function buildGeminiVisionRequest(
   mimeType: string,
   prompt: string,
 ): AiVisionHttpRequest<GeminiVisionRequestBody> {
-  const url = normalizeGeminiGenerateContentUrl(config.baseUrl, config.model);
+  const url = stripApiKeyQueryParams(
+    normalizeGeminiGenerateContentUrl(config.baseUrl, config.model),
+  );
   const apiKey = config.apiKey.trim();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -1387,7 +1485,7 @@ export function buildAiVisionModelsRequest(
       headers['x-goog-api-key'] = apiKey;
     }
     return {
-      url: normalizeGeminiModelsUrl(sanitized.baseUrl),
+      url: stripApiKeyQueryParams(normalizeGeminiModelsUrl(sanitized.baseUrl)),
       method: 'GET',
       headers,
     };
@@ -1895,57 +1993,6 @@ function extractEntryObjectPlaces(
   collector.addKeywordField(entry.aliases);
 }
 
-function extractSillyTavernEntriesList(root: Record<string, unknown>): unknown[] | null {
-  const unwrapEntries = (candidate: unknown): unknown[] | null => {
-    if (Array.isArray(candidate)) {
-      return candidate;
-    }
-    if (candidate && typeof candidate === 'object') {
-      const rec = candidate as Record<string, unknown>;
-      const keys = Object.keys(rec).filter((k) => !FORBIDDEN_KEYS.has(k));
-      if (keys.length === 0) return [];
-      const values = keys.map((k) => rec[k]);
-      const hasWorldbookEntryShape = values.some(
-        (v) =>
-          v &&
-          typeof v === 'object' &&
-          !Array.isArray(v) &&
-          ('key' in (v as Record<string, unknown>) ||
-            'keys' in (v as Record<string, unknown>) ||
-            'comment' in (v as Record<string, unknown>) ||
-            'content' in (v as Record<string, unknown>) ||
-            'uid' in (v as Record<string, unknown>)),
-      );
-      if (hasWorldbookEntryShape) {
-        return values;
-      }
-    }
-    return null;
-  };
-
-  if ('entries' in root) {
-    const direct = unwrapEntries(root.entries);
-    if (direct !== null) return direct;
-  }
-
-  const charBook = root.character_book as Record<string, unknown> | undefined;
-  if (charBook && typeof charBook === 'object' && 'entries' in charBook) {
-    const fromBook = unwrapEntries(charBook.entries);
-    if (fromBook !== null) return fromBook;
-  }
-
-  const dataNode = root.data as Record<string, unknown> | undefined;
-  if (dataNode && typeof dataNode === 'object') {
-    const nestedBook = dataNode.character_book as Record<string, unknown> | undefined;
-    if (nestedBook && typeof nestedBook === 'object' && 'entries' in nestedBook) {
-      const fromNested = unwrapEntries(nestedBook.entries);
-      if (fromNested !== null) return fromNested;
-    }
-  }
-
-  return null;
-}
-
 /**
  * Extracts a deduplicated, noise-filtered list of known place names (up to 120)
  * from SillyTavern Worldbook JSON (`entries` map or array), generic JSON arrays/objects,
@@ -1985,7 +2032,9 @@ export function extractKnownPlacesFromWorldbookText(
           if (typeof item === 'string') {
             collector.add(item);
           } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-            extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+            if (!isWorldbookEntryDisabled(item as Record<string, unknown>)) {
+              extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+            }
           }
         }
         return {
@@ -1997,20 +2046,33 @@ export function extractKnownPlacesFromWorldbookText(
 
       const root = parsed as Record<string, unknown>;
 
-      // 2. SillyTavern Worldbook (`entries` object map or array, or Character Card `character_book`)
-      const stEntries = extractSillyTavernEntriesList(root);
+      // 2. SillyTavern Worldbook (via unified canonical parser — handles entries map/array, character_book, AND root-level numeric dicts, strictly skips disabled entries & strips inline ST markup!)
+      const stEntries = extractSillyTavernEntryObjects(root);
       if (stEntries !== null) {
-        for (const entry of stEntries) {
-          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-            extractEntryObjectPlaces(entry as Record<string, unknown>, collector);
-          } else if (typeof entry === 'string') {
-            collector.add(entry);
+        const canonical = parseWorldbookText(cleanedRaw, fileName, {
+          expandSimpleRegexKeys: false,
+        });
+        if (canonical.activeEntries.length > 0 || canonical.disabledCount > 0) {
+          for (const entry of canonical.activeEntries) {
+            extractEntryObjectPlaces(
+              {
+                comment: entry.title,
+                keys: entry.keys,
+                keysecondary: entry.secondaryKeys,
+              },
+              collector,
+            );
           }
+          return {
+            places: collector.places,
+            sourceFormat: 'sillytavern-worldbook',
+            entryCount: canonical.activeEntries.length,
+          };
         }
         return {
           places: collector.places,
           sourceFormat: 'sillytavern-worldbook',
-          entryCount: stEntries.length,
+          entryCount: 0,
         };
       }
 
@@ -2025,7 +2087,9 @@ export function extractKnownPlacesFromWorldbookText(
               collector.add(item);
             } else if (item && typeof item === 'object' && !Array.isArray(item)) {
               genericEntryCount += 1;
-              extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+              if (!isWorldbookEntryDisabled(item as Record<string, unknown>)) {
+                extractEntryObjectPlaces(item as Record<string, unknown>, collector);
+              }
             } else if (Array.isArray(item)) {
               walkGeneric(item, depth + 1);
             }
@@ -2034,6 +2098,7 @@ export function extractKnownPlacesFromWorldbookText(
         }
         if (node && typeof node === 'object') {
           const rec = node as Record<string, unknown>;
+          if (isWorldbookEntryDisabled(rec)) return;
           const ownKeys = Object.keys(rec).filter((k) => !FORBIDDEN_KEYS.has(k));
           const hasDirectNameFields =
             typeof rec.name === 'string' ||
@@ -2207,10 +2272,19 @@ export async function runAutoAiMapExtraction(
   const discoveredRoutePairKeySet = new Set<string>();
   const activeChunkLabels = new Set<string>();
   const errors: string[] = [];
+  const abortController = new AbortController();
+  const onExternalAbort = () => abortController.abort();
+  if (signal) {
+    if (signal.aborted) abortController.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const effectiveSignal = abortController.signal;
 
   let completedSteps = 0;
   let failedChunks = 0;
   let retriedChunks = 0;
+  let corsSplitProbed = false;
+  let fatalAbortReason: string | undefined;
   let lastError: string | undefined;
   let totalSteps = 0;
 
@@ -2418,6 +2492,7 @@ export async function runAutoAiMapExtraction(
         quality: DEFAULT_AI_DIRECT_QUALITY,
         maxBytes: maxImageBytes,
         splitDepth: step.splitDepth,
+        signal: effectiveSignal,
       });
       return normalizeStepImage(customRendered);
     }
@@ -2561,7 +2636,7 @@ export async function runAutoAiMapExtraction(
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (signal?.aborted) return;
 
-        const linked = createLinkedTimeoutSignal(signal, stepTimeoutMs);
+        const linked = createLinkedTimeoutSignal(effectiveSignal, stepTimeoutMs);
         let response: Response;
         try {
           response = await fetchFn(req.url, {
@@ -2586,12 +2661,14 @@ export async function runAutoAiMapExtraction(
               });
 
           // If a >5 MiB chunk triggers Failed to fetch (likely gateway 413 without CORS headers),
-          // subdivide into 2×2 native 1:1 sub-chunks once rather than giving up immediately.
+          // probe a 2×2 native 1:1 sub-chunk split at most ONCE per run (never 5x storm on true CORS blocks!).
           if (
             canSubdivide &&
+            !corsSplitProbed &&
             translated.errorKind === 'cors' &&
             uploadPayloadBytes > AI_VISION_LARGE_UPLOAD_WARN_BYTES
           ) {
+            corsSplitProbed = true;
             activeChunkLabels.delete(step.chunkLabel);
             const subSteps = splitStepInto2x2SubSteps(step);
             totalSteps += subSteps.length - 1;
@@ -2601,7 +2678,7 @@ export async function runAutoAiMapExtraction(
               `${step.chunkLabel} 疑似因体积过大被网关中断，自动拆分为 2×2 原像素子块重试...`,
             );
             for (const subStep of subSteps) {
-              if (signal?.aborted) return;
+              if (signal?.aborted || effectiveSignal.aborted) return;
               await executeSingleStep(subStep);
             }
             return;
@@ -2615,6 +2692,14 @@ export async function runAutoAiMapExtraction(
             );
             await sleepWithAbort(retryDelays[attempt], signal);
             continue;
+          }
+          if (
+            translated.errorKind === 'auth' ||
+            translated.errorKind === 'model_unsupported' ||
+            translated.errorKind === 'invalid_config'
+          ) {
+            fatalAbortReason = redactSecrets(translated.message, sanitizedConfig.apiKey);
+            abortController.abort();
           }
           throw new Error(redactSecrets(translated.message, sanitizedConfig.apiKey));
         }
@@ -2662,6 +2747,14 @@ export async function runAutoAiMapExtraction(
             await sleepWithAbort(retryDelays[attempt], signal);
             continue;
           }
+          if (
+            translated.errorKind === 'auth' ||
+            translated.errorKind === 'model_unsupported' ||
+            translated.errorKind === 'invalid_config'
+          ) {
+            fatalAbortReason = redactSecrets(translated.message, sanitizedConfig.apiKey);
+            abortController.abort();
+          }
           throw new Error(redactSecrets(translated.message, sanitizedConfig.apiKey));
         }
 
@@ -2686,15 +2779,35 @@ export async function runAutoAiMapExtraction(
         break;
       }
 
-      if (signal?.aborted) return;
+      if (signal?.aborted || effectiveSignal.aborted) return;
 
+      // Validate coordinates against global `options.worldBounds` so cross-chunk realm polygons
+      // are never truncated, AND flag chunk-drift warnings whenever a detail chunk's settlements
+      // fall outside `step.worldBounds` (detecting Vision-AI local-pixel hallucinations, ADP-06).
       const parsed = parseAiMapExtractResponse(rawText, options.worldBounds);
       let payload: AiMapExtractPayload;
       let warnings: string[];
 
       if (parsed.ok) {
         payload = parsed.payload;
-        warnings = parsed.warnings;
+        warnings = [...parsed.warnings];
+        if (!step.isMacro && !step.isRoadPass && payload.settlements.length > 0) {
+          const [cx0, cy0, cx1, cy1] = step.worldBounds;
+          const padX = Math.max(24, (cx1 - cx0) * 0.12);
+          const padY = Math.max(24, (cy1 - cy0) * 0.12);
+          const outsideChunkCount = payload.settlements.filter(
+            (s) =>
+              s.position[0] < cx0 - padX ||
+              s.position[0] > cx1 + padX ||
+              s.position[1] < cy0 - padY ||
+              s.position[1] > cy1 + padY,
+          ).length;
+          if (outsideChunkCount === payload.settlements.length) {
+            warnings.push(
+              `${step.chunkLabel} 识别出的 ${outsideChunkCount} 座城镇坐标全部位于当前切片范围 [${Math.round(cx0)}..${Math.round(cx1)}, ${Math.round(cy0)}..${Math.round(cy1)}] 之外，疑似模型误用了局部坐标。`,
+            );
+          }
+        }
       } else if (!step.isMacro && isExplicitEmptyMapJson(rawText)) {
         // An ocean/blank 1:1 chunk or an already-complete road-pass validly returned empty arrays
         payload = { realms: [], provinces: [], settlements: [], routes: [] };
@@ -2707,13 +2820,13 @@ export async function runAutoAiMapExtraction(
         throw new Error(parsed.error);
       }
 
-      if (signal?.aborted) return;
+      if (signal?.aborted || effectiveSignal.aborted) return;
 
       recordDiscoveredPayload(payload, step.stepIndex);
       completedSteps += 1;
       activeChunkLabels.delete(step.chunkLabel);
 
-      options.onChunkResult?.({
+      const chunkResultObj: AiAutoExtractionChunkResult = {
         stepIndex: step.stepIndex,
         totalSteps,
         chunkLabel: step.chunkLabel,
@@ -2722,7 +2835,17 @@ export async function runAutoAiMapExtraction(
         payload,
         rawText,
         warnings,
-      });
+      };
+      if (chunkBuffer) {
+        chunkBuffer.set(step.stepIndex, chunkResultObj);
+        while (chunkBuffer.has(nextEmitStepIndex)) {
+          options.onChunkResult?.(chunkBuffer.get(nextEmitStepIndex)!);
+          chunkBuffer.delete(nextEmitStepIndex);
+          nextEmitStepIndex += 1;
+        }
+      } else {
+        options.onChunkResult?.(chunkResultObj);
+      }
 
       const provSeg =
         discoveredProvinceKeys.size > 0 ? ` / ${discoveredProvinceKeys.size} 行省` : '';
@@ -2752,15 +2875,20 @@ export async function runAutoAiMapExtraction(
   };
 
   // Phase 1: Always execute Step 0 Macro Overview first
+  let chunkBuffer: Map<number, AiAutoExtractionChunkResult> | null = null;
+  let nextEmitStepIndex = 1;
   await executeSingleStep(macroStep);
 
   // Phase 2: In `hd-chunks` mode, run 1:1 lossless chunks via bounded concurrency worker pool (1..3)
-  if (options.mode === 'hd-chunks' && chunkSteps.length > 0 && !signal?.aborted) {
+  // Buffers concurrent `onChunkResult` emissions so territory carving order is 100% deterministic (ADP-07).
+  if (options.mode === 'hd-chunks' && chunkSteps.length > 0 && !effectiveSignal.aborted) {
+    chunkBuffer = new Map();
+    nextEmitStepIndex = 1;
     const workerCount = Math.min(sanitizedConfig.concurrency, chunkSteps.length);
     let cursor = 0;
 
     const runWorker = async (): Promise<void> => {
-      while (!signal?.aborted) {
+      while (!effectiveSignal.aborted) {
         const idx = cursor;
         if (idx >= chunkSteps.length) break;
         cursor += 1;
@@ -2773,6 +2901,14 @@ export async function runAutoAiMapExtraction(
       workers.push(runWorker());
     }
     await Promise.all(workers);
+
+    // Flush any remaining buffered chunks (e.g., if a predecessor failed or was split) in deterministic stepIndex order
+    const remainingKeys = Array.from(chunkBuffer.keys()).sort((a, b) => a - b);
+    for (const k of remainingKeys) {
+      options.onChunkResult?.(chunkBuffer.get(k)!);
+    }
+    chunkBuffer.clear();
+    chunkBuffer = null;
   }
 
   // Phase 3: In `hd-chunks` mode, automatically append 1 global road-completion tracking pass
@@ -2781,7 +2917,7 @@ export async function runAutoAiMapExtraction(
   if (
     options.mode === 'hd-chunks' &&
     roadPassEnabled &&
-    !signal?.aborted &&
+    !effectiveSignal.aborted &&
     discoveredSettlementCatalog.length >= 2
   ) {
     totalSteps += 1;
@@ -2799,7 +2935,25 @@ export async function runAutoAiMapExtraction(
     await executeSingleStep(roadPassStep);
   }
 
+  if (signal) {
+    signal.removeEventListener('abort', onExternalAbort);
+  }
   activeChunkLabels.clear();
+
+  if (fatalAbortReason && !signal?.aborted) {
+    emitProgress('error', fatalAbortReason);
+    return {
+      status: 'partial_error',
+      completedSteps,
+      totalSteps,
+      failedSteps: Math.max(1, failedChunks),
+      discoveredRealms: discoveredRealmKeys.size,
+      discoveredProvinces: discoveredProvinceKeys.size,
+      discoveredSettlements: discoveredSettlementKeys.size,
+      discoveredRoutes: discoveredRouteKeys.size,
+      errors: errors.length > 0 ? errors : [fatalAbortReason],
+    };
+  }
 
   if (signal?.aborted) {
     emitProgress(
@@ -3089,7 +3243,8 @@ function buildCityBlueprintPlannerPrompts(
     '{',
     '  "title": "城池中文名",',
     `  "stackMode": "${stackModes} 三选一（single=单层平铺；tiered_citadel=阶梯多层塔城，逐层向内收窄抬升；stacked_decks=同宽叠层巨构如上下城）",`,
-    `  "morphology": "${morphologies} 五选一（organic_medieval=中世纪有机古城；imperial_grid=东方长安/罗马棋盘帝都；river_metropolis=穿城大河都城；crescent_harbor=弯月海湾港都；canal_venice=纵横运河水城）",`,
+    `  "morphology": "${morphologies} 九选一（organic_medieval=中世纪有机古城；imperial_grid=东方长安/罗马棋盘帝都；river_metropolis=穿城大河都城；crescent_harbor=弯月海湾港都；canal_venice=纵横运河水城；haussmann_baroque=巴黎/凡尔赛巴洛克奥斯曼星环林荫都城；japanese_castletown=日式江户/京都城下町空虚中心；soviet_mikrorayon=苏联现代主义板楼微区；modern_metropolis=现代摩天大都会/CBD）",`,
+    `  "morphologySubtype": "可选子类型：default | manhattan_cliff | riverbend_cbd | cellular_squares | amsterdam_ring | jiangnan_watertown | edo_spiral | kyoto_basin",`,
     `  "wallRings": ${wallRingsList}（数字 0=无城墙开放；1=单环城墙；2=外城+内城双重城墙；3=外郭+内城+宫城三重城墙）`,
     `  "waterFeatureMode": "${waterModes} 七选一（auto=自动；none=无水；through_river=穿城大河；river_island=河心岛分流；canal_network=纵横运河网；coastal_harbor=弯月海湾；moat_ring=环形护城河）",`,
     `  "cityScale": "${scaleTiers} 三选一（town=小镇；grand_city=大城；megacity=巨都/大帝都）",`,

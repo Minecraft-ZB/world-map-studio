@@ -50,6 +50,20 @@ export interface IndexedDbStorageOptions {
   fallbackToMemory?: boolean;
   /** Injectable IDBFactory for custom runtimes or tests. */
   indexedDb?: IDBFactory | null;
+  /** Optional listener notified whenever storage mode changes (e.g. runtime fallback to volatile memory). */
+  onStorageModeChange?: (mode: 'idb' | 'memory', errorMessage?: string) => void;
+}
+
+export interface SaveAtlasOptions {
+  /** When provided, only these node IDs are validated, serialized, and written to IDB (others skipped cleanly!). */
+  dirtyNodeIds?: ReadonlySet<string> | readonly string[];
+}
+
+export interface StorageRuntimeStatus {
+  mode: 'idb' | 'memory';
+  /** True when the adapter fell back to volatile memory because IndexedDB errored or was blocked. */
+  degraded: boolean;
+  lastError?: string;
 }
 
 export interface BlobAssetMeta {
@@ -449,40 +463,83 @@ function detectIndexedDb(explicit?: IDBFactory | null): IDBFactory | null {
   return null;
 }
 
+function isQuotaExceededDomError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (rec.name === 'QuotaExceededError' || rec.name === 'NS_ERROR_DOM_QUOTA_REACHED') return true;
+  if (rec.code === 22 || rec.code === 1014) return true;
+  if (typeof rec.message === 'string' && /quota/i.test(rec.message)) return true;
+  return false;
+}
+
+function toIdbStorageError(prefix: string, error: unknown): StorageAdapterError {
+  if (isQuotaExceededDomError(error)) {
+    return new StorageAdapterError(
+      'QUOTA_EXCEEDED',
+      `浏览器本地存储配额已满，${prefix}失败。请清理旧草稿或导出 .worldmap.zip 备份。`,
+      error,
+    );
+  }
+  const msg =
+    error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : '未知错误';
+  return new StorageAdapterError('IO_ERROR', `${prefix}：${msg}`, error);
+}
+
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
-      reject(
-        new StorageAdapterError(
-          'IO_ERROR',
-          `IndexedDB 请求失败：${request.error?.message ?? '未知错误'}`,
-          request.error,
-        ),
-      );
+    request.onerror = () => reject(toIdbStorageError('IndexedDB 请求失败', request.error));
   });
 }
 
 function transactionComplete(tx: IDBTransaction): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () =>
-      reject(
-        new StorageAdapterError(
-          'IO_ERROR',
-          `IndexedDB 事务失败：${tx.error?.message ?? '未知错误'}`,
-          tx.error,
-        ),
-      );
-    tx.onabort = () =>
-      reject(
-        new StorageAdapterError(
-          'IO_ERROR',
-          `IndexedDB 事务已中止：${tx.error?.message ?? '事务中止'}`,
-          tx.error,
-        ),
-      );
+    tx.onerror = () => reject(toIdbStorageError('IndexedDB 事务失败', tx.error));
+    tx.onabort = () => reject(toIdbStorageError('IndexedDB 事务已中止', tx.error));
   });
+}
+
+function abortTransactionSafely(tx: IDBTransaction): void {
+  tx.onabort = () => {};
+  tx.onerror = () => {};
+  try {
+    tx.abort();
+  } catch {
+    // Ignore already-finished transaction
+  }
+}
+
+function collectReferencedBlobHashesFromDoc(
+  doc: MapDocumentV1 | undefined,
+  out: Set<string>,
+): void {
+  if (!doc) return;
+  for (const asset of Object.values(doc.assets ?? {})) {
+    if (asset?.hash) out.add(asset.hash);
+    if (asset?.tilePyramid?.overviewHash) out.add(asset.tilePyramid.overviewHash);
+    for (const lvl of asset?.tilePyramid?.levels ?? []) {
+      for (const h of Object.values(lvl.tiles ?? {})) {
+        if (h) out.add(h);
+      }
+    }
+  }
+  const backdrops = [
+    doc.view?.backdrop ?? null,
+    ...(doc.zLayers ?? []).map((z) => z?.backdrop ?? null),
+  ];
+  for (const bp of backdrops) {
+    if (!bp) continue;
+    if (bp.hash) out.add(bp.hash);
+    if (bp.tilePyramid?.overviewHash) out.add(bp.tilePyramid.overviewHash);
+    for (const lvl of bp.tilePyramid?.levels ?? []) {
+      for (const h of Object.values(lvl.tiles ?? {})) {
+        if (h) out.add(h);
+      }
+    }
+  }
 }
 
 function buildAtlasSummary(
@@ -527,17 +584,21 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   private readonly legacyStoreName: string;
   private readonly fallbackToMemory: boolean;
   private readonly idbFactory: IDBFactory | null;
+  private readonly onStorageModeChange?: (mode: 'idb' | 'memory', errorMessage?: string) => void;
 
   private dbPromise: Promise<IDBDatabase> | null = null;
   private fallbackAdapter: MemoryStorageAdapter | null = null;
   private fallbackBlobStore: MemoryBlobStore | null = null;
   private fallbackAtlases: Map<string, MemoryAtlasFallbackEntry> | null = null;
+  private degradedToVolatileMemory = false;
+  private lastOpenError?: string;
 
   constructor(options: IndexedDbStorageOptions = {}) {
     this.dbName = options.dbName ?? DEFAULT_DB_NAME;
     this.legacyStoreName = options.storeName ?? LEGACY_MAPS_STORE_NAME;
     this.fallbackToMemory = options.fallbackToMemory !== false;
     this.idbFactory = detectIndexedDb(options.indexedDb);
+    this.onStorageModeChange = options.onStorageModeChange;
 
     if (!this.idbFactory && this.fallbackToMemory) {
       this.initFallbackStores();
@@ -561,9 +622,34 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     return this.fallbackAdapter !== null;
   }
 
+  /** Returns true when the adapter is running on volatile in-memory storage (never persisted across reloads). */
+  isFallbackVolatile(): boolean {
+    return this.fallbackAdapter !== null;
+  }
+
+  getStorageStatus(): StorageRuntimeStatus {
+    return {
+      mode: this.fallbackAdapter ? 'memory' : 'idb',
+      degraded: this.degradedToVolatileMemory,
+      ...(this.lastOpenError ? { lastError: this.lastOpenError } : {}),
+    };
+  }
+
   private activateFallbackOrThrow(reason: string): MemoryStorageAdapter {
     if (this.fallbackToMemory) {
+      const wasActive = this.fallbackAdapter !== null;
       this.initFallbackStores();
+      if (this.idbFactory) {
+        this.degradedToVolatileMemory = true;
+        this.lastOpenError = reason;
+      }
+      if (!wasActive || this.degradedToVolatileMemory) {
+        try {
+          this.onStorageModeChange?.('memory', reason);
+        } catch {
+          // Never allow observer error to break storage call
+        }
+      }
       return this.fallbackAdapter!;
     }
     throw new StorageAdapterError('UNSUPPORTED_ENVIRONMENT', reason);
@@ -665,18 +751,37 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
                 }
                 cursor.continue();
               };
+              cursorReq.onerror = () => {
+                // Allow transaction abort handler to report concrete migration error
+              };
             }
           };
 
-          openReq.onsuccess = () => resolve(openReq.result);
-          openReq.onerror = () =>
+          openReq.onblocked = () => {
             reject(
               new StorageAdapterError(
                 'IO_ERROR',
-                `无法打开 IndexedDB 数据库 "${this.dbName}"：${openReq.error?.message ?? '未知错误'}`,
-                openReq.error,
+                `IndexedDB 数据库 "${this.dbName}" 升级被其他已打开的标签页阻塞，请关闭多余标签页后重试。`,
               ),
             );
+          };
+
+          openReq.onsuccess = () => {
+            const db = openReq.result;
+            if ('onversionchange' in db) {
+              db.onversionchange = () => {
+                try {
+                  db.close();
+                } catch {
+                  // Ignore close error during version change
+                }
+                this.dbPromise = null;
+              };
+            }
+            resolve(db);
+          };
+          openReq.onerror = () =>
+            reject(toIdbStorageError(`无法打开 IndexedDB 数据库 "${this.dbName}"`, openReq.error));
         } catch (err) {
           reject(
             new StorageAdapterError(
@@ -847,7 +952,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
       existing &&
       existing.revision !== options.expectedRevision
     ) {
-      tx.abort();
+      abortTransactionSafely(tx);
       throw new StorageAdapterError(
         'REVISION_CONFLICT',
         `本地草稿 "${id}" 版本冲突：期望 ${options.expectedRevision}，实际为 ${existing.revision}。`,
@@ -856,7 +961,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     }
 
     if (options?.expectedRevision !== undefined && !existing) {
-      tx.abort();
+      abortTransactionSafely(tx);
       throw new StorageAdapterError(
         'REVISION_CONFLICT',
         `本地草稿 "${id}" 不存在，无法匹配期望版本 ${options.expectedRevision}。`,
@@ -927,7 +1032,8 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
   async saveAtlas(
     manifest: AtlasManifest,
     docsByNodeId: Record<string, MapDocumentV1>,
-  ): Promise<{ atlasId: string; nodeCount: number; updatedAt: string }> {
+    options?: SaveAtlasOptions,
+  ): Promise<{ atlasId: string; nodeCount: number; writtenNodeCount: number; updatedAt: string }> {
     const manifestChecked = validateAtlasManifest(manifest);
     if (!manifestChecked.ok) {
       throw new StorageAdapterError(
@@ -938,34 +1044,48 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     }
 
     const cleanManifest = cloneDocument(manifestChecked.manifest);
-    const cleanDocs: Record<string, MapDocumentV1> = {};
-    for (const [nodeId, doc] of Object.entries(docsByNodeId)) {
-      const docChecked = validateDocument(doc);
-      if (!docChecked.ok) {
-        throw new StorageAdapterError(
-          'INVALID_DOCUMENT',
-          `图谱节点 "${nodeId}" 文档校验失败：${docChecked.errors[0]?.message ?? '格式错误'}`,
-          docChecked.errors,
-        );
-      }
-      cleanDocs[nodeId] = cloneDocument(docChecked.document);
-    }
+    const nodeIds = Object.keys(docsByNodeId);
+    const dirtyFilter =
+      options?.dirtyNodeIds !== undefined ? new Set(options.dirtyNodeIds) : null;
 
-    const nodeIds = Object.keys(cleanDocs);
     const db = await this.openDb();
     if (!db) {
       const existing = this.fallbackAtlases!.get(cleanManifest.atlasId);
+      const prevNodeIds = existing ? new Set(Object.keys(existing.nodes)) : new Set<string>();
+      const nextNodes: Record<string, MapDocumentV1> = {};
+      let writtenNodeCount = 0;
+
+      for (const nodeId of nodeIds) {
+        const mustWrite =
+          !dirtyFilter || !existing || !prevNodeIds.has(nodeId) || dirtyFilter.has(nodeId);
+        if (!mustWrite && existing?.nodes[nodeId]) {
+          nextNodes[nodeId] = existing.nodes[nodeId];
+          continue;
+        }
+        const docChecked = validateDocument(docsByNodeId[nodeId]);
+        if (!docChecked.ok) {
+          throw new StorageAdapterError(
+            'INVALID_DOCUMENT',
+            `图谱节点 "${nodeId}" 文档校验失败：${docChecked.errors[0]?.message ?? '格式错误'}`,
+            docChecked.errors,
+          );
+        }
+        nextNodes[nodeId] = cloneDocument(docChecked.document);
+        writtenNodeCount += 1;
+      }
+
       const nextVersion = existing ? existing.version + 1 : 1;
       const revision = `rev_${nextVersion}`;
       this.fallbackAtlases!.set(cleanManifest.atlasId, {
         manifest: cleanManifest,
-        nodes: cleanDocs,
+        nodes: nextNodes,
         revision,
         version: nextVersion,
       });
       return {
         atlasId: cleanManifest.atlasId,
         nodeCount: nodeIds.length,
+        writtenNodeCount,
         updatedAt: cleanManifest.updatedAt,
       };
     }
@@ -977,6 +1097,33 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     const existingAtlas = (await requestToPromise(
       nodesStore.get(atlasManifestKey(cleanManifest.atlasId)),
     )) as StoredAtlasManifestRecord | undefined;
+
+    const prevNodeIdSet = new Set(
+      existingAtlas && existingAtlas.recordType === 'atlas-manifest' ? existingAtlas.nodeIds : [],
+    );
+
+    // Determine exact subset of nodes to validate, clone, and write
+    const nodesToWrite: Record<string, MapDocumentV1> = {};
+    for (const nodeId of nodeIds) {
+      const mustWrite =
+        !dirtyFilter ||
+        !existingAtlas ||
+        existingAtlas.recordType !== 'atlas-manifest' ||
+        !prevNodeIdSet.has(nodeId) ||
+        dirtyFilter.has(nodeId);
+      if (!mustWrite) continue;
+
+      const docChecked = validateDocument(docsByNodeId[nodeId]);
+      if (!docChecked.ok) {
+        abortTransactionSafely(tx);
+        throw new StorageAdapterError(
+          'INVALID_DOCUMENT',
+          `图谱节点 "${nodeId}" 文档校验失败：${docChecked.errors[0]?.message ?? '格式错误'}`,
+          docChecked.errors,
+        );
+      }
+      nodesToWrite[nodeId] = cloneDocument(docChecked.document);
+    }
 
     // Remove stale node shells that were dropped since the last save
     if (existingAtlas && existingAtlas.recordType === 'atlas-manifest') {
@@ -1006,8 +1153,9 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     };
     nodesStore.put(manifestRecord);
 
-    for (const nodeId of nodeIds) {
-      const doc = cleanDocs[nodeId];
+    const writtenIds = Object.keys(nodesToWrite);
+    for (const nodeId of writtenIds) {
+      const doc = nodesToWrite[nodeId];
       const nodeRecord: StoredAtlasNodeRecord = {
         id: atlasNodeKey(cleanManifest.atlasId, nodeId),
         recordType: 'atlas-node',
@@ -1022,7 +1170,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     const summaryRecord: StoredSummaryRecord = {
       id: cleanManifest.atlasId,
       recordType: 'atlas',
-      summary: buildAtlasSummary(cleanManifest, cleanDocs, revision),
+      summary: buildAtlasSummary(cleanManifest, docsByNodeId, revision),
       revision,
       version: nextVersion,
       updatedAt: cleanManifest.updatedAt,
@@ -1036,8 +1184,77 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
     return {
       atlasId: cleanManifest.atlasId,
       nodeCount: nodeIds.length,
+      writtenNodeCount: writtenIds.length,
       updatedAt: cleanManifest.updatedAt,
     };
+  }
+
+  /**
+   * Reference-counted mark-and-sweep garbage collector for orphaned binary blobs
+   * in the shared `blobs` store (assets, overviews, and 512px pyramid tiles no longer
+   * referenced by any stored document or atlas node).
+   */
+  async gcOrphanBlobs(): Promise<{ deletedCount: number; freedBytes: number }> {
+    const referenced = new Set<string>();
+    const db = await this.openDb();
+    if (!db) {
+      if (this.fallbackAdapter) {
+        const docList = await this.fallbackAdapter.list({ limit: 10_000 });
+        for (const item of docList.items) {
+          try {
+            const loaded = await this.fallbackAdapter.load(item.id);
+            collectReferencedBlobHashesFromDoc(loaded.document, referenced);
+          } catch {
+            // Skip unreadable entry
+          }
+        }
+      }
+      if (this.fallbackAtlases) {
+        for (const atlas of this.fallbackAtlases.values()) {
+          for (const doc of Object.values(atlas.nodes)) {
+            collectReferencedBlobHashesFromDoc(doc, referenced);
+          }
+        }
+      }
+      if (!this.fallbackBlobStore) {
+        return { deletedCount: 0, freedBytes: 0 };
+      }
+      const allHashes = await this.fallbackBlobStore.listBlobHashes();
+      let deletedCount = 0;
+      let freedBytes = 0;
+      for (const hash of allHashes) {
+        if (referenced.has(hash)) continue;
+        const meta = await this.fallbackBlobStore.getBlobMeta(hash);
+        freedBytes += meta?.byteSize ?? 0;
+        await this.fallbackBlobStore.deleteBlob(hash);
+        deletedCount += 1;
+      }
+      return { deletedCount, freedBytes };
+    }
+
+    const readTx = db.transaction(NODES_STORE_NAME, 'readonly');
+    const nodesStore = readTx.objectStore(NODES_STORE_NAME);
+    const allRecords = (await requestToPromise(nodesStore.getAll())) as StoredNodeRecord[];
+    for (const rec of allRecords) {
+      if (!rec) continue;
+      if (rec.recordType === 'document' || rec.recordType === 'atlas-node') {
+        collectReferencedBlobHashesFromDoc(rec.document, referenced);
+      }
+    }
+
+    const blobTx = db.transaction(BLOBS_STORE_NAME, 'readwrite');
+    const blobsStore = blobTx.objectStore(BLOBS_STORE_NAME);
+    const allBlobs = (await requestToPromise(blobsStore.getAll())) as StoredBlobEntry[];
+    let deletedCount = 0;
+    let freedBytes = 0;
+    for (const entry of allBlobs) {
+      if (!entry || !entry.hash || referenced.has(entry.hash)) continue;
+      freedBytes += entry.byteSize ?? entry.blob?.size ?? 0;
+      blobsStore.delete(entry.hash);
+      deletedCount += 1;
+    }
+    await transactionComplete(blobTx);
+    return { deletedCount, freedBytes };
   }
 
   async loadAtlas(atlasId: string): Promise<LoadedAtlasResult | null> {

@@ -34,7 +34,10 @@ import {
   type UnboundPlaceItem,
   type WorldMapSnapshotAtTick,
 } from './map-bridge-contract';
-import { filterSnapshotForSpoilers } from './spoilers';
+import {
+  selectVisibleSnapshotItems,
+  type SelectedVisibleSnapshot,
+} from './spoilers';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Evaluated Pure Snapshot Output Types                                    */
@@ -182,11 +185,18 @@ export interface PolylineSliceResult {
 const EPSILON = 1e-9;
 
 function clonePolyline(points: readonly [number, number][]): [number, number][] {
-  return points.map((pt) => [pt[0], pt[1]]);
+  const out = new Array<[number, number]>(points.length);
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    out[i] = [pt[0], pt[1]];
+  }
+  return out;
 }
 
 function pointsClose(a: [number, number], b: [number, number]): boolean {
-  return Math.hypot(a[0] - b[0], a[1] - b[1]) <= 1e-7;
+  const dx = a[0] - b[0];
+  const dy = a[1] - b[1];
+  return dx * dx + dy * dy <= 1e-14;
 }
 
 /**
@@ -196,10 +206,9 @@ export function computePolylineLength(points: readonly [number, number][]): numb
   if (points.length < 2) return 0;
   let total = 0;
   for (let i = 0; i < points.length - 1; i++) {
-    total += Math.hypot(
-      points[i + 1][0] - points[i][0],
-      points[i + 1][1] - points[i][1],
-    );
+    const dx = points[i + 1][0] - points[i][0];
+    const dy = points[i + 1][1] - points[i][1];
+    total += Math.sqrt(dx * dx + dy * dy);
   }
   return total;
 }
@@ -239,10 +248,9 @@ export function slicePolylineByArcLength(
   const segLengths: number[] = new Array(points.length - 1);
   let totalLength = 0;
   for (let i = 0; i < points.length - 1; i++) {
-    const len = Math.hypot(
-      points[i + 1][0] - points[i][0],
-      points[i + 1][1] - points[i][1],
-    );
+    const dx = points[i + 1][0] - points[i][0];
+    const dy = points[i + 1][1] - points[i][1];
+    const len = Math.sqrt(dx * dx + dy * dy);
     segLengths[i] = len;
     totalLength += len;
   }
@@ -401,15 +409,78 @@ function isWorldMatchingBinding(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Public Four-Layer Evaluator                                             */
+/* 4. Cached BaseMap Index & Public Four-Layer Evaluator                      */
 /* -------------------------------------------------------------------------- */
+
+interface CachedRouteGeometry {
+  worldKey: string;
+  routeWk: string;
+  routeName: string;
+  routeKind: BridgeRouteKind;
+  routeStatus: BridgeRouteStatus;
+  routeProgress: number | undefined;
+  wpCount: number;
+  firstX: number;
+  firstY: number;
+  lastX: number;
+  lastY: number;
+  midX: number;
+  midY: number;
+  isCrossWorld: boolean;
+  progress: number;
+  resolvedWaypoints: ResolvedRouteWaypoint[];
+  polyline: [number, number][];
+  builtPolyline: [number, number][];
+  plannedPolyline: [number, number][];
+  totalLength: number;
+  builtLength: number;
+}
+
+export interface BaseMapLookupCache {
+  worldKey: string;
+  regionById: Map<string, BaseMapRegion>;
+  placeById: Map<string, BaseMapPlace>;
+  routeGeomCache: WeakMap<RouteDelta, CachedRouteGeometry>;
+}
+
+const EMPTY_REGION_MAP: ReadonlyMap<string, BaseMapRegion> = new Map();
+const EMPTY_PLACE_MAP: ReadonlyMap<string, BaseMapPlace> = new Map();
+const EMPTY_TERRAIN_MUTS: ResolvedTerrainMutation[] = [];
+
+const baseMapLookupWeakCache = new WeakMap<BaseMapDocument, BaseMapLookupCache>();
+
+export function getBaseMapLookup(baseMap: BaseMapDocument): BaseMapLookupCache {
+  const cached = baseMapLookupWeakCache.get(baseMap);
+  const wk = normalizeWorldKey(baseMap.worldKey);
+  if (cached && cached.worldKey === wk) {
+    return cached;
+  }
+  const regionById = new Map<string, BaseMapRegion>();
+  for (let i = 0; i < baseMap.regions.length; i++) {
+    const reg = baseMap.regions[i];
+    regionById.set(reg.regionId, reg);
+  }
+  const placeById = new Map<string, BaseMapPlace>();
+  for (let i = 0; i < baseMap.places.length; i++) {
+    const place = baseMap.places[i];
+    placeById.set(place.placeId, place);
+  }
+  const entry: BaseMapLookupCache = {
+    worldKey: wk,
+    regionById,
+    placeById,
+    routeGeomCache: new WeakMap(),
+  };
+  baseMapLookupWeakCache.set(baseMap, entry);
+  return entry;
+}
 
 /**
  * Evaluates a single `BaseMapDocument` or multi-world array against a
  * `WorldMapSnapshotAtTick` at `targetTick` (defaulting to `snapshot.tick`).
  *
  * Guarantees:
- * - Always applies `filterSnapshotForSpoilers` before any layer resolution.
+ * - Always applies the anti-spoiler gate before any layer resolution.
  * - Never mutates `baseMaps`, `snapshot`, or `options.bindings`.
  * - Never duplicates base maps across ticks.
  * - Treats every identifier strictly as an opaque string.
@@ -419,69 +490,107 @@ export function evaluateWorldAtTick(
   snapshot: WorldMapSnapshotAtTick,
   options?: EvaluateWorldOptions,
 ): EvaluatedWorldState {
+  return evaluateWorldInternal(baseMapsInput, snapshot, options, undefined, false);
+}
+
+/**
+ * Internal evaluator allowing `briefing.ts` to pass an already spoiler-gated
+ * snapshot selection (eliminating double filtering) and skip building unused
+ * polyline copies.
+ */
+export function evaluateWorldInternal(
+  baseMapsInput: BaseMapDocument | readonly BaseMapDocument[],
+  snapshot: WorldMapSnapshotAtTick,
+  options?: EvaluateWorldOptions,
+  prefiltered?: SelectedVisibleSnapshot,
+  lightweightForBriefing = false,
+): EvaluatedWorldState {
   const baseMaps: readonly BaseMapDocument[] = Array.isArray(baseMapsInput)
     ? baseMapsInput
     : [baseMapsInput as BaseMapDocument];
 
-  const targetTick = options?.targetTick ?? snapshot.tick;
+  const rawTargetTick = options?.targetTick ?? snapshot.tick;
+  const targetTick = Number.isFinite(rawTargetTick) ? rawTargetTick : 0;
   const spoilers = options?.spoilers ?? snapshot.spoilers;
   const bindings = options?.bindings;
 
-  // Enforce blind-play anti-spoiler gate before any layer folding
-  const safeSnapshot = filterSnapshotForSpoilers(snapshot, targetTick, spoilers);
+  // Enforce blind-play anti-spoiler gate before any layer folding (zero redundant deep-clone)
+  const safeSnapshot =
+    prefiltered ?? selectVisibleSnapshotItems(snapshot, rawTargetTick, spoilers);
 
-  // Build world registry without altering opaque worldKey strings
-  const availableWorldKeys: string[] = [];
-  const baseMapByWorld = new Map<string, BaseMapDocument>();
-  const allPlaceById = new Map<string, { place: BaseMapPlace; worldKey: string }>();
-  const allPlaceByWorldAndId = new Map<string, Map<string, BaseMapPlace>>();
+  // Build world registry using cached per-BaseMap lookup maps
+  const isSingleBaseMap = baseMaps.length === 1;
+  let availableWorldKeys: string[];
+  let activeWorldKey: string;
+  let activeBaseMap: BaseMapDocument | null;
+  let activeLookup: BaseMapLookupCache | null;
+  let allPlaceByWorldAndId: Map<string, Map<string, BaseMapPlace>> | null = null;
 
-  for (let i = 0; i < baseMaps.length; i++) {
-    const bm = baseMaps[i];
-    const wk = normalizeWorldKey(bm.worldKey);
-    if (!baseMapByWorld.has(wk)) {
-      baseMapByWorld.set(wk, bm);
-      availableWorldKeys.push(wk);
+  if (isSingleBaseMap) {
+    const bm0 = baseMaps[0];
+    const lookup0 = getBaseMapLookup(bm0);
+    const wk0 = lookup0.worldKey;
+    availableWorldKeys = [wk0];
+    activeWorldKey =
+      options?.activeWorldKey && options.activeWorldKey.trim().length > 0
+        ? options.activeWorldKey
+        : wk0;
+    if (activeWorldKey === wk0) {
+      activeBaseMap = bm0;
+      activeLookup = lookup0;
+    } else {
+      activeBaseMap = null;
+      activeLookup = null;
     }
-    let worldPlaces = allPlaceByWorldAndId.get(wk);
-    if (!worldPlaces) {
-      worldPlaces = new Map<string, BaseMapPlace>();
-      allPlaceByWorldAndId.set(wk, worldPlaces);
-    }
-    for (let p = 0; p < bm.places.length; p++) {
-      const place = bm.places[p];
-      worldPlaces.set(place.placeId, place);
-      if (!allPlaceById.has(place.placeId)) {
-        allPlaceById.set(place.placeId, { place, worldKey: wk });
+  } else {
+    availableWorldKeys = [];
+    const baseMapByWorld = new Map<string, BaseMapDocument>();
+    allPlaceByWorldAndId = new Map<string, Map<string, BaseMapPlace>>();
+
+    for (let i = 0; i < baseMaps.length; i++) {
+      const bm = baseMaps[i];
+      const lookup = getBaseMapLookup(bm);
+      const wk = lookup.worldKey;
+      if (!baseMapByWorld.has(wk)) {
+        baseMapByWorld.set(wk, bm);
+        availableWorldKeys.push(wk);
+      }
+      if (!allPlaceByWorldAndId.has(wk)) {
+        allPlaceByWorldAndId.set(wk, lookup.placeById);
       }
     }
+
+    activeWorldKey =
+      options?.activeWorldKey && options.activeWorldKey.trim().length > 0
+        ? options.activeWorldKey
+        : availableWorldKeys[0] ?? DEFAULT_WORLD_KEY;
+
+    activeBaseMap = baseMapByWorld.get(activeWorldKey) ?? null;
+    activeLookup = activeBaseMap ? getBaseMapLookup(activeBaseMap) : null;
   }
 
-  const activeWorldKey =
-    options?.activeWorldKey && options.activeWorldKey.trim().length > 0
-      ? options.activeWorldKey
-      : availableWorldKeys[0] ?? DEFAULT_WORLD_KEY;
+  const activeRegionById: ReadonlyMap<string, BaseMapRegion> =
+    activeLookup?.regionById ?? EMPTY_REGION_MAP;
+  const activePlaceById: ReadonlyMap<string, BaseMapPlace> =
+    activeLookup?.placeById ?? EMPTY_PLACE_MAP;
 
-  const activeBaseMap = baseMapByWorld.get(activeWorldKey) ?? null;
-
-  const activeRegionById = new Map<string, BaseMapRegion>();
-  const activePlaceById = new Map<string, BaseMapPlace>();
-  if (activeBaseMap) {
-    for (let i = 0; i < activeBaseMap.regions.length; i++) {
-      const reg = activeBaseMap.regions[i];
-      activeRegionById.set(reg.regionId, reg);
+  const findPlaceAnyWorld = (placeId: string): BaseMapPlace | undefined => {
+    if (!allPlaceByWorldAndId) {
+      return activePlaceById.get(placeId);
     }
-    for (let i = 0; i < activeBaseMap.places.length; i++) {
-      const place = activeBaseMap.places[i];
-      activePlaceById.set(place.placeId, place);
+    for (const worldPlaces of allPlaceByWorldAndId.values()) {
+      const hit = worldPlaces.get(placeId);
+      if (hit) return hit;
     }
-  }
+    return undefined;
+  };
 
   // Faction lookup: prefer active-world faction entry if duplicate orgIds exist across worlds
   const factionByOrgId = new Map<string, MapFactionInfo>();
   const activeWorldFactions: MapFactionInfo[] = [];
-  for (let i = 0; i < safeSnapshot.factions.length; i++) {
-    const faction = safeSnapshot.factions[i];
+  const srcFactions = safeSnapshot.factions;
+  for (let i = 0; i < srcFactions.length; i++) {
+    const faction = srcFactions[i];
     const factionWk = normalizeWorldKey(faction.worldKey);
     if (factionWk === activeWorldKey) {
       factionByOrgId.set(faction.orgId, faction);
@@ -495,63 +604,70 @@ export function evaluateWorldAtTick(
   /* Layer 1: Active Terrain Mutations                                        */
   /* ------------------------------------------------------------------------ */
 
-  const activeTerrainMutations: ResolvedTerrainMutation[] = [];
-  const indexedMutations: Array<{ idx: number; mut: TerrainMutation }> = [];
+  const srcMuts = safeSnapshot.terrainMutations;
+  const activeTerrainMutations: ResolvedTerrainMutation[] =
+    srcMuts.length === 0 ? (lightweightForBriefing ? EMPTY_TERRAIN_MUTS : []) : [];
 
-  for (let i = 0; i < safeSnapshot.terrainMutations.length; i++) {
-    const mut = safeSnapshot.terrainMutations[i];
-    const wk = normalizeWorldKey(mut.worldKey);
-    if (wk !== activeWorldKey) continue;
-    if (mut.tick > targetTick) continue;
-    if (mut.revertedAtTick !== undefined && mut.revertedAtTick <= targetTick) continue;
-    indexedMutations.push({ idx: i, mut });
-  }
+  if (srcMuts.length > 0) {
+    const indexedMutations: Array<{ idx: number; mut: TerrainMutation }> = [];
 
-  indexedMutations.sort((a, b) => a.mut.tick - b.mut.tick || a.idx - b.idx);
-
-  for (let i = 0; i < indexedMutations.length; i++) {
-    const { mut } = indexedMutations[i];
-    const regionIds = mut.target.regionIds ? [...mut.target.regionIds] : [];
-    const resolvedTarget: ResolvedTerrainMutation['target'] = { regionIds };
-    if (mut.target.polygon !== undefined) {
-      resolvedTarget.polygon = mut.target.polygon.map((pt) => [pt[0], pt[1]]);
-    }
-    if (mut.target.center !== undefined) {
-      resolvedTarget.center = [mut.target.center[0], mut.target.center[1]];
-    }
-    if (mut.target.radius !== undefined) {
-      resolvedTarget.radius = mut.target.radius;
+    for (let i = 0; i < srcMuts.length; i++) {
+      const mut = srcMuts[i];
+      const wk = normalizeWorldKey(mut.worldKey);
+      if (wk !== activeWorldKey) continue;
+      if (mut.tick > targetTick) continue;
+      if (mut.revertedAtTick !== undefined && mut.revertedAtTick <= targetTick) continue;
+      indexedMutations.push({ idx: i, mut });
     }
 
-    const resolvedCenter = resolveTerrainMutationCenter(mut, activeRegionById);
-    const resolvedMut: ResolvedTerrainMutation = {
-      id: mut.id,
-      tick: mut.tick,
-      worldKey: activeWorldKey,
-      op: mut.op,
-      target: resolvedTarget,
-      intensity: clamp01(mut.intensity ?? 0.7),
-      label: mut.label,
-      visibility: mut.visibility ?? 'public',
-      playerVisible:
-        mut.playerVisible ?? (mut.visibility === undefined || mut.visibility === 'public'),
-    };
-    if (mut.revertedAtTick !== undefined) {
-      resolvedMut.revertedAtTick = mut.revertedAtTick;
+    if (indexedMutations.length > 1) {
+      indexedMutations.sort((a, b) => a.mut.tick - b.mut.tick || a.idx - b.idx);
     }
-    if (resolvedCenter !== undefined) {
-      resolvedMut.resolvedCenter = resolvedCenter;
+
+    for (let i = 0; i < indexedMutations.length; i++) {
+      const { mut } = indexedMutations[i];
+      const regionIds = mut.target.regionIds ? [...mut.target.regionIds] : [];
+      const resolvedTarget: ResolvedTerrainMutation['target'] = { regionIds };
+      if (mut.target.polygon !== undefined) {
+        resolvedTarget.polygon = mut.target.polygon.map((pt) => [pt[0], pt[1]]);
+      }
+      if (mut.target.center !== undefined) {
+        resolvedTarget.center = [mut.target.center[0], mut.target.center[1]];
+      }
+      if (mut.target.radius !== undefined) {
+        resolvedTarget.radius = mut.target.radius;
+      }
+
+      const resolvedCenter = resolveTerrainMutationCenter(mut, activeRegionById);
+      const resolvedMut: ResolvedTerrainMutation = {
+        id: mut.id,
+        tick: mut.tick,
+        worldKey: activeWorldKey,
+        op: mut.op,
+        target: resolvedTarget,
+        intensity: clamp01(mut.intensity ?? 0.7),
+        label: mut.label,
+        visibility: mut.visibility ?? 'public',
+        playerVisible:
+          mut.playerVisible ?? (mut.visibility === undefined || mut.visibility === 'public'),
+      };
+      if (mut.revertedAtTick !== undefined) {
+        resolvedMut.revertedAtTick = mut.revertedAtTick;
+      }
+      if (resolvedCenter !== undefined) {
+        resolvedMut.resolvedCenter = resolvedCenter;
+      }
+      if (mut.description !== undefined) {
+        resolvedMut.description = mut.description;
+      }
+      if (mut.sourceOccurrenceId !== undefined) {
+        resolvedMut.sourceOccurrenceId = mut.sourceOccurrenceId;
+      }
+      if (mut.sourceEventId !== undefined) {
+        resolvedMut.sourceEventId = mut.sourceEventId;
+      }
+      activeTerrainMutations.push(resolvedMut);
     }
-    if (mut.description !== undefined) {
-      resolvedMut.description = mut.description;
-    }
-    if (mut.sourceOccurrenceId !== undefined) {
-      resolvedMut.sourceOccurrenceId = mut.sourceOccurrenceId;
-    }
-    if (mut.sourceEventId !== undefined) {
-      resolvedMut.sourceEventId = mut.sourceEventId;
-    }
-    activeTerrainMutations.push(resolvedMut);
   }
 
   /* ------------------------------------------------------------------------ */
@@ -691,137 +807,226 @@ export function evaluateWorldAtTick(
   /* Layer 3: Routes & Infrastructure (Folded by Opaque routeId + Arc Slice)  */
   /* ------------------------------------------------------------------------ */
 
-  const latestRouteById = new Map<string, { route: RouteDelta; order: number }>();
-
-  for (let i = 0; i < safeSnapshot.routes.length; i++) {
-    const route = safeSnapshot.routes[i];
-    if (route.tick > targetTick) continue;
-
-    const routeWk = normalizeWorldKey(route.worldKey);
-    const touchesActiveWorld =
-      routeWk === activeWorldKey ||
-      route.kind === 'cross_world_bridge' ||
-      route.waypoints.some(
-        (wp) => wp.worldKey !== undefined && normalizeWorldKey(wp.worldKey) === activeWorldKey,
-      );
-    if (!touchesActiveWorld) continue;
-
-    const existing = latestRouteById.get(route.routeId);
-    if (
-      !existing ||
-      route.tick > existing.route.tick ||
-      (route.tick === existing.route.tick && i > existing.order)
-    ) {
-      latestRouteById.set(route.routeId, { route, order: i });
-    }
-  }
-
   const routes: ResolvedRoute[] = [];
-  for (const { route } of latestRouteById.values()) {
-    const routeWk = normalizeWorldKey(route.worldKey);
-    const waypointWorlds = new Set<string>([routeWk]);
+  if (!lightweightForBriefing && safeSnapshot.routes.length > 0) {
+    const latestRouteById = new Map<string, { route: RouteDelta; order: number }>();
+    const srcRoutes = safeSnapshot.routes;
 
-    const resolvedWaypoints: ResolvedRouteWaypoint[] = route.waypoints.map((wp) => {
-      const wpWk = wp.worldKey !== undefined ? normalizeWorldKey(wp.worldKey) : routeWk;
-      waypointWorlds.add(wpWk);
+    for (let i = 0; i < srcRoutes.length; i++) {
+      const route = srcRoutes[i];
+      if (route.tick > targetTick) continue;
 
-      let coord: [number, number] = [wp.coord[0], wp.coord[1]];
-      let coordSource: ResolvedRouteWaypoint['coordSource'] = 'waypoint';
-
-      if (wp.placeId !== undefined) {
-        const binding = bindings?.placeBindings[wp.placeId];
-        if (binding && isWorldMatchingBinding(binding.worldKey, wpWk)) {
-          coord = [binding.coord[0], binding.coord[1]];
-          coordSource = 'binding';
-        } else {
-          const sameWorldPlace = allPlaceByWorldAndId.get(wpWk)?.get(wp.placeId);
-          const fallbackPlace =
-            sameWorldPlace ??
-            activePlaceById.get(wp.placeId) ??
-            allPlaceById.get(wp.placeId)?.place;
-          if (fallbackPlace) {
-            coord = [fallbackPlace.coord[0], fallbackPlace.coord[1]];
-            coordSource = 'base_place';
+      const routeWk = normalizeWorldKey(route.worldKey);
+      let touchesActiveWorld =
+        routeWk === activeWorldKey || route.kind === 'cross_world_bridge';
+      if (!touchesActiveWorld) {
+        const wps = route.waypoints;
+        for (let w = 0; w < wps.length; w++) {
+          const wwk = wps[w].worldKey;
+          if (wwk !== undefined && normalizeWorldKey(wwk) === activeWorldKey) {
+            touchesActiveWorld = true;
+            break;
           }
         }
       }
+      if (!touchesActiveWorld) continue;
 
-      const resolvedWp: ResolvedRouteWaypoint = {
-        coord,
-        worldKey: wpWk,
-        coordSource,
+      const existing = latestRouteById.get(route.routeId);
+      if (
+        !existing ||
+        route.tick > existing.route.tick ||
+        (route.tick === existing.route.tick && i > existing.order)
+      ) {
+        latestRouteById.set(route.routeId, { route, order: i });
+      }
+    }
+
+    const canUseRouteCache = isSingleBaseMap && bindings === undefined && activeLookup !== null;
+    const routeGeomCache = canUseRouteCache ? activeLookup!.routeGeomCache : null;
+    const placeBindings = bindings?.placeBindings;
+
+    for (const { route } of latestRouteById.values()) {
+      if (route.removed === true) continue;
+      const srcWps = route.waypoints;
+      const wpCount = srcWps.length;
+      const firstWp = wpCount > 0 ? srcWps[0] : undefined;
+      const lastWp = wpCount > 0 ? srcWps[wpCount - 1] : undefined;
+      const midWp = wpCount > 2 ? srcWps[wpCount >> 1] : firstWp;
+      const firstX = firstWp ? firstWp.coord[0] : 0;
+      const firstY = firstWp ? firstWp.coord[1] : 0;
+      const lastX = lastWp ? lastWp.coord[0] : 0;
+      const lastY = lastWp ? lastWp.coord[1] : 0;
+      const midX = midWp ? midWp.coord[0] : 0;
+      const midY = midWp ? midWp.coord[1] : 0;
+
+      let geom: CachedRouteGeometry | undefined;
+      if (routeGeomCache) {
+        const hit = routeGeomCache.get(route);
+        if (
+          hit &&
+          hit.worldKey === activeWorldKey &&
+          hit.routeKind === route.kind &&
+          hit.routeStatus === route.status &&
+          hit.routeProgress === route.progress &&
+          hit.wpCount === wpCount &&
+          hit.firstX === firstX &&
+          hit.firstY === firstY &&
+          hit.lastX === lastX &&
+          hit.lastY === lastY &&
+          hit.midX === midX &&
+          hit.midY === midY
+        ) {
+          geom = hit;
+        }
+      }
+
+      if (!geom) {
+        const routeWk = normalizeWorldKey(route.worldKey);
+        const resolvedWaypoints: ResolvedRouteWaypoint[] = new Array(wpCount);
+        const polyline: [number, number][] = new Array(wpCount);
+        let isCrossWorld = route.kind === 'cross_world_bridge';
+        let totalLength = 0;
+        let prevX = 0;
+        let prevY = 0;
+
+        for (let w = 0; w < wpCount; w++) {
+          const wp = srcWps[w];
+          const wpWk = wp.worldKey !== undefined ? normalizeWorldKey(wp.worldKey) : routeWk;
+          if (wpWk !== routeWk) isCrossWorld = true;
+
+          let cx = wp.coord[0];
+          let cy = wp.coord[1];
+          let coordSource: ResolvedRouteWaypoint['coordSource'] = 'waypoint';
+
+          if (wp.placeId !== undefined) {
+            const binding = placeBindings ? placeBindings[wp.placeId] : undefined;
+            if (binding && isWorldMatchingBinding(binding.worldKey, wpWk)) {
+              cx = binding.coord[0];
+              cy = binding.coord[1];
+              coordSource = 'binding';
+            } else {
+              const sameWorldPlace = allPlaceByWorldAndId
+                ? allPlaceByWorldAndId.get(wpWk)?.get(wp.placeId)
+                : wpWk === activeWorldKey
+                  ? activePlaceById.get(wp.placeId)
+                  : undefined;
+              const fallbackPlace =
+                sameWorldPlace ??
+                activePlaceById.get(wp.placeId) ??
+                findPlaceAnyWorld(wp.placeId);
+              if (fallbackPlace) {
+                cx = fallbackPlace.coord[0];
+                cy = fallbackPlace.coord[1];
+                coordSource = 'base_place';
+              }
+            }
+          }
+
+          polyline[w] = [cx, cy];
+          resolvedWaypoints[w] =
+            wp.placeId !== undefined
+              ? { placeId: wp.placeId, coord: [cx, cy], worldKey: wpWk, coordSource }
+              : { coord: [cx, cy], worldKey: wpWk, coordSource };
+
+          if (w > 0) {
+            const dx = cx - prevX;
+            const dy = cy - prevY;
+            totalLength += Math.sqrt(dx * dx + dy * dy);
+          }
+          prevX = cx;
+          prevY = cy;
+        }
+
+        let progress: number;
+        let builtPolyline: [number, number][];
+        let plannedPolyline: [number, number][];
+        let builtLength: number;
+
+        if (route.status === 'planned') {
+          progress = 0;
+          builtPolyline = [];
+          plannedPolyline = clonePolyline(polyline);
+          builtLength = 0;
+        } else if (route.status === 'building') {
+          progress = clamp01(route.progress ?? 0);
+          const slice = slicePolylineByArcLength(polyline, progress);
+          builtPolyline = slice.builtPolyline;
+          plannedPolyline = slice.plannedPolyline;
+          totalLength = slice.totalLength;
+          builtLength = slice.builtLength;
+        } else {
+          progress = route.progress !== undefined ? clamp01(route.progress) : 1;
+          builtPolyline = clonePolyline(polyline);
+          plannedPolyline = [];
+          builtLength = totalLength;
+        }
+
+        geom = {
+          worldKey: activeWorldKey,
+          routeWk,
+          routeName: route.name,
+          routeKind: route.kind,
+          routeStatus: route.status,
+          routeProgress: route.progress,
+          wpCount,
+          firstX,
+          firstY,
+          lastX,
+          lastY,
+          midX,
+          midY,
+          isCrossWorld,
+          progress,
+          resolvedWaypoints,
+          polyline,
+          builtPolyline,
+          plannedPolyline,
+          totalLength,
+          builtLength,
+        };
+        if (routeGeomCache) {
+          routeGeomCache.set(route, geom);
+        }
+      }
+
+      const controllerFaction = route.controllerOrgId
+        ? factionByOrgId.get(route.controllerOrgId)
+        : undefined;
+      const controllerVisual = route.controllerOrgId
+        ? resolveOrgVisualColor(route.controllerOrgId, controllerFaction, bindings)
+        : {};
+
+      const resolvedRoute: ResolvedRoute = {
+        id: route.id,
+        routeId: route.routeId,
+        tick: route.tick,
+        worldKey: geom.routeWk,
+        isCrossWorld: geom.isCrossWorld,
+        kind: route.kind,
+        name: route.name,
+        status: route.status,
+        progress: geom.progress,
+        waypoints: geom.resolvedWaypoints,
+        polyline: geom.polyline,
+        builtPolyline: geom.builtPolyline,
+        plannedPolyline: geom.plannedPolyline,
+        totalLength: geom.totalLength,
+        builtLength: geom.builtLength,
       };
-      if (wp.placeId !== undefined) resolvedWp.placeId = wp.placeId;
-      return resolvedWp;
-    });
-
-    const polyline: [number, number][] = resolvedWaypoints.map((wp) => [
-      wp.coord[0],
-      wp.coord[1],
-    ]);
-
-    let progress: number;
-    let slice: PolylineSliceResult;
-    if (route.status === 'planned') {
-      progress = 0;
-      const totalLength = computePolylineLength(polyline);
-      slice = {
-        builtPolyline: [],
-        plannedPolyline: clonePolyline(polyline),
-        totalLength,
-        builtLength: 0,
-      };
-    } else if (route.status === 'building') {
-      progress = clamp01(route.progress ?? 0);
-      slice = slicePolylineByArcLength(polyline, progress);
-    } else {
-      progress = route.progress !== undefined ? clamp01(route.progress) : 1;
-      const totalLength = computePolylineLength(polyline);
-      slice = {
-        builtPolyline: clonePolyline(polyline),
-        plannedPolyline: [],
-        totalLength,
-        builtLength: totalLength,
-      };
+      if (route.controllerOrgId !== undefined) {
+        resolvedRoute.controllerOrgId = route.controllerOrgId;
+      }
+      if (controllerFaction?.name !== undefined) {
+        resolvedRoute.controllerName = controllerFaction.name;
+      }
+      if (controllerVisual.color !== undefined) {
+        resolvedRoute.controllerColor = controllerVisual.color;
+      }
+      if (route.sourceOccurrenceId !== undefined) {
+        resolvedRoute.sourceOccurrenceId = route.sourceOccurrenceId;
+      }
+      routes.push(resolvedRoute);
     }
-
-    const controllerFaction = route.controllerOrgId
-      ? factionByOrgId.get(route.controllerOrgId)
-      : undefined;
-    const controllerVisual = route.controllerOrgId
-      ? resolveOrgVisualColor(route.controllerOrgId, controllerFaction, bindings)
-      : {};
-
-    const resolvedRoute: ResolvedRoute = {
-      id: route.id,
-      routeId: route.routeId,
-      tick: route.tick,
-      worldKey: routeWk,
-      isCrossWorld: route.kind === 'cross_world_bridge' || waypointWorlds.size > 1,
-      kind: route.kind,
-      name: route.name,
-      status: route.status,
-      progress,
-      waypoints: resolvedWaypoints,
-      polyline,
-      builtPolyline: slice.builtPolyline,
-      plannedPolyline: slice.plannedPolyline,
-      totalLength: slice.totalLength,
-      builtLength: slice.builtLength,
-    };
-    if (route.controllerOrgId !== undefined) {
-      resolvedRoute.controllerOrgId = route.controllerOrgId;
-    }
-    if (controllerFaction?.name !== undefined) {
-      resolvedRoute.controllerName = controllerFaction.name;
-    }
-    if (controllerVisual.color !== undefined) {
-      resolvedRoute.controllerColor = controllerVisual.color;
-    }
-    if (route.sourceOccurrenceId !== undefined) {
-      resolvedRoute.sourceOccurrenceId = route.sourceOccurrenceId;
-    }
-    routes.push(resolvedRoute);
   }
 
   /* ------------------------------------------------------------------------ */
@@ -830,10 +1035,11 @@ export function evaluateWorldAtTick(
 
   const pins: ResolvedActivityPin[] = [];
   const unboundPlaces: UnboundPlaceItem[] = [];
-  const seenUnboundPlaceIds = new Set<string>();
+  const srcPins = safeSnapshot.pins;
+  let seenUnboundPlaceIds: Set<string> | null = null;
 
-  for (let i = 0; i < safeSnapshot.pins.length; i++) {
-    const pin = safeSnapshot.pins[i];
+  for (let i = 0; i < srcPins.length; i++) {
+    const pin = srcPins[i];
     const pinWk = normalizeWorldKey(pin.worldKey);
     if (pinWk !== activeWorldKey) continue;
     if (targetTick < pin.tickLo || targetTick > pin.tickHi) continue;
@@ -879,17 +1085,19 @@ export function evaluateWorldAtTick(
       pin.placeId !== undefined &&
       pin.coord === undefined &&
       !bindingMatchesWorld &&
-      !basePlace &&
-      !seenUnboundPlaceIds.has(pin.placeId)
+      !basePlace
     ) {
-      seenUnboundPlaceIds.add(pin.placeId);
-      unboundPlaces.push({
-        placeId: pin.placeId,
-        title: pin.title,
-        kind: pin.kind,
-        worldKey: activeWorldKey,
-        sourcePinId: pin.pinId,
-      });
+      if (seenUnboundPlaceIds === null) seenUnboundPlaceIds = new Set<string>();
+      if (!seenUnboundPlaceIds.has(pin.placeId)) {
+        seenUnboundPlaceIds.add(pin.placeId);
+        unboundPlaces.push({
+          placeId: pin.placeId,
+          title: pin.title,
+          kind: pin.kind,
+          worldKey: activeWorldKey,
+          sourcePinId: pin.pinId,
+        });
+      }
     }
 
     const resolvedPin: ResolvedActivityPin = {
@@ -917,7 +1125,9 @@ export function evaluateWorldAtTick(
     pins.push(resolvedPin);
   }
 
-  pins.sort((a, b) => b.importance - a.importance || a.tickLo - b.tickLo);
+  if (pins.length > 1) {
+    pins.sort((a, b) => b.importance - a.importance || a.tickLo - b.tickLo);
+  }
 
   const out: EvaluatedWorldState = {
     targetTick,

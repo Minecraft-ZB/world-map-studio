@@ -54,6 +54,7 @@ import {
   type WorldMapSnapshotAtTick,
 } from '../bridge';
 import {
+  DEFAULT_CITY_MAX_SCALE,
   clampViewportToScene,
   fitSceneToViewport,
   focusBoundsInViewport,
@@ -61,8 +62,9 @@ import {
   panViewport,
   screenToWorld,
   zoomAtPoint,
-} from '../renderer';
-import type { ThemeId, ViewportTransform } from '../schema';
+} from '../renderer/viewport';
+import type { ViewportTransform } from '../schema/engine-contract';
+import type { ThemeId } from '../schema/types';
 import {
   RuntimeMapRenderer,
   collectResolvedPlaces,
@@ -82,6 +84,10 @@ export interface RuntimeMountOptions extends MountWorldMapOptions {
    * Resolution priority: `options.stylePreset` > compatible `baseMap.geometry` stylePreset/themeId > theme default.
    */
   stylePreset?: ThemeId;
+  /** Optional active Z-layer ID ('surface' | 'bathymetry' etc.) for multi-layer city/world maps. */
+  activeZLayerId?: string;
+  /** Opt-in to loading remote `http(s)://` backdrop image URLs (default `false` for offline privacy). */
+  allowRemoteBackdrop?: boolean;
 }
 
 export interface MountedWorldMapController extends WorldMapController {
@@ -89,6 +95,8 @@ export interface MountedWorldMapController extends WorldMapController {
   setBindings(bindings: MapBindingTable): void;
   /** Optional incremental preset switcher (pass `null` to clear override and revert to theme default). */
   setStylePreset?(preset: ThemeId | null): void;
+  /** Optional Z-layer mode switcher ('surface' | 'bathymetry'). */
+  setActiveZLayer?(zLayerId: string): void;
   getState(): WorldMapControllerState;
   /** Optional helper to inspect renderer cache hit / frame metrics (useful in diagnostics & tests). */
   getRendererStats(): RuntimeRendererStats;
@@ -318,10 +326,29 @@ export function mountWorldMap(
   let stylePreset: ThemeId | undefined = options.stylePreset;
   let bindings: MapBindingTable | undefined = options.bindings;
   let hasSnapshot = options.initialSnapshot !== undefined;
-  let spoilers: boolean =
-    options.spoilers !== undefined
+  // BRG-08: Explicit options.spoilers === false locks blind-play mode against setSnapshot({ spoilers: true })!
+  const spoilersLockedFalse = options.spoilers === false;
+  let spoilers: boolean = spoilersLockedFalse
+    ? false
+    : options.spoilers !== undefined
       ? options.spoilers
       : options.initialSnapshot?.spoilers ?? false;
+  const allowRemoteBackdrop = options.allowRemoteBackdrop === true;
+  let activeZLayerId: string = options.activeZLayerId ?? 'surface';
+  let staticLayerOverrides: {
+    contours: boolean;
+    hypsometric: boolean;
+    reliefStamps: boolean;
+    vegetation: boolean;
+    farmland: boolean;
+  } = {
+    contours: true,
+    hypsometric: true,
+    reliefStamps: true,
+    vegetation: true,
+    farmland: true,
+  };
+  let legendPanelOpen = false;
   let snapshot: WorldMapSnapshotAtTick =
     options.initialSnapshot ??
     createFallbackSnapshot(baseMaps[0]?.originTick ?? 0, spoilers);
@@ -340,12 +367,17 @@ export function mountWorldMap(
     bindings,
   });
 
+  // BRG-19: Track 0x0 initial mount (hidden SillyTavern `[popover]`) so first non-zero resize fits cleanly!
+  const initRawW = container.clientWidth || 0;
+  const initRawH = container.clientHeight || 0;
+  let needsInitialFit = initRawW <= 0 || initRawH <= 0;
+
   // Interaction & animation state
   let viewport: ViewportTransform = fitSceneToViewport(
     evaluated.baseMap?.bounds.width ?? 1600,
     evaluated.baseMap?.bounds.height ?? 1000,
-    Math.max(320, container.clientWidth || 800),
-    Math.max(220, container.clientHeight || 520),
+    Math.max(320, initRawW || 800),
+    Math.max(220, initRawH || 520),
     20,
   );
   let hoveredHit: RuntimeHitResult | null = null;
@@ -438,6 +470,21 @@ export function mountWorldMap(
   layersGroup.appendChild(layersBtn);
   topLeft.appendChild(layersGroup);
 
+  // World Z-layer switcher (`地表 | 海深`), shown on world maps with WMS geometry
+  const zLayerGroup = doc.createElement('div');
+  zLayerGroup.className = 'wm-pill-group wm-zlayer-group';
+  const zSurfaceBtn = doc.createElement('button');
+  zSurfaceBtn.type = 'button';
+  zSurfaceBtn.className = activeZLayerId === 'bathymetry' ? 'wm-btn' : 'wm-btn wm-active';
+  zSurfaceBtn.textContent = t('地表', 'Surface');
+  const zBathyBtn = doc.createElement('button');
+  zBathyBtn.type = 'button';
+  zBathyBtn.className = activeZLayerId === 'bathymetry' ? 'wm-btn wm-active' : 'wm-btn';
+  zBathyBtn.textContent = t('海深', 'Bathymetry');
+  zLayerGroup.appendChild(zSurfaceBtn);
+  zLayerGroup.appendChild(zBathyBtn);
+  topLeft.appendChild(zLayerGroup);
+
   // Top-right bar: zoom + optional edit & unbound places
   const topRight = doc.createElement('div');
   topRight.className = 'wm-top-right';
@@ -455,11 +502,16 @@ export function mountWorldMap(
   zoomOutBtn.className = 'wm-btn wm-btn-icon';
   zoomOutBtn.textContent = '−';
   zoomOutBtn.title = t('缩小', 'Zoom Out');
+  const zoomReadoutBtn = doc.createElement('button');
+  zoomReadoutBtn.type = 'button';
+  zoomReadoutBtn.className = 'wm-btn wm-zoom-readout';
+  zoomReadoutBtn.title = t('点击恢复全景视野', 'Click to fit map');
   const zoomFitBtn = doc.createElement('button');
   zoomFitBtn.type = 'button';
   zoomFitBtn.className = 'wm-btn';
   zoomFitBtn.textContent = t('全景', 'Fit');
   zoomGroup.appendChild(zoomOutBtn);
+  zoomGroup.appendChild(zoomReadoutBtn);
   zoomGroup.appendChild(zoomInBtn);
   zoomGroup.appendChild(zoomFitBtn);
   topRight.appendChild(zoomGroup);
@@ -544,6 +596,23 @@ export function mountWorldMap(
   timelineBar.appendChild(timelineSlider);
   chrome.appendChild(timelineBar);
 
+  // Bottom-right compact collapsible legend capsule (default collapsed for clean canvas)
+  const legendWrap = doc.createElement('div');
+  legendWrap.className = 'wm-legend-wrap';
+  const legendCard = doc.createElement('div');
+  legendCard.className = 'wm-legend-card';
+  legendCard.hidden = true;
+  const legendToggleBtn = doc.createElement('button');
+  legendToggleBtn.type = 'button';
+  legendToggleBtn.className = 'wm-btn wm-legend-toggle';
+  legendToggleBtn.textContent = t('图例', 'Legend');
+  const legendToggleGroup = doc.createElement('div');
+  legendToggleGroup.className = 'wm-pill-group';
+  legendToggleGroup.appendChild(legendToggleBtn);
+  legendWrap.appendChild(legendCard);
+  legendWrap.appendChild(legendToggleGroup);
+  chrome.appendChild(legendWrap);
+
   // Spoiler-gated hover tooltip
   const tooltipEl = doc.createElement('div');
   tooltipEl.className = 'wm-tooltip';
@@ -589,7 +658,205 @@ export function mountWorldMap(
     });
   };
 
+  const isCurrentMapCity = (): boolean => renderer.hasStreetLayout(evaluated.baseMap);
+  const isCurrentMapInterior = (): boolean => renderer.hasInteriorPlan(evaluated.baseMap);
+
+  const hasMeaningfulTimeline = (): boolean => {
+    if (snapshot.terrainMutations.length > 0) return true;
+    if (snapshot.territories.length > 0) return true;
+    if (snapshot.routes.length > 0) return true;
+    const origin = evaluated.baseMap?.originTick ?? 0;
+    if (Math.round(currentTick) !== Math.round(origin)) return true;
+    if (Math.round(snapshot.clockTick) !== Math.round(origin)) return true;
+    if (
+      snapshot.pins.some(
+        (p) =>
+          p.tickLo > origin ||
+          (Number.isFinite(p.tickHi) && p.tickHi !== p.tickLo && p.tickHi < snapshot.clockTick),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const syncZLayerChrome = (): void => {
+    const cityMode = isCurrentMapCity();
+    // Strictly hide `地表 | 海深` on city street-layout maps; show on all world maps (WMS & synthetic)
+    zLayerGroup.hidden = cityMode;
+    const isBathy = activeZLayerId === 'bathymetry';
+    zSurfaceBtn.classList.toggle('wm-active', !isBathy);
+    zBathyBtn.classList.toggle('wm-active', isBathy);
+    zSurfaceBtn.setAttribute('aria-pressed', String(!isBathy));
+    zBathyBtn.setAttribute('aria-pressed', String(isBathy));
+  };
+
+  const syncZoomReadout = (): void => {
+    const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
+    const fitScale = Math.max(
+      0.01,
+      fitSceneToViewport(
+        bounds.width,
+        bounds.height,
+        Math.max(1, viewport.viewportWidth),
+        Math.max(1, viewport.viewportHeight),
+        20,
+      ).scale,
+    );
+    const pct = Math.max(10, Math.round((viewport.scale / fitScale) * 100));
+    const cityMode = isCurrentMapCity();
+    const interiorMode = isCurrentMapInterior();
+    const lodLabel = interiorMode
+      ? viewport.scale >= 1.8
+        ? t('细部', 'Detail')
+        : viewport.scale >= 0.9
+          ? t('房间', 'Rooms')
+          : t('室内', 'Interior')
+      : cityMode
+        ? viewport.scale >= 1.6
+          ? t('细部', 'Detail')
+          : viewport.scale >= 0.9
+            ? t('街区', 'District')
+            : t('全城', 'City')
+        : viewport.scale > 2.0
+          ? t('细部', 'Detail')
+          : viewport.scale >= 0.8
+            ? t('区域', 'Region')
+            : t('大陆', 'World');
+    zoomReadoutBtn.textContent = `${pct}% · ${lodLabel}`;
+  };
+
+  const renderLegendCard = (): void => {
+    legendCard.textContent = '';
+    const cityMode = isCurrentMapCity();
+    const interiorMode = isCurrentMapInterior();
+    const header = doc.createElement('div');
+    header.className = 'wm-legend-title';
+    const title = doc.createElement('span');
+    title.textContent = interiorMode
+      ? t('建筑平面图例', 'Floorplan')
+      : cityMode
+        ? t('城市功能分区', 'Urban Zones')
+        : activeZLayerId === 'bathymetry'
+          ? t('海底等深色带', 'Bathymetry')
+          : t('海拔地形图例', 'Elevation');
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'wm-panel-close';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => {
+      legendPanelOpen = false;
+      legendCard.hidden = true;
+      legendToggleBtn.classList.remove('wm-active');
+    });
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    legendCard.appendChild(header);
+
+    if (interiorMode) {
+      const grid = doc.createElement('div');
+      grid.className = 'wm-legend-grid';
+      const items: Array<{ label: string; color: string }> = [
+        { label: t('承重墙体', 'Wall'), color: '#3b3026' },
+        { label: t('门窗开口', 'Opening'), color: '#c4832e' },
+        { label: t('厅堂地面', 'Hall'), color: '#dfd3be' },
+        { label: t('走廊过道', 'Corridor'), color: '#cbbda5' },
+        { label: t('楼梯踏步', 'Stairs'), color: '#8c7a66' },
+        { label: t('室内家具', 'Furniture'), color: '#8c4a27' },
+      ];
+      for (const z of items) {
+        const item = doc.createElement('div');
+        item.className = 'wm-legend-item';
+        const sw = doc.createElement('span');
+        sw.className = 'wm-legend-swatch';
+        sw.style.backgroundColor = z.color;
+        const lbl = doc.createElement('span');
+        lbl.textContent = z.label;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        grid.appendChild(item);
+      }
+      legendCard.appendChild(grid);
+    } else if (cityMode) {
+      const grid = doc.createElement('div');
+      grid.className = 'wm-legend-grid';
+      const zones: Array<{ label: string; color: string }> = [
+        { label: t('皇室公共', 'Imperial'), color: '#b85d43' },
+        { label: t('贵族园邸', 'Noble'), color: '#c98a5b' },
+        { label: t('商业中心', 'Market'), color: '#d4a359' },
+        { label: t('中产住宅', 'Residential'), color: '#b9a58c' },
+        { label: t('工坊港务', 'Harbor'), color: '#7f8e8a' },
+        { label: t('平民旧坊', 'Old Ward'), color: '#9a8b7a' },
+      ];
+      for (const z of zones) {
+        const item = doc.createElement('div');
+        item.className = 'wm-legend-item';
+        const sw = doc.createElement('span');
+        sw.className = 'wm-legend-swatch';
+        sw.style.backgroundColor = z.color;
+        const lbl = doc.createElement('span');
+        lbl.textContent = z.label;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        grid.appendChild(item);
+      }
+      legendCard.appendChild(grid);
+    } else {
+      const band = doc.createElement('div');
+      band.className = 'wm-legend-band';
+      const resolved = resolveRuntimeThemeTokens(themeMode, stylePreset, evaluated.baseMap);
+      band.style.background =
+        activeZLayerId === 'bathymetry'
+          ? 'linear-gradient(90deg, #06131e 0%, #0a1e2d 30%, #0e293b 55%, #1d6fa3 80%, #7dd3fc 100%)'
+          : resolved.isDark
+            ? 'linear-gradient(90deg, #0a1e2d 0%, #18222b 28%, #212d38 50%, #2c3946 72%, #3e4c5b 100%)'
+            : resolved.id === 'modern-atlas'
+              ? 'linear-gradient(90deg, #72b2d8 0%, #d8eefa 26%, #dce8d5 46%, #ece5c4 66%, #dfc39d 84%, #c99e7a 100%)'
+              : 'linear-gradient(90deg, #9eb2b0 0%, #d4dfda 26%, #e7dfc6 48%, #d7c9a5 68%, #c2aa82 86%, #a98c66 100%)';
+      legendCard.appendChild(band);
+
+      const scale = doc.createElement('div');
+      scale.className = 'wm-legend-scale';
+      const marks =
+        activeZLayerId === 'bathymetry'
+          ? ['-4000m', '-1200m', '-200m', '0m']
+          : ['-3000m', '0m', '600m', '3500m+'];
+      for (const m of marks) {
+        const s = doc.createElement('span');
+        s.textContent = m;
+        scale.appendChild(s);
+      }
+      legendCard.appendChild(scale);
+
+      const grid = doc.createElement('div');
+      grid.className = 'wm-legend-grid';
+      const keys: Array<{ label: string; color: string }> = [
+        { label: t('王室/势力', 'Realms'), color: '#2d6ea3' },
+        { label: t('边疆守望', 'Border'), color: '#b55442' },
+        { label: t('河流湖泊', 'Water'), color: resolved.isDark ? '#228be6' : '#4a94c4' },
+        { label: t('山脉丘陵', 'Highland'), color: resolved.isDark ? '#64748b' : '#8d7354' },
+      ];
+      for (const k of keys) {
+        const item = doc.createElement('div');
+        item.className = 'wm-legend-item';
+        const sw = doc.createElement('span');
+        sw.className = 'wm-legend-swatch';
+        sw.style.backgroundColor = k.color;
+        const lbl = doc.createElement('span');
+        lbl.textContent = k.label;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        grid.appendChild(item);
+      }
+      legendCard.appendChild(grid);
+    }
+  };
+
   const syncTimelineChrome = (): void => {
+    const showTimeline = hasMeaningfulTimeline();
+    timelineBar.hidden = !showTimeline;
+    setCssVar(root, '--wm-legend-bottom', showTimeline ? '64px' : '12px');
+
     const range = computeTimelineRange(baseMaps, snapshot, currentTick, spoilers);
     const roundedTick = Math.round(currentTick);
     timelineSlider.min = String(range.min);
@@ -611,6 +878,7 @@ export function mountWorldMap(
     }
     timelineClockEl.textContent = clockText;
     timelineTickEl.textContent = `tick ${roundedTick}`;
+    syncZLayerChrome();
   };
 
   const getSafeUnboundPlaces = (): UnboundPlaceItem[] => {
@@ -644,10 +912,19 @@ export function mountWorldMap(
       ) {
         continue;
       }
-      // Defense-in-depth blind-play check: never leak an item backed by a hidden/future pin
-      if (!spoilers && item.sourcePinId) {
-        const rawPin = rawPinById.get(item.sourcePinId);
-        if (rawPin && !isItemVisibleAtTick(rawPin, currentTick, false)) {
+      // BRG-10: Defense-in-depth blind-play check even if sourcePinId is omitted
+      if (!spoilers) {
+        if (item.sourcePinId) {
+          const rawPin = rawPinById.get(item.sourcePinId);
+          if (rawPin && !isItemVisibleAtTick(rawPin, currentTick, false)) {
+            continue;
+          }
+        }
+        const matchingPins = snapshot.pins.filter((p) => p.placeId === item.placeId);
+        if (
+          matchingPins.length > 0 &&
+          !matchingPins.some((p) => isItemVisibleAtTick(p, currentTick, false))
+        ) {
           continue;
         }
       }
@@ -702,7 +979,10 @@ export function mountWorldMap(
 
     const list = doc.createElement('div');
     list.className = 'wm-check-list';
-    const keys = Object.keys(LAYER_LABELS) as Array<keyof WorldMapLayerMask>;
+    const cityMode = isCurrentMapCity();
+    const keys: Array<keyof WorldMapLayerMask> = cityMode
+      ? ['terrain', 'pins', 'labels', 'grid', 'decorations']
+      : (Object.keys(LAYER_LABELS) as Array<keyof WorldMapLayerMask>);
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i];
       const label = doc.createElement('label');
@@ -715,10 +995,41 @@ export function mountWorldMap(
         renderFrameNow();
       });
       const span = doc.createElement('span');
-      span.textContent = LAYER_LABELS[k][locale];
+      span.textContent =
+        isCurrentMapInterior() && k === 'terrain'
+          ? t('建筑结构', 'Structure')
+          : cityMode && k === 'terrain'
+            ? t('街区与建筑', 'Buildings & Streets')
+            : LAYER_LABELS[k][locale];
       label.appendChild(cb);
       label.appendChild(span);
       list.appendChild(label);
+    }
+    if (!cityMode) {
+      const terrainExtras: Array<{
+        key: 'contours' | 'hypsometric' | 'reliefStamps';
+        label: string;
+      }> = [
+        { key: 'contours', label: t('等高线', 'Contours') },
+        { key: 'hypsometric', label: t('分层设色', 'Hypsometric') },
+        { key: 'reliefStamps', label: t('山脉浮雕', 'Relief') },
+      ];
+      for (const extra of terrainExtras) {
+        const label = doc.createElement('label');
+        label.className = 'wm-check-item';
+        const cb = doc.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = staticLayerOverrides[extra.key];
+        cb.addEventListener('change', () => {
+          staticLayerOverrides = { ...staticLayerOverrides, [extra.key]: cb.checked };
+          renderFrameNow();
+        });
+        const span = doc.createElement('span');
+        span.textContent = extra.label;
+        label.appendChild(cb);
+        label.appendChild(span);
+        list.appendChild(label);
+      }
     }
     layersPanel.appendChild(list);
   };
@@ -728,6 +1039,7 @@ export function mountWorldMap(
   let editTerrainRadius = 64;
   let editTerrainLabel = t('天外陨击坑', 'Impact Crater');
   let editTerritoryOrgId: string = '__unclaimed__';
+  let territoryOrgInitialized = false;
   let editTerritoryKind: TerritoryControlKind = 'occupied';
   let editRouteKind: BridgeRouteKind = 'railway';
   let editRouteStatus: BridgeRouteStatus = 'building';
@@ -1013,10 +1325,12 @@ export function mountWorldMap(
       orgSelect.appendChild(unclaimedOpt);
 
       if (
+        !territoryOrgInitialized &&
         editTerritoryOrgId === '__unclaimed__' &&
         evaluated.factions.length > 0
       ) {
         editTerritoryOrgId = evaluated.factions[0].orgId;
+        territoryOrgInitialized = true;
       }
 
       for (let i = 0; i < evaluated.factions.length; i += 1) {
@@ -1325,7 +1639,9 @@ export function mountWorldMap(
 
   const renderFrameNow = (nowMs = nowTimestamp()): void => {
     if (destroyed) return;
+    syncZoomReadout();
     const highlights = getCombinedHighlights();
+    const bottomInset = timelineBar.hidden ? 16 : 60;
     renderer.render(canvas, {
       evaluated,
       viewport,
@@ -1338,8 +1654,11 @@ export function mountWorldMap(
       selectedHit,
       nowMs,
       focusPulse,
-      safeInsets: { bottom: 60, left: 10, right: 10 },
+      safeInsets: { bottom: bottomInset, left: 10, right: 10 },
       draftRoutePoints: editPanelOpen && activeEditTab === 'route' ? draftRoutePoints : undefined,
+      activeZLayerId,
+      allowRemoteBackdrop,
+      staticLayerOverrides,
     });
   };
 
@@ -1412,23 +1731,40 @@ export function mountWorldMap(
 
   const measureAndResize = (): void => {
     if (destroyed) return;
-    const w = Math.max(1, Math.round(root.clientWidth || container.clientWidth || 800));
-    const h = Math.max(1, Math.round(root.clientHeight || container.clientHeight || 520));
-    const prevW = viewport.viewportWidth;
-    const prevH = viewport.viewportHeight;
+    const rawW = root.clientWidth || container.clientWidth || 0;
+    const rawH = root.clientHeight || container.clientHeight || 0;
+    if (rawW <= 0 || rawH <= 0) {
+      // Container is currently hidden (e.g. closed SillyTavern `[popover]`). Defer fit until visible.
+      needsInitialFit = true;
+      return;
+    }
+    const w = Math.max(1, Math.round(rawW));
+    const h = Math.max(1, Math.round(rawH));
+    const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
 
-    if (prevW > 0 && prevH > 0) {
-      // Preserve centered world anchor across resizes
-      const centerWorld = screenToWorld([prevW * 0.5, prevH * 0.5], viewport);
-      viewport = focusPointInViewport(centerWorld, viewport.scale, w, h);
+    if (needsInitialFit) {
+      needsInitialFit = false;
+      viewport = fitSceneToViewport(bounds.width, bounds.height, w, h, 20);
     } else {
-      viewport = fitSceneToViewport(
-        evaluated.baseMap?.bounds.width ?? 1600,
-        evaluated.baseMap?.bounds.height ?? 1000,
-        w,
-        h,
-        20,
-      );
+      const prevW = viewport.viewportWidth;
+      const prevH = viewport.viewportHeight;
+      if (prevW > 0 && prevH > 0) {
+        // Preserve centered world anchor across minor resizes, re-clamp when container shrinks drastically
+        const centerWorld = screenToWorld([prevW * 0.5, prevH * 0.5], viewport);
+        const fitNext = fitSceneToViewport(bounds.width, bounds.height, w, h, 20);
+        const prevFit = fitSceneToViewport(bounds.width, bounds.height, prevW, prevH, 20);
+        const wasNearFit = viewport.scale <= prevFit.scale * 1.15;
+        const nextScale = wasNearFit ? fitNext.scale : viewport.scale;
+        viewport = wasNearFit
+          ? fitNext
+          : clampViewportToScene(
+              focusPointInViewport(centerWorld, nextScale, w, h, DEFAULT_CITY_MAX_SCALE),
+              bounds.width,
+              bounds.height,
+            );
+      } else {
+        viewport = fitSceneToViewport(bounds.width, bounds.height, w, h, 20);
+      }
     }
     syncChromeLayoutOffsets();
     renderFrameNow();
@@ -1465,6 +1801,8 @@ export function mountWorldMap(
     syncChromeLayoutOffsets();
     renderUnboundPanel();
     syncTimelineChrome();
+    if (legendPanelOpen) renderLegendCard();
+    if (layersPanelOpen) renderLayersPanel();
     fitCurrentWorld();
     updateTooltip();
   };
@@ -1684,34 +2022,50 @@ export function mountWorldMap(
 
     renderFrameNow();
     if (hit.kind === 'pin') {
-      const rawPin = snapshot.pins.find((p) => p.pinId === hit.pin.pinId);
-      callbacks.onSelectPin?.(
-        rawPin ?? {
-          pinId: hit.pin.pinId,
-          kind: hit.pin.kind,
-          title: hit.pin.title,
-          summary: hit.pin.summary,
-          worldKey: hit.pin.worldKey,
-          entityId: hit.pin.entityId,
-          occurrenceId: hit.pin.occurrenceId,
-          packEventId: hit.pin.packEventId,
-          placeId: hit.pin.placeId,
-          regionId: hit.pin.regionId,
-          coord: hit.pin.coord,
-          tickLo: hit.pin.tickLo,
-          tickHi: hit.pin.tickHi,
-          importance: hit.pin.importance,
-          anchorClass: hit.pin.anchorClass,
-          erosionStatus: hit.pin.erosionStatus,
-          visibility: hit.pin.visibility,
-          playerVisible: hit.pin.playerVisible,
-        },
-      );
+      // BRG-10: Pass a cloned spoiler-safe pin projection (never leak raw snapshot object reference)
+      callbacks.onSelectPin?.({
+        pinId: hit.pin.pinId,
+        kind: hit.pin.kind,
+        title: hit.pin.title,
+        summary: hit.pin.summary,
+        worldKey: hit.pin.worldKey,
+        entityId: hit.pin.entityId,
+        occurrenceId: hit.pin.occurrenceId,
+        packEventId: hit.pin.packEventId,
+        placeId: hit.pin.placeId,
+        regionId: hit.pin.regionId,
+        coord: hit.pin.coord ? [hit.pin.coord[0], hit.pin.coord[1]] : undefined,
+        tickLo: hit.pin.tickLo,
+        tickHi: hit.pin.tickHi,
+        importance: hit.pin.importance,
+        anchorClass: hit.pin.anchorClass,
+        erosionStatus: hit.pin.erosionStatus,
+        visibility: hit.pin.visibility,
+        playerVisible: hit.pin.playerVisible,
+      });
     } else if (hit.kind === 'route') {
-      const rawRoute: RouteDelta | undefined = snapshot.routes.find(
-        (r) => r.routeId === hit.route.routeId && r.id === hit.route.id,
-      );
-      callbacks.onSelectRoute?.(hit.route.routeId, rawRoute);
+      const clonedRoute: RouteDelta = {
+        id: hit.route.id,
+        routeId: hit.route.routeId,
+        tick: hit.route.tick,
+        worldKey: hit.route.worldKey,
+        kind: hit.route.kind,
+        name: hit.route.name,
+        waypoints: hit.route.waypoints.map((wp) => ({
+          coord: [wp.coord[0], wp.coord[1]],
+          ...(wp.placeId !== undefined ? { placeId: wp.placeId } : {}),
+          ...(wp.worldKey !== undefined ? { worldKey: wp.worldKey } : {}),
+        })),
+        status: hit.route.status,
+        progress: hit.route.progress,
+        ...(hit.route.controllerOrgId !== undefined
+          ? { controllerOrgId: hit.route.controllerOrgId }
+          : {}),
+        ...(hit.route.sourceOccurrenceId !== undefined
+          ? { sourceOccurrenceId: hit.route.sourceOccurrenceId }
+          : {}),
+      };
+      callbacks.onSelectRoute?.(hit.route.routeId, clonedRoute);
     } else if (hit.kind === 'place') {
       if (hit.place.regionId) {
         callbacks.onSelectRegion?.(hit.place.regionId, activeWorldKey);
@@ -1742,7 +2096,7 @@ export function mountWorldMap(
     const factor = wev.deltaY < 0 ? 1.14 : 1 / 1.14;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, localPt, factor),
+      zoomAtPoint(viewport, localPt, factor, undefined, DEFAULT_CITY_MAX_SCALE),
       bounds.width,
       bounds.height,
     );
@@ -1799,7 +2153,7 @@ export function mountWorldMap(
       if (lastPinchDist > 4 && lastPinchMid) {
         const factor = curDist / lastPinchDist;
         let next = panViewport(viewport, curMid[0] - lastPinchMid[0], curMid[1] - lastPinchMid[1]);
-        next = zoomAtPoint(next, curMid, factor);
+        next = zoomAtPoint(next, curMid, factor, undefined, DEFAULT_CITY_MAX_SCALE);
         viewport = clampViewportToScene(next, bounds.width, bounds.height);
         renderFrameNow();
       }
@@ -1875,6 +2229,8 @@ export function mountWorldMap(
 
   addListener(canvas, 'pointerup', (ev) => endPointer(ev, true));
   addListener(canvas, 'pointercancel', (ev) => endPointer(ev, false));
+  // BRG-14: Clean up activePointers when capture is forcibly lost (tab switch / OS gesture / popover close)
+  addListener(canvas, 'lostpointercapture', (ev) => endPointer(ev, false));
   addListener(canvas, 'pointerleave', () => {
     if (dragPointerId === null) {
       const hadHover = hoveredHit !== null;
@@ -1894,7 +2250,11 @@ export function mountWorldMap(
     if (canEdit && (editPanelOpen || pendingBindPlace)) return;
     const pt = getLocalCanvasPoint(mev.clientX, mev.clientY);
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
-    viewport = clampViewportToScene(zoomAtPoint(viewport, pt, 1.4), bounds.width, bounds.height);
+    viewport = clampViewportToScene(
+      zoomAtPoint(viewport, pt, 1.4, undefined, DEFAULT_CITY_MAX_SCALE),
+      bounds.width,
+      bounds.height,
+    );
     renderFrameNow();
   });
 
@@ -1903,7 +2263,13 @@ export function mountWorldMap(
     cameraAnim = null;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5], 1.28),
+      zoomAtPoint(
+        viewport,
+        [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5],
+        1.28,
+        undefined,
+        DEFAULT_CITY_MAX_SCALE,
+      ),
       bounds.width,
       bounds.height,
     );
@@ -1914,7 +2280,13 @@ export function mountWorldMap(
     cameraAnim = null;
     const bounds = evaluated.baseMap?.bounds ?? { width: 1600, height: 1000 };
     viewport = clampViewportToScene(
-      zoomAtPoint(viewport, [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5], 1 / 1.28),
+      zoomAtPoint(
+        viewport,
+        [viewport.viewportWidth * 0.5, viewport.viewportHeight * 0.5],
+        1 / 1.28,
+        undefined,
+        DEFAULT_CITY_MAX_SCALE,
+      ),
       bounds.width,
       bounds.height,
     );
@@ -1922,6 +2294,30 @@ export function mountWorldMap(
   });
 
   addListener(zoomFitBtn, 'click', () => fitCurrentWorld());
+  addListener(zoomReadoutBtn, 'click', () => fitCurrentWorld());
+
+  addListener(zSurfaceBtn, 'click', () => {
+    if (activeZLayerId === 'surface') return;
+    activeZLayerId = 'surface';
+    syncZLayerChrome();
+    if (legendPanelOpen) renderLegendCard();
+    renderFrameNow();
+  });
+
+  addListener(zBathyBtn, 'click', () => {
+    if (activeZLayerId === 'bathymetry') return;
+    activeZLayerId = 'bathymetry';
+    syncZLayerChrome();
+    if (legendPanelOpen) renderLegendCard();
+    renderFrameNow();
+  });
+
+  addListener(legendToggleBtn, 'click', () => {
+    legendPanelOpen = !legendPanelOpen;
+    legendCard.hidden = !legendPanelOpen;
+    legendToggleBtn.classList.toggle('wm-active', legendPanelOpen);
+    if (legendPanelOpen) renderLegendCard();
+  });
 
   addListener(layersBtn, 'click', () => {
     layersPanelOpen = !layersPanelOpen;
@@ -2149,7 +2545,10 @@ export function mountWorldMap(
       if (destroyed) return;
       hasSnapshot = true;
       snapshot = nextSnapshot;
-      spoilers = Boolean(nextSnapshot.spoilers);
+      // BRG-08: Preserve host-locked blind-play spoilers === false policy!
+      if (!spoilersLockedFalse) {
+        spoilers = Boolean(nextSnapshot.spoilers);
+      }
       currentTick = nextSnapshot.tick;
       tickAnim = null;
       hoveredHit = null;
@@ -2286,6 +2685,7 @@ export function mountWorldMap(
       themeMode = theme;
       root.setAttribute('data-wm-theme', themeMode);
       syncStyleAttribute();
+      if (legendPanelOpen) renderLegendCard();
       renderFrameNow();
     },
 
@@ -2295,6 +2695,16 @@ export function mountWorldMap(
       if (next === stylePreset) return;
       stylePreset = next;
       syncStyleAttribute();
+      if (legendPanelOpen) renderLegendCard();
+      renderFrameNow();
+    },
+
+    setActiveZLayer(zLayerId: string): void {
+      if (destroyed) return;
+      if (zLayerId === activeZLayerId) return;
+      activeZLayerId = zLayerId;
+      syncZLayerChrome();
+      if (legendPanelOpen) renderLegendCard();
       renderFrameNow();
     },
 

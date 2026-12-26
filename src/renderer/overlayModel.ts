@@ -9,10 +9,8 @@
  */
 
 import {
-  createDefaultLayerVisibility,
   type AnnotationEntity,
   type BBox,
-  type BoundaryAnchor,
   type LayerVisibility,
   type MapScaleConfig,
   type RenderScene,
@@ -20,7 +18,6 @@ import {
   type SettlementEntity,
   type SettlementKind,
   type SettlementStatus,
-  type StreetLayoutScene,
   type ThemeTokens,
   type TransientOverlayPin,
   type Vec2,
@@ -28,14 +25,21 @@ import {
   type ZLayer,
   type ZLayerKind,
 } from '../schema';
-import { resolveLabelColor, resolveLabelFontFamily } from './canvasRenderer';
+import { createDefaultLayerVisibility } from '../schema/types';
+import {
+  filterStreetLayoutBoundaryAnchors,
+  filterStreetLayoutRoutes,
+  resolveLabelColor,
+  resolveLabelFontFamily,
+} from './renderShared';
 import {
   getSettlementRadius,
   resolveAnnotationBadgeKind,
   resolveOverlayPinColor,
 } from './drawSymbols';
+import { buildAirLaneGeometry, smoothRoutePolyline } from './drawRoutes';
 import { getLabelLetterSpacing, layoutVisibleLabels } from './labels';
-import { CLASSICAL_SERIF_FONT, pointInRing } from './streetLayoutGeometry';
+import { CLASSICAL_SERIF_FONT } from './streetLayoutGeometry';
 import {
   computeScaleBarMetrics,
   getVisibleWorldBounds,
@@ -45,77 +49,9 @@ import {
   type ZoomLodTier,
 } from './viewport';
 
+export { filterStreetLayoutBoundaryAnchors, filterStreetLayoutRoutes };
+
 export const MAX_INTERACTIVE_OVERLAY_NODES = 280;
-
-/**
- * On street-layout city maps, hides inherited/generated overworld dashed routes
- * (`source !== 'manual'` or `kind === 'air_lane'`) so they never slash across the
- * city interior, palace courtyard, or open sea. Real streets, rails, bridges, and
- * sea lanes are rendered natively inside `drawStreetLayout`.
- */
-export function filterStreetLayoutRoutes(
-  routes: readonly RouteEntity[],
-  hasStreetLayout: boolean,
-): readonly RouteEntity[] {
-  if (!hasStreetLayout || routes.length === 0) return routes;
-  return routes.filter((r) => r.source === 'manual' && r.kind !== 'air_lane');
-}
-
-/**
- * Filters external edge signpost anchors (`boundaryAnchors`) on street-layout cities:
- *   - Drops `air_lane` airplane pills over historic copperplate cities
- *   - Drops land `road` / `railway` anchors whose edge point falls inside open harbor/sea water
- *     (preventing road pills like "南门大道" from floating in open ocean!)
- */
-export function filterStreetLayoutBoundaryAnchors(
-  anchors: readonly BoundaryAnchor[] | undefined,
-  layout: StreetLayoutScene | undefined,
-  sceneWidth: number,
-  sceneHeight: number,
-): readonly BoundaryAnchor[] {
-  if (!anchors || anchors.length === 0) return [];
-  if (!layout) return anchors;
-
-  const harborPolys = (layout.waterFeatures ?? [])
-    .filter((wf) => wf.kind === 'harbor' && wf.polygon.length >= 3)
-    .map((wf) => wf.polygon);
-
-  const isInsideOpenSea = (pt: Vec2): boolean => {
-    for (let i = 0; i < harborPolys.length; i += 1) {
-      if (pointInRing(pt, harborPolys[i])) return true;
-    }
-    return false;
-  };
-
-  return anchors.filter((anchor) => {
-    if (anchor.kind === 'air_lane') return false;
-    if (anchor.kind === 'road' || anchor.kind === 'railway') {
-      const x = Number.isFinite(anchor.position[0])
-        ? anchor.position[0]
-        : anchor.edge === 'west'
-          ? 0
-          : anchor.edge === 'east'
-            ? sceneWidth
-            : anchor.edgeOffset * sceneWidth;
-      const y = Number.isFinite(anchor.position[1])
-        ? anchor.position[1]
-        : anchor.edge === 'north'
-          ? 0
-          : anchor.edge === 'south'
-            ? sceneHeight
-            : anchor.edgeOffset * sceneHeight;
-      // Probe slightly inward from the canvas edge to catch harbors touching the shoreline
-      const probeX =
-        anchor.edge === 'west' ? x + 28 : anchor.edge === 'east' ? x - 28 : x;
-      const probeY =
-        anchor.edge === 'north' ? y + 28 : anchor.edge === 'south' ? y - 28 : y;
-      if (isInsideOpenSea([x, y]) || isInsideOpenSea([probeX, probeY])) {
-        return false;
-      }
-    }
-    return true;
-  });
-}
 
 export interface OverlayInteractionState {
   selectedEntityId?: string | null;
@@ -488,14 +424,15 @@ export function buildInteractiveOverlayModel(
     : state.activeZLayer?.routes ?? [];
 
   // 1b. Selected route draggable vertex & midpoint (`+`) handles (high interactive priority, budget-capped)
+  const visibleHandleRoutes = filterStreetLayoutRoutes(effectiveRoutes, hasStreetLayout);
   if (
     selectedId &&
     visibility.routes &&
     !state.readonly &&
     remainingBudget > 0 &&
-    effectiveRoutes.length > 0
+    visibleHandleRoutes.length > 0
   ) {
-    const selectedRoute = effectiveRoutes.find((r) => r.id === selectedId);
+    const selectedRoute = visibleHandleRoutes.find((r) => r.id === selectedId);
     if (selectedRoute && selectedRoute.waypoints && selectedRoute.waypoints.length >= 2) {
       const waypoints = selectedRoute.waypoints;
       const n = waypoints.length;
@@ -542,6 +479,10 @@ export function buildInteractiveOverlayModel(
       const chosenMidpoints: OverlayRouteHandle[] = [];
       if (midBudget > 0) {
         const eligibleMidpoints: OverlayRouteHandle[] = [];
+        const isAirLane = selectedRoute.kind === 'air_lane';
+        const airGeom = isAirLane ? buildAirLaneGeometry(waypoints) : null;
+        const smoothedSubdiv = 4;
+        const smoothedPts = !isAirLane && n >= 3 ? smoothRoutePolyline(waypoints, smoothedSubdiv) : null;
         for (let i = 0; i < n - 1; i += 1) {
           const a = waypoints[i];
           const b = waypoints[i + 1];
@@ -550,7 +491,22 @@ export function buildInteractiveOverlayModel(
           const segScreenLen = Math.hypot(sb[0] - sa[0], sb[1] - sa[1]);
           if (segScreenLen < 28) continue;
 
-          const worldMid: Vec2 = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+          let worldMid: Vec2 = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+          if (airGeom && airGeom.midpoint && n === 2) {
+            worldMid = [airGeom.midpoint.point[0], airGeom.midpoint.point[1]];
+          } else if (airGeom && airGeom.airArc.length >= 2) {
+            const sampleIdx = Math.min(
+              airGeom.airArc.length - 1,
+              Math.round(((i + 0.5) / (n - 1)) * (airGeom.airArc.length - 1)),
+            );
+            worldMid = [airGeom.airArc[sampleIdx][0], airGeom.airArc[sampleIdx][1]];
+          } else if (smoothedPts) {
+            const midIdx = Math.min(
+              smoothedPts.length - 1,
+              i * smoothedSubdiv + Math.floor(smoothedSubdiv * 0.5),
+            );
+            worldMid = [smoothedPts[midIdx][0], smoothedPts[midIdx][1]];
+          }
           const screenMid = worldToScreen(worldMid, viewport);
           if (!isInViewportBounds(screenMid, viewport, 48)) continue;
 

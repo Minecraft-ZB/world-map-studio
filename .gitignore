@@ -5,6 +5,7 @@ build/
 .vite/
 .cache/
 coverage/
+sillytavern-extension/runtime/
 
 # Secrets & local configs (NEVER commit to open-source repo)
 .env

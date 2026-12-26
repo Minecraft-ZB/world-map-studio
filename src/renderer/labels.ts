@@ -76,8 +76,15 @@ export function estimateTextWidth(
 
   for (let i = 0; i < displayed.length; i += 1) {
     const code = displayed.charCodeAt(i);
-    if (code >= 0x2e80 && code <= 0x9fff) {
-      // CJK unified ideographs & punctuation
+    if (code >= 0xd800 && code <= 0xdbff) {
+      // Surrogate pair (emoji / astral CJK) -> treat as single wide glyph
+      units += 1.05;
+      i += 1;
+    } else if (
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      // CJK unified ideographs, punctuation & Hangul syllables
       units += 1.02;
     } else if (code >= 0xff00 && code <= 0xffef) {
       // Full-width forms
@@ -426,7 +433,7 @@ export function layoutVisibleLabels(
           break;
         }
       }
-      if (!collided && isPointAnchored) {
+      if (!collided && placedPointIcons.length > 0) {
         const glyphBox: BBox = [
           sx - glyphHalfW,
           sy - glyphHalfH,

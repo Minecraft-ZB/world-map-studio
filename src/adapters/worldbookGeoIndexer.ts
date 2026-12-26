@@ -36,9 +36,11 @@ import type {
   CityLandmarkCategory,
   CityLandmarkRingHint,
   CityMorphology,
+  CityMorphologySubtype,
   CityNamedStreetSpec,
   CityProsperityTier,
   CityScaleTier,
+  CityStackMode,
   CityUrbanZoneArchetype,
   CityWallRingCount,
   CityWaterFeatureMode,
@@ -49,6 +51,7 @@ import type {
   SettlementKind,
   Vec2,
 } from '../schema';
+import { parseWorldbookText } from './worldbookParser';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Contract Types & Constants                                       */
@@ -168,6 +171,14 @@ export interface WorldbookSpeedHint {
 export interface WorldbookCityLandmarkHint {
   name: string;
   category: CityLandmarkCategory;
+  districtHint?:
+    | 'core'
+    | 'commercial'
+    | 'residential'
+    | 'workshop'
+    | 'waterfront'
+    | 'gate'
+    | 'underworld';
   ringHint?: CityLandmarkRingHint;
   summary?: string;
   sourceEntryUid?: string;
@@ -177,6 +188,8 @@ export interface WorldbookCityStreetHint {
   name: string;
   kind?: CityNamedStreetSpec['kind'];
   style?: MonumentalStreetStyle;
+  tierId?: string;
+  tierHint?: string;
   connectsFrom?: string;
   connectsTo?: string;
   widthMeters?: number;
@@ -184,6 +197,8 @@ export interface WorldbookCityStreetHint {
   summary?: string;
   sourceEntryUid?: string;
 }
+
+const MAX_WORLDBOOK_CITY_STREETS = 28;
 
 export interface WorldbookCityQueryResult {
   cityName: string;
@@ -196,6 +211,8 @@ export interface WorldbookCityQueryResult {
   suggestedWallRings?: CityWallRingCount;
   suggestedWaterMode?: CityWaterFeatureMode;
   suggestedMorphology?: CityMorphology;
+  suggestedMorphologySubtype?: CityMorphologySubtype;
+  suggestedStackMode?: CityStackMode;
   suggestedCityScale?: CityScaleTier;
   suggestedProsperity?: CityProsperityTier;
   districts: string[];
@@ -245,8 +262,6 @@ export const MAX_CITY_AGGREGATED_CHARS = 12_000;
 /* 2. Precompiled Generic Patterns & Dictionaries (Zero Private Content)      */
 /* -------------------------------------------------------------------------- */
 
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
 const SYSTEM_TITLE_PREFIX_RE =
   /^\s*[[【(（]\s*(?:系统|规则|指令|提示词|提示|状态栏|属性栏|变量|前端|美化|正则|脚本|模板|预设|更新日志|作者说明|注意事项|写作规则|输出格式|思维链|角色卡说明|mvu|ooc|system|rules?|prompt|regex|script|ui|hud|status|meta|config|template|changelog)\b[^\]】)）]*[\]】)）]/i;
 
@@ -260,7 +275,7 @@ const GEO_CONTENT_SIGNAL_RE =
   /(?:大陆|山脉|高原|平原|森林|沙漠|沼泽|海域|海洋|河流|湖泊|王国|帝国|联邦|共和国|行省|城市|王都|首都|港口|要塞|街区|地标|城墙|航线|商路|坐标|海拔|公里|\bkm\b|terrain|polity|city|landmark|transport|mountain|river|kingdom|empire)/i;
 
 const EXPLICIT_PREFIX_RE =
-  /^\s*(?:[[【(（]\s*([^\]】)）]{1,24})\s*[\]】)）]\s*[:：\-—·]?\s*|([A-Za-z\u4e00-\u9fff]{2,18})\s*[:：]\s+)/;
+  /^\s*(?:[[【(（]\s*([^\]】)）]{1,24})\s*[\]】)）]\s*[:：\-—·]?\s*|([A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,18})\s*[:：]\s+)/;
 
 const BUCKET_PREFIX_RULES: ReadonlyArray<{
   bucket: WorldbookCategoryBucket;
@@ -470,10 +485,10 @@ const GENERIC_CITY_PREFIX_OR_EPITHET_RE =
   /^(?:皇都|王都|帝都|首都|国都|首府|主城|圣城|圣都|都城|皇城|王城|港城|名城|古城|要塞|重镇|大城|都市|城市|帝国首都|帝国皇都|帝国帝都|王国首都|王国王都|联邦首都|圣国圣都|教国圣都|首都圈)$/;
 
 const GLUED_POLITY_PREFIX_RE =
-  /^([\u4e00-\u9fff]{2,6}(?:帝国|王国|共和国|联邦|公国|圣国|教国|汗国|国))/;
+  /^([\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,6}(?:帝国|王国|共和国|联邦|公国|圣国|教国|汗国|国))/;
 
 const GLUED_CITY_PREFIX_RE =
-  /^([\u4e00-\u9fff]{2,5}(?:王都|帝都|首都|国都|皇城|王城|圣城|大城))/;
+  /^([\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,5}(?:王都|帝都|首都|国都|皇城|王城|圣城|大城))/;
 
 const GLUED_DISTRICT_PREFIX_RE =
   /^(?:外城|内城|中城|宫城|外郭|内郭|外环|中环|内环|东城区|西城区|南城区|北城区|中城区|老城区|新城区|商业区|贵族区|平民区|港口区|学院区|圣殿区|工坊区|[\u4e00-\u9fff]{1,3}城区|[\u4e00-\u9fff]{1,2}环区?)/;
@@ -507,8 +522,18 @@ function round4(v: number): number {
   return Math.round(v * 10000) / 10000;
 }
 
+const NORMALIZE_NAME_KEY_RE = /[\s·\-—_'"「」『』《》【】[\]()（）]+/g;
+const NAME_KEY_CACHE = new Map<string, string>();
+const NAME_KEY_CACHE_MAX = 4096;
+
 function normalizeNameKey(name: string): string {
-  return name.trim().toLowerCase().replace(/[\s·\-—_'"「」『』《》【】[\]()（）]+/g, '');
+  const cached = NAME_KEY_CACHE.get(name);
+  if (cached !== undefined) return cached;
+  const out = name.trim().toLowerCase().replace(NORMALIZE_NAME_KEY_RE, '');
+  if (NAME_KEY_CACHE.size < NAME_KEY_CACHE_MAX) {
+    NAME_KEY_CACHE.set(name, out);
+  }
+  return out;
 }
 
 function parseLocaleNumber(raw: string): number | undefined {
@@ -517,12 +542,28 @@ function parseLocaleNumber(raw: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+const STRIP_PAREN_ROUND_RE = /[（(][^()（）]{0,120}[）)]/g;
+const STRIP_PAREN_SQUARE_RE = /[[【][^[\]【】]{0,120}[\]】]/g;
+const STRIP_EDGE_PUNCT_RE = /^[\s\-—–·_:：/／]+|[\s\-—–·_:：/／]+$/g;
+const CITY_SUFFIX_CACHE = new Map<string, string>();
+const CITY_SUFFIX_CACHE_MAX = 2048;
+
 function stripParentheticalTags(raw: string): string {
+  if (
+    raw.indexOf('(') < 0 &&
+    raw.indexOf('（') < 0 &&
+    raw.indexOf('[') < 0 &&
+    raw.indexOf('【') < 0
+  ) {
+    return raw.trim();
+  }
   let current = raw;
   for (let i = 0; i < 4; i += 1) {
+    STRIP_PAREN_ROUND_RE.lastIndex = 0;
+    STRIP_PAREN_SQUARE_RE.lastIndex = 0;
     const next = current
-      .replace(/[（(][^()（）]{0,120}[）)]/g, '')
-      .replace(/[[【][^[\]【】]{0,120}[\]】]/g, '');
+      .replace(STRIP_PAREN_ROUND_RE, '')
+      .replace(STRIP_PAREN_SQUARE_RE, '');
     if (next === current) break;
     current = next;
   }
@@ -536,24 +577,22 @@ function stripParentheticalTags(raw: string): string {
  */
 export function stripCityMapSuffixes(rawName: string): string {
   if (typeof rawName !== 'string') return '';
-  let current = rawName.trim();
-  if (!current) return '';
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  const cached = CITY_SUFFIX_CACHE.get(trimmed);
+  if (cached !== undefined) return cached;
 
+  let current = trimmed;
   for (let iter = 0; iter < 8; iter += 1) {
     const prev = current;
-    const withoutParens = stripParentheticalTags(current)
-      .replace(/^[\s\-—–·_:：/／]+|[\s\-—–·_:：/／]+$/g, '')
-      .trim();
+    const withoutParens = stripParentheticalTags(current).replace(STRIP_EDGE_PUNCT_RE, '').trim();
     if (withoutParens.length >= 2) {
       current = withoutParens;
     }
 
     const match = CITY_MAP_SUFFIX_RE.exec(current);
     if (match) {
-      const candidate = current
-        .slice(0, match.index)
-        .replace(/[\s\-—–·_:：/／]+$/g, '')
-        .trim();
+      const candidate = current.slice(0, match.index).replace(/[\s\-—–·_:：/／]+$/g, '').trim();
       if (candidate.length >= 2) {
         current = candidate;
       }
@@ -562,42 +601,15 @@ export function stripCityMapSuffixes(rawName: string): string {
     if (current === prev) break;
   }
 
+  if (CITY_SUFFIX_CACHE.size < CITY_SUFFIX_CACHE_MAX) {
+    CITY_SUFFIX_CACHE.set(trimmed, current);
+  }
   return current;
 }
 
 function isCityNoiseTitle(title: string, cleanTitle?: string): boolean {
   if (title && CITY_QUERY_NOISE_TITLE_RE.test(title)) return true;
   if (cleanTitle && CITY_QUERY_NOISE_TITLE_RE.test(cleanTitle)) return true;
-  return false;
-}
-
-function normalizeKeysField(val: unknown): string[] {
-  const out: string[] = [];
-  const pushToken = (tok: string) => {
-    const trimmed = tok.trim();
-    if (!trimmed) return;
-    if (/^\/.+\/[gimsuy]*$/.test(trimmed)) return;
-    out.push(trimmed);
-  };
-  if (typeof val === 'string') {
-    for (const part of val.split(/[\r\n,，、;；|]+/)) {
-      pushToken(part);
-    }
-  } else if (Array.isArray(val)) {
-    for (const item of val) {
-      if (typeof item === 'string') {
-        for (const part of item.split(/[\r\n,，、;；|]+/)) {
-          pushToken(part);
-        }
-      }
-    }
-  }
-  return out;
-}
-
-function isDisabledRawEntry(rec: Record<string, unknown>): boolean {
-  if (rec.disable === true || rec.disabled === true) return true;
-  if (rec.enabled === false) return true;
   return false;
 }
 
@@ -655,6 +667,16 @@ function inferParentFromTitle(cleanTitle: string): string | undefined {
   return undefined;
 }
 
+function countRegexHitsCapped(regex: RegExp, text: string, cap: number): number {
+  if (!text) return 0;
+  regex.lastIndex = 0;
+  let hits = 0;
+  while (hits < cap && regex.exec(text) !== null) {
+    hits += 1;
+  }
+  return hits;
+}
+
 function classifyEntryBucket(
   rawTitle: string,
   prefixTag: string | undefined,
@@ -670,226 +692,50 @@ function classifyEntryBucket(
     }
   }
 
-  // Fallback: semantic scoring on title (weight 3), keys (weight 2), content sample (weight 1)
-  const scores: Record<Exclude<WorldbookCategoryBucket, 'other'>, number> = {
-    terrain: 0,
-    polities: 0,
-    cities: 0,
-    landmarks: 0,
-    transport: 0,
-  };
-
-  const titleSample = rawTitle.slice(0, 120);
-  const keySample = keys.slice(0, 12).join(' ');
-  const contentSample = content.slice(0, 900);
-
-  for (const rule of BUCKET_SEMANTIC_RULES) {
-    const tHits = titleSample.match(rule.regex)?.length ?? 0;
-    const kHits = keySample.match(rule.regex)?.length ?? 0;
-    const cHits = contentSample.match(rule.regex)?.length ?? 0;
-    scores[rule.bucket] = tHits * 3 + Math.min(kHits, 4) * 2 + Math.min(cHits, 12);
-  }
+  // Fallback: zero-allocation capped regex counting on title (3x), keys (2x), content (1x)
+  const titleSample = rawTitle.length > 120 ? rawTitle.slice(0, 120) : rawTitle;
+  const keySample = keys.length > 0 ? (keys.length > 12 ? keys.slice(0, 12).join(' ') : keys.join(' ')) : '';
+  const contentSample = content.length > 900 ? content.slice(0, 900) : content;
 
   let bestBucket: WorldbookCategoryBucket = 'other';
   let bestScore = 1; // require >= 2 to leave 'other'
-  const order: Array<Exclude<WorldbookCategoryBucket, 'other'>> = [
-    'transport',
-    'cities',
-    'landmarks',
-    'polities',
-    'terrain',
-  ];
-  for (const b of order) {
-    if (scores[b] > bestScore) {
-      bestScore = scores[b];
-      bestBucket = b;
+
+  for (let i = 0; i < BUCKET_SEMANTIC_RULES.length; i += 1) {
+    const rule = BUCKET_SEMANTIC_RULES[i];
+    const tHits = countRegexHitsCapped(rule.regex, titleSample, 4);
+    const kHits = keySample ? countRegexHitsCapped(rule.regex, keySample, 4) : 0;
+    const cHits = contentSample ? countRegexHitsCapped(rule.regex, contentSample, 12) : 0;
+    const score = tHits * 3 + kHits * 2 + cHits;
+    if (score > bestScore) {
+      bestScore = score;
+      bestBucket = rule.bucket;
     }
   }
   return bestBucket;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Input Normalization (SillyTavern JSON Dict/Array, Markdown, Plain Text) */
-/* -------------------------------------------------------------------------- */
-
-interface RawWorldbookEntry {
-  uid: string;
-  order: number;
-  title: string;
-  keys: string[];
-  secondaryKeys: string[];
-  content: string;
-  disabled: boolean;
-}
-
-function extractSillyTavernRawEntries(root: Record<string, unknown>): unknown[] | null {
-  const unwrap = (node: unknown): unknown[] | null => {
-    if (Array.isArray(node)) return node;
-    if (node && typeof node === 'object') {
-      const rec = node as Record<string, unknown>;
-      const ownKeys = Object.keys(rec).filter((k) => !FORBIDDEN_KEYS.has(k));
-      if (ownKeys.length === 0) return [];
-      const values = ownKeys.map((k) => rec[k]);
-      const looksLikeEntries = values.some(
-        (v) =>
-          v &&
-          typeof v === 'object' &&
-          !Array.isArray(v) &&
-          ('content' in (v as Record<string, unknown>) ||
-            'comment' in (v as Record<string, unknown>) ||
-            'key' in (v as Record<string, unknown>) ||
-            'keys' in (v as Record<string, unknown>) ||
-            'uid' in (v as Record<string, unknown>)),
-      );
-      if (looksLikeEntries) return values;
-    }
-    return null;
-  };
-
-  if ('entries' in root) {
-    const direct = unwrap(root.entries);
-    if (direct !== null) return direct;
-  }
-  const charBook = root.character_book;
-  if (charBook && typeof charBook === 'object' && !Array.isArray(charBook)) {
-    const nested = unwrap((charBook as Record<string, unknown>).entries);
-    if (nested !== null) return nested;
-  }
-  const dataNode = root.data;
-  if (dataNode && typeof dataNode === 'object' && !Array.isArray(dataNode)) {
-    const dataBook = (dataNode as Record<string, unknown>).character_book;
-    if (dataBook && typeof dataBook === 'object' && !Array.isArray(dataBook)) {
-      const nested = unwrap((dataBook as Record<string, unknown>).entries);
-      if (nested !== null) return nested;
-    }
-  }
-  return null;
-}
-
-function toRawEntryFromObject(obj: Record<string, unknown>, fallbackIdx: number): RawWorldbookEntry {
-  const uidVal = obj.uid ?? obj.id;
-  const uid =
-    typeof uidVal === 'string' && uidVal.trim()
-      ? uidVal.trim()
-      : typeof uidVal === 'number' && Number.isFinite(uidVal)
-        ? String(uidVal)
-        : `entry_${fallbackIdx}`;
-
-  const orderVal = obj.order ?? obj.insertion_order ?? obj.position;
-  const order =
-    typeof orderVal === 'number' && Number.isFinite(orderVal) ? orderVal : fallbackIdx;
-
-  const title =
-    [obj.comment, obj.name, obj.title, obj.label].find(
-      (v): v is string => typeof v === 'string' && v.trim().length > 0,
-    )?.trim() ?? '';
-
-  const content =
-    [obj.content, obj.description, obj.text, obj.body].find(
-      (v): v is string => typeof v === 'string' && v.trim().length > 0,
-    )?.trim() ?? '';
-
-  const keys = [
-    ...normalizeKeysField(obj.key),
-    ...normalizeKeysField(obj.keys),
-    ...normalizeKeysField(obj.aliases),
-  ];
-  const secondaryKeys = [
-    ...normalizeKeysField(obj.keysecondary),
-    ...normalizeKeysField(obj.secondary_keys),
-  ];
-
-  return {
-    uid,
-    order,
-    title: title || keys[0] || `条目 ${fallbackIdx + 1}`,
-    keys,
-    secondaryKeys,
-    content,
-    disabled: isDisabledRawEntry(obj),
-  };
-}
-
-function splitMarkdownOrPlainTextEntries(
-  rawText: string,
-): { format: 'markdown' | 'plain-text'; entries: RawWorldbookEntry[] } {
-  const lines = rawText.split(/\r?\n/);
-  const hasMdHeadings = lines.some((l) => /^#{1,4}\s+\S/.test(l));
-  const hasBracketSections = lines.some((l) => /^[[【][^\]】]{1,24}[\]】]\s*\S/.test(l));
-
-  const entries: RawWorldbookEntry[] = [];
-  let curTitle = '';
-  let curLines: string[] = [];
-  let idx = 0;
-
-  const flush = () => {
-    const content = curLines.join('\n').trim();
-    if (!curTitle && !content) return;
-    entries.push({
-      uid: `txt_${idx}`,
-      order: idx,
-      title: curTitle || `段落 ${idx + 1}`,
-      keys: curTitle ? [curTitle] : [],
-      secondaryKeys: [],
-      content,
-      disabled: false,
-    });
-    idx += 1;
-    curTitle = '';
-    curLines = [];
-  };
-
-  if (hasMdHeadings || hasBracketSections) {
-    for (const line of lines) {
-      const mdMatch = /^#{1,4}\s+(.+?)\s*#*$/.exec(line);
-      const bracketMatch = !mdMatch ? /^([[【][^\]】]{1,24}[\]】]\s*.+?)\s*$/.exec(line) : null;
-      if (mdMatch) {
-        flush();
-        curTitle = mdMatch[1].trim();
-      } else if (bracketMatch && !COORD_PAIR_RE.test(line)) {
-        flush();
-        curTitle = bracketMatch[1].trim();
-      } else {
-        curLines.push(line);
-      }
-    }
-    flush();
-    return { format: hasMdHeadings ? 'markdown' : 'plain-text', entries };
-  }
-
-  // Fallback plain-text: split by blank lines into sections (or single entry if small)
-  const blocks = rawText
-    .split(/\r?\n\s*\r?\n+/)
-    .map((b) => b.trim())
-    .filter(Boolean);
-  for (const block of blocks) {
-    const blockLines = block.split(/\r?\n/);
-    const firstLine = blockLines[0].trim();
-    const title = firstLine.length <= 42 && !COORD_PAIR_RE.test(firstLine) ? firstLine : `世界书片段 ${idx + 1}`;
-    const body = title === firstLine && blockLines.length > 1 ? blockLines.slice(1).join('\n').trim() : block;
-    entries.push({
-      uid: `txt_${idx}`,
-      order: idx,
-      title,
-      keys: [],
-      secondaryKeys: [],
-      content: body,
-      disabled: false,
-    });
-    idx += 1;
-  }
-
-  return { format: 'plain-text', entries };
-}
-
-/* -------------------------------------------------------------------------- */
-/* 5. Zero-Cost Structured Extractors (Scale, Anchors, Relief, Routes, Speed) */
+/* 4. Zero-Cost Structured Extractors (Scale, Anchors, Relief, Routes, Speed) */
 /* -------------------------------------------------------------------------- */
 
 function extractScaleFromText(
   content: string,
   target: WorldbookCanvasScaleInfo,
 ): void {
+  // Fast whole-entry pre-check avoids splitting 200+ entries with zero scale cues
+  if (
+    content.indexOf('km') < 0 &&
+    content.indexOf('KM') < 0 &&
+    content.indexOf('公里') < 0 &&
+    content.indexOf('千米') < 0 &&
+    content.indexOf('像素') < 0 &&
+    content.indexOf('px') < 0 &&
+    content.indexOf('PX') < 0 &&
+    content.indexOf('×') < 0
+  ) {
+    return;
+  }
+  let hasAuthoritativeDim = false;
   const lines = content.split(/\r?\n/);
   for (const rawLine of lines) {
     if (
@@ -906,12 +752,27 @@ function extractScaleFromText(
     }
 
     const dimMatch = PIXEL_DIM_RE.exec(rawLine);
-    if (dimMatch && (dimMatch[3] || /画布|尺寸|分辨率|底图|原图|地图|canvas|size|resolution/i.test(rawLine))) {
-      const w = Number(dimMatch[1]);
-      const h = Number(dimMatch[2]);
+    const isMapDimLabel = /画布|底图|原图|全图|世界地图|地图尺寸|canvas|map\s*size/i.test(rawLine);
+    const isMinorAssetLabel = /头像|图标|缩略图|立绘|徽章|avatar|icon|thumbnail|portrait/i.test(rawLine);
+    if (
+      dimMatch &&
+      !isMinorAssetLabel &&
+      (dimMatch[3] || isMapDimLabel || /尺寸|分辨率|地图|size|resolution/i.test(rawLine))
+    ) {
+      let w = Number(dimMatch[1]);
+      let h = Number(dimMatch[2]);
+      // Detect swapped "高 H × 宽 W" ordering (ADP-24)
+      if (/高[^×xX*]{0,6}\d+\s*[×xX*]\s*宽/.test(rawLine)) {
+        const tmp = w;
+        w = h;
+        h = tmp;
+      }
       if (w >= 256 && h >= 256 && w <= 65536 && h <= 65536) {
-        if (!target.pixelWidth) target.pixelWidth = w;
-        if (!target.pixelHeight) target.pixelHeight = h;
+        if (!target.pixelWidth || (isMapDimLabel && !hasAuthoritativeDim)) {
+          target.pixelWidth = w;
+          target.pixelHeight = h;
+          if (isMapDimLabel) hasAuthoritativeDim = true;
+        }
       }
     }
 
@@ -1030,10 +891,14 @@ function classifyAnchorKind(
   if (/(?:雨林|丛林)$/.test(cleanName)) return 'tropical_forest';
   if (/(?:针叶林|泰加林|松林)$/.test(cleanName)) return 'taiga';
   if (/(?:森林|林海|密林|树海)$/.test(cleanName)) return 'forest';
-  if (/(?:沙海|沙漠|大漠|戈壁|荒漠|沙丘)/.test(cleanName) && !/(?:城|市|镇|村|堡|关|港)$/.test(cleanName)) {
+  // Guard landmarks/buildings prefixed with terrain words (e.g. `平原大教堂`, `沼泽酒馆`, `盆地学院`)
+  if (/(?:教堂|圣殿|神殿|神庙|酒馆|旅店|客栈|学院|图书馆|公会|王宫|皇宫|工坊|兵营|黑市|广场|集市|医馆|车站|高塔|塔楼|寺庙)$/.test(cleanName)) {
+    return 'landmark';
+  }
+  if (/(?:沙海|沙漠|大漠|戈壁|荒漠|沙丘)/.test(cleanName) && !/(?:城|市|都|镇|村|堡|关|港|营|站)$/.test(cleanName)) {
     return 'desert';
   }
-  if (/(?:盆地|沼泽|湿地|苔原|冻原|平原)/.test(cleanName) && !/(?:城|市|镇|村|堡|关|港)$/.test(cleanName)) {
+  if (/(?:盆地|沼泽|湿地|苔原|冻原|平原)/.test(cleanName) && !/(?:城|市|都|镇|村|堡|关|港|营|站)$/.test(cleanName)) {
     if (/盆地/.test(cleanName)) return 'basin';
     if (/沼泽|湿地/.test(cleanName)) return 'wetland';
     if (/苔原|冻原/.test(cleanName)) return 'tundra';
@@ -1747,58 +1612,27 @@ export function indexWorldbookText(
     };
   }
 
-  let sourceFormat: WorldbookGeoIndex['sourceFormat'] = 'plain-text';
-  let rawEntries: RawWorldbookEntry[] = [];
-
-  if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
-    try {
-      const parsed: unknown = JSON.parse(cleaned);
-      if (Array.isArray(parsed)) {
-        sourceFormat = 'json-array';
-        rawEntries = parsed
-          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
-          .map((obj, idx) => toRawEntryFromObject(obj, idx));
-      } else if (parsed && typeof parsed === 'object') {
-        const root = parsed as Record<string, unknown>;
-        const stList = extractSillyTavernRawEntries(root);
-        if (stList !== null) {
-          sourceFormat = 'sillytavern-json';
-          rawEntries = stList
-            .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
-            .map((obj, idx) => toRawEntryFromObject(obj, idx));
-        }
-      }
-    } catch {
-      // Fall through to markdown/plain-text parser
-    }
-  }
-
-  if (rawEntries.length === 0 && sourceFormat === 'plain-text') {
-    const split = splitMarkdownOrPlainTextEntries(cleaned);
-    sourceFormat = split.format;
-    rawEntries = split.entries;
-  }
-
-  const totalRawEntries = rawEntries.length;
-  let filteredOutCount = 0;
+  // Delegate parsing, disabled-entry filtering, root-dict handling, and ST markup stripping
+  // to the single canonical `parseWorldbookText` parser (ADP-12, ST-02).
+  const parsedWb = parseWorldbookText(cleaned, sourceName);
+  const sourceFormat = parsedWb.sourceFormat;
+  const totalRawEntries = parsedWb.rawEntries.length;
+  let filteredOutCount = parsedWb.disabledCount;
   const entries: WorldbookIndexedEntry[] = [];
 
-  for (const raw of rawEntries) {
-    if (raw.disabled) {
+  for (const raw of parsedWb.activeEntries) {
+    const effectiveContent = raw.cleanContent || raw.content;
+    if (!raw.title.trim() && !effectiveContent.trim()) {
       filteredOutCount += 1;
       continue;
     }
-    if (!raw.title.trim() && !raw.content.trim()) {
-      filteredOutCount += 1;
-      continue;
-    }
-    if (isSystemOrNoiseEntry(raw.title, raw.content)) {
+    if (isSystemOrNoiseEntry(raw.title, effectiveContent)) {
       filteredOutCount += 1;
       continue;
     }
 
     const { prefixTag, cleanTitle } = stripTitlePrefix(raw.title);
-    const bucket = classifyEntryBucket(raw.title, prefixTag, raw.keys, raw.content);
+    const bucket = classifyEntryBucket(raw.title, prefixTag, raw.keys, effectiveContent);
     const parentName = inferParentFromTitle(cleanTitle);
 
     const indexed: WorldbookIndexedEntry = {
@@ -1808,7 +1642,7 @@ export function indexWorldbookText(
       cleanTitle,
       keys: raw.keys,
       secondaryKeys: raw.secondaryKeys,
-      content: raw.content,
+      content: effectiveContent,
       bucket,
       ...(parentName ? { parentName } : {}),
     };
@@ -2051,19 +1885,28 @@ function inferLandmarkCategory(name: string, content: string): CityLandmarkCateg
 
 function inferLandmarkRingHint(title: string, content: string): CityLandmarkRingHint | undefined {
   const combined = `${title} ${content.slice(0, 280)}`;
-  if (/(?:宫城|皇城核心|内廷|王宫区|禁城|禁苑|palace\s*(?:ring|district|quarter))/i.test(combined)) {
-    return 'palace';
+  // Prefer explicit locative phrases (`位于/坐落于/属`) so negated distant refs ("远离内城位于外城") resolve accurately (ADP-13)
+  const locativeMatch = /(?:位于|坐落于|建于|处于|归属|属于?)\s*([^，,。；;\r\n]{1,18})/.exec(combined);
+  const testRingText = (txt: string): CityLandmarkRingHint | undefined => {
+    if (/(?:宫城|皇城核心|内廷|王宫区|禁城|禁苑|palace\s*(?:ring|district|quarter))/i.test(txt)) {
+      return 'palace';
+    }
+    if (/(?:内环|内城|核心环|第三环|贵族环|inner\s*(?:ring|wall|city))/i.test(txt)) {
+      return 'inner';
+    }
+    if (/(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall|city))/i.test(txt)) {
+      return 'middle';
+    }
+    if (/(?:外环|外城|外郭|外圈|第一环|城门外|关厢|outer\s*(?:ring|wall|city))/i.test(txt)) {
+      return 'outer';
+    }
+    return undefined;
+  };
+  if (locativeMatch?.[1]) {
+    const locHit = testRingText(locativeMatch[1]);
+    if (locHit) return locHit;
   }
-  if (/(?:内环|内城|核心环|第三环|贵族环|inner\s*(?:ring|wall|city))/i.test(combined)) {
-    return 'inner';
-  }
-  if (/(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall|city))/i.test(combined)) {
-    return 'middle';
-  }
-  if (/(?:外环|外城|外郭|外圈|第一环|城门外|关厢|outer\s*(?:ring|wall|city))/i.test(combined)) {
-    return 'outer';
-  }
-  return undefined;
+  return testRingText(combined.replace(/(?:远离|并非|不是|不在|非|无|未)[^，,。；;\r\n]{0,12}/g, ' '));
 }
 
 function extractFirstCleanSentence(content: string, maxLen = 78): string | undefined {
@@ -2560,6 +2403,8 @@ export function queryWorldbookForCity(
     ...index.buckets.cities,
     ...index.buckets.landmarks,
     ...index.buckets.polities,
+    ...index.buckets.terrain,
+    ...index.buckets.transport,
     ...index.buckets.other,
   ];
 
@@ -2757,72 +2602,135 @@ export function queryWorldbookForCity(
     .map((e) => `${e.cleanTitle}\n${e.content.slice(0, 12_000)}`)
     .join('\n');
 
+  // Strip negated clauses before structural/geographic feature detection so phrases like
+  // "并非弯月海湾" / "没有护城河" / "并不是三重城墙" NEVER trigger positive matches (ADP-11).
+  const stripNegatedClauses = (txt: string): string =>
+    txt.replace(
+      /(?:并没有|并不属于|并非|不是|没有|未曾|绝非|不同于|不像|远离|不设|无)\s*[^，,。；;！？!?\r\n]{1,18}/g,
+      ' ',
+    );
+
+  const primaryEntry = matchedEntries[0];
+  const primaryCorpus = primaryEntry
+    ? `${primaryEntry.cleanTitle}\n${primaryEntry.content.slice(0, 12_000)}`
+    : combinedCorpus;
+  const positiveCorpus = stripNegatedClauses(combinedCorpus);
+  const positivePrimaryCorpus = stripNegatedClauses(primaryCorpus);
+
   const isInlandNoSea =
     /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i.test(
-      combinedCorpus,
+      primaryCorpus,
     );
   const hasTerraceClue =
     /(?:台地|高地|阶梯|层台|台城|坡地|依山而建|高低错落|高差|起伏|丘陵|highland|terrace|hilltop|tiered)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     );
   const hasAqueductOrBridgeClue =
     /(?:绕经|引水渠|水渠|拱桥|石桥|跨河|渡口|支流|运河|河道|河畔|河岸|aqueduct|canal|arch\s*bridge)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     );
 
-  const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(combinedCorpus);
-  const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(combinedCorpus);
+  const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(positiveCorpus);
+  const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(positiveCorpus);
   const hasInnerRing = /(?:内环|内城|核心环|宫城|皇城|第三环|inner\s*(?:ring|wall)|palace\s*wall)/i.test(
-    combinedCorpus,
+    positiveCorpus,
   );
 
   let suggestedWallRings: CityWallRingCount | undefined;
   if (
-    /(?:三重城墙|三环|三层城墙|三道城墙|外郭.*内城.*宫城|外环.*中环.*内环)/i.test(combinedCorpus) ||
+    /(?:三重城墙|三环|三层城墙|三道城墙|外郭.*内城.*宫城|外环.*中环.*内环)/i.test(positiveCorpus) ||
     (hasOuterRing && hasMidRing && hasInnerRing)
   ) {
     suggestedWallRings = 3;
   } else if (
-    /(?:双重城墙|双环|两重城墙|两道城墙|外城.*内城)/i.test(combinedCorpus) ||
+    /(?:双重城墙|双环|两重城墙|两道城墙|外城.*内城)/i.test(positiveCorpus) ||
     (hasOuterRing && hasInnerRing)
   ) {
     suggestedWallRings = 2;
   } else if (/(?:无城墙|不设城墙|开放式城市|open\s*city)/i.test(combinedCorpus)) {
     suggestedWallRings = 0;
-  } else if (/(?:城墙|城门|瓮城|城垣|石墙|city\s*wall)/i.test(combinedCorpus)) {
+  } else if (/(?:城墙|城门|瓮城|城垣|石墙|city\s*wall)/i.test(positiveCorpus)) {
     suggestedWallRings = 1;
   }
 
   let suggestedWaterMode: CityWaterFeatureMode | undefined;
-  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(combinedCorpus)) {
+  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'canal_network';
-  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(combinedCorpus)) {
+  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'river_island';
   } else if (
     !isInlandNoSea &&
     /(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     )
   ) {
     suggestedWaterMode = 'coastal_harbor';
   } else if (
     hasAqueductOrBridgeClue ||
     /(?:穿城河|穿城大河|横贯.*河|流经.*城|跨河大桥|河畔|河岸|运河|码头|river|canal)/i.test(
-      combinedCorpus,
+      positiveCorpus,
     )
   ) {
     suggestedWaterMode = 'through_river';
-  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(combinedCorpus)) {
+  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(positiveCorpus)) {
     suggestedWaterMode = 'moat_ring';
   } else if (isInlandNoSea) {
     suggestedWaterMode = 'none';
   }
 
   let suggestedMorphology: CityMorphology | undefined;
-  if (/(?:棋盘|坊市|中轴对称|东西二市|方正城垣|imperial\s*grid)/i.test(combinedCorpus)) {
+  let suggestedMorphologySubtype: CityMorphologySubtype | undefined;
+  if (
+    /(?:巴黎|奥斯曼|奧斯曼|凡尔赛|凡爾賽|星形广场|星形廣場|凯旋门|凱旋門|巴洛克|林荫大道|林蔭大道|曼萨德|曼薩德|haussmann|baroque|versailles|etoile|boulevard\s+grid)/i.test(
+      positiveCorpus,
+    )
+  ) {
+    suggestedMorphology = 'haussmann_baroque';
+  } else if (
+    /(?:江户|江戶|东京|東京|京都|城下町|天守|皇居|町屋|水堀|神社林|镇守之森|鎮守之森|castletown|castle\s*town|\bedo\b|kyoto|machiya)/i.test(
+      positiveCorpus,
+    )
+  ) {
+    suggestedMorphology = 'japanese_castletown';
+    if (/(?:京都|kyoto|平安京)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'kyoto_basin';
+    } else if (/(?:江户|江戶|东京|東京|皇居|水堀|\bedo\b|tokyo|spiral)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'edo_spiral';
+    }
+  } else if (
+    /(?:苏联|蘇聯|微区|微區|米克罗拉永|米克羅拉永|板楼|板樓|赫鲁晓夫楼|赫魯曉夫樓|公社新村|现代主义住区|mikrorayon|microdistrict|panelki|khrushchyovka|soviet)/i.test(
+      positiveCorpus,
+    )
+  ) {
+    suggestedMorphology = 'soviet_mikrorayon';
+  } else if (
+    /(?:现代都市|現代都市|现代大都会|現代大都會|曼哈顿|曼哈頓|摩天大楼|摩天大樓|摩天楼|摩天樓|中央公园|中央公園|陆家嘴|陸家嘴|萨凡纳|薩凡納|金融城|\bcbd\b|skyscraper|manhattan|modern[\s_-]*metropolis|savannah)/i.test(
+      positiveCorpus,
+    )
+  ) {
+    suggestedMorphology = 'modern_metropolis';
+    if (/(?:曼哈顿|曼哈頓|manhattan)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'manhattan_cliff';
+    } else if (/(?:陆家嘴|陸家嘴|金融城|riverbend|lujiazui)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'riverbend_cbd';
+    } else if (/(?:萨凡纳|薩凡納|细胞广场|細胞廣場|savannah|cellular)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'cellular_squares';
+    }
+  } else if (/(?:棋盘|坊市|中轴对称|东西二市|方正城垣|imperial\s*grid)/i.test(positiveCorpus)) {
     suggestedMorphology = 'imperial_grid';
-  } else if (suggestedWaterMode === 'canal_network' || suggestedWaterMode === 'river_island') {
+  } else if (
+    suggestedWaterMode === 'canal_network' ||
+    suggestedWaterMode === 'river_island' ||
+    /(?:阿姆斯特丹|荷兰|荷蘭|江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|amsterdam|dutch|jiangnan|wuzhen|suzhou)/i.test(
+      positiveCorpus,
+    )
+  ) {
     suggestedMorphology = 'canal_venice';
+    if (/(?:阿姆斯特丹|荷兰|荷蘭|amsterdam|dutch)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'amsterdam_ring';
+    } else if (/(?:江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|jiangnan|wuzhen|suzhou)/i.test(positiveCorpus)) {
+      suggestedMorphologySubtype = 'jiangnan_watertown';
+    }
   } else if (!isInlandNoSea && suggestedWaterMode === 'coastal_harbor') {
     suggestedMorphology = 'crescent_harbor';
   } else if (suggestedWaterMode === 'through_river') {
@@ -2831,19 +2739,48 @@ export function queryWorldbookForCity(
     suggestedMorphology = 'organic_medieval';
   }
 
+  let suggestedStackMode: CityStackMode | undefined;
+  if (/(?:阶梯塔城|多层立体城|立体塔城|多层台城|分层筑城|tiered\s*citadel)/i.test(positivePrimaryCorpus)) {
+    suggestedStackMode = 'tiered_citadel';
+  } else if (/(?:上下城双层|同宽叠层|浮空上城|双层叠构|stacked\s*decks)/i.test(positivePrimaryCorpus)) {
+    suggestedStackMode = 'stacked_decks';
+  }
+
+  // Strip distance/relative references to OTHER capitals ("距王都三日路程") before judging this city's scale (ADP-11)
+  const scaleTitleAndOverview = stripNegatedClauses(
+    primaryCorpus.replace(
+      /(?:距|距离|远离|前往|通往|通向|去过|来自|效忠|朝贡|位于)\s*[^，,。；;！？!?\r\n]{0,12}(?:王都|帝都|首都|大都会|巨都)/g,
+      ' ',
+    ),
+  );
+  const scaleTitleCue = `${targetClean} ${primaryEntry?.cleanTitle ?? ''}`;
+  const escapedTarget = targetClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const megacityOverviewRe = new RegExp(
+    `(?:${escapedTarget}|本城|此城|该城|这座城|是一座|乃是|堪称|作为|为|是)[^。；;！？!?\\r\\n]{0,28}(?:巨都|帝都|大帝都|首都|王都|大都会|百万人口|超大城市|megacity)`,
+    'i',
+  );
+  const grandCityOverviewRe = new RegExp(
+    `(?:${escapedTarget}|本城|此城|该城|这座城|是一座|乃是|堪称|作为|为|是)[^。；;！？!?\\r\\n]{0,28}(?:大城|重镇|首府|都市|grand\\s*city)`,
+    'i',
+  );
+
   const suggestedCityScale: CityScaleTier =
-    totalMatchedCount >= 10 ||
-    /(?:巨都|帝都|大帝都|首都|王都|大都会|百万人口|超大城市|megacity)/i.test(combinedCorpus)
+    /(?:巨都|帝都|大帝都|首都|王都|大都会|百万人口|超大城市|megacity)/i.test(scaleTitleCue) ||
+    megacityOverviewRe.test(scaleTitleAndOverview) ||
+    totalMatchedCount >= 12
       ? 'megacity'
-      : totalMatchedCount >= 4 || /(?:大城|重镇|首府|都市|grand\s*city)/i.test(combinedCorpus)
+      : /(?:大城|重镇|首府|都市|grand\s*city)/i.test(scaleTitleCue) ||
+          grandCityOverviewRe.test(scaleTitleAndOverview) ||
+          totalMatchedCount >= 8
         ? 'grand_city'
         : 'town';
 
   const suggestedProsperity: CityProsperityTier =
-    totalMatchedCount >= 12 ||
-    /(?:寸土寸金|繁华极盛|百万|商业总汇|世界中心|metropolis)/i.test(combinedCorpus)
+    /(?:寸土寸金|繁华极盛|百万人口|商业总汇|世界中心|metropolis)/i.test(scaleTitleAndOverview) ||
+    totalMatchedCount >= 14
       ? 'metropolis'
-      : totalMatchedCount >= 4 || /(?:繁华|商贸|集市|热闹|商队|bustling)/i.test(combinedCorpus)
+      : /(?:繁华|商贸|集市|热闹|商队|bustling)/i.test(positivePrimaryCorpus) ||
+          totalMatchedCount >= 6
         ? 'bustling'
         : 'quiet';
 
@@ -3444,10 +3381,10 @@ export function queryWorldbookForCity(
 
       // 3) Structured Street field (`街道举例:` / `主要街道:` / `街道:`)
       const stFieldMatch = STRUCTURED_STREET_FIELD_RE.exec(lineTrimmed);
-      if (stFieldMatch?.[1] && streets.length < 28) {
+      if (stFieldMatch?.[1] && streets.length < MAX_WORLDBOOK_CITY_STREETS) {
         const items = splitOutsideParens(stFieldMatch[1]);
         for (const rawItem of items) {
-          if (streets.length >= 28) break;
+          if (streets.length >= MAX_WORLDBOOK_CITY_STREETS) break;
           const cleanSt = sanitizeShortLandmarkToken(rawItem);
           if (cleanSt.length >= 2 && cleanSt.length <= 16) {
             const stEndpoints = extractStreetEndpointsFromText(rawItem);
@@ -3521,7 +3458,7 @@ export function queryWorldbookForCity(
     }
 
     // Scan entry text for named streets
-    if (streets.length < 28) {
+    if (streets.length < MAX_WORLDBOOK_CITY_STREETS) {
       let m: RegExpExecArray | null;
       STREET_NAME_EXTRACT_RE.lastIndex = 0;
       while ((m = STREET_NAME_EXTRACT_RE.exec(entry.content)) !== null) {
@@ -3535,7 +3472,7 @@ export function queryWorldbookForCity(
           ringHint,
           sourceEntryUid: entry.uid,
         });
-        if (streets.length >= 28) break;
+        if (streets.length >= MAX_WORLDBOOK_CITY_STREETS) break;
       }
     }
   }
@@ -3596,7 +3533,30 @@ export function queryWorldbookForCity(
     moat_ring: '环形护城河',
   };
   const waterZh = suggestedWaterMode ? waterZhMap[suggestedWaterMode] : '';
-  const morphZh = suggestedMorphology === 'imperial_grid' ? '棋盘坊市格局' : '';
+  const morphZhMap: Partial<Record<CityMorphology, string>> = {
+    imperial_grid: '棋盘坊市格局',
+    haussmann_baroque: '巴洛克奥斯曼星环林荫大道格局',
+    japanese_castletown:
+      suggestedMorphologySubtype === 'kyoto_basin'
+        ? '京都盆地町屋城下町格局'
+        : '江户螺旋水堀城下町格局',
+    soviet_mikrorayon: '苏联现代主义微区格局',
+    modern_metropolis:
+      suggestedMorphologySubtype === 'manhattan_cliff'
+        ? '曼哈顿高密摩天大都会格局'
+        : suggestedMorphologySubtype === 'riverbend_cbd'
+          ? '江湾CBD金融大都会格局'
+          : suggestedMorphologySubtype === 'cellular_squares'
+            ? '萨凡纳细胞绿广场大都会格局'
+            : '现代垂直摩天大都会格局',
+    canal_venice:
+      suggestedMorphologySubtype === 'amsterdam_ring'
+        ? '阿姆斯特丹运河环水城格局'
+        : suggestedMorphologySubtype === 'jiangnan_watertown'
+          ? '江南水乡运河格局'
+          : '',
+  };
+  const morphZh = suggestedMorphology ? (morphZhMap[suggestedMorphology] ?? '') : '';
 
   const introPieces = [scaleZh, morphZh, wallZh, waterZh].filter(Boolean);
   promptSegments.push(`${targetClean}是一座${introPieces.join('、')}的城市。`);
@@ -3677,9 +3637,11 @@ export function queryWorldbookForCity(
     if (lm.category === 'custom') return baseName;
     const rule = parserKeywordCheck[lm.category];
     if (rule.re.test(baseName)) return baseName;
-    const maxBaseLen = Math.max(2, 14 - rule.cue.length);
-    const trimmedBase = baseName.length > maxBaseLen ? baseName.slice(0, maxBaseLen) : baseName;
-    return `${trimmedBase}${rule.cue}`;
+    // Preserve full landmark names up to 24 chars without mid-word truncation (ADP-27)
+    if (baseName.length <= 24 - rule.cue.length) {
+      return `${baseName}${rule.cue}`;
+    }
+    return `${baseName.slice(0, Math.max(2, 24 - rule.cue.length))}${rule.cue}`;
   };
 
   // Group landmarks by ringHint. Emit `general` FIRST (with `：` colon) BEFORE any ring clauses
@@ -3699,7 +3661,7 @@ export function queryWorldbookForCity(
     promptSegments.push(`城内重要地标建筑：${byRing.general.join('、')}。`);
   }
   if (streets.length > 0) {
-    const formattedStreets = namedStreetHints.slice(0, 24).map((st) =>
+    const formattedStreets = namedStreetHints.slice(0, MAX_WORLDBOOK_CITY_STREETS).map((st) =>
       st.connectsFrom && st.connectsTo
         ? `${st.name}（连接${st.connectsFrom}与${st.connectsTo}）`
         : st.name,
@@ -3753,6 +3715,8 @@ export function queryWorldbookForCity(
     ...(suggestedWallRings !== undefined ? { suggestedWallRings } : {}),
     ...(suggestedWaterMode ? { suggestedWaterMode } : {}),
     ...(suggestedMorphology ? { suggestedMorphology } : {}),
+    ...(suggestedMorphologySubtype ? { suggestedMorphologySubtype } : {}),
+    ...(suggestedStackMode ? { suggestedStackMode } : {}),
     suggestedCityScale,
     suggestedProsperity,
     districts,

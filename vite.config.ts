@@ -103,9 +103,6 @@ function localFixturesPlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use(handler);
     },
-    configurePreviewServer(server) {
-      server.middlewares.use(handler);
-    },
   };
 }
 
@@ -128,26 +125,40 @@ export default defineConfig({
       },
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('react') || id.includes('scheduler')) {
+          const norm = id.replace(/\\/g, '/');
+          if (norm.includes('node_modules')) {
+            if (norm.includes('/react/') || norm.includes('/react-dom/') || norm.includes('/scheduler/')) {
               return 'vendor-react';
             }
-            if (id.includes('zod') || id.includes('delaunator') || id.includes('lucide-react')) {
+            if (norm.includes('/zod/') || norm.includes('/delaunator/') || norm.includes('/lucide-react/')) {
               return 'vendor-libs';
             }
             return 'vendor';
           }
+          // Strict DAG chunk hierarchy: wms-foundation <- wms-core <- wms-renderer <- wms-platform
           if (
-            id.includes('/src/schema/') ||
-            id.includes('/src/engine/') ||
-            id.includes('/src/bridge/') ||
-            id.includes('/src/runtime/') ||
-            id.includes('/src/renderer/') ||
-            id.includes('/src/themes/') ||
-            id.includes('/src/integration/') ||
-            id.includes('/src/adapters/')
+            norm.includes('/src/schema/') ||
+            norm.includes('/src/themes/') ||
+            /\/src\/engine\/(?:geometry|prng|noise|utils|heap|streetLayoutRef|extensionKeys|geoFoundation)\.ts$/.test(norm)
           ) {
+            return 'wms-foundation';
+          }
+          if (/\/src\/engine\/(?:atlasTree|index)\.ts$/.test(norm)) {
+            return 'wms-platform';
+          }
+          if (norm.includes('/src/engine/') || norm.includes('/src/generators/')) {
             return 'wms-core';
+          }
+          if (norm.includes('/src/renderer/')) {
+            return 'wms-renderer';
+          }
+          if (
+            norm.includes('/src/bridge/') ||
+            norm.includes('/src/runtime/') ||
+            norm.includes('/src/integration/') ||
+            norm.includes('/src/adapters/')
+          ) {
+            return 'wms-platform';
           }
           return undefined;
         },

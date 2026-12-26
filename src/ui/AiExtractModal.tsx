@@ -77,6 +77,7 @@ import {
 import { resolveBackdropBounds } from '../renderer';
 import type { BBox } from '../schema';
 import type { UseMapStudioReturn } from '../state';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 interface AiExtractModalProps {
   studio: UseMapStudioReturn;
@@ -186,7 +187,9 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   const [modelDropdownOpen, setModelDropdownOpen] = useState<boolean>(false);
   const [modelSearchQuery, setModelSearchQuery] = useState<string>('');
   const fetchModelsAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(aiExtractOpen);
 
   // --- Local Saved API Profiles (strictly in localStorage, never written to map docs) ---
   const [savedProfiles, setSavedProfiles] = useState<SavedAiVisionProfile[]>(() =>
@@ -246,6 +249,10 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       testAbortRef.current = null;
       fetchModelsAbortRef.current?.abort();
       fetchModelsAbortRef.current = null;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       setTestingConnection(false);
       setFetchingModels(false);
       setModelDropdownOpen(false);
@@ -303,6 +310,10 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       testAbortRef.current = null;
       fetchModelsAbortRef.current?.abort();
       fetchModelsAbortRef.current = null;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -533,6 +544,12 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
   };
 
   const handleClearStoredKey = () => {
+    fetchModelsAbortRef.current?.abort();
+    fetchModelsAbortRef.current = null;
+    testAbortRef.current?.abort();
+    testAbortRef.current = null;
+    setFetchingModels(false);
+    setTestingConnection(false);
     clearAiVisionConfig();
     const next: AiVisionProviderConfig = {
       ...DEFAULT_AI_VISION_CONFIG,
@@ -857,7 +874,13 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
         () => {
           setCopiedPrompt(true);
           showToast('已复制 AI 识图提示词，可直接连同参考图发给任意视觉 AI', 'success');
-          setTimeout(() => setCopiedPrompt(false), 2400);
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current);
+          }
+          copyTimerRef.current = setTimeout(() => {
+            copyTimerRef.current = null;
+            setCopiedPrompt(false);
+          }, 2400);
         },
         () => showToast('复制受限，请全选下方文本框手动复制', 'warning'),
       );
@@ -918,6 +941,7 @@ export function AiExtractModal({ studio }: AiExtractModalProps) {
       onClick={closeAiExtract}
     >
       <div
+        ref={dialogRef}
         className="wms-glass-elevated flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >

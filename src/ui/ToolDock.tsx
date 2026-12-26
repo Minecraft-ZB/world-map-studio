@@ -9,7 +9,7 @@
  *   `MobileSheet` expands to `half` / `full`.
  */
 
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   Building2,
   Check,
@@ -87,7 +87,7 @@ const ANNOTATION_PRESETS: Array<{ id: AnnotationPresetKind; label: string }> = [
   { id: 'label', label: '文字' },
 ];
 
-export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
+export const ToolDock = memo(function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   const {
     document: doc,
     scene,
@@ -1240,7 +1240,11 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
   return (
     <>
       {/* ==================== DESKTOP NARROW LEFT VERTICAL TOOL DOCK (48px) ==================== */}
-      <div className="pointer-events-none fixed left-3 top-1/2 z-20 hidden -translate-y-1/2 items-center gap-2 md:flex">
+      <div
+        className={`pointer-events-none fixed top-1/2 z-20 hidden -translate-y-1/2 items-center gap-2 transition-[left] duration-150 ease-out md:flex ${
+          studio.generateDrawerOpen ? 'left-[336px]' : 'left-3'
+        }`}
+      >
         <nav
           aria-label="地图编辑工具条"
           className="wms-glass pointer-events-auto flex w-12 flex-col items-center gap-1 rounded-2xl p-1.5"
@@ -1321,7 +1325,7 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
 
       {/* ==================== MOBILE COLLAPSIBLE TOOL ENTRY (ABOVE MINI TIMELINE) ==================== */}
       {!hiddenOnMobile && (
-        <div className="pointer-events-none fixed inset-x-2 bottom-[108px] z-20 flex flex-col items-start gap-1.5 md:hidden">
+        <div className="pointer-events-none fixed inset-x-2 bottom-[108px] z-20 flex flex-col items-start gap-1.5 pr-12 md:hidden">
           {/* One-time dismissible mobile brush gesture hint */}
           {isBrushTool && !touchBrushHintDismissed && (
             <div className="wms-glass-elevated pointer-events-auto flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--wms-accent)]/45 px-2.5 py-1.5 text-[12px] text-[var(--wms-text)]">
@@ -1466,4 +1470,4 @@ export function ToolDock({ studio, hiddenOnMobile = false }: ToolDockProps) {
       )}
     </>
   );
-}
+});

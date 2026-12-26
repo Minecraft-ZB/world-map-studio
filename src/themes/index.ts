@@ -5,7 +5,8 @@
  * All four built-in themes implement the complete ThemeTokens contract.
  */
 
-import { ALL_THEME_IDS, type ThemeId, type ThemeTokens } from '../schema';
+import type { ThemeTokens } from '../schema/engine-contract';
+import { ALL_THEME_IDS, type ThemeId } from '../schema/types';
 import { DARK_TACTICAL_THEME } from './darkTactical';
 import { MODERN_ATLAS_THEME } from './modernAtlas';
 import { PARCHMENT_FANTASY_THEME } from './parchmentFantasy';

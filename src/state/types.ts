@@ -94,7 +94,7 @@ export interface StudioToast {
   tone: 'info' | 'success' | 'warning' | 'error';
 }
 
-export type SaveIndicatorState = 'idle' | 'saving' | 'saved' | 'error';
+export type SaveIndicatorState = 'idle' | 'saving' | 'saved' | 'error' | 'memory-only';
 
 export type ImportExportTab = 'project' | 'png' | 'svg' | 'geojson' | 'embed';
 

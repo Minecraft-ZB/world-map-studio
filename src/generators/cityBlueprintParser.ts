@@ -26,6 +26,7 @@ import {
   type CityLandmarkSize,
   type CityLandmarkSpec,
   type CityMorphology,
+  type CityMorphologySubtype,
   type CityNamedStreetSpec,
   type CityProsperityTier,
   type CityScaleTier,
@@ -1083,6 +1084,16 @@ const VALID_STACK_MODE_SET = new Set<string>(ALL_CITY_STACK_MODES);
 const VALID_LANDMARK_CATEGORY_SET = new Set<string>(ALL_CITY_LANDMARK_CATEGORIES);
 const VALID_SETTLEMENT_KIND_SET = new Set<string>(ALL_SETTLEMENT_KINDS);
 const VALID_MORPHOLOGY_SET = new Set<string>(ALL_CITY_MORPHOLOGIES);
+const VALID_MORPHOLOGY_SUBTYPE_SET = new Set<CityMorphologySubtype>([
+  'default',
+  'manhattan_cliff',
+  'riverbend_cbd',
+  'cellular_squares',
+  'amsterdam_ring',
+  'jiangnan_watertown',
+  'edo_spiral',
+  'kyoto_basin',
+]);
 const VALID_WALL_RING_SET = new Set<number>(ALL_CITY_WALL_RING_COUNTS);
 const VALID_WATER_FEATURE_MODE_SET = new Set<string>(ALL_CITY_WATER_FEATURE_MODES);
 const VALID_CITY_SCALE_SET = new Set<string>(ALL_CITY_SCALE_TIERS);
@@ -1101,14 +1112,32 @@ const ZONE_WORKSHOP_HARBOR_RE =
 const ZONE_COMMERCIAL_BUSTLING_RE =
   /(?:商业|集市|商栈|金麦|商贸|交易|市场|市集|商会|商行|商街|货栈|百货|银币|绸缎|酒馆|茶楼|钱庄|银行|东市|繁华|commercial|market|bazaar|trade|merchant|exchange|guildhall)/i;
 
+function countZoneKeywordHits(text: string, re: RegExp): number {
+  const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  const hits = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = globalRe.exec(text)) !== null) {
+    if (m[0]) hits.add(m[0].toLowerCase());
+    if (m.index === globalRe.lastIndex) globalRe.lastIndex += 1;
+  }
+  return hits.size;
+}
+
 function classifyZoneFromSingleText(text: string): CityUrbanZoneArchetype | null {
   if (!text) return null;
-  if (ZONE_SLUM_RE.test(text)) return 'slum_tenement';
-  if (ZONE_ROYAL_CIVIC_RE.test(text)) return 'royal_civic';
-  if (ZONE_NOBLE_WEALTHY_RE.test(text)) return 'noble_wealthy';
-  if (ZONE_WORKSHOP_HARBOR_RE.test(text)) return 'workshop_harbor';
-  if (ZONE_COMMERCIAL_BUSTLING_RE.test(text)) return 'commercial_bustling';
-  return null;
+  const candidates: Array<{ archetype: CityUrbanZoneArchetype; score: number }> = [
+    { archetype: 'commercial_bustling', score: countZoneKeywordHits(text, ZONE_COMMERCIAL_BUSTLING_RE) },
+    { archetype: 'workshop_harbor', score: countZoneKeywordHits(text, ZONE_WORKSHOP_HARBOR_RE) },
+    { archetype: 'slum_tenement', score: countZoneKeywordHits(text, ZONE_SLUM_RE) },
+    { archetype: 'noble_wealthy', score: countZoneKeywordHits(text, ZONE_NOBLE_WEALTHY_RE) },
+    { archetype: 'royal_civic', score: countZoneKeywordHits(text, ZONE_ROYAL_CIVIC_RE) },
+  ];
+  let best: { archetype: CityUrbanZoneArchetype; score: number } | null = null;
+  for (const c of candidates) {
+    if (c.score <= 0) continue;
+    if (!best || c.score > best.score) best = c;
+  }
+  return best ? best.archetype : null;
 }
 
 /**
@@ -1162,17 +1191,22 @@ const VALID_TIER_ROLES = new Set<NonNullable<CityTierSpec['role']>>([
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function stripUnsafeKeys(input: unknown): unknown {
+function stripUnsafeKeys(input: unknown, seen = new WeakSet<object>(), depth = 0): unknown {
+  if (depth > 32) return undefined;
   if (Array.isArray(input)) {
-    return input.map((item) => stripUnsafeKeys(item));
+    if (seen.has(input)) return [];
+    seen.add(input);
+    return input.map((item) => stripUnsafeKeys(item, seen, depth + 1));
   }
   if (input !== null && typeof input === 'object') {
+    if (seen.has(input)) return {};
+    seen.add(input);
     const out: Record<string, unknown> = {};
     for (const key of Object.getOwnPropertyNames(input)) {
       if (UNSAFE_KEYS.has(key)) continue;
       const desc = Object.getOwnPropertyDescriptor(input, key);
       if (!desc || !desc.enumerable) continue;
-      out[key] = stripUnsafeKeys(desc.value);
+      out[key] = stripUnsafeKeys(desc.value, seen, depth + 1);
     }
     return out;
   }
@@ -1587,6 +1621,7 @@ const LANDMARK_KEYWORD_RULES: readonly CategoryKeywordRule[] = [
 ];
 
 const CHINESE_NUMERALS: Record<string, number> = {
+  零: 0,
   一: 1,
   二: 2,
   两: 2,
@@ -1599,6 +1634,9 @@ const CHINESE_NUMERALS: Record<string, number> = {
   八: 8,
   九: 9,
   十: 10,
+  百: 100,
+  千: 1000,
+  万: 10000,
 };
 
 function parseChineseOrArabicCount(token: string): number {
@@ -1606,9 +1644,27 @@ function parseChineseOrArabicCount(token: string): number {
   if (/^\d+$/.test(trimmed)) {
     return Math.min(6, Math.max(1, Number(trimmed)));
   }
-  const val = CHINESE_NUMERALS[trimmed];
-  if (val !== undefined) {
-    return Math.min(6, Math.max(1, val));
+  if (trimmed.length === 1 && CHINESE_NUMERALS[trimmed] !== undefined) {
+    return Math.min(6, Math.max(1, CHINESE_NUMERALS[trimmed]));
+  }
+  // Compound Chinese numerals: 十二, 十五, 二十三, 一百, etc.
+  let total = 0;
+  let cur = 0;
+  let matched = false;
+  for (const ch of trimmed) {
+    const v = CHINESE_NUMERALS[ch];
+    if (v === undefined) continue;
+    matched = true;
+    if (v >= 10) {
+      total += (cur === 0 ? 1 : cur) * v;
+      cur = 0;
+    } else {
+      cur = v;
+    }
+  }
+  total += cur;
+  if (matched && total >= 1) {
+    return Math.min(6, Math.max(1, total));
   }
   return 1;
 }
@@ -1634,8 +1690,17 @@ function cleanExtractedName(raw: string, maxLen = 14): string {
     '',
   ).trim();
   s = s.replace(/^[的地得之着了]+/, '').trim();
-  if (s.length > maxLen) {
-    s = s.slice(s.length - maxLen);
+  const asciiCount = (s.match(/[A-Za-z0-9 ]/g) ?? []).length;
+  const isMostlyLatin = s.length > 0 && asciiCount / s.length >= 0.65;
+  const effectiveMaxLen = isMostlyLatin ? Math.max(maxLen, 36) : maxLen;
+  if (s.length > effectiveMaxLen) {
+    if (isMostlyLatin) {
+      const sliced = s.slice(0, effectiveMaxLen);
+      const lastSpace = sliced.lastIndexOf(' ');
+      s = (lastSpace >= 8 ? sliced.slice(0, lastSpace) : sliced).trim();
+    } else {
+      s = s.slice(s.length - effectiveMaxLen);
+    }
   }
   return s;
 }
@@ -1645,12 +1710,15 @@ function inferSettlementKindFromPrompt(
   fallback?: SettlementKind,
 ): SettlementKind {
   if (fallback && VALID_SETTLEMENT_KIND_SET.has(fallback)) return fallback;
-  if (/王都|帝都|首都|王城|皇城|京城|圣都/.test(text)) return 'capital';
-  if (/港城|海港|港口|商港|船坞|码头/.test(text)) return 'port';
-  if (/要塞|堡垒|关隘|军堡|边塞|堡城/.test(text)) return 'fortress';
-  if (/空港|浮空港|飞艇港/.test(text) && !/王都|城市|都市/.test(text)) return 'airport';
-  if (/村落|村庄|小村|山村|渔村/.test(text)) return 'village';
-  if (/小镇|城镇|集镇|边陲镇/.test(text)) return 'town';
+  // Avoid promoting villages/towns described as "靠近王都的小村落" into capitals
+  const strippedProx = text.replace(/(?:靠近|邻近|临近|紧邻|远离|位于|通往)[^，。；;\s]{0,6}(?:王都|帝都|首都|王城|皇城|京城|圣都)/g, ' ');
+  if (/遗迹|废墟|古城遗址|\bruins?\b/i.test(strippedProx) && !/王都|帝都|首都/.test(strippedProx)) return 'ruin';
+  if (/村落|村庄|小村|山村|渔村|\bvillage\b|\bhamlet\b/i.test(strippedProx)) return 'village';
+  if (/小镇|城镇|集镇|边陲镇|\btown\b/i.test(strippedProx) && !/王都|帝都|首都/.test(strippedProx)) return 'town';
+  if (/空港|浮空港|飞艇港|\bairport\b|\bairfield\b/i.test(strippedProx) && !/王都|城市|都市/.test(strippedProx)) return 'airport';
+  if (/要塞|堡垒|关隘|军堡|边塞|堡城|\bfortress\b|\bcitadel\b|\bfort\b/i.test(strippedProx)) return 'fortress';
+  if (/王都|帝都|首都|王城|皇城|京城|圣都|\bcapital\b/i.test(strippedProx)) return 'capital';
+  if (/港城|海港|港口|商港|船坞|码头|\bport\b|\bharbor\b/i.test(strippedProx)) return 'port';
   return 'city';
 }
 
@@ -1707,8 +1775,8 @@ function detectTierPlan(
       /(?:上|中|下|底|高|低)\s*层\s*(?:贵族|王公|皇族|显贵|权贵|阶层|阶级|社会|人士|人群|市民|商人|工匠|平民|贫民|民众|百姓|奴隶|居民|工人|苦力|游民|流浪者|治安|生态|文化|圈子|生活|官僚|精英)/g,
       ' ',
     )
-    // 4) Single elevated terrain / steps ("阶梯起伏", "阶梯地形", "阶梯高地", "石阶", "高台")
-    .replace(/(?:阶梯(?:状|式)?(?:起伏|地形|地势|高地|台地|广场|步道)?|台地高地|高台|石阶)/g, ' ');
+    // 4) Single elevated terrain / steps (keep standalone "阶梯"/"阶梯式" so citySplitPatterns can match "三层阶梯王都"!)
+    .replace(/(?:阶梯(?:状|式)?(?:起伏|地形|地势|高地|台地|广场|步道)|台地高地|高台|石阶)/g, ' ');
 
   const CITY_NOUN =
     '(?:城市|都城|王都|帝都|首都|城池|古城|巨都|主城|大城|全城|整座城|城邦|都市|塔城|白城|山城|浮空城|天空城|叠层城|城|都)';
@@ -1938,10 +2006,10 @@ function detectClauseTier(
     };
   };
 
-  // 1) Underground header
+  // 1) Underground header (ignore "地下城冒险者/入口/公会/迷宫" dungeon references)
   if (undergroundTier) {
     const uHit = matchHeader(
-      /^\s*(?:B1|负一层|地下暗渠层?|地下层|地底层|地下城|下水道层|地下(?=(?:有|含|是|为|设|建|：|:)))/i,
+      /^\s*(?:B1|负一层|地下暗渠层?|地下层|地底层|地下城(?!\s*(?:冒险者|入口|公会|迷宫|副本|攻略|探索))|下水道层|地下(?=(?:有|含|是|为|设|建|：|:)))/i,
       undergroundTier,
     );
     if (uHit) return uHit;
@@ -2025,28 +2093,34 @@ function detectWallRingsFromPrompt(
   text: string,
   settlementKind: SettlementKind,
 ): CityWallRingCount | undefined {
+  // Mask negated wall-ring clauses ("不要双重城墙", "没有三重城墙", "并非单城墙")
+  const masked = text.replace(
+    /(?:不要|没有|不设|无|取消|非|并非|不是)(?:任何)?(?:三重|双重|两重|两道|二道|三道|三环|三圈|三层|双层|双环|单重|一道|单)?(?:城墙|外郭城墙)/g,
+    ' ',
+  );
   // 1) Explicit ring count phrases take top priority over inferred mentions
   if (/无城墙|开放式|开放城|不设城墙|没有城墙|敞开式|open\s+city|no\s+walls?|unwalled/i.test(text)) {
     return 0;
   }
-  if (/三重城墙|三道城墙|三环城墙|三圈城墙|三层城墙|triple[\s-]*(?:ring|wall)/i.test(text)) {
+  if (/三重城墙|三道城墙|三环城墙|三圈城墙|三层城墙|three\s+walls?|triple[\s-]*(?:ring|wall)/i.test(masked)) {
     return 3;
   }
   if (
-    /双重城墙|两重城墙|两道城墙|二道城墙|两层城墙|双层城墙|双环城墙|内外双城|double[\s-]*(?:ring|wall)/i.test(
-      text,
+    /双重城墙|两重城墙|两道城墙|二道城墙|两层城墙|双层城墙|双环城墙|内外双城|two\s+walls?|double[\s-]*(?:ring|wall)/i.test(
+      masked,
     )
   ) {
     return 2;
   }
-  if (/单城墙|单重城墙|一道城墙|single[\s-]*wall/i.test(text)) {
+  if (/单城墙|单重城墙|一道城墙|one\s+wall|single[\s-]*wall|walled\s+city/i.test(masked)) {
     return 1;
   }
 
   // 2) Infer ring count from named ring bands
-  const hasOuterMention = /外城|外郭/.test(text) && !/外城(?:平民)?层/.test(text);
-  const hasInnerMention = /内城/.test(text);
-  const hasPalaceRingMention = /宫城|皇城|紫禁城/.test(text);
+  const withoutTierOuter = masked.replace(/外城(?:平民)?层/g, ' ');
+  const hasOuterMention = /外城|外郭/.test(withoutTierOuter);
+  const hasInnerMention = /内城/.test(masked);
+  const hasPalaceRingMention = /宫城|皇城|紫禁城/.test(masked);
 
   if (
     /外郭城墙/.test(text) ||
@@ -2071,20 +2145,69 @@ function detectWallRingsFromPrompt(
 const INLAND_NO_SEA_RE =
   /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i;
 
-function detectMorphologyFromPrompt(
+function detectMorphologyAndSubtypeFromPrompt(
   text: string,
   settlementKind: SettlementKind,
-): CityMorphology | undefined {
+): { morphology?: CityMorphology; morphologySubtype?: CityMorphologySubtype } {
   const isInlandNoSea = INLAND_NO_SEA_RE.test(text);
+  if (
+    /(?:巴黎|奥斯曼|奧斯曼|凡尔赛|凡爾賽|星形广场|星形廣場|凯旋门|凱旋門|巴洛克|林荫大道|林蔭大道|曼萨德|曼薩德|haussmann|baroque|versailles|etoile|boulevard\s+grid)/i.test(
+      text,
+    )
+  ) {
+    return { morphology: 'haussmann_baroque' };
+  }
+  if (
+    /(?:江户|江戶|东京|東京|京都|城下町|天守|皇居|町屋|水堀|神社林|镇守之森|鎮守之森|castletown|castle\s*town|\bedo\b|kyoto|machiya)/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:京都|kyoto|平安京)/i.test(text)
+      ? 'kyoto_basin'
+      : /(?:江户|江戶|东京|東京|皇居|水堀|\bedo\b|tokyo|spiral)/i.test(text)
+        ? 'edo_spiral'
+        : undefined;
+    return { morphology: 'japanese_castletown', ...(subtype ? { morphologySubtype: subtype } : {}) };
+  }
+  if (
+    /(?:苏联|蘇聯|微区|微區|米克罗拉永|米克羅拉永|板楼|板樓|赫鲁晓夫楼|赫魯曉夫樓|公社新村|现代主义住区|mikrorayon|microdistrict|panelki|khrushchyovka|soviet)/i.test(
+      text,
+    )
+  ) {
+    return { morphology: 'soviet_mikrorayon' };
+  }
+  if (
+    /(?:现代都市|現代都市|现代大都会|現代大都會|曼哈顿|曼哈頓|摩天大楼|摩天大樓|摩天楼|摩天樓|中央公园|中央公園|陆家嘴|陸家嘴|萨凡纳|薩凡納|金融城|\bcbd\b|skyscraper|manhattan|modern[\s_-]*metropolis|savannah)/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:曼哈顿|曼哈頓|manhattan)/i.test(text)
+      ? 'manhattan_cliff'
+      : /(?:陆家嘴|陸家嘴|金融城|riverbend|lujiazui)/i.test(text)
+        ? 'riverbend_cbd'
+        : /(?:萨凡纳|薩凡納|细胞广场|細胞廣場|savannah|cellular)/i.test(text)
+          ? 'cellular_squares'
+          : undefined;
+    return { morphology: 'modern_metropolis', ...(subtype ? { morphologySubtype: subtype } : {}) };
+  }
   if (
     /棋盘|长安|唐风|坊市|中轴|对称|纵横大街|仪仗皇城|罗马方城|方城|皇城布局|imperial[\s_-]*grid|grid[\s_-]*city|orthogonal/i.test(
       text,
     )
   ) {
-    return 'imperial_grid';
+    return { morphology: 'imperial_grid' };
   }
-  if (/水城|运河网|纵横运河|威尼斯|运河城|水上都市|河道纵横|canal[\s_-]*venice|venice|canal\s*city/i.test(text)) {
-    return 'canal_venice';
+  if (
+    /水城|运河网|纵横运河|威尼斯|运河城|水上都市|河道纵横|阿姆斯特丹|荷兰|荷蘭|江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|canal[\s_-]*venice|venice|canal\s*city|amsterdam|dutch|jiangnan|wuzhen|suzhou/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:阿姆斯特丹|荷兰|荷蘭|amsterdam|dutch)/i.test(text)
+      ? 'amsterdam_ring'
+      : /(?:江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|jiangnan|wuzhen|suzhou)/i.test(text)
+        ? 'jiangnan_watertown'
+        : undefined;
+    return { morphology: 'canal_venice', ...(subtype ? { morphologySubtype: subtype } : {}) };
   }
   if (
     !isInlandNoSea &&
@@ -2092,50 +2215,55 @@ function detectMorphologyFromPrompt(
       text,
     )
   ) {
-    return 'crescent_harbor';
-  }
-  if (/中世纪|有机古城|欧洲古城|medieval|organic/i.test(text)) {
-    return 'organic_medieval';
+    return { morphology: 'crescent_harbor' };
   }
   if (
-    /穿城河|穿城大河|大河穿城|河心岛|江心洲|江心岛|双岸|临江大都|河都|绕经|引水渠|水渠|拱桥|river[\s_-]*metropolis|river[\s_-]*city/i.test(
+    /穿城河|穿城大河|大河穿城|河心岛|江心洲|江心岛|双岸|临江大都|河都|引水渠|river[\s_-]*metropolis|river[\s_-]*city/i.test(
       text,
     )
   ) {
-    return 'river_metropolis';
+    return { morphology: 'river_metropolis' };
   }
-  if (!isInlandNoSea && settlementKind === 'port') return 'crescent_harbor';
-  return undefined;
+  if (/中世纪|有机古城|欧洲古城|medieval|organic/i.test(text)) {
+    return { morphology: 'organic_medieval' };
+  }
+  if (!isInlandNoSea && settlementKind === 'port') return { morphology: 'crescent_harbor' };
+  return {};
 }
 
 function detectWaterFeatureModeFromPrompt(
   text: string,
   morphology?: CityMorphology,
 ): CityWaterFeatureMode | undefined {
-  const isInlandNoSea = INLAND_NO_SEA_RE.test(text);
-  if (/无水|干旱|沙漠城|旱城|无河|no\s*water/i.test(text)) {
+  // Mask negated clauses ("并非旱城", "没有运河", "无海湾", "no river") before positive water matching
+  const masked = text
+    .replace(/(?:非|并非|不是|不再)(?:旱城|无水|干旱|沙漠城)/g, ' ')
+    .replace(/(?:没有|无|不设|不要|不含|取消|缺乏)(?:任何)?(?:穿城)?(?:大?河|江河|河流|运河|护城河|城壕|海湾|港湾|港口|海港|水系)/g, ' ')
+    .replace(/\b(?:no|without)\s+(?:river|canal|harbor|bay|moat|water)\b/gi, ' ');
+  const isInlandNoSea = INLAND_NO_SEA_RE.test(masked) || /(?:没有|无|不设|不要)(?:海湾|港湾|港口|海港)/.test(text);
+  if (/无水|干旱|沙漠城|旱城|无河|no\s*water/i.test(masked)) {
     return 'none';
   }
-  if (/河心岛|江心洲|江心岛|湖心岛|river[\s_-]*island/i.test(text)) {
+  if (/河心岛|江心洲|江心岛|湖心岛|river[\s_-]*island/i.test(masked)) {
     return 'river_island';
   }
-  if (/纵横运河|运河网|水城|威尼斯|运河交错|canal[\s_-]*network/i.test(text)) {
+  if (/纵横运河|运河网|水城|威尼斯|运河交错|canal[\s_-]*network/i.test(masked)) {
     return 'canal_network';
   }
   if (
     !isInlandNoSea &&
-    /弯月海湾|月牙湾|海湾|临海|海港|港湾|港都|商港|港口|港城|coastal|harbor|bay/i.test(text)
+    /弯月海湾|月牙湾|海湾|临海|海港|港湾|港都|商港|港口|港城|coastal|harbor|bay/i.test(masked)
   ) {
     return 'coastal_harbor';
   }
   if (
-    /穿城大河|穿城河|大河穿城|跨河|河流穿过|绕经|引水渠|水渠|运河|拱桥|石桥|大河|江河|河流|aqueduct|canal|through[\s_-]*river|river/i.test(
-      text,
+    /穿城大河|穿城河|大河穿城|跨河|河流穿过|大河|江河|河流|运河|through[\s_-]*river|river/i.test(
+      masked,
     )
   ) {
     return 'through_river';
   }
-  if (/护城河|城壕|壕沟|moat/i.test(text)) {
+  if (/护城河|城壕|壕沟|moat/i.test(masked)) {
     return 'moat_ring';
   }
   if (/码头|船坞|dock/i.test(text)) {
@@ -2181,31 +2309,35 @@ function extractDistrictsFromPrompt(rawPrompt: string): {
 } {
   const out: string[] = [];
   const districtZones: Record<string, CityUrbanZoneArchetype> = {};
-  const seen = new Set<string>();
-  const push = (raw: string, extraContext?: string) => {
+  const seenNameByKey = new Map<string, string>();
+  const push = (raw: string, extraContext?: string, requireSuffix = false) => {
     const parenMatches = raw.match(/[（(]([^()（）]{1,120})[）)]/g) ?? [];
     const parenDesc = parenMatches.map((p) => p.slice(1, -1).trim()).join(' ');
     const cleaned = raw
       .replace(/^(?:\d+\s*[.、)）]\s*|[一二三四五六七八九十]+\s*[、.．]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)/, '')
       .replace(/[（(][^()（）]{0,120}[）)]/g, '')
-      .replace(/[[【\]]/g, '')
+      .replace(/[[【\]】]/g, '')
       .replace(/\*\*/g, '')
       .replace(/^[「『“"'`\s]+|[」』”"'`。\s：:]+$/g, '')
       .trim();
-    if (cleaned.length < 2 || cleaned.length > 16) return;
+    if (cleaned.length < 2 || cleaned.length > 16 || UNSAFE_KEYS.has(cleaned)) return;
     if (/^(?:总览|概览|简介|说明|地理与水利|核心地标|特殊地点|主要建筑|街道举例|交通|气候)$/.test(cleaned)) {
+      return;
+    }
+    if (requireSuffix && !DISTRICT_CONJUNCTION_LEFT_SUFFIX_RE.test(cleaned)) {
       return;
     }
     const key = cleaned.toLowerCase();
     const combinedDesc = [parenDesc, extraContext ?? ''].filter(Boolean).join(' ');
     const inferred = inferUrbanZoneArchetype(cleaned, combinedDesc);
-    if (seen.has(key)) {
-      if (districtZones[cleaned] === 'residential_middle' && inferred !== 'residential_middle') {
-        districtZones[cleaned] = inferred;
+    const existingName = seenNameByKey.get(key);
+    if (existingName !== undefined) {
+      if (districtZones[existingName] === 'residential_middle' && inferred !== 'residential_middle') {
+        districtZones[existingName] = inferred;
       }
       return;
     }
-    seen.add(key);
+    seenNameByKey.set(key, cleaned);
     out.push(cleaned);
     districtZones[cleaned] = inferred;
   };
@@ -2264,12 +2396,13 @@ function extractDistrictsFromPrompt(rawPrompt: string): {
 
   // 1. Explicit `城区有：...` / `主要街区与环带：...` / `城区：...` / `分设XX区、YY坊与ZZ窟`
   const listFieldRe =
-    /(?:(?:城区有|主要城区|主要街区与环带|主要街区|行政区|街区|分区|城区)\s*[:：]|(?:分设|划分为))\s*([^。\r\n]+)/g;
+    /(?:((?:城区有|主要城区|主要街区与环带|主要街区|行政区|街区|分区|城区)\s*[:：])|(分设|划分为))\s*([^。\r\n]+)/g;
   let m: RegExpExecArray | null;
   while ((m = listFieldRe.exec(rawPrompt)) !== null) {
-    for (const part of splitTextOutsideParens(m[1])) {
+    const requireSuffix = Boolean(m[2]);
+    for (const part of splitTextOutsideParens(m[3])) {
       for (const sub of splitDistrictConjunctions(part)) {
-        push(sub);
+        push(sub, undefined, requireSuffix);
       }
     }
   }
@@ -2349,7 +2482,7 @@ function splitPromptIntoTierClauses(text: string): string[] {
     .filter((s) => s.length > 0);
 
   const tierTransitionRegex =
-    /(?=[，,：:]\s*(?:底层|中层|顶层|一层|二层|三层|四层|五层|六层|七层|1层|2层|3层|4层|5层|6层|7层|1F|2F|3F|4F|5F|6F|7F|B1|上城|下城|上层|下层|地下层|地下暗渠|地下城|地下(?:有|是|为|设|建)|(?:外郭城?|外城区?|中郭|中城区?|内城区?|宫城区?|皇城区?|紫禁城)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))))/gi;
+    /(?=[，,：:]\s*(?:底层|中层|顶层|(?:一层|二层|三层|四层|五层|六层|七层|1层|2层|3层|4层|5层|6层|7层)(?!\s*(?:高|楼|客栈|旅店|酒馆|木屋|石屋|屋|塔|建筑|殿|宫|铺))|1F|2F|3F|4F|5F|6F|7F|B1|上城|下城|上层|下层|地下层|地下暗渠|地下城(?!\s*(?:冒险者|入口|公会|迷宫|副本|攻略|探索))|地下(?:有|是|为|设|建)|(?:外郭城?|外城区?|中郭|中城区?|内城区?|宫城区?|皇城区?|紫禁城)(?=\s*(?:[：:,，]|是|为|有|含|设|建|分布|坐落|包括|包含|内|中|里))))/gi;
 
   const out: string[] = [];
   for (const seg of majorSegments) {
@@ -2392,11 +2525,11 @@ function defaultTierIdForCategoryWhenUnspecified(
 }
 
 const LINEAR_WONDER_SUFFIX_RE =
-  /(?:拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|栈道|天廊|空中长廊|长廊|回廊|运河|水渠|奇观大道|大道|御道|大街|长街|大路)$/;
+  /(?:拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|栈道|天廊|空中长廊|长廊|回廊|奇观大道|大道|御道|大街|长街|大路)$/;
 
 function inferMonumentalStreetStyleFromName(name: string): MonumentalStreetStyle {
   const clean = name.trim();
-  if (/(?:高架桥|空中长廊|天廊|栈道|水渠)$/.test(clean)) return 'viaduct';
+  if (/(?:高架桥|空中长廊|天廊|栈道)$/.test(clean)) return 'viaduct';
   if (/(?:拱桥|大桥|长桥|虹桥|天桥|浮桥|栈桥)$/.test(clean)) return 'monumental_bridge';
   if (/(?:奇观大道|大道|御道)$/.test(clean)) return 'grand_avenue';
   return 'normal';
@@ -2460,7 +2593,7 @@ function extractStreetEndpointsFromText(
 function inferStreetKindFromName(
   name: string,
 ): NonNullable<CityNamedStreetSpec['kind']> {
-  if (/铁道|轨道|铁路|轻轨/.test(name)) return 'rail';
+  if (/\brail(?:way|road)?\b/i.test(name) || /铁道|轨道|铁路|轻轨/.test(name)) return 'rail';
   if (/暗巷|巷|弄|胡同/.test(name)) return 'alley';
   if (/小路|土路|林道|乡道/.test(name)) return 'dirt_path';
   if (
@@ -2476,7 +2609,7 @@ function inferStreetKindFromName(
 }
 
 const STREET_NAME_PATTERN =
-  /([\u4e00-\u9fa5A-Za-z0-9]{1,12}(?:空中长廊|奇观大道|商业大道|商业街|酒馆街|高架桥|拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|栈道|天廊|长廊|回廊|运河|水渠|大道|御道|大街|主街|商街|长街|大路|暗巷|走廊|街|巷|广场|码头))/g;
+  /([\u4e00-\u9fa5A-Za-z0-9]{1,12}(?:空中长廊|奇观大道|商业大道|商业街|酒馆街|高架桥|拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|栈道|天廊|长廊|回廊|大道|御道|大街|主街|商街|长街|大路|暗巷|走廊|街|巷|广场|码头)|[A-Z][A-Za-z0-9']*(?:\s+[A-Z][A-Za-z0-9']*){0,2}\s+(?:Street|Avenue|Road|Lane|Alley|Boulevard|Bridge|Square|Quay|Way))/g;
 
 /* -------------------------------------------------------------------------- */
 /* 4. Public Parser: parseCityBlueprintPrompt                                 */
@@ -2497,7 +2630,7 @@ export function parseCityBlueprintPrompt(
   promptText: string,
   options?: ParseCityBlueprintOptions,
 ): CityBlueprintSpec {
-  const rawPrompt = typeof promptText === 'string' ? promptText.trim() : '';
+  const rawPrompt = typeof promptText === 'string' ? promptText.trim().slice(0, 4000) : '';
   const settlementKind = inferSettlementKindFromPrompt(
     rawPrompt,
     options?.settlementKind,
@@ -2508,7 +2641,8 @@ export function parseCityBlueprintPrompt(
   const tiers: CityTierSpec[] = plan.tiers.map((t) => ({ ...t }));
   const tierMap = new Map<string, CityTierSpec>(tiers.map((t) => [t.id, t]));
 
-  const detectedMorphology = detectMorphologyFromPrompt(rawPrompt, settlementKind);
+  const { morphology: detectedMorphology, morphologySubtype: detectedMorphologySubtype } =
+    detectMorphologyAndSubtypeFromPrompt(rawPrompt, settlementKind);
   const detectedWallRings = detectWallRingsFromPrompt(rawPrompt, settlementKind);
   const detectedWaterMode = detectWaterFeatureModeFromPrompt(rawPrompt, detectedMorphology);
   const detectedCityScale = detectCityScaleFromPrompt(rawPrompt, settlementKind);
@@ -2556,8 +2690,13 @@ export function parseCityBlueprintPrompt(
   const clauses = splitPromptIntoTierClauses(rawPrompt);
   let activeTierId: string | null = null;
   let activeRingHint: CityLandmarkRingHint | undefined;
+  let clauseSearchCursor = 0;
 
   for (const clause of clauses) {
+    const clauseOffset = Math.max(0, rawPrompt.indexOf(clause, clauseSearchCursor));
+    if (rawPrompt.indexOf(clause, clauseSearchCursor) >= 0) {
+      clauseSearchCursor = clauseOffset + clause.length;
+    }
     const tierHit = detectClauseTier(clause, tiers);
     let bodyText = clause.trim();
     if (tierHit) {
@@ -2570,6 +2709,9 @@ export function parseCityBlueprintPrompt(
         }
       }
       bodyText = clause.slice(tierHit.consumedPrefixLength).trim();
+    } else if (/^[。；;\r\n]/.test(clause) || rawPrompt.includes(`。${clause.trim()}`)) {
+      // Reset ring hint at major sentence boundaries so "外城有公会。王宫矗立城心。" never leaks outer ring!
+      activeRingHint = undefined;
     }
 
     const ringHit = detectClauseRingHint(bodyText);
@@ -2580,13 +2722,20 @@ export function parseCityBlueprintPrompt(
 
     if (bodyText.length === 0) continue;
 
-    // Split body into item phrases separated by enumeration punctuation
-    const itemTokens = bodyText
-      .split(/[、，,]|(?:以及|还有|外加|和|与|及)/)
-      .map((t) => t.trim())
+    // Split body into item phrases while protecting proper names ("平和酒馆", "协和医馆") & bridge endpoints ("连接北门与南门的拱桥")
+    const protectedText = bodyText
+      .replace(/(平和|协和|仁和|中和|永和|泰和|太和|共和|致和|和顺|和平)/g, (m) => m.replace(/和/g, '\uE001'))
+      .replace(/(连接|连通|横跨)([^，。；;]{1,12}?)[与和]([^，。；;]{1,12}?)(?:的)/g, '$1$2\uE002$3的');
+    const itemTokens = protectedText
+      .split(/[、，,]|(?:以及|还有|外加|和|与|及)|\s+\b(?:and|&)\b\s+/i)
+      .map((t) => t.replace(/\uE001/g, '和').replace(/\uE002/g, '与').trim())
       .filter((t) => t.length > 0);
 
     for (const rawToken of itemTokens) {
+      // Skip negated landmark/street mentions ("没有运河", "没有皇宫", "无护城河", "no palace")
+      if (/^(?:没有|无|不设|不要|不含|并非|不是|取消|no\s+|without\s+)/i.test(rawToken)) {
+        continue;
+      }
       // Skip pure introductory city-description clauses (e.g. "一座分三层的阶梯奇幻王都", "一座单层海港城")
       if (
         !/(?:有|含|设有|建有|包括|包含|带)/.test(rawToken) &&
@@ -2606,8 +2755,17 @@ export function parseCityBlueprintPrompt(
         STREET_NAME_PATTERN.lastIndex = 0;
         let streetMatch: RegExpExecArray | null;
         while ((streetMatch = STREET_NAME_PATTERN.exec(rawToken)) !== null) {
-          const candidateStreet = cleanExtractedName(streetMatch[1], 16);
+          const rawMatchedStreet = streetMatch[1];
+          const posSplit = /^(.*?(?:坐落于?|位于|矗立于?|紧邻|建于|设于|就在|旁边的?|附近的?|沿))(?!$)(.+)$/.exec(
+            rawMatchedStreet,
+          );
+          const candidateStreet = cleanExtractedName(posSplit ? posSplit[2] : rawMatchedStreet, 16);
           if (candidateStreet.length < 2) continue;
+          const precededByLandmark =
+            Boolean(posSplit?.[1]) &&
+            LANDMARK_KEYWORD_RULES.some((r) =>
+              r.keywords.some((kw) => posSplit![1].toLowerCase().includes(kw.toLowerCase())),
+            );
           // Skip generic bare suffix words
           if (
             /^(?:街|巷|大道|大街|长街|大路|御道|广场|码头|走廊|长廊|回廊|天廊|拱桥|大桥|长桥|天桥|虹桥|浮桥|栈桥|高架桥|栈道|运河|水渠)$/.test(
@@ -2622,11 +2780,12 @@ export function parseCityBlueprintPrompt(
           const stStyle = inferMonumentalStreetStyleFromName(candidateStreet);
           const stWidthMeters = inferStreetWidthMetersFromStyle(candidateStreet, stStyle);
           const stKind = inferStreetKindFromName(candidateStreet);
-          // Look up endpoint clues in the surrounding sentence so splitting on "与" never loses "连接A与B"
-          const localCtxIdx = rawPrompt.indexOf(candidateStreet);
+          // Look up endpoint clues in the surrounding sentence from the current clause offset
+          const localCtxIdx = rawPrompt.indexOf(candidateStreet, clauseOffset);
+          const fallbackCtxIdx = localCtxIdx >= 0 ? localCtxIdx : rawPrompt.indexOf(candidateStreet);
           const localCtx =
-            localCtxIdx >= 0
-              ? rawPrompt.slice(localCtxIdx, localCtxIdx + candidateStreet.length + 72).split(/[。；;\r\n]/)[0] ?? ''
+            fallbackCtxIdx >= 0
+              ? rawPrompt.slice(fallbackCtxIdx, fallbackCtxIdx + candidateStreet.length + 72).split(/[。；;\r\n]/)[0] ?? ''
               : clause;
           const endpoints = extractStreetEndpointsFromText(localCtx);
           const key = `${streetTierId}::${candidateStreet}`;
@@ -2663,11 +2822,20 @@ export function parseCityBlueprintPrompt(
               }
             }
           }
-          // If the token is a street/linear wonder, don't also create a building landmark
+          // Do NOT skip landmark extraction when a landmark sits along/after the street/bridge ("星辉大道上的王宫", "白银大道商会")
+          const afterStreet = rawToken.slice(streetMatch.index + streetMatch[0].length);
+          const followedByLandmark =
+            afterStreet.trim().length > 0 &&
+            /(?:旁|上|边|里|口|畔|端|头|侧|外|内)?\s*(?:的)?\s*[^\s]{1,12}$/.test(afterStreet) &&
+            LANDMARK_KEYWORD_RULES.some((r) =>
+              r.keywords.some((kw) => afterStreet.toLowerCase().includes(kw.toLowerCase())),
+            );
           if (
-            LINEAR_WONDER_SUFFIX_RE.test(candidateStreet) ||
-            (rawToken.endsWith(streetMatch[1]) &&
-              !/[一二两三四五六七八九十\d]+\s*(?:家|座|间|栋|所|个)/.test(rawToken))
+            !followedByLandmark &&
+            !precededByLandmark &&
+            (LINEAR_WONDER_SUFFIX_RE.test(candidateStreet) ||
+              (rawToken.endsWith(streetMatch[1]) &&
+                !/[一二两三四五六七八九十\d]+\s*(?:家|座|间|栋|所|个)/.test(rawToken)))
           ) {
             matchedAsStreet = true;
           }
@@ -2686,9 +2854,22 @@ export function parseCityBlueprintPrompt(
       } | null = null;
 
       const lowerToken = rawToken.toLowerCase();
+      // Filter common character-biography / title false positives ("大殿下", "大学士", "圣殿骑士", "铁匠之子")
+      const bioFilteredToken = lowerToken.replace(
+        /(?:大殿下|大学士|圣殿骑士|铁匠之子|市场价|曾在[^，。]{0,6}(?:任职|担任|当差))/g,
+        (m) => ' '.repeat(m.length),
+      );
       for (const rule of LANDMARK_KEYWORD_RULES) {
         for (const kw of rule.keywords) {
-          const idx = lowerToken.indexOf(kw.toLowerCase());
+          const kwLower = kw.toLowerCase();
+          let idx = -1;
+          if (/^[a-z0-9\s-]+$/.test(kwLower)) {
+            const escaped = kwLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const m = new RegExp(`\\b${escaped}\\b`, 'i').exec(bioFilteredToken);
+            if (m) idx = m.index;
+          } else {
+            idx = bioFilteredToken.indexOf(kwLower);
+          }
           if (idx >= 0) {
             if (
               !bestRule ||
@@ -2703,9 +2884,9 @@ export function parseCityBlueprintPrompt(
 
       if (!bestRule) continue;
 
-      // Detect quantity modifier preceding the keyword
+      // Detect quantity modifier preceding the keyword (reject ordinals like "第2神殿"!)
       const prefixText = rawToken.slice(0, bestRule.matchIdx);
-      const qtyMatch = /([一二两俩三四五六七八九十\d]+)\s*(?:家|座|间|处|栋|所|个|片)?\s*$/.exec(
+      const qtyMatch = /(?<!第)([一二两俩三四五六七八九十百千万\d]+)\s*(?:家|座|间|处|栋|所|个|片)?\s*$/.exec(
         prefixText,
       );
       const count = qtyMatch ? parseChineseOrArabicCount(qtyMatch[1]) : 1;
@@ -2734,15 +2915,21 @@ export function parseCityBlueprintPrompt(
           });
         }
       } else {
-        // Keep the user's bespoke custom name (e.g. "星辉王宫", "炼金术师公会", "齿轮工坊")
+        // Keep the user's bespoke custom name + preserve trailing compass modifier ("皇宫在城北高台" -> "城北皇宫")
         const rawCandidate = cleanExtractedName(
           rawToken.slice(0, bestRule.matchIdx + bestRule.keyword.length),
           14,
         );
-        const preferredName =
+        const tailText = rawToken.slice(bestRule.matchIdx + bestRule.keyword.length);
+        const compassTail = /(?:在|位于|坐落于|踞于)?\s*(城[北南东西]|北岸|南岸|东岸|西岸|东北|西北|东南|西南)/.exec(tailText);
+        const baseName =
           rawCandidate.length >= bestRule.keyword.length
             ? rawCandidate
             : bestRule.keyword;
+        const preferredName =
+          compassTail && !/[北南东西]/.test(baseName)
+            ? `${compassTail[1]}${baseName}`.slice(0, 14)
+            : baseName;
         const finalName = pickDistinctPoolName(bestRule.category, preferredName);
         landmarks.push({
           id: `lm_${lmSeq++}`,
@@ -2844,6 +3031,7 @@ export function parseCityBlueprintPrompt(
       settlementKind,
       stackMode: plan.stackMode,
       ...(detectedMorphology !== undefined ? { morphology: detectedMorphology } : {}),
+      ...(detectedMorphologySubtype !== undefined ? { morphologySubtype: detectedMorphologySubtype } : {}),
       ...(detectedWallRings !== undefined ? { wallRings: detectedWallRings } : {}),
       ...(detectedWaterMode !== undefined ? { waterFeatureMode: detectedWaterMode } : {}),
       ...(detectedCityScale !== undefined ? { cityScale: detectedCityScale } : {}),
@@ -2909,9 +3097,13 @@ export function normalizeCityBlueprintSpec(
       typeof item.zIndex === 'number' && Number.isFinite(item.zIndex)
         ? Math.max(-2, Math.min(6, Math.round(item.zIndex)))
         : i;
-    const baseId =
+    const cleanedTierId =
       typeof item.id === 'string' && item.id.trim().length > 0
-        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || defaultTierIdForZ(rawZ)
+        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
+        : '';
+    const baseId =
+      cleanedTierId && !UNSAFE_KEYS.has(cleanedTierId)
+        ? cleanedTierId
         : defaultTierIdForZ(rawZ);
     let tierId = baseId;
     let suffix = 2;
@@ -2990,14 +3182,31 @@ export function normalizeCityBlueprintSpec(
     stackMode = 'single';
   }
 
-  // Sort tiers by zIndex ascending and ensure distinct zIndex integers
+  // Sort tiers by zIndex ascending and ensure distinct zIndex integers clamped to [-2, 6]
   tentativeTiers.sort((a, b) => a.zIndex - b.zIndex || a.id.localeCompare(b.id));
   const usedZ = new Set<number>();
   for (const tier of tentativeTiers) {
-    while (usedZ.has(tier.zIndex)) {
-      tier.zIndex += 1;
+    let z = Math.max(-2, Math.min(6, tier.zIndex));
+    if (usedZ.has(z)) {
+      let placed = false;
+      for (let cand = z + 1; cand <= 6; cand += 1) {
+        if (!usedZ.has(cand)) {
+          z = cand;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        for (let cand = z - 1; cand >= -2; cand -= 1) {
+          if (!usedZ.has(cand)) {
+            z = cand;
+            break;
+          }
+        }
+      }
     }
-    usedZ.add(tier.zIndex);
+    tier.zIndex = z;
+    usedZ.add(z);
   }
   tentativeTiers.sort((a, b) => a.zIndex - b.zIndex);
 
@@ -3035,13 +3244,15 @@ export function normalizeCityBlueprintSpec(
       if (byCode) return byCode;
       const byLbl = tierByLabel.get(lower);
       if (byLbl) return byLbl;
-      // Fuzzy match (e.g. "2f" -> "floor-2f")
-      for (const t of tiers) {
-        if (
-          t.id.toLowerCase().includes(lower) ||
-          t.label.toLowerCase().includes(lower)
-        ) {
-          return t.id;
+      // Fuzzy match ONLY when input is non-trivial (>= 2 chars) so "", "1", "f" never match "floor-b1"!
+      if (lower.length >= 2) {
+        for (const t of tiers) {
+          if (
+            t.id.toLowerCase().includes(lower) ||
+            t.label.toLowerCase().includes(lower)
+          ) {
+            return t.id;
+          }
         }
       }
     }
@@ -3072,10 +3283,12 @@ export function normalizeCityBlueprintSpec(
         : 'custom';
     const meta = CITY_LANDMARK_CATEGORY_META[category];
 
-    const baseId =
+    const cleanedLmId =
       typeof item.id === 'string' && item.id.trim().length > 0
-        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || `lm_${i + 1}`
-        : `lm_${i + 1}`;
+        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : '';
+    const baseId =
+      cleanedLmId && !UNSAFE_KEYS.has(cleanedLmId) ? cleanedLmId : `lm_${i + 1}`;
     let id = baseId;
     let suffix = 2;
     while (usedLandmarkIds.has(id)) {
@@ -3135,10 +3348,12 @@ export function normalizeCityBlueprintSpec(
     if (seenStreetNamePerTier.has(dedupKey)) continue;
     seenStreetNamePerTier.add(dedupKey);
 
-    const baseId =
+    const cleanedStId =
       typeof item.id === 'string' && item.id.trim().length > 0
-        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || `nst_${i + 1}`
-        : `nst_${i + 1}`;
+        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : '';
+    const baseId =
+      cleanedStId && !UNSAFE_KEYS.has(cleanedStId) ? cleanedStId : `nst_${i + 1}`;
     let id = baseId;
     let suffix = 2;
     while (usedStreetIds.has(id)) {
@@ -3205,6 +3420,11 @@ export function normalizeCityBlueprintSpec(
     typeof rec.morphology === 'string' && VALID_MORPHOLOGY_SET.has(rec.morphology)
       ? (rec.morphology as CityMorphology)
       : undefined;
+  const morphologySubtype: CityMorphologySubtype | undefined =
+    typeof rec.morphologySubtype === 'string' &&
+    VALID_MORPHOLOGY_SUBTYPE_SET.has(rec.morphologySubtype as CityMorphologySubtype)
+      ? (rec.morphologySubtype as CityMorphologySubtype)
+      : undefined;
   let wallRings: CityWallRingCount | undefined;
   if (typeof rec.wallRings === 'number' && Number.isFinite(rec.wallRings)) {
     const clampedRings = Math.max(0, Math.min(3, Math.round(rec.wallRings)));
@@ -3247,19 +3467,24 @@ export function normalizeCityBlueprintSpec(
 
   let districtZones: Record<string, CityUrbanZoneArchetype> | undefined;
   const rawZones = isRecord(rec.districtZones) ? rec.districtZones : null;
-  const promptExtractedZones = rawPrompt ? extractDistrictsFromPrompt(rawPrompt).districtZones : {};
   const normalizedZones: Record<string, CityUrbanZoneArchetype> = {};
   if (rawZones) {
+    let count = 0;
     for (const [k, v] of Object.entries(rawZones)) {
+      if (count >= 32) break;
       if (UNSAFE_KEYS.has(k)) continue;
       const cleanK = k.trim().slice(0, 24);
-      if (cleanK.length < 2) continue;
+      if (cleanK.length < 2 || UNSAFE_KEYS.has(cleanK)) continue;
       if (typeof v === 'string' && VALID_URBAN_ZONE_ARCHETYPE_SET.has(v)) {
         normalizedZones[cleanK] = v as CityUrbanZoneArchetype;
+        count += 1;
       }
     }
   }
   if (districts) {
+    const missingFromZones = districts.some((d) => !normalizedZones[d]);
+    const promptExtractedZones =
+      missingFromZones && rawPrompt ? extractDistrictsFromPrompt(rawPrompt).districtZones : {};
     for (const d of districts) {
       if (!normalizedZones[d]) {
         normalizedZones[d] = promptExtractedZones[d] ?? inferUrbanZoneArchetype(d);
@@ -3275,6 +3500,7 @@ export function normalizeCityBlueprintSpec(
     ...(rawSettlementKind !== undefined ? { settlementKind: rawSettlementKind } : {}),
     stackMode,
     ...(morphology !== undefined ? { morphology } : {}),
+    ...(morphologySubtype !== undefined ? { morphologySubtype } : {}),
     ...(wallRings !== undefined ? { wallRings } : {}),
     ...(waterFeatureMode !== undefined ? { waterFeatureMode } : {}),
     ...(cityScale !== undefined ? { cityScale } : {}),

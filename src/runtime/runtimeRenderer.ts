@@ -44,59 +44,94 @@ import {
   pointInPolygonWithHoles,
 } from '../engine/geometry';
 import { signedRingArea } from '../engine/polygonBoolean';
+import { slicePolylineByArcLength } from '../bridge/evaluator';
+import { drawBackdropToContext } from '../renderer/backdropRenderer';
+import {
+  renderGeographyBaseToContext,
+  renderWaterAndCoastlinesToContext,
+  type CanvasSafeInsets,
+} from '../renderer/canvasRenderer';
 import {
   buildAirLaneGeometry,
   computeRouteScaleComp,
-  computeScaleBarMetrics,
   drawAirLaneStroke,
-  drawBackdropToContext,
-  drawBoundaryAnchors,
-  drawCompassRose,
-  drawFeatureSymbols,
-  drawMapFrameAndVignette,
   drawRailwayStroke,
-  drawRiverLabels,
   drawRoadStroke,
-  drawScaleBar,
   drawSeaLaneStroke,
-  drawSettlementIcon,
-  getLabelLetterSpacing,
-  getStreetLayoutPalette,
-  getVisibleWorldBounds,
-  getZoomLodTier,
-  layoutVisibleLabels,
   offsetPolyline,
-  renderGeographyBaseToContext,
-  renderWaterAndCoastlinesToContext,
-  resolveLabelFontFamily,
   sampleRouteAlongArc,
   smoothRoutePolyline,
-  ZOOM_LOD_THRESHOLDS,
-  type CanvasSafeInsets,
+} from '../renderer/drawRoutes';
+import { getStreetLayoutPalette } from '../renderer/drawStreetLayout';
+import {
+  drawBoundaryAnchors,
+  drawCompassRose,
+  drawMapFrameAndVignette,
+  drawRiverLabels,
+  drawScaleBar,
+  drawSettlementIcon,
+} from '../renderer/drawSymbols';
+import {
+  getLabelLetterSpacing,
+  layoutVisibleLabels,
   type PositionedLabel,
+} from '../renderer/labels';
+import {
+  buildReliefStampLayout,
+  drawReliefStampsCanvas,
+  shouldRenderReliefStamps,
+} from '../renderer/reliefStamps';
+import { resolveLabelFontFamily } from '../renderer/renderShared';
+import {
+  computeScaleBarMetrics,
+  getVisibleWorldBounds,
+  getZoomLodTier,
+  ZOOM_LOD_THRESHOLDS,
   type ZoomLodTier,
-} from '../renderer';
+} from '../renderer/viewport';
+import type { BackdropImageConfig } from '../schema/atlas';
+import type {
+  RenderScene,
+  RenderedLabel,
+  ThemeTokens,
+  ViewportTransform,
+} from '../schema/engine-contract';
 import {
   ALL_SETTLEMENT_KINDS,
-  createDefaultLayerVisibility,
-  type BackdropImageConfig,
   type BBox,
   type LayerVisibility,
   type MapScaleUnit,
-  type RenderScene,
-  type RenderedLabel,
   type SettlementEntity,
   type SettlementKind,
   type ThemeId,
-  type ThemeTokens,
   type Vec2,
-  type ViewportTransform,
-} from '../schema';
+} from '../schema/types';
 import {
   DARK_TACTICAL_THEME,
   PARCHMENT_FANTASY_THEME,
   THEMES,
 } from '../themes';
+
+function createRuntimeDefaultLayerVisibility(): LayerVisibility {
+  return {
+    terrain: true,
+    biomes: true,
+    water: true,
+    realms: true,
+    provinces: true,
+    routes: true,
+    settlements: true,
+    labels: true,
+    annotations: true,
+    grid: false,
+    decorations: true,
+    contours: true,
+    hypsometric: true,
+    vegetation: true,
+    farmland: true,
+    reliefStamps: true,
+  };
+}
 
 /* -------------------------------------------------------------------------- */
 /* 1. Public Types                                                            */
@@ -146,6 +181,12 @@ export interface RuntimeRenderOptions {
   safeInsets?: CanvasSafeInsets;
   /** Draft waypoints while drawing a route proposal interactively. */
   draftRoutePoints?: readonly [number, number][];
+  /** Active Z-layer mode for Studio parity ('surface' | 'bathymetry' etc.). */
+  activeZLayerId?: string;
+  /** When false (default), blocks remote http(s):// backdrop URLs for offline privacy (SEC-01). */
+  allowRemoteBackdrop?: boolean;
+  /** Optional overrides for Studio terrain sub-layers ('contours', 'hypsometric', 'reliefStamps', 'vegetation'). */
+  staticLayerOverrides?: Partial<Pick<LayerVisibility, 'contours' | 'hypsometric' | 'reliefStamps' | 'vegetation' | 'farmland'>>;
 }
 
 export interface RuntimeRendererStats {
@@ -191,25 +232,38 @@ export interface RuntimeIncrementalGeometrySlots {
   stylePreset?: ThemeId;
 }
 
-const SAFE_BACKDROP_URL_REGEX =
-  /^(?:data:image\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+|blob:[^\s]+|https?:\/\/[^\s]+|\/(?!\/)[^\s]*|\.\.?\/[^\s]*)$/i;
+const SAFE_LOCAL_BACKDROP_URL_REGEX =
+  /^(?:data:image\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+|blob:[^\s]+|\/(?!\/)[^\s]*|\.\.?\/[^\s]*)$/i;
+const SAFE_REMOTE_BACKDROP_URL_REGEX = /^https?:\/\/[^\s]+$/i;
 
 /**
- * Validates that a runtime backdrop URL is a safe image source (blocks `javascript:`, `data:text/html`, etc.).
+ * Validates that a runtime backdrop URL is a safe image source (blocks `javascript:`,
+ * `data:text/html`, protocol-relative `//`, and remote `http(s)://` unless opted in).
  */
-export function isSafeRuntimeBackdropUrl(url: unknown): url is string {
+export function isSafeRuntimeBackdropUrl(
+  url: unknown,
+  allowRemoteBackdrop = false,
+): url is string {
   if (typeof url !== 'string') return false;
   const trimmed = url.trim();
   if (!trimmed || trimmed.length > 25_000_000) return false;
-  if (/^\s*(?:javascript|vbscript|data:text\/html)/i.test(trimmed)) return false;
-  return SAFE_BACKDROP_URL_REGEX.test(trimmed);
+  if (/^\s*(?:javascript|vbscript|data:text\/html|data:image\/svg\+xml|\/\/)/i.test(trimmed)) {
+    return false;
+  }
+  if (SAFE_LOCAL_BACKDROP_URL_REGEX.test(trimmed)) {
+    return true;
+  }
+  return allowRemoteBackdrop && SAFE_REMOTE_BACKDROP_URL_REGEX.test(trimmed);
 }
 
 /**
  * Safely reads optional incremental slots (`backdropImage`, `bathymetry`, `stylePreset`)
  * from `BaseMapDocument.geometry` without touching `src/bridge/**`.
  */
-export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrementalGeometrySlots {
+export function extractRuntimeGeometrySlots(
+  geometry: unknown,
+  allowRemoteBackdrop = false,
+): RuntimeIncrementalGeometrySlots {
   if (!geometry || typeof geometry !== 'object' || Array.isArray(geometry)) {
     return {};
   }
@@ -237,7 +291,9 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
     const imgRec = rawBackdrop as Record<string, unknown>;
     const w = typeof imgRec.width === 'number' && imgRec.width > 0 ? imgRec.width : 0;
     const h = typeof imgRec.height === 'number' && imgRec.height > 0 ? imgRec.height : 0;
-    const safeUrl = isSafeRuntimeBackdropUrl(imgRec.url) ? imgRec.url.trim() : undefined;
+    const safeUrl = isSafeRuntimeBackdropUrl(imgRec.url, allowRemoteBackdrop)
+      ? imgRec.url.trim()
+      : undefined;
     const rawBounds = imgRec.bounds;
     const bounds: BBox | undefined =
       Array.isArray(rawBounds) &&
@@ -269,9 +325,9 @@ export function extractRuntimeGeometrySlots(geometry: unknown): RuntimeIncrement
     const docBackdrop = geometry.document?.view?.backdrop;
     if (docBackdrop) {
       const asset = geometry.document.assets?.[docBackdrop.assetId];
-      const candidateUrl = isSafeRuntimeBackdropUrl(docBackdrop.previewUrl)
+      const candidateUrl = isSafeRuntimeBackdropUrl(docBackdrop.previewUrl, allowRemoteBackdrop)
         ? docBackdrop.previewUrl.trim()
-        : isSafeRuntimeBackdropUrl(asset?.dataUrl)
+        : isSafeRuntimeBackdropUrl(asset?.dataUrl, allowRemoteBackdrop)
           ? asset.dataUrl.trim()
           : undefined;
       if (candidateUrl) {
@@ -486,6 +542,125 @@ function deterministicHash(str: string): number {
 /* 3. Layer 0 External Base Map Fallback Painter (geometry: null / unknown)   */
 /* -------------------------------------------------------------------------- */
 
+function computeSyntheticLandmassRings(baseMap: BaseMapDocument): [number, number][][] {
+  const { width, height } = baseMap.bounds;
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const seed = deterministicHash(`${baseMap.mapId}::${baseMap.worldKey ?? 'main'}`);
+  const padX = Math.min(72, width * 0.055);
+  const padY = Math.min(58, height * 0.068);
+  const baseRx = Math.max(80, width * 0.5 - padX);
+  const baseRy = Math.max(60, height * 0.5 - padY);
+
+  // Main multi-lobe organic continent (bays, peninsulas, jagged fjords — not a smooth oval)
+  const mainSteps = 84;
+  const mainRing: [number, number][] = [];
+  for (let i = 0; i < mainSteps; i += 1) {
+    const theta = (i / mainSteps) * Math.PI * 2;
+    const p1 = (seed % 17) * 0.37;
+    const p2 = (seed % 29) * 0.21;
+    const p3 = (seed % 11) * 0.53;
+    const lobe =
+      0.86 +
+      0.11 * Math.sin(theta * 2 + p1) +
+      0.08 * Math.cos(theta * 3 - p2) +
+      0.055 * Math.sin(theta * 5 + p3) +
+      0.028 * Math.cos(theta * 7 - p1 * 1.4) +
+      0.018 * Math.sin(theta * 11 + p2 * 2.1);
+    const bayCarve = Math.sin(theta - 1.15) > 0.72 ? 0.84 : 1.0;
+    const eastBay = Math.cos(theta + 0.35) > 0.78 ? 0.88 : 1.0;
+    const rFactor = lobe * bayCarve * eastBay;
+    mainRing.push([cx + Math.cos(theta) * baseRx * rFactor, cy + Math.sin(theta) * baseRy * rFactor]);
+  }
+
+  // Deterministic satellite islands tucked into coastal margins
+  const rings: [number, number][][] = [mainRing];
+  const islandSpecs: Array<{ ox: number; oy: number; rx: number; ry: number; phase: number }> = [
+    { ox: -0.39, oy: 0.28, rx: 0.068, ry: 0.048, phase: 0.6 },
+    { ox: 0.4, oy: -0.26, rx: 0.056, ry: 0.042, phase: 1.9 },
+    { ox: 0.36, oy: 0.34, rx: 0.044, ry: 0.032, phase: 3.1 },
+  ];
+  for (let k = 0; k < islandSpecs.length; k += 1) {
+    const sp = islandSpecs[k];
+    const icx = cx + width * sp.ox;
+    const icy = cy + height * sp.oy;
+    const irx = width * sp.rx;
+    const iry = height * sp.ry;
+    const iRing: [number, number][] = [];
+    const isteps = 28;
+    for (let i = 0; i < isteps; i += 1) {
+      const a = (i / isteps) * Math.PI * 2;
+      const w = 1 + 0.14 * Math.sin(a * 3 + sp.phase + (seed % 7)) + 0.08 * Math.cos(a * 5 - sp.phase);
+      iRing.push([icx + Math.cos(a) * irx * w, icy + Math.sin(a) * iry * w]);
+    }
+    rings.push(iRing);
+  }
+  return rings;
+}
+
+function traceSyntheticLandmassPaths(
+  ctx: CanvasRenderingContext2D,
+  rings: readonly [number, number][][],
+): void {
+  ctx.beginPath();
+  for (let r = 0; r < rings.length; r += 1) {
+    traceRing(ctx, rings[r]);
+  }
+}
+
+function resolveSyntheticOceanPalette(theme: ThemeTokens): {
+  shelf: string;
+  slope: string;
+  abyss: string;
+  river: string;
+} {
+  if (theme.isDark) {
+    return { shelf: '#0e293b', slope: '#0a1e2d', abyss: '#06131e', river: '#228be6' };
+  }
+  if (theme.id === 'modern-atlas') {
+    return { shelf: '#d8eefa', slope: '#a8d5ee', abyss: '#72b2d8', river: '#4a94c4' };
+  }
+  return { shelf: '#d4dfda', slope: '#bacac6', abyss: '#9eb2b0', river: '#7a9ca3' };
+}
+
+function resolveSyntheticTerrainPalette(theme: ThemeTokens): {
+  swatches: string[];
+  contour: string;
+  hillStroke: string;
+  forestFill: string;
+  forestStroke: string;
+  peakHighlight: string;
+} {
+  if (theme.isDark) {
+    return {
+      swatches: ['#18222b', '#212d38', '#2c3946', '#213338', '#263442'],
+      contour: '#475569',
+      hillStroke: '#64748b',
+      forestFill: '#1e3a34',
+      forestStroke: '#385f54',
+      peakHighlight: '#7c93a8',
+    };
+  }
+  if (theme.id === 'modern-atlas') {
+    return {
+      swatches: ['#dce8d5', '#ece5c4', '#dfc39d', '#cde0c8', '#d5e4cb'],
+      contour: '#94a3b8',
+      hillStroke: '#7f8fa4',
+      forestFill: '#9fc19a',
+      forestStroke: '#658c64',
+      peakHighlight: '#f8fafc',
+    };
+  }
+  return {
+    swatches: ['#e7dfc6', '#d7c9a5', '#c2aa82', '#dad3b8', '#cfc19e'],
+    contour: '#8d7354',
+    hillStroke: '#735a3d',
+    forestFill: '#9ea882',
+    forestStroke: '#6b7552',
+    peakHighlight: '#f3e7d3',
+  };
+}
+
 function renderSyntheticBaseMapToContext(
   ctx: CanvasRenderingContext2D,
   baseMap: BaseMapDocument,
@@ -493,26 +668,31 @@ function renderSyntheticBaseMapToContext(
   theme: ThemeTokens,
   mask: WorldMapLayerMask,
   grainTile: HTMLCanvasElement | null,
+  zLayerMode: 'surface' | 'bathymetry' = 'surface',
 ): void {
   const { width, height } = baseMap.bounds;
-
-  // 1. Ocean backdrop gradient
-  ctx.fillStyle = theme.ocean.deep;
-  ctx.fillRect(0, 0, width, height);
-
-  ctx.save();
   const cx = width * 0.5;
   const cy = height * 0.5;
-  const rx = Math.max(1, width * 0.54);
-  const ry = Math.max(1, height * 0.54);
+  const isBathymetry = zLayerMode === 'bathymetry';
+  const oceanPal = isBathymetry
+    ? { shelf: '#1e6b9c', slope: '#0e3c62', abyss: '#061525', river: '#7dd3fc' }
+    : resolveSyntheticOceanPalette(theme);
+  const terrPal = resolveSyntheticTerrainPalette(theme);
+  const rings = computeSyntheticLandmassRings(baseMap);
+
+  // 1. Seamless radial ocean shelf glow (transparent outer edge — ZERO rectangular bounding box!)
+  ctx.save();
+  const rx = Math.max(1, width * 0.62);
+  const ry = Math.max(1, height * 0.62);
   ctx.translate(cx, cy);
   ctx.scale(rx, ry);
-  const grad = ctx.createRadialGradient(0, 0, 0.08, 0, 0, 0.96);
-  grad.addColorStop(0, theme.ocean.shallow);
-  grad.addColorStop(0.55, theme.ocean.mid);
-  grad.addColorStop(1, theme.ocean.deep);
+  const grad = ctx.createRadialGradient(0, 0, 0.14, 0, 0, 1.0);
+  grad.addColorStop(0, oceanPal.shelf);
+  grad.addColorStop(0.55, oceanPal.slope);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalAlpha = isBathymetry ? 0.92 : 0.85;
   ctx.fillStyle = grad;
-  ctx.fillRect(-1.1, -1.1, 2.2, 2.2);
+  ctx.fillRect(-1.2, -1.2, 2.4, 2.4);
   ctx.restore();
 
   // 2. Landmass & Region Polygons
@@ -523,103 +703,301 @@ function renderSyntheticBaseMapToContext(
       return lower === 'ocean' || lower === 'sea' || lower === 'water' || lower === 'void';
     });
   };
+  const hasTag = (tags: readonly string[] | undefined, needles: readonly string[]): boolean =>
+    Boolean(tags?.some((t) => needles.includes(t.toLowerCase())));
 
   if (mask.terrain) {
-    const padX = Math.min(48, width * 0.035);
-    const padY = Math.min(40, height * 0.04);
-
-    // Build an organic continent frame inset from canvas bounds so coastal ripples shine
-    const drawContinentSilhouette = (): void => {
-      const steps = 64;
-      const seed = deterministicHash(`${baseMap.mapId}::${baseMap.worldKey ?? 'main'}`);
-      ctx.beginPath();
-      for (let i = 0; i <= steps; i += 1) {
-        const theta = (i / steps) * Math.PI * 2;
-        const wobble =
-          1 +
-          0.038 * Math.sin(theta * 3 + (seed % 17)) +
-          0.022 * Math.cos(theta * 5 + (seed % 29)) +
-          0.014 * Math.sin(theta * 9 + (seed % 11));
-        const px = cx + Math.cos(theta) * (width * 0.5 - padX) * wobble;
-        const py = cy + Math.sin(theta) * (height * 0.5 - padY) * wobble;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-    };
-
-    // Coastal ripple rings around continent
+    // Bathymetry concentric shelf halos & isobaths around continent & islands
     ctx.save();
-    drawContinentSilhouette();
-    ctx.strokeStyle = theme.ocean.shallow;
-    ctx.globalAlpha = theme.isDark ? 0.28 : 0.45;
-    ctx.lineWidth = 24;
-    ctx.stroke();
-    ctx.strokeStyle = theme.ocean.coastRipple;
-    ctx.globalAlpha = theme.isDark ? 0.25 : 0.3;
-    ctx.lineWidth = 10;
-    ctx.stroke();
+    traceSyntheticLandmassPaths(ctx, rings);
+    ctx.lineJoin = 'round';
+    if (isBathymetry) {
+      // Vivid multi-tier isobath rings in seabed专题视图
+      ctx.strokeStyle = '#0e3454';
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 110;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#14537c';
+      ctx.globalAlpha = 0.78;
+      ctx.lineWidth = 64;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#257fb2';
+      ctx.globalAlpha = 0.82;
+      ctx.lineWidth = 28;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.globalAlpha = 0.45;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([8, 6]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else {
+      ctx.strokeStyle = oceanPal.slope;
+      ctx.globalAlpha = theme.isDark ? 0.52 : 0.56;
+      ctx.lineWidth = 48;
+      ctx.stroke();
+
+      ctx.strokeStyle = oceanPal.shelf;
+      ctx.globalAlpha = theme.isDark ? 0.52 : 0.7;
+      ctx.lineWidth = 22;
+      ctx.stroke();
+
+      ctx.strokeStyle = theme.ocean.coastRipple;
+      ctx.globalAlpha = theme.isDark ? 0.3 : 0.34;
+      ctx.lineWidth = 7;
+      ctx.stroke();
+
+      ctx.strokeStyle = theme.isDark ? '#38bdf8' : oceanPal.river;
+      ctx.globalAlpha = theme.isDark ? 0.16 : 0.24;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([7, 7]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
     ctx.restore();
 
-    // Fill landmass interior
+    if (isBathymetry) {
+      // Dedicated bathymetry view: recessed translucent landmass silhouette + ocean depth labels
+      ctx.save();
+      traceSyntheticLandmassPaths(ctx, rings);
+      ctx.fillStyle = '#0e1726';
+      ctx.globalAlpha = 0.72;
+      ctx.fill();
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+
+      // Subtle curved abyssal trench line across south ocean margin
+      ctx.save();
+      const trenchPts: [number, number][] = [
+        [width * 0.08, height * 0.88],
+        [width * 0.32, height * 0.94],
+        [width * 0.62, height * 0.92],
+        [width * 0.88, height * 0.85],
+      ];
+      ctx.strokeStyle = '#020b14';
+      ctx.lineWidth = 26;
+      ctx.lineCap = 'round';
+      ctx.globalAlpha = 0.7;
+      tracePolyline(ctx, trenchPts);
+      ctx.stroke();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([5, 7]);
+      ctx.globalAlpha = 0.55;
+      tracePolyline(ctx, trenchPts);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Isobath numeric depth readouts around coastal margins
+      ctx.save();
+      ctx.font = `600 12px ${theme.typography.sansFamily}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#bae6fd';
+      ctx.globalAlpha = 0.88;
+      const depthLabels: Array<[number, number, string]> = [
+        [width * 0.12, height * 0.24, '-1500m'],
+        [width * 0.88, height * 0.18, '-1200m'],
+        [width * 0.14, height * 0.84, '-3800m 深海'],
+        [width * 0.52, height * 0.92, '-4200m 海沟'],
+        [width * 0.82, height * 0.82, '-200m 大陆架'],
+      ];
+      for (const [lx, ly, txt] of depthLabels) {
+        ctx.fillText(txt, lx, ly);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Fill landmass interior strictly clipped inside organic coastline
     ctx.save();
-    drawContinentSilhouette();
-    ctx.fillStyle = theme.land.base;
+    traceSyntheticLandmassPaths(ctx, rings);
+    ctx.fillStyle = terrPal.swatches[0];
     ctx.fill();
     ctx.clip();
 
-    // Paint subtle biome-varied tint per region polygon (lifted slate contrast in dark sandbox)
-    const biomeSwatches = theme.isDark
-      ? ['#223142', '#263748', '#293947', '#21343c', '#2c3b4d']
-      : theme.id === 'modern-atlas'
-        ? ['#d4e3c5', '#c8dcb6', '#dce5c8', '#e3ddb8', '#c2d8bd']
-        : ['#efe3c8', '#e7dec1', '#e0d8bc', '#ebd8b4', '#d8d5ba'];
-
+    // Paint biome-varied tint per region polygon
     for (let i = 0; i < baseMap.regions.length; i += 1) {
       const reg = baseMap.regions[i];
       const geom = regionPolygons[reg.regionId];
       if (!geom || geom.polygons.length === 0) continue;
 
       const water = isWaterRegion(reg.tags);
+      const isMountain = hasTag(reg.tags, ['highland', 'mountain', 'alpine', 'ridge', 'peak']);
+      const isForest = hasTag(reg.tags, ['forest', 'woods', 'taiga', 'grove']);
       const swatch = water
-        ? theme.ocean.mid
-        : biomeSwatches[deterministicHash(reg.regionId) % biomeSwatches.length];
+        ? oceanPal.slope
+        : isMountain
+          ? terrPal.swatches[2]
+          : isForest
+            ? terrPal.swatches[3]
+            : terrPal.swatches[deterministicHash(reg.regionId) % terrPal.swatches.length];
 
       ctx.save();
       traceMultiPolygon(ctx, geom.polygons);
       ctx.fillStyle = swatch;
-      ctx.globalAlpha = water ? 0.85 : 0.92;
+      ctx.globalAlpha = water ? 0.85 : 0.9;
       ctx.fill('nonzero');
 
-      // Subtle topographic relief rings around each region center
+      // Soft feathered edge matching fill to erase harsh Voronoi polygon seams
+      ctx.strokeStyle = swatch;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 12;
+      ctx.stroke();
+
+      // Gentle topographic elevation contour bands around highland / hills
       if (!water) {
         const [rcx, rcy] = geom.center;
-        ctx.strokeStyle = theme.land.contourLine;
-        ctx.lineWidth = 1;
-        ctx.globalAlpha = theme.isDark ? 0.35 : 0.45;
-        for (let ringIdx = 1; ringIdx <= 2; ringIdx += 1) {
+        const maxRings = isMountain ? 4 : 2;
+        for (let ringIdx = maxRings; ringIdx >= 1; ringIdx -= 1) {
+          const rxH = (isMountain ? 42 : 34) * ringIdx + (i % 3) * 10;
+          const ryH = (isMountain ? 26 : 22) * ringIdx + ((i + 1) % 3) * 7;
           ctx.beginPath();
-          ctx.ellipse(
-            rcx,
-            rcy,
-            26 * ringIdx + (i % 3) * 8,
-            18 * ringIdx + ((i + 1) % 3) * 6,
-            (i % 5) * 0.4,
-            0,
-            Math.PI * 2,
-          );
+          for (let s = 0; s <= 32; s += 1) {
+            const a = (s / 32) * Math.PI * 2;
+            const wob = 1 + 0.14 * Math.sin(a * 3 + i * 1.1) + 0.07 * Math.cos(a * 5 - ringIdx);
+            const px = rcx + Math.cos(a) * rxH * wob;
+            const py = rcy + Math.sin(a) * ryH * wob;
+            if (s === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          if (isMountain && ringIdx <= 2) {
+            ctx.fillStyle = ringIdx === 1 ? terrPal.swatches[2] : terrPal.swatches[1];
+            ctx.globalAlpha = theme.isDark ? 0.28 : 0.22;
+            ctx.fill();
+          }
+          ctx.strokeStyle = terrPal.contour;
+          ctx.lineWidth = ringIdx === 1 ? 1.05 : 0.75;
+          ctx.globalAlpha = theme.isDark ? 0.34 : 0.38;
           ctx.stroke();
         }
       }
-
-      // Delicate neutral region seam
-      ctx.strokeStyle = theme.land.coastlineStroke;
-      ctx.globalAlpha = theme.isDark ? 0.24 : 0.22;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.stroke();
-      ctx.setLineDash([]);
       ctx.restore();
+    }
+
+    // Subtle procedural rivers draining from highland centers toward lower coast
+    const riverSeed = deterministicHash(`${baseMap.mapId}::rivers`);
+    const highlandRegions = baseMap.regions.filter(
+      (r) => !isWaterRegion(r.tags) && hasTag(r.tags, ['highland', 'mountain', 'alpine', 'forest', 'plains']),
+    );
+    const riverSources = highlandRegions.slice(0, 3);
+    ctx.save();
+    ctx.strokeStyle = oceanPal.river;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < riverSources.length; i += 1) {
+      const src = riverSources[i].center;
+      const targetX = i === 0 ? cx + width * 0.24 : i === 1 ? cx - width * 0.12 : cx + width * 0.38;
+      const targetY = i === 0 ? cy + height * 0.44 : i === 1 ? cy + height * 0.46 : cy + height * 0.12;
+      const segs = 12;
+      const pts: [number, number][] = [];
+      for (let s = 0; s <= segs; s += 1) {
+        const t = s / segs;
+        const bend = Math.sin(t * Math.PI * 2 + (riverSeed % 13) + i * 2.1) * 34 * Math.sin(t * Math.PI);
+        const dx = targetX - src[0];
+        const dy = targetY - src[1];
+        const len = Math.hypot(dx, dy) || 1;
+        pts.push([src[0] + dx * t - (dy / len) * bend, src[1] + dy * t + (dx / len) * bend]);
+      }
+      // Subtle shallow bank wash
+      ctx.globalAlpha = theme.isDark ? 0.32 : 0.36;
+      ctx.lineWidth = 6.5;
+      tracePolyline(ctx, pts);
+      ctx.stroke();
+      // Main channel
+      ctx.globalAlpha = theme.isDark ? 0.78 : 0.85;
+      ctx.lineWidth = 2.6;
+      tracePolyline(ctx, pts);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Hand-engraved mountain ridge chevrons on highland/mountain regions & clustered trees on forest regions
+    for (let i = 0; i < baseMap.regions.length; i += 1) {
+      const reg = baseMap.regions[i];
+      if (isWaterRegion(reg.tags)) continue;
+      const [rcx, rcy] = reg.center;
+      const isMountain = hasTag(reg.tags, ['highland', 'mountain', 'alpine', 'ridge', 'peak']);
+      const isForest = hasTag(reg.tags, ['forest', 'woods', 'taiga', 'grove']);
+
+      if (isMountain) {
+        ctx.save();
+        const peaks = [
+          [-56, -18, 16],
+          [-26, -28, 22],
+          [8, -14, 18],
+          [42, -24, 20],
+          [-40, 14, 15],
+          [22, 16, 17],
+        ];
+        for (const [ox, oy, sz] of peaks) {
+          const px = rcx + ox + ((i * 7) % 11) - 5;
+          const py = rcy + oy + ((i * 5) % 9) - 4;
+          // Sunlit west slope
+          ctx.fillStyle = terrPal.peakHighlight;
+          ctx.globalAlpha = theme.isDark ? 0.25 : 0.55;
+          ctx.beginPath();
+          ctx.moveTo(px - sz, py + sz * 0.52);
+          ctx.lineTo(px, py - sz * 0.66);
+          ctx.lineTo(px + sz * 0.14, py + sz * 0.52);
+          ctx.closePath();
+          ctx.fill();
+          // Shaded east slope
+          ctx.fillStyle = terrPal.contour;
+          ctx.globalAlpha = theme.isDark ? 0.42 : 0.34;
+          ctx.beginPath();
+          ctx.moveTo(px, py - sz * 0.66);
+          ctx.lineTo(px + sz, py + sz * 0.52);
+          ctx.lineTo(px + sz * 0.14, py + sz * 0.52);
+          ctx.closePath();
+          ctx.fill();
+          // Crisp ink ridge outline
+          ctx.strokeStyle = terrPal.hillStroke;
+          ctx.globalAlpha = theme.isDark ? 0.72 : 0.68;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(px - sz, py + sz * 0.52);
+          ctx.lineTo(px, py - sz * 0.66);
+          ctx.lineTo(px + sz, py + sz * 0.52);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      if (isForest) {
+        ctx.save();
+        const seedR = deterministicHash(reg.regionId);
+        for (let t = 0; t < 24; t += 1) {
+          const ang = ((seedR + t * 97) % 360) * (Math.PI / 180);
+          const rad = 18 + ((seedR + t * 37) % 86);
+          const tx = rcx + Math.cos(ang) * rad * 1.15;
+          const ty = rcy + Math.sin(ang) * rad * 0.72;
+          const cr = 5.5 + ((t * 13) % 4);
+          ctx.fillStyle = terrPal.forestFill;
+          ctx.globalAlpha = theme.isDark ? 0.52 : 0.66;
+          ctx.beginPath();
+          ctx.arc(tx, ty, cr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = terrPal.forestStroke;
+          ctx.globalAlpha = theme.isDark ? 0.45 : 0.42;
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
     }
 
     // Subtle tactile paper grain overlay
@@ -638,20 +1016,21 @@ function renderSyntheticBaseMapToContext(
 
     // Crisp coastline ink stroke + dark-tactical luminous coastal micro-glow
     ctx.save();
-    drawContinentSilhouette();
+    traceSyntheticLandmassPaths(ctx, rings);
+    ctx.lineJoin = 'round';
     if (theme.isDark || theme.land.coastGlow) {
       const glow = theme.land.coastGlow ?? theme.land.coastlineStroke;
       ctx.strokeStyle = glow;
-      ctx.globalAlpha = theme.isDark ? 0.28 : 0.16;
-      ctx.lineWidth = theme.land.coastlineWidth * 3.4;
+      ctx.globalAlpha = theme.isDark ? 0.28 : 0.14;
+      ctx.lineWidth = theme.land.coastlineWidth * 3.2;
       ctx.stroke();
-      ctx.globalAlpha = theme.isDark ? 0.5 : 0.25;
-      ctx.lineWidth = theme.land.coastlineWidth * 1.8;
+      ctx.globalAlpha = theme.isDark ? 0.52 : 0.22;
+      ctx.lineWidth = theme.land.coastlineWidth * 1.6;
       ctx.stroke();
       ctx.globalAlpha = 1;
     }
     ctx.strokeStyle = theme.land.coastlineStroke;
-    ctx.lineWidth = theme.land.coastlineWidth;
+    ctx.lineWidth = theme.land.coastlineWidth * 1.1;
     ctx.stroke();
     ctx.restore();
   }
@@ -661,7 +1040,7 @@ function renderSyntheticBaseMapToContext(
     const step = Math.max(80, Math.round(width / 16));
     ctx.save();
     ctx.strokeStyle = theme.ocean.gridLine;
-    ctx.globalAlpha = mask.grid ? 0.85 : 0.38;
+    ctx.globalAlpha = mask.grid ? 0.85 : 0.32;
     ctx.lineWidth = mask.grid ? 0.9 : 0.65;
     ctx.beginPath();
     for (let x = step; x < width; x += step) {
@@ -703,18 +1082,28 @@ function drawTerritoriesLayer(
     if (f.color) factionColorMap.set(f.orgId, f.color);
   }
 
-  const clipToLand =
+  const clipToRealLand =
     pass === 'fills' &&
     worldGeom.renderScene !== null &&
     worldGeom.renderScene.landmasses.length > 0 &&
     theme.id !== 'tracing-overlay';
+  const clipToSyntheticLand =
+    worldGeom.renderScene === null &&
+    theme.id !== 'tracing-overlay' &&
+    Boolean(evaluated.baseMap);
 
   ctx.save();
-  if (clipToLand && worldGeom.renderScene) {
+  if (clipToRealLand && worldGeom.renderScene) {
     ctx.beginPath();
     for (const lm of worldGeom.renderScene.landmasses) {
       traceRing(ctx, lm.points);
     }
+    ctx.clip();
+  } else if (clipToSyntheticLand && evaluated.baseMap) {
+    // Strictly clip BOTH territory fills AND borders to the synthetic continent coastline
+    // so fallback region polygons NEVER overflow into the ocean as giant rectangles!
+    const synthRings = computeSyntheticLandmassRings(evaluated.baseMap);
+    traceSyntheticLandmassPaths(ctx, synthRings);
     ctx.clip();
   }
 
@@ -1725,6 +2114,45 @@ function drawRoutesLayer(
         route.controllerColor,
       );
     } else if (route.status === 'building') {
+      if (route.kind === 'air_lane' && route.polyline.length >= 2) {
+        // BRG-12: Lift full parabolic air arc FIRST, then slice by arc-length progress!
+        const fullArc = liftAirLaneCurve(route.polyline);
+        const arcSlice = slicePolylineByArcLength(fullArc, route.progress);
+        if (arcSlice.plannedPolyline.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = theme.routes.buildingColor;
+          ctx.lineWidth = 2.0 * scaleComp;
+          ctx.globalAlpha = 0.65;
+          ctx.setLineDash([6 * scaleComp, 6 * scaleComp]);
+          tracePolyline(ctx, arcSlice.plannedPolyline);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+        if (arcSlice.builtPolyline.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = theme.isDark ? '#38bdf8' : '#0284c7';
+          ctx.lineWidth = 2.4 * scaleComp;
+          ctx.globalAlpha = 0.94;
+          tracePolyline(ctx, arcSlice.builtPolyline);
+          ctx.stroke();
+          const head = arcSlice.builtPolyline[arcSlice.builtPolyline.length - 1];
+          const r = 4.6 * scaleComp;
+          ctx.fillStyle = theme.routes.buildingColor;
+          ctx.strokeStyle = theme.typography.haloColor;
+          ctx.lineWidth = 1.8 * scaleComp;
+          ctx.beginPath();
+          ctx.moveTo(head[0], head[1] - r);
+          ctx.lineTo(head[0] + r, head[1]);
+          ctx.lineTo(head[0], head[1] + r);
+          ctx.lineTo(head[0] - r, head[1]);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        continue;
+      }
       // Draw unbuilt planned tail first, then solid built section on top
       if (route.plannedPolyline.length >= 2) {
         drawRouteSegmentByKind(
@@ -2148,6 +2576,7 @@ function drawRuntimeLabels(
   lodTier: ZoomLodTier,
   highlightedSet: ReadonlySet<string>,
   selectedHit: RuntimeHitResult | null | undefined,
+  suppressOverworldLabels = false,
 ): void {
   const safeScale = Math.max(0.25, viewport.scale);
   const visible = getVisibleWorldBounds(viewport);
@@ -2160,8 +2589,8 @@ function drawRuntimeLabels(
     else if (selectedHit.kind === 'region') boostedIds.add(selectedHit.regionId);
   }
 
-  // 1. Prioritize Faction / Region macro titles so sovereignty & geography read cleanly first
-  if (evaluated.baseMap) {
+  // 1. Prioritize Faction / Region macro titles (suppressed on city street-layout maps so "无主荒原" never covers roofs!)
+  if (evaluated.baseMap && !suppressOverworldLabels) {
     for (let i = 0; i < evaluated.baseMap.regions.length; i += 1) {
       const reg = evaluated.baseMap.regions[i];
       const terr = evaluated.territoryByRegionId[reg.regionId];
@@ -2225,8 +2654,8 @@ function drawRuntimeLabels(
     }
   }
 
-  // 3. Visible places (capitals/cities prioritized, deduplicated against active pins)
-  if (layerVisibility.places) {
+  // 3. Visible places (suppressed on city street-layout maps)
+  if (layerVisibility.places && !suppressOverworldLabels) {
     const hasCapitals = places.some((p) => (p.kind ?? '').toLowerCase() === 'capital');
     for (let i = 0; i < places.length; i += 1) {
       const p = places[i];
@@ -2348,6 +2777,7 @@ export class RuntimeMapRenderer {
   private detailBaseCache: RuntimeDetailCache | null = null;
   private frameCount = 0;
   private worldGeomCache = new WeakMap<BaseMapDocument, CachedWorldGeometry>();
+  private reliefStampCache = new WeakMap<RenderScene, ReturnType<typeof buildReliefStampLayout>>();
   private grainTiles = new Map<string, HTMLCanvasElement | null>();
   private backdropImageCache = new Map<string, RuntimeBackdropCacheEntry>();
   private onBackdropLoaded: (() => void) | null = null;
@@ -2356,8 +2786,15 @@ export class RuntimeMapRenderer {
     this.onBackdropLoaded = cb;
   }
 
-  private resolveRuntimeBackdropImage(url: string | undefined): HTMLImageElement | null {
-    if (!url || !isSafeRuntimeBackdropUrl(url) || typeof Image === 'undefined') {
+  private resolveRuntimeBackdropImage(
+    url: string | undefined,
+    allowRemoteBackdrop = false,
+  ): HTMLImageElement | null {
+    if (
+      !url ||
+      !isSafeRuntimeBackdropUrl(url, allowRemoteBackdrop) ||
+      typeof Image === 'undefined'
+    ) {
       return null;
     }
     const existing = this.backdropImageCache.get(url);
@@ -2369,6 +2806,7 @@ export class RuntimeMapRenderer {
     this.backdropImageCache.set(url, entry);
 
     const img = new Image();
+    img.crossOrigin = 'anonymous';
     img.decoding = 'async';
     img.onload = () => {
       entry.status = 'ready';
@@ -2446,21 +2884,39 @@ export class RuntimeMapRenderer {
     return this.grainTiles.get(key) ?? null;
   }
 
-  private buildStaticLayerVis(mask: WorldMapLayerMask): LayerVisibility {
+  private buildStaticLayerVis(
+    mask: WorldMapLayerMask,
+    overrides?: RuntimeRenderOptions['staticLayerOverrides'],
+  ): LayerVisibility {
     return {
-      ...createDefaultLayerVisibility(),
+      ...createRuntimeDefaultLayerVisibility(),
       terrain: mask.terrain,
       biomes: mask.terrain,
       water: mask.terrain,
       realms: false, // Dynamic Layer 2 handles all temporal faction borders!
-      provinces: false,
+      provinces: mask.territories,
       routes: false, // Dynamic Layer 3 handles all temporal routes!
       settlements: false,
       labels: false,
       annotations: false,
       grid: mask.grid,
       decorations: false,
+      ...(overrides?.contours !== undefined ? { contours: overrides.contours } : {}),
+      ...(overrides?.hypsometric !== undefined ? { hypsometric: overrides.hypsometric } : {}),
+      ...(overrides?.reliefStamps !== undefined ? { reliefStamps: overrides.reliefStamps } : {}),
+      ...(overrides?.vegetation !== undefined ? { vegetation: overrides.vegetation } : {}),
+      ...(overrides?.farmland !== undefined ? { farmland: overrides.farmland } : {}),
     };
+  }
+
+  public hasStreetLayout(baseMap: BaseMapDocument | null | undefined): boolean {
+    if (!baseMap) return false;
+    return Boolean(this.getWorldGeometry(baseMap).renderScene?.streetLayout);
+  }
+
+  public hasInteriorPlan(baseMap: BaseMapDocument | null | undefined): boolean {
+    if (!baseMap) return false;
+    return Boolean(this.getWorldGeometry(baseMap).renderScene?.streetLayout?.interiorPlan);
   }
 
   /**
@@ -2477,6 +2933,9 @@ export class RuntimeMapRenderer {
     dpr: number,
     slots: RuntimeIncrementalGeometrySlots,
     loadedBackdrop: HTMLImageElement | null,
+    viewportScale = 1,
+    zLayerMode: 'surface' | 'bathymetry' = 'surface',
+    staticOverrides?: RuntimeRenderOptions['staticLayerOverrides'],
   ): HTMLCanvasElement | null {
     if (typeof document === 'undefined') return null;
 
@@ -2487,16 +2946,24 @@ export class RuntimeMapRenderer {
     const cacheScale = clamp(Math.max(dpr, 1.5), 1, Math.min(2, maxScaleX, maxScaleY));
     const bucket = Math.round(cacheScale * 4) / 4;
 
-    const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
+    const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0) | (mask.territories ? 4 : 0);
+    const overrideBits =
+      (staticOverrides?.contours === false ? 0 : 1) |
+      (staticOverrides?.hypsometric === false ? 0 : 2) |
+      (staticOverrides?.reliefStamps === false ? 0 : 4) |
+      (staticOverrides?.vegetation === false ? 0 : 8) |
+      (staticOverrides?.farmland === false ? 0 : 16);
     const geomRev = worldGeom.renderScene
       ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
       : 'synth';
+    const hasStreet = Boolean(worldGeom.renderScene?.streetLayout);
+    const streetLodBucket = hasStreet ? Math.max(0.5, Math.round(viewportScale * 1.25) / 1.25) : 0;
     const backdropKey =
       loadedBackdrop && slots.backdropImage
         ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
         : 'none';
     const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
-    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${bucket}|${backdropKey}|${bathyKey}`;
+    const key = `${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${w}x${h}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}:${overrideBits}|${bucket}|${backdropKey}|${bathyKey}|${zLayerMode}|${streetLodBucket}`;
 
     if (this.baseCacheCanvas && this.baseCacheKey === key) {
       return this.baseCacheCanvas;
@@ -2538,11 +3005,14 @@ export class RuntimeMapRenderer {
           ctx,
           worldGeom.renderScene,
           theme,
-          this.buildStaticLayerVis(mask),
+          this.buildStaticLayerVis(mask, staticOverrides),
           'theme',
           this.getGrainTile(theme),
           undefined,
-          'surface',
+          zLayerMode,
+          undefined,
+          false,
+          viewportScale,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -2552,6 +3022,7 @@ export class RuntimeMapRenderer {
           theme,
           mask,
           this.getGrainTile(theme),
+          zLayerMode,
         );
       }
 
@@ -2591,20 +3062,30 @@ export class RuntimeMapRenderer {
     dpr: number,
     slots: RuntimeIncrementalGeometrySlots,
     loadedBackdrop: HTMLImageElement | null,
+    zLayerMode: 'surface' | 'bathymetry' = 'surface',
+    staticOverrides?: RuntimeRenderOptions['staticLayerOverrides'],
   ): RuntimeDetailCache | null {
     if (typeof document === 'undefined') return null;
 
     const visible = getVisibleWorldBounds(viewport);
-    const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0);
+    const staticMaskBits = (mask.terrain ? 1 : 0) | (mask.grid ? 2 : 0) | (mask.territories ? 4 : 0);
+    const overrideBits =
+      (staticOverrides?.contours === false ? 0 : 1) |
+      (staticOverrides?.hypsometric === false ? 0 : 2) |
+      (staticOverrides?.reliefStamps === false ? 0 : 4) |
+      (staticOverrides?.vegetation === false ? 0 : 8) |
+      (staticOverrides?.farmland === false ? 0 : 16);
     const geomRev = worldGeom.renderScene
       ? `wms:${worldGeom.renderScene.geographyRevision ?? worldGeom.renderScene.revision}`
       : 'synth';
+    const hasStreet = Boolean(worldGeom.renderScene?.streetLayout);
+    const streetLodBucket = hasStreet ? Math.max(0.5, Math.round(viewport.scale * 1.25) / 1.25) : 0;
     const backdropKey =
       loadedBackdrop && slots.backdropImage
         ? `${slots.backdropImage.hash ?? slots.backdropImage.url ?? 'img'}:${slots.backdropImage.opacity ?? 1}:${slots.backdropImage.brightness ?? 1}`
         : 'none';
     const bathyKey = slots.bathymetry?.enabled ? 'b1' : 'b0';
-    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}|${backdropKey}|${bathyKey}`;
+    const baseKey = `rt_det:${baseMap.mapId}|${baseMap.worldKey ?? 'main'}|${geomRev}|${themeMode}:${theme.id}|${staticMaskBits}:${overrideBits}|${backdropKey}|${bathyKey}|${zLayerMode}|${streetLodBucket}`;
     const desiredPixelScale = viewport.scale * dpr;
 
     if (this.detailBaseCache && this.detailBaseCache.key === baseKey) {
@@ -2676,11 +3157,14 @@ export class RuntimeMapRenderer {
           ctx,
           worldGeom.renderScene,
           theme,
-          this.buildStaticLayerVis(mask),
+          this.buildStaticLayerVis(mask, staticOverrides),
           'theme',
           this.getGrainTile(theme),
           tileBounds,
-          'surface',
+          zLayerMode,
+          undefined,
+          false,
+          viewport.scale,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -2690,6 +3174,7 @@ export class RuntimeMapRenderer {
           theme,
           mask,
           this.getGrainTile(theme),
+          zLayerMode,
         );
       }
       if (loadedBackdrop && slots.backdropImage) {
@@ -2863,7 +3348,16 @@ export class RuntimeMapRenderer {
    * optional `stylePreset` resolution, shared Studio primitives, and high-zoom anti-blur crispness.
    */
   public render(canvas: HTMLCanvasElement, options: RuntimeRenderOptions): void {
-    const { evaluated, viewport, themeMode, stylePreset, layerVisibility, bindings } = options;
+    const {
+      evaluated,
+      viewport,
+      themeMode,
+      stylePreset,
+      layerVisibility,
+      bindings,
+      staticLayerOverrides,
+    } = options;
+    const staticLayerVis = this.buildStaticLayerVis(layerVisibility, staticLayerOverrides);
     const baseMap = evaluated.baseMap;
     const theme = resolveRuntimeThemeTokens(themeMode, stylePreset, baseMap);
     const dpr = clamp(
@@ -2888,20 +3382,36 @@ export class RuntimeMapRenderer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, vw, vh);
 
-    const slots = baseMap ? extractRuntimeGeometrySlots(baseMap.geometry) : {};
-    const loadedBackdrop = this.resolveRuntimeBackdropImage(slots.backdropImage?.url);
+    const allowRemote = options.allowRemoteBackdrop === true;
+    const zLayerMode: 'surface' | 'bathymetry' =
+      options.activeZLayerId === 'bathymetry' ? 'bathymetry' : 'surface';
+    const slots = baseMap
+      ? extractRuntimeGeometrySlots(baseMap.geometry, allowRemote)
+      : {};
+    const loadedBackdrop = this.resolveRuntimeBackdropImage(
+      slots.backdropImage?.url,
+      allowRemote,
+    );
     const isBackdropTracing =
       theme.id === 'tracing-overlay' && Boolean(loadedBackdrop && slots.backdropImage);
 
     const worldGeom = baseMap ? this.getWorldGeometry(baseMap) : null;
     const activeStreetLayout = worldGeom?.renderScene?.streetLayout;
 
-    // Seamless outer backdrop
+    // Seamless outer backdrop (matches synthetic abyssal ocean, street ground, or deep ocean with ZERO box seam!)
+    const synthOceanBg =
+      zLayerMode === 'bathymetry'
+        ? '#061525'
+        : resolveSyntheticOceanPalette(theme).abyss;
     ctx.fillStyle = isBackdropTracing
       ? theme.ui.surface
       : activeStreetLayout
         ? getStreetLayoutPalette(theme, activeStreetLayout).ground
-        : theme.ocean.deep;
+        : worldGeom && !worldGeom.renderScene
+          ? synthOceanBg
+          : zLayerMode === 'bathymetry'
+            ? '#061525'
+            : theme.ocean.deep;
     ctx.fillRect(0, 0, vw, vh);
 
     if (!baseMap || !worldGeom) return;
@@ -2945,6 +3455,8 @@ export class RuntimeMapRenderer {
         dpr,
         slots,
         loadedBackdrop,
+        zLayerMode,
+        staticLayerOverrides,
       );
       if (detail) {
         const [minX, minY, maxX, maxY] = detail.worldBounds;
@@ -2968,10 +3480,14 @@ export class RuntimeMapRenderer {
           ctx,
           worldGeom.renderScene,
           theme,
-          this.buildStaticLayerVis(layerVisibility),
+          staticLayerVis,
           'theme',
           null,
           visibleBounds,
+          zLayerMode,
+          undefined,
+          false,
+          viewport.scale,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -2981,6 +3497,7 @@ export class RuntimeMapRenderer {
           theme,
           layerVisibility,
           null,
+          zLayerMode,
         );
       }
     } else {
@@ -2993,6 +3510,9 @@ export class RuntimeMapRenderer {
         dpr,
         slots,
         loadedBackdrop,
+        viewport.scale,
+        zLayerMode,
+        staticLayerOverrides,
       );
       if (cachedBase) {
         ctx.imageSmoothingEnabled = true;
@@ -3015,9 +3535,14 @@ export class RuntimeMapRenderer {
           ctx,
           worldGeom.renderScene,
           theme,
-          this.buildStaticLayerVis(layerVisibility),
+          staticLayerVis,
           'theme',
           null,
+          undefined,
+          zLayerMode,
+          undefined,
+          false,
+          viewport.scale,
         );
       } else {
         renderSyntheticBaseMapToContext(
@@ -3027,12 +3552,13 @@ export class RuntimeMapRenderer {
           theme,
           layerVisibility,
           null,
+          zLayerMode,
         );
       }
     }
 
-    // Layer 2 (Pass 1): Political territory fills (under rivers & coastlines so waterways stay luminous)
-    if (layerVisibility.territories) {
+    // Layer 2 (Pass 1): Political territory fills (recessed/hidden in seabed bathymetry mode)
+    if (layerVisibility.territories && zLayerMode !== 'bathymetry') {
       drawTerritoriesLayer(
         ctx,
         evaluated,
@@ -3047,23 +3573,41 @@ export class RuntimeMapRenderer {
       );
     }
 
-    // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & LOD terrain symbols
-    // Skips procedural coastlines & terrain symbols in tracing-overlay artwork mode or structured street-layout mode
+    // Crisp vector water (lakes + rivers), dark coastal micro-glow, coastlines & copperplate relief stamps (XMOD-05)
+    // Skips procedural coastlines & relief stamps in tracing-overlay artwork mode or structured street-layout mode
+    const hasStreetLayout = Boolean(worldGeom.renderScene?.streetLayout);
     if (worldGeom.renderScene && layerVisibility.terrain) {
-      const hasStreet = Boolean(worldGeom.renderScene.streetLayout);
       renderWaterAndCoastlinesToContext(
         ctx,
         worldGeom.renderScene,
         theme,
-        this.buildStaticLayerVis(layerVisibility),
+        staticLayerVis,
         isHighZoom ? scaleComp : 1,
-        { drawCoastlines: !isBackdropTracing && !hasStreet },
+        { drawCoastlines: !isBackdropTracing && !hasStreetLayout },
       );
-      if (!isBackdropTracing && !hasStreet && worldGeom.renderScene.featureSymbols.length > 0) {
-        drawFeatureSymbols(ctx, worldGeom.renderScene.featureSymbols, theme, {
-          lodTier,
-          visibleWorldBounds: visibleBounds,
-        });
+      if (
+        zLayerMode === 'surface' &&
+        shouldRenderReliefStamps(staticLayerVis, {
+          hasStreetLayout,
+          hasBackdrop: isBackdropTracing,
+          themeId: theme.id,
+        })
+      ) {
+        let cachedRelief = this.reliefStampCache.get(worldGeom.renderScene);
+        if (!cachedRelief) {
+          cachedRelief = buildReliefStampLayout(worldGeom.renderScene);
+          this.reliefStampCache.set(worldGeom.renderScene, cachedRelief);
+        }
+        drawReliefStampsCanvas(
+          ctx,
+          cachedRelief,
+          theme,
+          {
+            visibleWorldBounds: visibleBounds,
+            viewportScale: viewport.scale,
+            includeVegetation: staticLayerVis.vegetation !== false,
+          },
+        );
       }
     }
 
@@ -3080,8 +3624,8 @@ export class RuntimeMapRenderer {
       }
     }
 
-    // Layer 2 (Pass 2): Crisp political borders & highlighted faction perimeter glow
-    if (layerVisibility.territories) {
+    // Layer 2 (Pass 2): Crisp political borders & highlighted faction perimeter glow (hidden in seabed bathymetry mode)
+    if (layerVisibility.territories && zLayerMode !== 'bathymetry') {
       drawTerritoriesLayer(
         ctx,
         evaluated,
@@ -3133,9 +3677,9 @@ export class RuntimeMapRenderer {
       ctx.restore();
     }
 
-    // Layer 4a: Base & bound places (shared cartographic settlement icons + 3-tier LOD)
+    // Layer 4a: Base & bound places (suppressed on street-layout city maps so dots don't cover roofs)
     const resolvedPlaces = collectResolvedPlaces(evaluated, bindings);
-    if (layerVisibility.places) {
+    if (layerVisibility.places && !hasStreetLayout) {
       drawPlacesLayer(
         ctx,
         resolvedPlaces,
@@ -3215,14 +3759,15 @@ export class RuntimeMapRenderer {
         lodTier,
         highlightedSet,
         options.selectedHit,
+        hasStreetLayout,
       );
     }
 
     ctx.restore();
 
-    // Screen-space decorations (vignette, compass rose, scale bar)
+    // Screen-space decorations (vignette only on overworld so city ground never gets horizontal top/bottom tint seams)
     if (layerVisibility.decorations) {
-      drawMapFrameAndVignette(ctx, vw, vh, theme, { vignette: true, frame: false });
+      drawMapFrameAndVignette(ctx, vw, vh, theme, { vignette: !hasStreetLayout, frame: false });
 
       const safeLeft = Math.max(0, options.safeInsets?.left ?? 10);
       const safeRight = Math.max(0, options.safeInsets?.right ?? 10);

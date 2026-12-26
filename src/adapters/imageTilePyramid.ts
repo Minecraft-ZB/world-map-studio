@@ -28,7 +28,6 @@ import type {
   SlicedTileOutput,
   TileSliceTaskItem,
   TileSliceWorkerBatchMessage,
-  TileSliceWorkerDisposeMessage,
   TileSliceWorkerInitMessage,
   TileSliceWorkerRequest,
   TileSliceWorkerResponse,
@@ -135,6 +134,8 @@ export interface IngestBackdropOptions {
   ) => void;
   /** Optional live viewport supplier so zoomed-in visible tiles are sliced first (1-2s instant 1:1 sharpness). */
   getPriorityViewport?: () => PriorityViewportSnapshot | null;
+  /** Optional cancellation signal to immediately terminate background worker slicing and free GPU VRAM. */
+  signal?: AbortSignal;
   /**
    * Invoked once 100% of pyramid tiles are persisted to `blobStore` so the caller can drop
    * its `liveSourceImage` reference before the upfront `ImageBitmap` is closed on the next microtask.
@@ -747,13 +748,10 @@ async function canvasToEncodedBlob(
   quality: number,
   isTopLevel = false,
 ): Promise<Blob | null> {
-  const candidates = isTopLevel
-    ? preferredMime === 'image/png'
-      ? ['image/png']
-      : [preferredMime, 'image/png']
-    : preferredMime === 'image/png'
-      ? ['image/png']
-      : [preferredMime, 'image/jpeg', 'image/png'];
+  // Preserve transparency by falling back strictly to lossless PNG (never alpha-stripping JPEG!)
+  const candidates =
+    preferredMime === 'image/png' ? ['image/png'] : [preferredMime, 'image/png'];
+  void isTopLevel;
 
   for (const mime of candidates) {
     try {
@@ -1291,10 +1289,14 @@ async function slicePyramidWithWorkerPool(
     isComplete: boolean,
   ) => void,
   getPriorityViewport?: () => PriorityViewportSnapshot | null,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const allSlots: WorkerPoolSlot[] = [];
 
   try {
+    if (signal?.aborted) {
+      return false;
+    }
     for (let i = 0; i < workerCount; i += 1) {
       let worker: Worker;
       try {
@@ -1351,9 +1353,10 @@ async function slicePyramidWithWorkerPool(
     const useStripTransfer =
       sharedSourceBitmap !== null &&
       nativeWidth * nativeHeight > GIANT_IMAGE_STRIP_PIXEL_THRESHOLD;
+    // Do NOT clone full giant `file` reference into every worker when using strip transfer!
     const initMsg: TileSliceWorkerInitMessage = {
       type: 'init',
-      file,
+      ...(useStripTransfer ? {} : { file }),
       nativeWidth,
       nativeHeight,
       lazyDecode: useStripTransfer || nativeWidth * nativeHeight > GIANT_IMAGE_STRIP_PIXEL_THRESHOLD,
@@ -1403,6 +1406,7 @@ async function slicePyramidWithWorkerPool(
       }
     }
 
+    const retriedOnceKeys = new Set<string>();
     const retryTasks: TileSliceTaskItem[] = [];
     let cursorLevelIdx = 0;
     let cursorRow = 0;
@@ -1416,17 +1420,19 @@ async function slicePyramidWithWorkerPool(
     const stagedTiles: SlicedTileOutput[] = [];
     let flushChain: Promise<void> = Promise.resolve();
     let inFlightFlushes = 0;
+    let firstFlushError: unknown = null;
 
     const scheduleFlush = async (emitLevel: number): Promise<void> => {
-      if (stagedTiles.length === 0) return;
+      if (stagedTiles.length === 0 || signal?.aborted) return;
       if (inFlightFlushes >= 2) {
         await flushChain;
       }
       const batchToWrite = stagedTiles.splice(0, stagedTiles.length);
       if (batchToWrite.length === 0) return;
       inFlightFlushes += 1;
-      flushChain = flushChain.then(async () => {
-        try {
+      flushChain = flushChain
+        .then(async () => {
+          if (signal?.aborted) return;
           await persistTilesBatch(batchToWrite, blobStore);
           for (let i = 0; i < batchToWrite.length; i += 1) {
             const tile = batchToWrite[i];
@@ -1436,10 +1442,16 @@ async function slicePyramidWithWorkerPool(
             }
           }
           onPartialPyramid?.(clonePyramidMeta(tilePyramid), emitLevel, false);
-        } finally {
+        })
+        .catch((err) => {
+          // Recover flushChain so later writes aren't permanently poisoned (ADP-14)
+          if (firstFlushError === null) {
+            firstFlushError = err;
+          }
+        })
+        .finally(() => {
           inFlightFlushes -= 1;
-        }
-      });
+        });
     };
 
     const pullNextBatch = (): { tasks: TileSliceTaskItem[]; isPriority: boolean } | null => {
@@ -1542,7 +1554,7 @@ async function slicePyramidWithWorkerPool(
     };
 
     const runWorkerLoop = async (slot: WorkerPoolSlot): Promise<void> => {
-      while (slot.alive) {
+      while (slot.alive && !signal?.aborted && firstFlushError === null) {
         const nextBatch = pullNextBatch();
         if (!nextBatch) break;
 
@@ -1608,31 +1620,49 @@ async function slicePyramidWithWorkerPool(
           break;
         }
 
-        if (res.type === 'batchResult' && res.tiles.length > 0) {
-          let completedLevelCandidate: number | null = null;
-          for (let i = 0; i < res.tiles.length; i += 1) {
-            const t = res.tiles[i];
-            stagedTiles.push(t);
-            const nextLvlCount = (stagedCountByLevel.get(t.level) ?? 0) + 1;
-            stagedCountByLevel.set(t.level, nextLvlCount);
-            if (nextLvlCount >= (expectedCountByLevel.get(t.level) ?? 0)) {
-              completedLevelCandidate = t.level;
+        if (res.type === 'batchResult') {
+          // Track any silently skipped tiles (returned fewer than dispatched) for one retry pass (ADP-23)
+          if (res.tiles.length < nextBatch.tasks.length) {
+            const returnedKeys = new Set<string>();
+            for (let i = 0; i < res.tiles.length; i += 1) {
+              const t = res.tiles[i];
+              returnedKeys.add(`${t.level}_${t.col}_${t.row}`);
+            }
+            for (let i = 0; i < nextBatch.tasks.length; i += 1) {
+              const task = nextBatch.tasks[i];
+              const tk = `${task.level}_${task.col}_${task.row}`;
+              if (!returnedKeys.has(tk) && !retriedOnceKeys.has(tk)) {
+                retriedOnceKeys.add(tk);
+                retryTasks.push(task);
+              }
             }
           }
-          completedTiles += res.tiles.length;
-          if (totalTiles > 0) {
-            const pct = Math.min(99, 50 + Math.round((completedTiles / totalTiles) * 49));
-            onProgress?.('tiling', pct);
-          }
+          if (res.tiles.length > 0) {
+            let completedLevelCandidate: number | null = null;
+            for (let i = 0; i < res.tiles.length; i += 1) {
+              const t = res.tiles[i];
+              stagedTiles.push(t);
+              const nextLvlCount = (stagedCountByLevel.get(t.level) ?? 0) + 1;
+              stagedCountByLevel.set(t.level, nextLvlCount);
+              if (nextLvlCount >= (expectedCountByLevel.get(t.level) ?? 0)) {
+                completedLevelCandidate = t.level;
+              }
+            }
+            completedTiles += res.tiles.length;
+            if (totalTiles > 0) {
+              const pct = Math.min(99, 50 + Math.round((completedTiles / totalTiles) * 49));
+              onProgress?.('tiling', pct);
+            }
 
-          if (
-            stagedTiles.length >= DEFAULT_BLOB_BATCH_FLUSH_SIZE ||
-            nextBatch.isPriority ||
-            completedLevelCandidate !== null
-          ) {
-            const emitLevel =
-              completedLevelCandidate ?? res.tiles[res.tiles.length - 1].level;
-            await scheduleFlush(emitLevel);
+            if (
+              stagedTiles.length >= DEFAULT_BLOB_BATCH_FLUSH_SIZE ||
+              nextBatch.isPriority ||
+              completedLevelCandidate !== null
+            ) {
+              const emitLevel =
+                completedLevelCandidate ?? res.tiles[res.tiles.length - 1].level;
+              await scheduleFlush(emitLevel);
+            }
           }
         }
       }
@@ -1640,22 +1670,25 @@ async function slicePyramidWithWorkerPool(
 
     await Promise.all(readySlots.map((slot) => runWorkerLoop(slot)));
 
-    if (stagedTiles.length > 0) {
+    if (stagedTiles.length > 0 && !signal?.aborted && firstFlushError === null) {
       const lastLvl = stagedTiles[stagedTiles.length - 1].level;
       await scheduleFlush(lastLvl);
     }
     await flushChain;
 
+    if (firstFlushError !== null) {
+      throw firstFlushError;
+    }
+
     return areAllPyramidTilesPopulated(tilePyramid);
   } finally {
-    const disposeMsg: TileSliceWorkerDisposeMessage = { type: 'dispose' };
     for (let i = 0; i < allSlots.length; i += 1) {
       const slot = allSlots[i];
-      try {
-        slot.worker.postMessage(disposeMsg);
-      } catch {
-        // Ignore already-closed worker
-      }
+      slot.alive = false;
+      const reject = slot.rejectPending;
+      slot.resolvePending = null;
+      slot.rejectPending = null;
+      reject?.(new Error('Tile worker pool terminated'));
       try {
         slot.worker.terminate();
       } catch {
@@ -1684,6 +1717,7 @@ async function slicePyramidInBackground(
   ) => void,
   getPriorityViewport?: () => PriorityViewportSnapshot | null,
   onLiveSourceReleased?: () => void,
+  signal?: AbortSignal,
 ): Promise<ImageTilePyramidMeta> {
   // Yield one microtask so `ingestBackdropImage` always resolves before the first `onPartialPyramid` fires.
   await Promise.resolve();
@@ -1723,24 +1757,39 @@ async function slicePyramidInBackground(
   }
 
   try {
+    if (signal?.aborted) {
+      await releaseLiveSourceSafely();
+      return clonePyramidMeta(tilePyramid);
+    }
+
     // Primary fast path: multi-threaded Web Worker tile slicing pool (2..6 threads)
     const workerCount = computeTileWorkerPoolSize(totalTiles);
     if (workerCount > 0) {
-      const completedViaWorkers = await slicePyramidWithWorkerPool(
-        file,
-        nativeWidth,
-        nativeHeight,
-        tilePyramid,
-        backdropBounds,
-        blobStore,
-        tileQuality,
-        sharedSourceBitmap,
-        workerCount,
-        totalTiles,
-        onProgress,
-        onPartialPyramid,
-        getPriorityViewport,
-      );
+      let completedViaWorkers = false;
+      try {
+        completedViaWorkers = await slicePyramidWithWorkerPool(
+          file,
+          nativeWidth,
+          nativeHeight,
+          tilePyramid,
+          backdropBounds,
+          blobStore,
+          tileQuality,
+          sharedSourceBitmap,
+          workerCount,
+          totalTiles,
+          onProgress,
+          onPartialPyramid,
+          getPriorityViewport,
+          signal,
+        );
+      } catch {
+        completedViaWorkers = false;
+      }
+      if (signal?.aborted) {
+        await releaseLiveSourceSafely();
+        return clonePyramidMeta(tilePyramid);
+      }
       if (completedViaWorkers) {
         const finalSnapshot = clonePyramidMeta(tilePyramid);
         onPartialPyramid?.(finalSnapshot, tilePyramid.maxZoomLevel, true);
@@ -2014,6 +2063,9 @@ export async function ingestBackdropImage(
   if (!file || typeof file.size !== 'number' || file.size <= 0) {
     throw new StorageAdapterError('INVALID_ASSET', '底图文件内容为空，无法导入。');
   }
+  if (options?.signal?.aborted) {
+    throw new StorageAdapterError('FILE_CANCELLED', '已取消导入底图。');
+  }
 
   const maxOverviewEdge = Math.max(
     256,
@@ -2177,6 +2229,7 @@ export async function ingestBackdropImage(
     onPartialPyramid,
     getPriorityViewport,
     onLiveSourceReleased,
+    options?.signal,
   );
 
   return {

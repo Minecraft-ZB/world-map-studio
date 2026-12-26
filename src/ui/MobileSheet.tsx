@@ -7,7 +7,7 @@
  * Notifies parent whenever expanded (`half` / `full`) so mobile TimelineBar & ToolDock hide cleanly.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronUp, History, Layers, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { UseMapStudioReturn } from '../state';
 import { InspectorContent } from './InspectorDrawer';
@@ -26,6 +26,8 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
   const { selection, panelsHidden, mobileSheetRequest } = studio;
   const [snap, setSnap] = useState<SheetSnap>('collapsed');
   const [tab, setTab] = useState<MobileTab>('generate');
+  const handleDragStartYRef = useRef<number | null>(null);
+  const handleDraggedRef = useRef<boolean>(false);
 
   // Auto-open inspector half-sheet when user taps a map entity on mobile
   useEffect(() => {
@@ -74,9 +76,28 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
     }
   };
 
+  const onHandlePointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    handleDragStartYRef.current = e.clientY;
+    handleDraggedRef.current = false;
+  };
+
+  const onHandlePointerUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (handleDragStartYRef.current === null) return;
+    const dy = e.clientY - handleDragStartYRef.current;
+    handleDragStartYRef.current = null;
+    if (Math.abs(dy) >= 28) {
+      handleDraggedRef.current = true;
+      if (dy < 0) {
+        setSnap((prev) => (prev === 'collapsed' ? 'half' : 'full'));
+      } else {
+        setSnap((prev) => (prev === 'full' ? 'half' : 'collapsed'));
+      }
+    }
+  };
+
   const heightClass =
     snap === 'collapsed'
-      ? 'h-[56px]'
+      ? 'min-h-[60px]'
       : snap === 'half'
         ? 'h-[52vh]'
         : 'h-[82vh]';
@@ -84,13 +105,24 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
   return (
     <section
       aria-label="移动端控制抽屉"
-      className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex max-w-full flex-col overflow-hidden rounded-t-2xl transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
+      className={`wms-glass-elevated fixed inset-x-0 bottom-0 z-30 flex max-w-full flex-col overflow-hidden rounded-t-2xl pb-[env(safe-area-inset-bottom)] transition-[height] duration-200 ease-out md:hidden ${heightClass}`}
     >
       {/* Drag / Snap Handle Bar */}
       <div className="flex shrink-0 flex-col border-b border-[var(--wms-border)]">
         <button
           type="button"
-          onClick={cycleSnap}
+          onPointerDown={onHandlePointerDown}
+          onPointerUp={onHandlePointerUp}
+          onPointerCancel={() => {
+            handleDragStartYRef.current = null;
+          }}
+          onClick={() => {
+            if (handleDraggedRef.current) {
+              handleDraggedRef.current = false;
+              return;
+            }
+            cycleSnap();
+          }}
           aria-label={
             snap === 'collapsed'
               ? '展开底部面板'
@@ -98,9 +130,9 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
                 ? '全屏展开底部面板'
                 : '收起底部面板'
           }
-          className="flex h-3.5 w-full items-center justify-center"
+          className="flex h-6 w-full touch-none items-center justify-center"
         >
-          <span className="h-1 w-9 rounded-full bg-[var(--wms-border-strong)]" />
+          <span className="h-1 w-10 rounded-full bg-[var(--wms-border-strong)]" />
         </button>
 
         {/* 4 Touch-Friendly Tabs (320px safe) */}
@@ -120,7 +152,7 @@ export function MobileSheet({ studio, onExpandedChange }: MobileSheetProps) {
                 key={item.id}
                 type="button"
                 onClick={() => selectTab(item.id)}
-                className={`flex min-h-[38px] min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[12px] font-medium transition-colors ${
+                className={`flex min-h-[44px] min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[12px] font-medium transition-colors ${
                   active
                     ? 'bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
                     : 'text-[var(--wms-text-muted)]'

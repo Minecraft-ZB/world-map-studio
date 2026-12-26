@@ -18,6 +18,7 @@ export function dist(a: Vec2, b: Vec2): number {
 }
 
 export function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
   if (value < min) return min;
   if (value > max) return max;
   return value;
@@ -165,16 +166,25 @@ export function polygonCentroid(ring: readonly Vec2[]): Vec2 {
   let area2 = 0;
   let cx = 0;
   let cy = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   for (let i = 0; i < n; i++) {
     const a = ring[i];
     const b = ring[(i + 1) % n];
+    if (a[0] < minX) minX = a[0];
+    if (a[1] < minY) minY = a[1];
+    if (a[0] > maxX) maxX = a[0];
+    if (a[1] > maxY) maxY = a[1];
     const cross = a[0] * b[1] - b[0] * a[1];
     area2 += cross;
     cx += (a[0] + b[0]) * cross;
     cy += (a[1] + b[1]) * cross;
   }
 
-  if (Math.abs(area2) < 1e-8) {
+  const bboxArea = Math.max(0, (maxX - minX) * (maxY - minY));
+  if (Math.abs(area2) < 1e-8 || (bboxArea > 0 && Math.abs(area2) < bboxArea * 1e-3)) {
     let sx = 0;
     let sy = 0;
     for (const p of ring) {
@@ -185,7 +195,26 @@ export function polygonCentroid(ring: readonly Vec2[]): Vec2 {
   }
 
   const inv = 1 / (3 * area2);
-  return [cx * inv, cy * inv];
+  const rx = cx * inv;
+  const ry = cy * inv;
+  // Guard against self-intersecting bowtie rings whose signed area nearly cancels
+  if (
+    !Number.isFinite(rx) ||
+    !Number.isFinite(ry) ||
+    rx < minX - (maxX - minX) ||
+    rx > maxX + (maxX - minX) ||
+    ry < minY - (maxY - minY) ||
+    ry > maxY + (maxY - minY)
+  ) {
+    let sx = 0;
+    let sy = 0;
+    for (const p of ring) {
+      sx += p[0];
+      sy += p[1];
+    }
+    return [sx / n, sy / n];
+  }
+  return [rx, ry];
 }
 
 export function computeBBox(points: readonly Vec2[]): BBox {
@@ -557,7 +586,7 @@ export function chaikinSmoothClosed(
 /* Boundary Loop Extraction from Voronoi Cell Subsets                         */
 /* -------------------------------------------------------------------------- */
 
-const KEY_SCALE = 100; // 0.01 logical unit precision for exact vertex stitching
+const KEY_SCALE = 1000; // 0.001 logical unit precision to prevent sub-unit collapses (`ENG-36`)
 
 export function vertexKey(pt: Vec2): string {
   return `${Math.round(pt[0] * KEY_SCALE)},${Math.round(pt[1] * KEY_SCALE)}`;

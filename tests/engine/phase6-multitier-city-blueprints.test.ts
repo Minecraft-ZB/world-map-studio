@@ -25,6 +25,7 @@ import {
   materializeChildNode,
   normalizeCityBlueprintSpec,
   parseCityBlueprintPrompt,
+  resolveStreetLayoutForLayer,
 } from '../../src/engine';
 import {
   pointInPolygon,
@@ -508,9 +509,14 @@ describe('Phase 6 ②: settlementStreetGenerator (3-tier tiered_citadel, stacked
     expect(docA.verticalPortals).toEqual(docB.verticalPortals);
     expect(docA.layers).toEqual(docB.layers);
 
-    const layoutsByLayer = docA.extensions[
+    const rawLayoutsByLayer = docA.extensions[
       STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY
-    ] as unknown as Record<string, StreetLayoutScene>;
+    ] as unknown as Record<string, unknown>;
+    const layoutsByLayer: Record<string, StreetLayoutScene> = {};
+    for (const layerId of Object.keys(rawLayoutsByLayer)) {
+      const resolved = resolveStreetLayoutForLayer(docA, layerId);
+      if (resolved) layoutsByLayer[layerId] = resolved;
+    }
 
     const tiersAsc = [...parsedBlueprint.tiers].sort((a, b) => a.zIndex - b.zIndex);
     const tierB1 = tiersAsc.find((t) => t.zIndex < 0)!;
@@ -550,7 +556,9 @@ describe('Phase 6 ②: settlementStreetGenerator (3-tier tiered_citadel, stacked
       expect(layout).toBeDefined();
       expect(layout.tierMeta?.layerId).toBe(tier.id);
       expect(zLayer).toBeDefined();
-      expect(zLayer!.kind).toBe('floor');
+      const expectedKind =
+        tier.zIndex < 0 ? 'subterranean' : tier.zIndex === 0 ? 'surface' : 'floor';
+      expect(zLayer!.kind).toBe(expectedKind);
       expect(zLayer!.zIndex).toBe(tier.zIndex);
 
       const expectedLandmarks = parsedBlueprint.landmarks.filter((l) => l.tierId === tier.id);
@@ -734,9 +742,14 @@ describe('Phase 6 ②: settlementStreetGenerator (3-tier tiered_citadel, stacked
     });
 
     expect(validateDocument(steamDoc).ok).toBe(true);
-    const steamLayouts = steamDoc.extensions[
+    const rawSteamLayouts = steamDoc.extensions[
       STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY
-    ] as unknown as Record<string, StreetLayoutScene>;
+    ] as unknown as Record<string, unknown>;
+    const steamLayouts: Record<string, StreetLayoutScene> = {};
+    for (const layerId of Object.keys(rawSteamLayouts)) {
+      const resolved = resolveStreetLayoutForLayer(steamDoc, layerId);
+      if (resolved) steamLayouts[layerId] = resolved;
+    }
     const deck1Area = polygonArea(steamLayouts['floor-1f'].tierMeta!.terraceOuterRing!);
     const deck2Area = polygonArea(steamLayouts['floor-2f'].tierMeta!.terraceOuterRing!);
     // Equal-width decks: area ratio stays close to 1.0 (contrast with terraced narrowing)

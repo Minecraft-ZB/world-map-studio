@@ -14,6 +14,7 @@ import {
   ALL_CONTINENT_TEMPLATES,
   type ContinentTemplate,
 } from '../schema/types';
+import { clamp01 } from './geometry';
 import type { Prng } from './prng';
 
 /**
@@ -205,12 +206,6 @@ export interface ElevationFieldEvaluator {
   sample(nx: number, ny: number): number;
 }
 
-function clamp01(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
-}
-
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = clamp01((x - edge0) / (edge1 - edge0));
   return t * t * (3 - 2 * t);
@@ -237,7 +232,6 @@ export function createElevationField(
 
   // Template-specific random anchor blobs for organic asymmetry
   const centerJitterX = shapeRng.range(-0.07, 0.07);
-  const centerJitterY = shapeRng.range(-0.06, 0.06);
 
   // Island/continent lobes
   interface Lobe {
@@ -250,33 +244,36 @@ export function createElevationField(
 
   const lobes: Lobe[] = [];
   if (safeTemplate === 'single-continent') {
+    const mainShiftX = shapeRng.range(-0.12, 0.12);
+    const mainShiftY = shapeRng.range(-0.09, 0.09);
+    const aspectStretch = shapeRng.range(0.84, 1.18);
     lobes.push(
       {
-        x: 0.5 + centerJitterX,
-        y: 0.5 + centerJitterY,
-        rx: 0.34,
-        ry: 0.36,
+        x: 0.5 + mainShiftX,
+        y: 0.5 + mainShiftY,
+        rx: 0.34 * aspectStretch,
+        ry: 0.36 / aspectStretch,
         weight: 0.85,
       },
       {
-        x: 0.34 + shapeRng.range(-0.06, 0.06),
-        y: 0.44 + shapeRng.range(-0.08, 0.08),
-        rx: 0.22,
-        ry: 0.24,
+        x: 0.33 + mainShiftX * 0.5 + shapeRng.range(-0.09, 0.08),
+        y: 0.44 + mainShiftY * 0.5 + shapeRng.range(-0.11, 0.11),
+        rx: shapeRng.range(0.2, 0.26),
+        ry: shapeRng.range(0.21, 0.27),
         weight: 0.68,
       },
       {
-        x: 0.66 + shapeRng.range(-0.06, 0.06),
-        y: 0.55 + shapeRng.range(-0.08, 0.08),
-        rx: 0.23,
-        ry: 0.24,
+        x: 0.67 + mainShiftX * 0.5 + shapeRng.range(-0.08, 0.09),
+        y: 0.55 + mainShiftY * 0.5 + shapeRng.range(-0.11, 0.11),
+        rx: shapeRng.range(0.2, 0.26),
+        ry: shapeRng.range(0.21, 0.27),
         weight: 0.68,
       },
       {
-        x: 0.52 + shapeRng.range(-0.14, 0.14),
-        y: 0.28 + shapeRng.range(-0.04, 0.06),
-        rx: 0.16,
-        ry: 0.15,
+        x: 0.5 + shapeRng.range(-0.18, 0.18),
+        y: 0.29 + shapeRng.range(-0.06, 0.1),
+        rx: shapeRng.range(0.15, 0.21),
+        ry: shapeRng.range(0.14, 0.2),
         weight: 0.52,
       },
     );
@@ -316,8 +313,96 @@ export function createElevationField(
     }
   }
 
-  // Inland sea strait angle
+  // Inland sea basin jitter, ellipticity & strait angle (`ENG-25`)
   const straitAngle = shapeRng.range(0, Math.PI * 2);
+  const inlandSeaShiftX = shapeRng.range(-0.09, 0.09);
+  const inlandSeaShiftY = shapeRng.range(-0.07, 0.07);
+  const inlandSeaScaleX = shapeRng.range(1.04, 1.28);
+  const inlandSeaScaleY = shapeRng.range(1.12, 1.38);
+
+  // Tectonic ridge splines: sweeping curved primary range + branching spur with saddles/passes
+  interface RidgeSeg {
+    ax: number;
+    ay: number;
+    bx: number;
+    by: number;
+    lenSq: number;
+    height: number;
+    halfWidth: number;
+    phase: number;
+  }
+  const ridgeSegs: RidgeSeg[] = [];
+  const pushQuadRidge = (
+    p0: [number, number],
+    p1: [number, number],
+    p2: [number, number],
+    peakH: number,
+    halfWidth: number,
+    steps: number,
+    phase: number,
+  ) => {
+    let prev = p0;
+    for (let s = 1; s <= steps; s += 1) {
+      const t = s / steps;
+      const inv = 1 - t;
+      const next: [number, number] = [
+        inv * inv * p0[0] + 2 * inv * t * p1[0] + t * t * p2[0],
+        inv * inv * p0[1] + 2 * inv * t * p1[1] + t * t * p2[1],
+      ];
+      // Taper ridge height gently at termini with subtle saddle variation
+      const env = Math.sin(Math.PI * (0.12 + t * 0.76));
+      const saddle = 0.78 + 0.22 * Math.cos(t * Math.PI * 3.0 + phase);
+      const dx = next[0] - prev[0];
+      const dy = next[1] - prev[1];
+      ridgeSegs.push({
+        ax: prev[0],
+        ay: prev[1],
+        bx: next[0],
+        by: next[1],
+        lenSq: Math.max(1e-6, dx * dx + dy * dy),
+        height: peakH * env * saddle,
+        halfWidth,
+        phase: phase + t * Math.PI * 2,
+      });
+      prev = next;
+    }
+  };
+
+  if (safeTemplate === 'single-continent' || safeTemplate === 'shattered') {
+    const cxR = lobes[0]?.x ?? 0.5;
+    const cyR = lobes[0]?.y ?? 0.5;
+    // Skew primary range diagonally across the continent (never a flat central mound)
+    const ang = shapeRng.range(-0.62, 0.62) + (shapeRng.next() < 0.5 ? 0 : Math.PI * 0.5);
+    const span = shapeRng.range(0.24, 0.34);
+    const dxR = Math.cos(ang) * span;
+    const dyR = Math.sin(ang) * span;
+    const nxR = -Math.sin(ang);
+    const nyR = Math.cos(ang);
+    const bow = shapeRng.range(0.06, 0.13) * (shapeRng.next() < 0.5 ? 1 : -1);
+    const rP0: [number, number] = [clamp01(cxR - dxR), clamp01(cyR - dyR)];
+    const rP2: [number, number] = [clamp01(cxR + dxR), clamp01(cyR + dyR)];
+    const rP1: [number, number] = [clamp01(cxR + nxR * bow), clamp01(cyR + nyR * bow)];
+    const ridgePhase = shapeRng.range(0, Math.PI * 2);
+    pushQuadRidge(rP0, rP1, rP2, safeTemplate === 'single-continent' ? 0.31 : 0.24, 0.088, 10, ridgePhase);
+
+    // Secondary spur ridge branching cleanly off the primary chain
+    const spurSign = bow >= 0 ? -1 : 1;
+    const sStart: [number, number] = [
+      cxR + dxR * shapeRng.range(-0.22, 0.22) + nxR * bow * 0.35,
+      cyR + dyR * shapeRng.range(-0.22, 0.22) + nyR * bow * 0.35,
+    ];
+    const spurLen = shapeRng.range(0.14, 0.21);
+    const sAng = ang + spurSign * shapeRng.range(0.75, 1.18);
+    const sEnd: [number, number] = [
+      clamp01(sStart[0] + Math.cos(sAng) * spurLen),
+      clamp01(sStart[1] + Math.sin(sAng) * spurLen),
+    ];
+    const sMid: [number, number] = [
+      clamp01((sStart[0] + sEnd[0]) * 0.5 - Math.sin(sAng) * spurLen * 0.18),
+      clamp01((sStart[1] + sEnd[1]) * 0.5 + Math.cos(sAng) * spurLen * 0.18),
+    ];
+    pushQuadRidge(sStart, sMid, sEnd, 0.21, 0.072, 6, ridgePhase + 1.9);
+  }
 
   const sample = (nx: number, ny: number): number => {
     if (safeTemplate === 'blank-ocean') {
@@ -368,8 +453,8 @@ export function createElevationField(
     let shapeMask = 0;
 
     if (safeTemplate === 'inland-sea') {
-      const dx = (wx - (0.5 + centerJitterX * 0.5)) * 1.15;
-      const dy = (wy - (0.5 + centerJitterY * 0.5)) * 1.25;
+      const dx = (wx - (0.5 + inlandSeaShiftX)) * inlandSeaScaleX;
+      const dy = (wy - (0.5 + inlandSeaShiftY)) * inlandSeaScaleY;
       const dist = Math.hypot(dx, dy);
       // Ring peaking around dist = 0.33, deep sea inside dist < 0.17, outer sea beyond 0.55
       const ringProfile = Math.exp(-Math.pow((dist - 0.33) / 0.165, 2));
@@ -397,16 +482,39 @@ export function createElevationField(
 
     const detail = normalizedFbm * (1 - ridgeWeight) + ridgeVal * ridgeWeight;
 
+    // Evaluate sweeping tectonic ridge spine uplift & foothill apron
+    let tectonicUplift = 0;
+    if (ridgeSegs.length > 0) {
+      for (let ri = 0; ri < ridgeSegs.length; ri += 1) {
+        const rs = ridgeSegs[ri];
+        const dx = rs.bx - rs.ax;
+        const dy = rs.by - rs.ay;
+        const t = clamp01(((wx - rs.ax) * dx + (wy - rs.ay) * dy) / rs.lenSq);
+        const cx = rs.ax + dx * t;
+        const cy = rs.ay + dy * t;
+        const d = Math.hypot(wx - cx, wy - cy);
+        const u = d / rs.halfWidth;
+        if (u > 2.6) continue;
+        // Sharp alpine spine riding atop a broad rolling foothill skirt
+        const spine = Math.exp(-u * u * 1.45);
+        const skirt = Math.exp(-u * u * 0.42) * 0.34;
+        const contrib = rs.height * (spine * (0.68 + 0.52 * ridgeVal) + skirt);
+        if (contrib > tectonicUplift) {
+          tectonicUplift = contrib;
+        }
+      }
+    }
+
     let combined: number;
     if (safeTemplate === 'archipelago') {
       combined = shapeMask * 0.56 + detail * 0.52 - 0.08;
     } else if (safeTemplate === 'shattered') {
-      combined = shapeMask * 0.58 + detail * 0.48 - 0.06;
+      combined = shapeMask * 0.54 + detail * 0.42 + tectonicUplift * 0.85 - 0.07;
     } else if (safeTemplate === 'inland-sea') {
       combined = shapeMask * 0.64 + detail * 0.44 - 0.05;
     } else {
-      // single-continent
-      combined = shapeMask * 0.62 + detail * 0.46 - 0.06;
+      // single-continent: broad undulating lowland platform + dramatic curved tectonic ridge chains
+      combined = shapeMask * 0.54 + detail * 0.36 + tectonicUplift * 0.96 - 0.06;
     }
 
     // Apply soft ocean framing near map boundaries

@@ -2036,8 +2036,14 @@ export function drawExportTitleCartouche(
       : theme.typography.sansFamily;
 
   ctx.font = `700 22px ${fontFamily}`;
-  const titleW = ctx.measureText(title).width;
-  const boxW = Math.max(220, Math.min(width * 0.56, titleW + 56));
+  const rawTitleW = ctx.measureText(title).width;
+  const maxBoxW = width * 0.56;
+  const boxW = Math.max(220, Math.min(maxBoxW, rawTitleW + 56));
+  const titleFontSize =
+    rawTitleW + 48 > maxBoxW
+      ? Math.max(12, Math.round((22 * (maxBoxW - 48)) / Math.max(1, rawTitleW)))
+      : 22;
+  ctx.font = `700 ${titleFontSize}px ${fontFamily}`;
   const boxH = subtitle ? 64 : 46;
   const x = (width - boxW) * 0.5;
   const y = 24;
@@ -2081,10 +2087,16 @@ export function drawExportLegend(
 ): void {
   const shownRealms = realms.slice(0, 5);
   const rows = 4 + shownRealms.length;
-  const boxW = 186;
+  ctx.save();
+  ctx.font = `500 11px ${theme.typography.sansFamily}`;
+  let maxTextW = 112;
+  for (let i = 0; i < shownRealms.length; i += 1) {
+    const m = ctx.measureText(shownRealms[i].name).width;
+    if (Number.isFinite(m) && m > maxTextW) maxTextW = m;
+  }
+  const boxW = Math.max(186, Math.min(320, Math.ceil(54 + maxTextW)));
   const boxH = 26 + rows * 19;
 
-  ctx.save();
   ctx.fillStyle = theme.isDark
     ? 'rgba(13, 21, 34, 0.86)'
     : 'rgba(253, 249, 240, 0.88)';
@@ -2299,9 +2311,11 @@ export function drawBoundaryAnchors(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Track horizontal intervals on north/south edges to prevent adjacent signposts colliding
+  // Track intervals on ALL 4 edges to prevent adjacent signposts colliding (REND-18)
   const placedNorthSpans: Array<[number, number]> = [];
   const placedSouthSpans: Array<[number, number]> = [];
+  const placedWestSpans: Array<[number, number]> = [];
+  const placedEastSpans: Array<[number, number]> = [];
 
   for (let i = 0; i < anchors.length; i += 1) {
     const anchor = anchors[i];
@@ -2374,6 +2388,21 @@ export function drawBoundaryAnchors(
         northEdgeInset + pillH * 0.5,
         Math.min(sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5, rawY),
       );
+      const minY = cy - pillH * 0.5 - 4;
+      const maxY = cy + pillH * 0.5 + 4;
+      let overlapTier = 0;
+      for (const [s0, s1] of placedWestSpans) {
+        if (!(maxY <= s0 || minY >= s1)) {
+          overlapTier += 1;
+        }
+      }
+      if (overlapTier > 0) {
+        cy = Math.min(
+          sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5,
+          cy + overlapTier * (pillH + 6 * inv),
+        );
+      }
+      placedWestSpans.push([cy - pillH * 0.5 - 4, cy + pillH * 0.5 + 4]);
       inwardX = 1;
     } else {
       cx = sceneWidth - edgeInset - pillW * 0.5;
@@ -2381,6 +2410,21 @@ export function drawBoundaryAnchors(
         northEdgeInset + pillH * 0.5,
         Math.min(sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5, rawY),
       );
+      const minY = cy - pillH * 0.5 - 4;
+      const maxY = cy + pillH * 0.5 + 4;
+      let overlapTier = 0;
+      for (const [s0, s1] of placedEastSpans) {
+        if (!(maxY <= s0 || minY >= s1)) {
+          overlapTier += 1;
+        }
+      }
+      if (overlapTier > 0) {
+        cy = Math.min(
+          sceneHeight - Math.max(14, southEdgeInset) - pillH * 0.5,
+          cy + overlapTier * (pillH + 6 * inv),
+        );
+      }
+      placedEastSpans.push([cy - pillH * 0.5 - 4, cy + pillH * 0.5 + 4]);
       inwardX = -1;
     }
 

@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Compass,
   Copy,
   Download,
@@ -155,6 +156,8 @@ export function TopBar({ studio }: TopBarProps) {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') commitTitle();
                 if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
                   setTitleDraft(doc.meta.title);
                   setEditingTitle(false);
                 }
@@ -350,15 +353,48 @@ export function TopBar({ studio }: TopBarProps) {
           )}
         </button>
 
+        {/* Persistent Autosave Error / Memory-Only Warning Pill */}
+        {(saveState === 'error' || saveState === 'memory-only') && (
+          <button
+            type="button"
+            onClick={() => openImportExport('project')}
+            role="alert"
+            aria-label={
+              saveState === 'error'
+                ? '本地自动保存失败，点击立即导出备份'
+                : '当前仅内存暂存（关闭页面将丢失），点击立即导出备份'
+            }
+            title={
+              saveState === 'error'
+                ? '浏览器本地存储空间不足或写入失败，请立即导出 .worldmap.zip/.json 备份'
+                : 'IndexedDB 不可用，当前草稿仅保存在内存中，关闭页面将丢失；请及时导出备份'
+            }
+            className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11.5px] font-semibold transition-opacity hover:opacity-90 ${
+              saveState === 'error'
+                ? 'border-[var(--wms-danger)]/55 bg-[var(--wms-danger-soft)] text-[var(--wms-danger)]'
+                : 'border-[var(--wms-warning)]/55 bg-[var(--wms-warning-soft)] text-[var(--wms-warning)]'
+            }`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden md:inline">
+              {saveState === 'error' ? '保存失败·备份' : '仅内存暂存'}
+            </span>
+          </button>
+        )}
+
         {/* Import / Export */}
         <button
           type="button"
           onClick={() => openImportExport('project')}
           aria-label="导入与导出地图"
           title={
-            saveState === 'saving'
-              ? '正在自动保存草稿 · 点击导入/导出'
-              : '导入或导出工程、WorldLoom 基准底图、PNG、SVG、GeoJSON 与嵌入链接'
+            saveState === 'error'
+              ? '本地自动保存失败！请立即导出备份'
+              : saveState === 'memory-only'
+                ? '当前仅内存暂存（IndexedDB 不可用），请及时导出备份'
+                : saveState === 'saving'
+                  ? '正在自动保存草稿 · 点击导入/导出'
+                  : '导入或导出工程、WorldLoom 基准底图、PNG、SVG、GeoJSON 与嵌入链接'
           }
           className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] sm:w-auto sm:px-2.5"
         >

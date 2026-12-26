@@ -44,21 +44,38 @@ export function isItemVisibleAtTick(
   currentTick: number,
   spoilers: boolean,
 ): boolean {
+  // Hard guard: reject non-finite currentTick or item tick fields so NaN/Infinity never bypasses the wall.
+  if (!Number.isFinite(currentTick)) {
+    return false;
+  }
+  if (item.tick !== undefined && !Number.isFinite(item.tick)) {
+    return false;
+  }
+  if (item.tickLo !== undefined && !Number.isFinite(item.tickLo)) {
+    return false;
+  }
+  if (item.tickHi !== undefined && !Number.isFinite(item.tickHi)) {
+    return false;
+  }
+  if (item.revertedAtTick !== undefined && !Number.isFinite(item.revertedAtTick)) {
+    return false;
+  }
+
   // Reverted terrain mutations are no longer active once currentTick reaches revertedAtTick.
   if (item.revertedAtTick !== undefined && item.revertedAtTick <= currentTick) {
     return false;
   }
 
-  if (spoilers) {
-    return true;
-  }
-
-  // Blind-play future-tick hard wall
+  // Future-tick wall applies consistently so active-state queries never leak future events.
   if (item.tick !== undefined && item.tick > currentTick) {
     return false;
   }
   if (item.tickLo !== undefined && item.tickLo > currentTick) {
     return false;
+  }
+
+  if (spoilers) {
+    return true;
   }
 
   // Blind-play visibility hard wall
@@ -83,13 +100,15 @@ export function isTerrainMutationActiveAtTick(
   currentTick: number,
   spoilers: boolean,
 ): boolean {
-  if (mutation.tick > currentTick) {
-    return false;
-  }
   return isItemVisibleAtTick(mutation, currentTick, spoilers);
 }
 
-function cloneFaction(faction: MapFactionInfo): MapFactionInfo {
+export function cloneFactionForView(
+  faction: MapFactionInfo,
+  currentTick: number,
+  spoilers: boolean,
+  isBackwardScrub: boolean,
+): MapFactionInfo {
   const copy: MapFactionInfo = {
     orgId: faction.orgId,
     name: faction.name,
@@ -98,7 +117,27 @@ function cloneFaction(faction: MapFactionInfo): MapFactionInfo {
   if (faction.color !== undefined) copy.color = faction.color;
   if (faction.scaleTier !== undefined) copy.scaleTier = faction.scaleTier;
   if (faction.scaleWeight !== undefined) copy.scaleWeight = faction.scaleWeight;
-  if (faction.dissolved !== undefined) copy.dissolved = faction.dissolved;
+  if (faction.foundedAtTick !== undefined && (spoilers || faction.foundedAtTick <= currentTick)) {
+    copy.foundedAtTick = faction.foundedAtTick;
+  }
+  // Never leak future dissolution in blind-play mode or when scrubbing backward before snapshot tick.
+  if (faction.dissolved !== undefined) {
+    if (faction.dissolvedAtTick !== undefined) {
+      if (currentTick >= faction.dissolvedAtTick) {
+        copy.dissolved = faction.dissolved;
+        copy.dissolvedAtTick = faction.dissolvedAtTick;
+      } else {
+        copy.dissolved = false;
+        if (spoilers) {
+          copy.dissolvedAtTick = faction.dissolvedAtTick;
+        }
+      }
+    } else if (!spoilers && isBackwardScrub && faction.dissolved === true) {
+      copy.dissolved = false;
+    } else {
+      copy.dissolved = faction.dissolved;
+    }
+  }
   if (faction.territoryIds !== undefined) copy.territoryIds = [...faction.territoryIds];
   return copy;
 }
@@ -187,6 +226,7 @@ function cloneRouteDelta(route: RouteDelta): RouteDelta {
   };
   if (route.worldKey !== undefined) copy.worldKey = route.worldKey;
   if (route.progress !== undefined) copy.progress = route.progress;
+  if (route.removed !== undefined) copy.removed = route.removed;
   if (route.controllerOrgId !== undefined) copy.controllerOrgId = route.controllerOrgId;
   if (route.sourceOccurrenceId !== undefined) {
     copy.sourceOccurrenceId = route.sourceOccurrenceId;
@@ -220,6 +260,216 @@ function cloneActivityPin(pin: MapActivityPin): MapActivityPin {
   return copy;
 }
 
+export interface SelectedVisibleSnapshot {
+  tick: number;
+  clockTick: number;
+  clockLabel?: string;
+  branchId?: string;
+  mode: 'current' | 'pack';
+  spoilers: boolean;
+  isBackwardScrub: boolean;
+  factions: MapFactionInfo[];
+  terrainMutations: TerrainMutation[];
+  territories: TerritoryControlDelta[];
+  routes: RouteDelta[];
+  pins: MapActivityPin[];
+  highlightedEntityIds?: string[];
+}
+
+/**
+ * Internal zero-deep-clone spoiler gate used by `evaluateWorldAtTick` and
+ * `describeLocationAtTick`. Enforces the exact same finite-tick, reversion,
+ * blind-play visibility, faction temporal, and highlight filtering rules as
+ * `filterSnapshotForSpoilers` without redundantly cloning nested waypoint/polygon arrays.
+ * Callers MUST treat the returned arrays and items as read-only.
+ */
+export function selectVisibleSnapshotItems(
+  snapshot: WorldMapSnapshotAtTick,
+  overrideTick?: number,
+  overrideSpoilers?: boolean,
+): SelectedVisibleSnapshot {
+  const rawTick = overrideTick ?? snapshot.tick;
+  const effectiveSpoilers = overrideSpoilers ?? snapshot.spoilers;
+  const tickIsFinite = Number.isFinite(rawTick);
+  const currentTick = tickIsFinite ? rawTick : 0;
+  const isBackwardScrub =
+    Number.isFinite(snapshot.tick) && tickIsFinite && currentTick < snapshot.tick;
+
+  if (!tickIsFinite) {
+    return {
+      tick: 0,
+      clockTick: 0,
+      mode: snapshot.mode,
+      spoilers: effectiveSpoilers,
+      isBackwardScrub: false,
+      factions: [],
+      terrainMutations: [],
+      territories: [],
+      routes: [],
+      pins: [],
+    };
+  }
+
+  const trackIds = !effectiveSpoilers;
+  let visibleEntityIds: Set<string> | null = null;
+  let hiddenOnlyCandidateIds: Set<string> | null = null;
+  const markVisible = (id: string) => {
+    if (!trackIds) return;
+    if (visibleEntityIds === null) visibleEntityIds = new Set<string>();
+    visibleEntityIds.add(id);
+  };
+  const markHidden = (id: string) => {
+    if (!trackIds) return;
+    if (hiddenOnlyCandidateIds === null) hiddenOnlyCandidateIds = new Set<string>();
+    hiddenOnlyCandidateIds.add(id);
+  };
+  const hasVisible = (id: string): boolean =>
+    visibleEntityIds !== null && visibleEntityIds.has(id);
+  const hasHidden = (id: string): boolean =>
+    hiddenOnlyCandidateIds !== null && hiddenOnlyCandidateIds.has(id);
+
+  const filteredTerrainMutations: TerrainMutation[] = [];
+  const srcMuts = snapshot.terrainMutations;
+  for (let i = 0; i < srcMuts.length; i++) {
+    const mut = srcMuts[i];
+    if (isItemVisibleAtTick(mut, currentTick, effectiveSpoilers)) {
+      filteredTerrainMutations.push(mut);
+      if (trackIds) {
+        markVisible(mut.id);
+        if (mut.sourceEventId) markVisible(mut.sourceEventId);
+      }
+    } else if (trackIds) {
+      markHidden(mut.id);
+      if (mut.sourceEventId) markHidden(mut.sourceEventId);
+    }
+  }
+
+  const filteredTerritories: TerritoryControlDelta[] = [];
+  const srcTerrs = snapshot.territories;
+  for (let i = 0; i < srcTerrs.length; i++) {
+    const delta = srcTerrs[i];
+    if (isItemVisibleAtTick(delta, currentTick, effectiveSpoilers)) {
+      filteredTerritories.push(delta);
+      if (trackIds) {
+        if (delta.orgId) markVisible(delta.orgId);
+        if (delta.contestedByOrgIds) {
+          for (let c = 0; c < delta.contestedByOrgIds.length; c++) {
+            markVisible(delta.contestedByOrgIds[c]);
+          }
+        }
+        markVisible(delta.regionId);
+      }
+    } else if (trackIds) {
+      if (delta.orgId) markHidden(delta.orgId);
+      if (delta.contestedByOrgIds) {
+        for (let c = 0; c < delta.contestedByOrgIds.length; c++) {
+          markHidden(delta.contestedByOrgIds[c]);
+        }
+      }
+    }
+  }
+
+  const filteredRoutes: RouteDelta[] = [];
+  const srcRoutes = snapshot.routes;
+  for (let i = 0; i < srcRoutes.length; i++) {
+    const route = srcRoutes[i];
+    if (isItemVisibleAtTick(route, currentTick, effectiveSpoilers)) {
+      filteredRoutes.push(route);
+      if (trackIds) {
+        markVisible(route.routeId);
+        if (route.controllerOrgId) markVisible(route.controllerOrgId);
+      }
+    } else if (trackIds) {
+      markHidden(route.routeId);
+      if (route.controllerOrgId) markHidden(route.controllerOrgId);
+    }
+  }
+
+  const filteredPins: MapActivityPin[] = [];
+  const srcPins = snapshot.pins;
+  for (let i = 0; i < srcPins.length; i++) {
+    const pin = srcPins[i];
+    if (isItemVisibleAtTick(pin, currentTick, effectiveSpoilers)) {
+      filteredPins.push(pin);
+      if (trackIds) {
+        markVisible(pin.pinId);
+        if (pin.entityId) markVisible(pin.entityId);
+        if (pin.placeId) markVisible(pin.placeId);
+        if (pin.occurrenceId) markVisible(pin.occurrenceId);
+      }
+    } else if (trackIds) {
+      markHidden(pin.pinId);
+      if (pin.entityId) markHidden(pin.entityId);
+      if (pin.occurrenceId) markHidden(pin.occurrenceId);
+    }
+  }
+
+  // Filter factions in blind-play mode: hide future-founded factions and factions referenced only by hidden/future items.
+  const filteredFactions: MapFactionInfo[] = [];
+  const srcFactions = snapshot.factions;
+  for (let i = 0; i < srcFactions.length; i++) {
+    const f = srcFactions[i];
+    if (!effectiveSpoilers) {
+      if (f.foundedAtTick !== undefined && (!Number.isFinite(f.foundedAtTick) || f.foundedAtTick > currentTick)) {
+        markHidden(f.orgId);
+        continue;
+      }
+      const hasBaselineTerritory = Array.isArray(f.territoryIds) && f.territoryIds.length > 0;
+      const isReferencedVisibly = hasVisible(f.orgId);
+      const isHiddenOnly = hasHidden(f.orgId) && !isReferencedVisibly;
+      if (isHiddenOnly || (isBackwardScrub && !isReferencedVisibly && !hasBaselineTerritory && f.dissolved === true)) {
+        continue;
+      }
+      if (!isReferencedVisibly && !hasBaselineTerritory && f.foundedAtTick === undefined) {
+        // Unreferenced faction with no baseline territories — do not leak latent roster in blind-play
+        markHidden(f.orgId);
+        continue;
+      }
+    }
+    filteredFactions.push(cloneFactionForView(f, currentTick, effectiveSpoilers, isBackwardScrub));
+    markVisible(f.orgId);
+  }
+
+  // Strip any highlightedEntityIds belonging exclusively to hidden/future entities.
+  let filteredHighlights: string[] | undefined;
+  if (snapshot.highlightedEntityIds !== undefined) {
+    if (effectiveSpoilers || hiddenOnlyCandidateIds === null) {
+      filteredHighlights = [...snapshot.highlightedEntityIds];
+    } else {
+      filteredHighlights = snapshot.highlightedEntityIds.filter(
+        (eid) => hasVisible(eid) || !hasHidden(eid),
+      );
+    }
+  }
+
+  const preserveClockMeta =
+    effectiveSpoilers ||
+    overrideTick === undefined ||
+    overrideTick === snapshot.tick ||
+    (Number.isFinite(snapshot.clockTick) && currentTick >= snapshot.clockTick);
+
+  const out: SelectedVisibleSnapshot = {
+    tick: currentTick,
+    clockTick: preserveClockMeta ? snapshot.clockTick : currentTick,
+    mode: snapshot.mode,
+    spoilers: effectiveSpoilers,
+    isBackwardScrub,
+    factions: filteredFactions,
+    terrainMutations: filteredTerrainMutations,
+    territories: filteredTerritories,
+    routes: filteredRoutes,
+    pins: filteredPins,
+  };
+  if (preserveClockMeta && snapshot.clockLabel !== undefined) {
+    out.clockLabel = snapshot.clockLabel;
+  }
+  if (snapshot.branchId !== undefined) out.branchId = snapshot.branchId;
+  if (filteredHighlights !== undefined) {
+    out.highlightedEntityIds = filteredHighlights;
+  }
+  return out;
+}
+
 /**
  * Produces a deep-cloned, spoiler-safe `WorldMapSnapshotAtTick` without mutating
  * the source snapshot. Every terrain mutation, territory delta, route delta, and
@@ -230,58 +480,25 @@ export function filterSnapshotForSpoilers(
   overrideTick?: number,
   overrideSpoilers?: boolean,
 ): WorldMapSnapshotAtTick {
-  const currentTick = overrideTick ?? snapshot.tick;
-  const effectiveSpoilers = overrideSpoilers ?? snapshot.spoilers;
-
-  const filteredTerrainMutations: TerrainMutation[] = [];
-  for (let i = 0; i < snapshot.terrainMutations.length; i++) {
-    const mut = snapshot.terrainMutations[i];
-    if (isItemVisibleAtTick(mut, currentTick, effectiveSpoilers)) {
-      filteredTerrainMutations.push(
-        cloneTerrainMutation(mut, currentTick, effectiveSpoilers),
-      );
-    }
-  }
-
-  const filteredTerritories: TerritoryControlDelta[] = [];
-  for (let i = 0; i < snapshot.territories.length; i++) {
-    const delta = snapshot.territories[i];
-    if (isItemVisibleAtTick(delta, currentTick, effectiveSpoilers)) {
-      filteredTerritories.push(cloneTerritoryDelta(delta));
-    }
-  }
-
-  const filteredRoutes: RouteDelta[] = [];
-  for (let i = 0; i < snapshot.routes.length; i++) {
-    const route = snapshot.routes[i];
-    if (isItemVisibleAtTick(route, currentTick, effectiveSpoilers)) {
-      filteredRoutes.push(cloneRouteDelta(route));
-    }
-  }
-
-  const filteredPins: MapActivityPin[] = [];
-  for (let i = 0; i < snapshot.pins.length; i++) {
-    const pin = snapshot.pins[i];
-    if (isItemVisibleAtTick(pin, currentTick, effectiveSpoilers)) {
-      filteredPins.push(cloneActivityPin(pin));
-    }
-  }
+  const sel = selectVisibleSnapshotItems(snapshot, overrideTick, overrideSpoilers);
 
   const out: WorldMapSnapshotAtTick = {
-    tick: currentTick,
-    clockTick: snapshot.clockTick,
-    mode: snapshot.mode,
-    spoilers: effectiveSpoilers,
-    factions: snapshot.factions.map(cloneFaction),
-    terrainMutations: filteredTerrainMutations,
-    territories: filteredTerritories,
-    routes: filteredRoutes,
-    pins: filteredPins,
+    tick: sel.tick,
+    clockTick: sel.clockTick,
+    mode: sel.mode,
+    spoilers: sel.spoilers,
+    factions: sel.factions,
+    terrainMutations: sel.terrainMutations.map((mut) =>
+      cloneTerrainMutation(mut, sel.tick, sel.spoilers),
+    ),
+    territories: sel.territories.map(cloneTerritoryDelta),
+    routes: sel.routes.map(cloneRouteDelta),
+    pins: sel.pins.map(cloneActivityPin),
   };
-  if (snapshot.clockLabel !== undefined) out.clockLabel = snapshot.clockLabel;
-  if (snapshot.branchId !== undefined) out.branchId = snapshot.branchId;
-  if (snapshot.highlightedEntityIds !== undefined) {
-    out.highlightedEntityIds = [...snapshot.highlightedEntityIds];
+  if (sel.clockLabel !== undefined) out.clockLabel = sel.clockLabel;
+  if (sel.branchId !== undefined) out.branchId = sel.branchId;
+  if (sel.highlightedEntityIds !== undefined) {
+    out.highlightedEntityIds = sel.highlightedEntityIds;
   }
   return out;
 }

@@ -2416,30 +2416,30 @@ export function resolveDistrictLabelTracking(name: string, scaleComp: number): n
  * macro overview without heavy borders or neon saturation.
  */
 export const PARCHMENT_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
-  slum_tenement: ['#9a8774', '#8b7a68', '#938170', '#867564', '#9e8b78'],
-  noble_wealthy: ['#a5a7a4', '#b8afa0', '#aeb1ad', '#bfb6a6', '#a0a4a1'],
-  commercial_bustling: ['#b57f61', '#c48e6c', '#ac7659', '#bd8665', '#c89472'],
-  royal_civic: ['#c2a57c', '#b58d67', '#cab088', '#ba9670', '#c6aa82'],
-  workshop_harbor: ['#8f7561', '#856c59', '#967c67', '#7f6857', '#927864'],
-  residential_middle: ['#b38c6e', '#a67e61', '#ba9374', '#ac8467', '#b68f71'],
+  slum_tenement: ['#9a8b7a', '#8e7f6f', '#a39482', '#887a6a', '#968775'],
+  noble_wealthy: ['#c98a5b', '#be7f52', '#d2986a', '#b88662', '#c4916b'],
+  commercial_bustling: ['#d4a359', '#c7934d', '#dbae68', '#c28848', '#cfa05e'],
+  royal_civic: ['#b85d43', '#c47552', '#b06a4b', '#c98562', '#aa5a42'],
+  workshop_harbor: ['#7f8e8a', '#748482', '#899792', '#6f7e7c', '#83918d'],
+  residential_middle: ['#b9a58c', '#ad987e', '#c2b096', '#a89179', '#b59f85'],
 };
 
 const MODERN_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
-  slum_tenement: ['#a59889', '#988b7d', '#9f9283', '#928578'],
-  noble_wealthy: ['#b4bbb8', '#c4bdb0', '#bcc2be', '#c9c2b6'],
-  commercial_bustling: ['#c48c6d', '#d09b79', '#bc8465', '#cb9474'],
-  royal_civic: ['#ceb48d', '#c39e7a', '#d4bc96', '#c7a682'],
-  workshop_harbor: ['#998879', '#8f847a', '#a19081', '#8c867f'],
-  residential_middle: ['#c19b7e', '#b58e71', '#c7a285', '#ba9477'],
+  slum_tenement: ['#989087', '#8d857c', '#a1988e', '#867e76'],
+  noble_wealthy: ['#b8896c', '#c39578', '#ae7f64', '#be9276'],
+  commercial_bustling: ['#c99c62', '#d4a86e', '#be9157', '#cca068'],
+  royal_civic: ['#ae6350', '#b86f5b', '#a35947', '#bc7862'],
+  workshop_harbor: ['#778791', '#6d7c86', '#81919b', '#66757f'],
+  residential_middle: ['#aba399', '#9f978d', '#b5ada3', '#a59d93'],
 };
 
 const DARK_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {
-  slum_tenement: ['#3d3838', '#363234', '#423c3b', '#3a3536'],
-  noble_wealthy: ['#4e5964', '#585a60', '#485460', '#545b63'],
-  commercial_bustling: ['#63493e', '#6d5144', '#5c443a', '#694d41'],
-  royal_civic: ['#6b5c46', '#61523f', '#73634c', '#675743'],
-  workshop_harbor: ['#443c39', '#3d3737', '#4a413d', '#403a38'],
-  residential_middle: ['#52443e', '#4b3e39', '#584942', '#4e413b'],
+  slum_tenement: ['#3f3834', '#37322f', '#463f3a', '#3a3431'],
+  noble_wealthy: ['#6e4d3b', '#765542', '#654635', '#70503e'],
+  commercial_bustling: ['#765c36', '#7f643c', '#6d5431', '#7a6039'],
+  royal_civic: ['#7a3f32', '#824638', '#6f382d', '#7d4235'],
+  workshop_harbor: ['#38484b', '#314043', '#3f5054', '#344447'],
+  residential_middle: ['#4f463d', '#473f37', '#564d43', '#4b433a'],
 };
 
 const TRACING_ZONE_ROOF_SWATCHES: Record<CityUrbanZoneArchetype, readonly string[]> = {

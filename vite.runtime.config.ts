@@ -24,10 +24,10 @@ export default defineConfig({
     target: 'es2022',
     outDir: 'dist',
     emptyOutDir: false,
-    sourcemap: true,
+    sourcemap: process.env.WMS_RUNTIME_SOURCEMAP === '1',
     cssCodeSplit: false,
     lib: {
-      entry: path.resolve(__dirname, 'src/runtime/index.ts'),
+      entry: path.resolve(__dirname, 'src/runtime/entry.ts'),
       name: 'WorldMapRuntime',
       formats: ['es'],
       fileName: () => 'world-map-runtime.mjs',

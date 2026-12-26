@@ -50,14 +50,17 @@ export interface DrawRoutesOptions {
 export function computeRouteScaleComp(viewportScale: number): number {
   const zoom = Math.max(0.25, Number.isFinite(viewportScale) ? viewportScale : 1);
   if (zoom > 2.0) {
-    return Math.max(0.38, Math.min(0.84, 1 / Math.pow(zoom, 0.44)));
+    // Continuous across zoom === 2.0 (at 2.0: 2^-0.32 = 0.8011) with gentle extra thinning past 2x
+    const baseAt2 = 1 / Math.pow(2.0, 0.32);
+    return Math.max(0.38, Math.min(0.84, baseAt2 * Math.pow(2.0 / zoom, 0.44)));
   }
   return Math.max(0.55, Math.min(1.35, 1 / Math.pow(zoom, 0.32)));
 }
 
 /**
- * Smooths a polyline via gentle centripetal-like Catmull-Rom subdivision while
- * preserving exact endpoints. Returns original points when fewer than 3 vertices exist.
+ * Smooths a polyline via true centripetal Catmull-Rom (alpha = 0.5) subdivision
+ * while preserving exact endpoints and avoiding uniform-spline overshoot across coasts.
+ * Returns original points when fewer than 3 vertices exist.
  */
 export function smoothRoutePolyline(
   points: readonly Vec2[],
@@ -70,33 +73,41 @@ export function smoothRoutePolyline(
   const out: Vec2[] = [[points[0][0], points[0][1]]];
   const n = points.length;
   const steps = Math.max(2, Math.min(8, subdivisions));
+  const tj = (ti: number, a: Vec2, b: Vec2): number => {
+    const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    return ti + Math.max(1e-3, Math.sqrt(d));
+  };
+  const lerpPt = (a: Vec2, b: Vec2, ta: number, tb: number, t: number): Vec2 => {
+    const denom = tb - ta;
+    if (Math.abs(denom) < 1e-6) return [a[0], a[1]];
+    const w = (t - ta) / denom;
+    return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w];
+  };
 
   for (let i = 0; i < n - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)];
     const p1 = points[i];
     const p2 = points[i + 1];
-    const p3 = points[Math.min(n - 1, i + 2)];
+    const p0: Vec2 =
+      i > 0 ? points[i - 1] : [p1[0] * 2 - p2[0], p1[1] * 2 - p2[1]];
+    const p3: Vec2 =
+      i + 2 < n ? points[i + 2] : [p2[0] * 2 - p1[0], p2[1] * 2 - p1[1]];
+
+    const t0 = 0;
+    const t1 = tj(t0, p0, p1);
+    const t2 = tj(t1, p1, p2);
+    const t3 = tj(t2, p2, p3);
 
     for (let s = 1; s <= steps; s += 1) {
-      const t = s / steps;
-      const t2 = t * t;
-      const t3 = t2 * t;
+      const t = t1 + ((t2 - t1) * s) / steps;
+      const A1 = lerpPt(p0, p1, t0, t1, t);
+      const A2 = lerpPt(p1, p2, t1, t2, t);
+      const A3 = lerpPt(p2, p3, t2, t3, t);
+      const B1 = lerpPt(A1, A2, t0, t2, t);
+      const B2 = lerpPt(A2, A3, t1, t3, t);
+      const C = lerpPt(B1, B2, t1, t2, t);
 
-      const x =
-        0.5 *
-        (2 * p1[0] +
-          (-p0[0] + p2[0]) * t +
-          (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
-          (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
-      const y =
-        0.5 *
-        (2 * p1[1] +
-          (-p0[1] + p2[1]) * t +
-          (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
-          (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
-
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        out.push([x, y]);
+      if (Number.isFinite(C[0]) && Number.isFinite(C[1])) {
+        out.push(C);
       }
     }
   }
@@ -678,9 +689,9 @@ function drawAirLane(
   route: RouteEntity,
   theme: ThemeTokens,
   scaleComp: number,
-  options: { drawDisruptedMarks?: boolean } = {},
+  options: { drawDisruptedMarks?: boolean; precomputedGeom?: AirLaneGeometry } = {},
 ): void {
-  const geom = buildAirLaneGeometry(rawWaypoints);
+  const geom = options.precomputedGeom ?? buildAirLaneGeometry(rawWaypoints);
   if (geom.airArc.length < 2) return;
 
   const isBuilding = route.status === 'building';
@@ -827,9 +838,8 @@ export function drawRailwayStroke(
     source: 'generated',
   };
   ctx.save();
-  if (options.alpha !== undefined && options.alpha < 1) {
-    ctx.globalAlpha *= options.alpha;
-  }
+  const baseAlpha = ctx.globalAlpha * (options.alpha ?? 1);
+  ctx.globalAlpha = baseAlpha;
   if (options.drawDisruptedMarks === false && status === 'disrupted') {
     // Draw track geometry without cross marks when caller paints custom status markers
     const baseW = theme.routes.railwayWidth * scaleComp;
@@ -841,12 +851,12 @@ export function drawRailwayStroke(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = theme.typography.haloColor;
-    ctx.globalAlpha *= 0.55;
+    ctx.globalAlpha = baseAlpha * 0.55;
     ctx.lineWidth = gauge + 2.2 * scaleComp;
     tracePolyline(ctx, smoothed);
     ctx.stroke();
 
-    ctx.globalAlpha = options.alpha ?? 1;
+    ctx.globalAlpha = baseAlpha;
     const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
     ctx.strokeStyle = primaryColor;
     ctx.lineWidth = Math.max(0.9, railW * 0.95);
@@ -1004,10 +1014,11 @@ export function drawRoutes(
       }
     }
 
-    const smoothed =
-      route.kind === 'air_lane'
-        ? buildAirLaneGeometry(route.waypoints).airArc
-        : smoothRoutePolyline(route.waypoints, 4);
+    const airGeom =
+      route.kind === 'air_lane' ? buildAirLaneGeometry(route.waypoints) : undefined;
+    const smoothed = airGeom
+      ? airGeom.airArc
+      : smoothRoutePolyline(route.waypoints, 4);
 
     if (isSelected || isHighlighted) {
       const glowColor =
@@ -1029,7 +1040,9 @@ export function drawRoutes(
     } else if (route.kind === 'sea_lane') {
       drawSeaLane(ctx, smoothed, route, theme, scaleComp);
     } else if (route.kind === 'air_lane') {
-      drawAirLane(ctx, route.waypoints, route, theme, scaleComp);
+      drawAirLane(ctx, route.waypoints, route, theme, scaleComp, {
+        precomputedGeom: airGeom,
+      });
     } else {
       drawRoad(ctx, smoothed, route, theme, scaleComp);
     }

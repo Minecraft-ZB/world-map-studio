@@ -176,6 +176,32 @@ function resolveReliefPalette(theme: ThemeTokens): ReliefPalette {
     };
   }
 
+  if (theme.id === 'tracing-overlay') {
+    return {
+      ink: '#475569',
+      inkSoft: '#64748b',
+      mtnLit: '#eef2f6',
+      mtnShade: '#cbd5e1',
+      mtnSnow: '#ffffff',
+      hillLit: '#f1f5f9',
+      hillShade: '#d5dde6',
+      coniferFill: '#c8decb',
+      coniferShade: '#a4c4aa',
+      coniferStroke: '#4d6b57',
+      deciduousFill: '#d9eadb',
+      deciduousShade: '#b8d3bc',
+      deciduousStroke: '#4d6b57',
+      tropicalFill: '#c7e2cc',
+      tropicalShade: '#a0c8a8',
+      tropicalStroke: '#3f5f4b',
+      duneLit: '#f5eee0',
+      duneShade: '#dfd3bc',
+      duneStroke: '#948367',
+      marshWater: '#93c5fd',
+      marshReed: '#4d6b57',
+    };
+  }
+
   // Default: Parchment Fantasy & vintage copperplate iron-gall ink palette
   return {
     ink: '#57412d',
@@ -289,6 +315,27 @@ function classifyCellStamp(
     };
   }
 
+  // Rolling foothills & elevated upland plateaus checked BEFORE forests so mountains
+  // transition smoothly: alpine_peak -> mountain_ridge -> rolling hills -> woodland -> plains.
+  const isFoothillBiome =
+    cell.biome === 'grassland' ||
+    cell.biome === 'savanna' ||
+    cell.biome === 'tundra' ||
+    cell.biome === 'temperate_forest' ||
+    cell.biome === 'taiga' ||
+    cell.biome === 'tropical_forest' ||
+    (cell.biome === 'snow' && aboveSea >= 0.30) ||
+    (cell.biome === 'farmland' && aboveSea >= 0.32);
+
+  if (isFoothillBiome && aboveSea >= 0.22 && aboveSea < 0.56 && cell.elevation >= seaLevel + 0.085) {
+    return {
+      kind: 'hill',
+      prob: aboveSea >= 0.38 ? 0.68 : 0.55 + (uVariant % 2) * 0.06,
+      scale: 0.72 + aboveSea * 0.32 + uScale * 0.26,
+      minSepFactor: 0.98,
+    };
+  }
+
   if (cell.biome === 'wetland') {
     return {
       kind: 'wetland_reeds',
@@ -331,23 +378,6 @@ function classifyCellStamp(
       prob: 0.46,
       scale: 0.84 + uScale * 0.38,
       minSepFactor: 1.04,
-    };
-  }
-
-  // Rolling foothills & elevated upland plateaus (keeps low plains & realm labels airy)
-  const isFoothillBiome =
-    cell.biome === 'grassland' ||
-    cell.biome === 'savanna' ||
-    cell.biome === 'tundra' ||
-    (cell.biome === 'snow' && aboveSea >= 0.34) ||
-    (cell.biome === 'farmland' && aboveSea >= 0.38);
-
-  if (isFoothillBiome && aboveSea >= 0.28 && aboveSea < 0.54 && cell.elevation >= seaLevel + 0.11) {
-    return {
-      kind: 'hill',
-      prob: aboveSea >= 0.4 ? 0.32 : 0.2 + (uVariant % 2) * 0.04,
-      scale: 0.78 + aboveSea * 0.2 + uScale * 0.24,
-      minSepFactor: 1.24,
     };
   }
 
@@ -1668,6 +1698,7 @@ export function buildReliefStampsSvg(
   const clipAttr = options.clipPathAttr ? ` ${options.clipPathAttr.trim()}` : '';
 
   const parts: string[] = [];
+  let emittedCount = 0;
   const mtnLitAlpha = theme.isDark ? '0.95' : '0.98';
   const mtnShadeAlpha = theme.isDark ? '0.72' : '0.74';
   const mtnSnowAlpha = theme.isDark ? '0.72' : '0.92';
@@ -1675,6 +1706,7 @@ export function buildReliefStampsSvg(
   for (let i = 0; i < layout.stamps.length; i += 1) {
     const st = layout.stamps[i];
     if (!includeVeg && isVegetationStampKind(st.kind)) continue;
+    emittedCount += 1;
 
     if (st.kind === 'alpine_peak' || st.kind === 'mountain_ridge') {
       const layers = buildMountainLayers(st);
@@ -1817,5 +1849,5 @@ export function buildReliefStampsSvg(
     }
   }
 
-  return `<g id="layer-relief-stamps" data-stamp-count="${layout.stamps.length}"${clipAttr}>${parts.join('')}</g>`;
+  return `<g id="layer-relief-stamps" data-stamp-count="${emittedCount}"${clipAttr}>${parts.join('')}</g>`;
 }

@@ -9,7 +9,6 @@
  */
 
 import {
-  createDefaultLayerVisibility,
   type ExportPngOptions,
   type LayerVisibility,
   type MapDocumentV1,
@@ -20,6 +19,7 @@ import {
   type ZLayer,
   type ZLayerKind,
 } from '../schema';
+import { createDefaultLayerVisibility } from '../schema/types';
 import { getThemeTokens } from '../themes';
 import { hasRenderableBackdrop, type CanvasBackdropSource } from './backdropRenderer';
 import { renderSceneToContext, type CanvasOnionSkinOptions } from './canvasRenderer';
@@ -208,6 +208,7 @@ export async function exportToPng(
     scaleConfig: doc.coordinateSystem.scale,
     background,
     devicePixelRatio: effectiveScale,
+    lodZoom: Math.max(sourceViewport.scale * effectiveScale, scene.streetLayout ? 1.5 : sourceViewport.scale),
     renderInteractiveOnCanvas: true,
     drawScreenDecorations: false,
     backdropSource: extras.backdropSource ?? null,

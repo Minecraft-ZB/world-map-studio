@@ -54,6 +54,7 @@ import {
   getPathfindingTerrainForDocument,
   hasCustomRealmGeometry,
   hasFreeCanvasRealm,
+  invalidateRenderSceneCache,
   polygonsToRealmGeometry,
   realmGeometryToPolygons,
   syncMaterializedRealmsToDocument,
@@ -74,7 +75,12 @@ import {
   stripClosingDuplicate,
 } from './geometry';
 import { createSimplex2D, fbm2D, type SimplexNoise2D } from './noise';
-import { buildAirLaneArc, findTerrainPath } from './pathfinding';
+import {
+  LandRoutePlanarGuard,
+  buildAirLaneArc,
+  findTerrainPath,
+  synthesizeNonCrossingLandPath,
+} from './pathfinding';
 import {
   mergeRealmPolygons,
   normalizeMultiPolygonWinding,
@@ -164,18 +170,241 @@ function mergeExtensions(
   };
 }
 
+function ensureDocExtensionsCloned(doc: MapDocumentV1): void {
+  if (doc.extensions && typeof doc.extensions === 'object') {
+    doc.extensions = { ...doc.extensions };
+  }
+}
+
+function clearDanglingAnnotationRefs(
+  doc: MapDocumentV1,
+  layer: 'regions' | 'realms' | 'settlements' | 'routes',
+  entityId: string,
+  changedLayers: Set<LayerId>,
+  affectedEntityIds: Set<string>,
+): void {
+  let touched = false;
+  for (let i = 0; i < doc.layers.annotations.length; i += 1) {
+    const ann = doc.layers.annotations[i];
+    if (ann.targetRef && ann.targetRef.layer === layer && ann.targetRef.entityId === entityId) {
+      if (!touched) {
+        doc.layers.annotations = doc.layers.annotations.map((a) => ({ ...a }));
+        touched = true;
+      }
+      doc.layers.annotations[i].targetRef = null;
+      affectedEntityIds.add(ann.id);
+    }
+  }
+  if (touched) {
+    changedLayers.add('annotations');
+  }
+}
+
+function collectCurrentRealmPolygons(
+  ctx: SingleExecutionContext,
+  realm: RealmEntity,
+): Vec2[][][] {
+  if (hasCustomRealmGeometry(realm) && realm.geometry) {
+    return normalizeMultiPolygonWinding(realmGeometryToPolygons(realm.geometry));
+  }
+  const rendered = ensureScene(ctx).realms.find((r) => r.id === realm.id);
+  if (rendered && rendered.polygons.length > 0) {
+    return normalizeMultiPolygonWinding(rendered.polygons);
+  }
+  if (realm.geometry) {
+    return normalizeMultiPolygonWinding(realmGeometryToPolygons(realm.geometry));
+  }
+  return [];
+}
+
+/**
+ * Copy-on-Write shallow clone of ONLY the branches touched by `mutations`.
+ * Leaves untouched `doc.extensions['wms.streetLayout*']`, `doc.zLayers`, `doc.assets`,
+ * `doc.timeline.base`, and `doc.timeline.snapshots` as shared immutable references (`ENG-14`).
+ */
+function prepareCowDocument(
+  doc: MapDocumentV1,
+  mutations: readonly SingleWorldMutation[],
+): MapDocumentV1 {
+  const touchCells = { v: false };
+  const touchRealmCells = { v: false };
+  const touchRealms = { v: false };
+  const touchProvinces = { v: false };
+  const touchSettlements = { v: false };
+  const touchRoutes = { v: false };
+  const touchRegions = { v: false };
+  const touchAnnotations = { v: false };
+  const touchScale = { v: false };
+  const touchMeta = { v: false };
+  const touchGeography = { v: false };
+  const touchExtensionsUsed = { v: false };
+
+  for (let i = 0; i < mutations.length; i += 1) {
+    const m = mutations[i];
+    switch (m.type) {
+      case 'terrain:modify':
+      case 'terrain:recomputeHydrology':
+        touchCells.v = true;
+        touchRealms.v = true;
+        break;
+      case 'settlement:create':
+      case 'settlement:update':
+        touchSettlements.v = true;
+        touchRoutes.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'settlement:remove':
+        touchSettlements.v = true;
+        touchRealms.v = true;
+        touchProvinces.v = true;
+        touchRoutes.v = true;
+        touchAnnotations.v = true;
+        break;
+      case 'route:create':
+      case 'route:update':
+        touchRoutes.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'route:remove':
+        touchRoutes.v = true;
+        touchAnnotations.v = true;
+        break;
+      case 'realm:create':
+      case 'realm:update':
+        touchRealms.v = true;
+        touchRealmCells.v = true;
+        touchSettlements.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'realm:merge':
+      case 'realm:remove':
+        touchRealms.v = true;
+        touchRealmCells.v = true;
+        touchSettlements.v = true;
+        touchProvinces.v = true;
+        touchAnnotations.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'realm:addPolygon':
+      case 'realm:clearCustomGeometry':
+        touchRealms.v = true;
+        touchSettlements.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'province:create':
+      case 'province:update':
+      case 'province:remove':
+      case 'province:addPolygon':
+        touchProvinces.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'province:transferRealm':
+        touchProvinces.v = true;
+        touchRealms.v = true;
+        touchRealmCells.v = true;
+        touchSettlements.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'territory:transfer':
+        touchRealmCells.v = true;
+        touchRealms.v = true;
+        touchSettlements.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'region:upsert':
+        touchRegions.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'region:remove':
+        touchRegions.v = true;
+        touchAnnotations.v = true;
+        break;
+      case 'annotation:upsert':
+      case 'annotation:remove':
+        touchAnnotations.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+      case 'scale:update':
+        touchScale.v = true;
+        break;
+      case 'meta:update':
+        touchMeta.v = true;
+        break;
+      case 'geography:add_river':
+      case 'geography:add_lake':
+      case 'geography:remove':
+        touchGeography.v = true;
+        touchExtensionsUsed.v = true;
+        break;
+    }
+  }
+
+  const nextDoc: MapDocumentV1 = {
+    ...doc,
+    meta: touchMeta.v ? { ...doc.meta, tags: [...doc.meta.tags] } : { ...doc.meta },
+    coordinateSystem: touchScale.v
+      ? { ...doc.coordinateSystem, scale: { ...doc.coordinateSystem.scale } }
+      : doc.coordinateSystem,
+    overrides:
+      touchCells.v || touchRealmCells.v
+        ? {
+            format: doc.overrides.format,
+            cells: touchCells.v ? { ...doc.overrides.cells } : doc.overrides.cells,
+            realmCells: touchRealmCells.v
+              ? { ...doc.overrides.realmCells }
+              : doc.overrides.realmCells,
+          }
+        : doc.overrides,
+    layers:
+      touchRegions.v ||
+      touchRealms.v ||
+      touchProvinces.v ||
+      touchSettlements.v ||
+      touchRoutes.v ||
+      touchAnnotations.v
+        ? {
+            regions: touchRegions.v ? [...doc.layers.regions] : doc.layers.regions,
+            realms: touchRealms.v ? doc.layers.realms.map((r) => ({ ...r })) : doc.layers.realms,
+            ...(doc.layers.provinces !== undefined
+              ? {
+                  provinces: touchProvinces.v
+                    ? doc.layers.provinces.map((p) => ({ ...p }))
+                    : doc.layers.provinces,
+                }
+              : {}),
+            settlements: touchSettlements.v
+              ? doc.layers.settlements.map((s) => ({ ...s }))
+              : doc.layers.settlements,
+            routes: touchRoutes.v ? [...doc.layers.routes] : doc.layers.routes,
+            annotations: touchAnnotations.v
+              ? [...doc.layers.annotations]
+              : doc.layers.annotations,
+          }
+        : doc.layers,
+    timeline: { ...doc.timeline },
+    extensions: touchGeography.v ? { ...doc.extensions } : doc.extensions,
+    extensionsUsed: touchExtensionsUsed.v ? [...doc.extensionsUsed] : doc.extensionsUsed,
+  };
+
+  return nextDoc;
+}
+
 function registerExtensionsUsed(
   doc: MapDocumentV1,
   ext: ExtensionMap | undefined,
 ): void {
   if (!ext) return;
   const set = new Set<string>(doc.extensionsUsed);
+  let changed = false;
   for (const key of Object.keys(ext)) {
-    if (EXTENSION_NAMESPACE_REGEX.test(key)) {
+    if (EXTENSION_NAMESPACE_REGEX.test(key) && !set.has(key)) {
       set.add(key);
+      changed = true;
     }
   }
-  doc.extensionsUsed = Array.from(set).sort((a, b) => a.localeCompare(b));
+  if (changed) {
+    doc.extensionsUsed = Array.from(set).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
 }
 
 function normalizeCustomPolygonRing(
@@ -387,13 +616,15 @@ interface SingleExecutionContext {
 
 function ensureScene(ctx: SingleExecutionContext): RenderScene {
   if (!ctx.cachedScene) {
-    ctx.cachedScene = buildRenderScene(ctx.doc);
+    // Bypass doc WeakMap memo while mutations are still modifying `ctx.doc` in-flight
+    ctx.cachedScene = buildRenderScene(ctx.doc, { skipDocMemo: true });
   }
   return ctx.cachedScene;
 }
 
 function invalidateScene(ctx: SingleExecutionContext): void {
   ctx.cachedScene = null;
+  invalidateRenderSceneCache(ctx.doc);
 }
 
 function executeSingleMutation(
@@ -847,6 +1078,13 @@ function executeSingleMutation(
         });
         if (touched) changedLayers.add('routes');
       }
+      clearDanglingAnnotationRefs(
+        doc,
+        'settlements',
+        mutation.id,
+        changedLayers,
+        affectedEntityIds,
+      );
       return;
     }
 
@@ -875,17 +1113,62 @@ function executeSingleMutation(
 
       if (shouldAutoPath && fromSettle && toSettle) {
         const terrain = getPathfindingTerrainForDocument(doc);
-        const computed = findTerrainPath(
-          terrain,
-          fromSettle.position,
-          toSettle.position,
-          input.kind,
-          { allowFallback: true },
-        );
-        waypoints = computed ?? [
-          [fromSettle.position[0], fromSettle.position[1]],
-          [toSettle.position[0], toSettle.position[1]],
-        ];
+        const isLandRoute = input.kind === 'road' || input.kind === 'railway';
+        if (isLandRoute) {
+          const guard = new LandRoutePlanarGuard();
+          for (let rIdx = 0; rIdx < doc.layers.routes.length; rIdx += 1) {
+            const ex = doc.layers.routes[rIdx];
+            if (ex.waypoints.length >= 2) {
+              guard.addRoute({
+                fromId: ex.fromId ?? null,
+                toId: ex.toId ?? null,
+                startPos: ex.waypoints[0],
+                endPos: ex.waypoints[ex.waypoints.length - 1],
+                waypoints: ex.waypoints,
+                kind: ex.kind,
+              });
+            }
+          }
+          const landKind = input.kind === 'railway' ? 'railway' : 'road';
+          const computed = synthesizeNonCrossingLandPath(
+            terrain,
+            !doc.view.backdrop && terrain.isLand.some((v) => v === 1),
+            guard,
+            fromSettle.id,
+            toSettle.id,
+            fromSettle.position,
+            toSettle.position,
+            landKind,
+            doc.coordinateSystem.width,
+            doc.coordinateSystem.height,
+            doc.layers.routes.length + 1,
+            {
+              allowWaterFallback: false,
+              settlementPositions: doc.layers.settlements.map((s) => s.position),
+            },
+          );
+          waypoints = computed ?? [
+            [fromSettle.position[0], fromSettle.position[1]],
+            [toSettle.position[0], toSettle.position[1]],
+          ];
+        } else if (input.kind === 'air_lane') {
+          waypoints = buildAirLaneArc(fromSettle.position, toSettle.position, {
+            width: doc.coordinateSystem.width,
+            height: doc.coordinateSystem.height,
+          });
+        } else {
+          const computed = findTerrainPath(
+            terrain,
+            fromSettle.position,
+            toSettle.position,
+            'sea_lane',
+            { allowFallback: true },
+          );
+          waypoints = computed ?? [
+            [fromSettle.position[0], fromSettle.position[1]],
+            [toSettle.position[0], toSettle.position[1]],
+          ];
+        }
       } else if (input.waypoints && input.waypoints.length >= 2) {
         waypoints = input.waypoints.map((p): Vec2 => [p[0], p[1]]);
       } else if (fromSettle && toSettle) {
@@ -966,6 +1249,13 @@ function executeSingleMutation(
       doc.layers.routes.splice(idx, 1);
       affectedEntityIds.add(mutation.id);
       changedLayers.add('routes');
+      clearDanglingAnnotationRefs(
+        doc,
+        'routes',
+        mutation.id,
+        changedLayers,
+        affectedEntityIds,
+      );
       return;
     }
 
@@ -1152,10 +1442,8 @@ function executeSingleMutation(
       }
       if (hasCustomRealmGeometry(sourceRealm) && sourceRealm.geometry) {
         const sourcePolys = realmGeometryToPolygons(sourceRealm.geometry);
-        const targetPolys =
-          hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
-            ? realmGeometryToPolygons(targetRealm.geometry)
-            : [];
+        // Preserve target realm's existing Voronoi mainland when switching to customGeometry (`ENG-02`)
+        const targetPolys = collectCurrentRealmPolygons(ctx, targetRealm);
         let mergedPolys = normalizeMultiPolygonWinding(targetPolys);
         for (const sp of sourcePolys) {
           mergedPolys = mergeRealmPolygons(mergedPolys, sp);
@@ -1171,6 +1459,10 @@ function executeSingleMutation(
             );
           }
         }
+      }
+      // Promote source capital if target realm currently has none (`ENG-33`)
+      if (!targetRealm.capitalId && sourceRealm.capitalId) {
+        targetRealm.capitalId = sourceRealm.capitalId;
       }
       const targetHasCapital = Boolean(targetRealm.capitalId);
 
@@ -1207,6 +1499,13 @@ function executeSingleMutation(
       // Remove source realm
       doc.layers.realms = doc.layers.realms.filter(
         (r) => r.id !== mutation.sourceRealmId,
+      );
+      clearDanglingAnnotationRefs(
+        doc,
+        'realms',
+        mutation.sourceRealmId,
+        changedLayers,
+        affectedEntityIds,
       );
 
       affectedEntityIds.add(mutation.sourceRealmId);
@@ -1260,10 +1559,8 @@ function executeSingleMutation(
           }
           if (hasCustomRealmGeometry(removedRealm) && removedRealm.geometry) {
             const removedPolys = realmGeometryToPolygons(removedRealm.geometry);
-            const targetPolys =
-              hasCustomRealmGeometry(targetRealm) && targetRealm.geometry
-                ? realmGeometryToPolygons(targetRealm.geometry)
-                : [];
+            // Preserve target realm's existing Voronoi mainland when switching to customGeometry (`ENG-02`)
+            const targetPolys = collectCurrentRealmPolygons(ctx, targetRealm);
             let mergedPolys = normalizeMultiPolygonWinding(targetPolys);
             for (const rp of removedPolys) {
               mergedPolys = mergeRealmPolygons(mergedPolys, rp);
@@ -1281,13 +1578,19 @@ function executeSingleMutation(
               }
             }
           }
+          if (!targetRealm.capitalId && removedRealm.capitalId) {
+            targetRealm.capitalId = removedRealm.capitalId;
+          }
         }
       }
 
+      const targetHasCapitalAfterRemove =
+        reassignTo !== null &&
+        Boolean(doc.layers.realms.find((r) => r.id === reassignTo)?.capitalId);
       for (const settle of doc.layers.settlements) {
         if (settle.realmId === mutation.id) {
           settle.realmId = reassignTo;
-          if (settle.kind === 'capital' && reassignTo !== null) {
+          if (settle.kind === 'capital' && reassignTo !== null && targetHasCapitalAfterRemove) {
             settle.kind = 'city';
             settle.importance = Math.min(settle.importance, 4);
           }
@@ -1304,6 +1607,13 @@ function executeSingleMutation(
       }
 
       doc.layers.realms.splice(idx, 1);
+      clearDanglingAnnotationRefs(
+        doc,
+        'realms',
+        mutation.id,
+        changedLayers,
+        affectedEntityIds,
+      );
       affectedEntityIds.add(mutation.id);
       if (reassignTo) affectedEntityIds.add(reassignTo);
       changedLayers.add('realms');
@@ -1357,16 +1667,8 @@ function executeSingleMutation(
 
       let existingCustomPolys: Vec2[][][] = [];
       if (mode === 'append') {
-        if (hasCustomRealmGeometry(realm) && realm.geometry) {
-          existingCustomPolys = realmGeometryToPolygons(realm.geometry);
-        } else if (realm.source === 'manual' && realm.geometry) {
-          const currentRendered = ensureScene(ctx).realms.find(
-            (r) => r.id === realm.id,
-          );
-          if (!currentRendered || currentRendered.cellIds.length === 0) {
-            existingCustomPolys = realmGeometryToPolygons(realm.geometry);
-          }
-        }
+        // Preserve existing Voronoi mainland when appending a custom polygon (`ENG-02`)
+        existingCustomPolys = collectCurrentRealmPolygons(ctx, realm);
       }
 
       const nextPolys: Vec2[][][] =
@@ -1460,6 +1762,17 @@ function executeSingleMutation(
                 }
               }
             }
+          } else if (
+            mode === 'replace' &&
+            settle.realmId === realm.id &&
+            !nextPolys.some((poly) => pointInPolygonWithHoles(settle.position, poly))
+          ) {
+            settle.realmId = null;
+            if (realm.capitalId === settle.id) {
+              realm.capitalId = null;
+            }
+            affectedEntityIds.add(settle.id);
+            settlementsTouched = true;
           }
         }
         if (settlementsTouched) {
@@ -1787,12 +2100,8 @@ function executeSingleMutation(
             sourceUsesCustom ||
             Boolean(doc.view.backdrop);
           if (shouldMergeCustomIntoTarget) {
-            const existingTargetPolys =
-              targetUsesCustom && targetRealm.geometry
-                ? normalizeMultiPolygonWinding(
-                    realmGeometryToPolygons(targetRealm.geometry),
-                  )
-                : [];
+            // Preserve target realm's existing Voronoi mainland when switching to customGeometry (`ENG-02`)
+            const existingTargetPolys = collectCurrentRealmPolygons(ctx, targetRealm);
             let mergedPolys = existingTargetPolys;
             for (const poly of normPolys) {
               mergedPolys = mergeRealmPolygons(mergedPolys, poly);
@@ -1821,7 +2130,9 @@ function executeSingleMutation(
           for (let i = 0; i < mesh.cellCount; i += 1) {
             const cell = cells[i];
             if (!cell || (!allowAnyCanvas && !cell.isLand)) continue;
+            // Do not steal cells belonging to third-party realms when assigning an unclaimed province (`ENG-20`)
             if (prevRealmId !== null && cell.realmId !== prevRealmId) continue;
+            if (prevRealmId === null && cell.realmId !== null) continue;
             if (
               normPolys.some((poly) =>
                 pointInPolygonWithHoles(mesh.cellCenters[i], poly),
@@ -2097,6 +2408,13 @@ function executeSingleMutation(
       affectedEntityIds.add(mutation.id);
       changedLayers.add('terrain');
       changedLayers.add('labels');
+      clearDanglingAnnotationRefs(
+        doc,
+        'regions',
+        mutation.id,
+        changedLayers,
+        affectedEntityIds,
+      );
       return;
     }
 
@@ -2392,15 +2710,24 @@ function executeSingleMutation(
 
       if (!removed) return;
 
-      const nextGeo: CustomGeographyExtension = {
-        ...(rawGeo.hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
-        ...(rivers.length > 0 ? { rivers } : {}),
-        ...(lakes.length > 0 ? { lakes } : {}),
-      };
-      doc.extensions = {
-        ...doc.extensions,
-        [CUSTOM_GEOGRAPHY_EXTENSION_KEY]: nextGeo as Record<string, unknown>,
-      };
+      ensureDocExtensionsCloned(doc);
+      if (
+        !rawGeo.hasSculptedTerrain &&
+        rivers.length === 0 &&
+        lakes.length === 0
+      ) {
+        delete doc.extensions[CUSTOM_GEOGRAPHY_EXTENSION_KEY];
+        doc.extensionsUsed = doc.extensionsUsed.filter(
+          (k) => k !== CUSTOM_GEOGRAPHY_EXTENSION_KEY,
+        );
+      } else {
+        const nextGeo: CustomGeographyExtension = {
+          ...(rawGeo.hasSculptedTerrain ? { hasSculptedTerrain: true } : {}),
+          ...(rivers.length > 0 ? { rivers } : {}),
+          ...(lakes.length > 0 ? { lakes } : {}),
+        };
+        doc.extensions[CUSTOM_GEOGRAPHY_EXTENSION_KEY] = nextGeo as Record<string, unknown>;
+      }
 
       affectedEntityIds.add(mutation.id);
       changedLayers.add('water');
@@ -2420,7 +2747,9 @@ export function applyMutation(
   mutation: WorldMutation,
   options?: ApplyMutationOptions,
 ): MutationResult {
-  const nextDoc = deepClone(doc);
+  const mutList: readonly SingleWorldMutation[] =
+    mutation.type === 'world:batch' ? mutation.mutations : [mutation];
+  const nextDoc = prepareCowDocument(doc, mutList);
   const ctx: SingleExecutionContext = {
     doc: nextDoc,
     changedLayers: new Set<LayerId>(),
@@ -2429,19 +2758,26 @@ export function applyMutation(
     needsRealmMaterialize: false,
   };
 
-  if (mutation.type === 'world:batch') {
-    for (const sub of mutation.mutations) {
-      executeSingleMutation(ctx, sub);
-    }
-  } else {
-    executeSingleMutation(ctx, mutation);
+  for (let i = 0; i < mutList.length; i += 1) {
+    executeSingleMutation(ctx, mutList[i]);
   }
 
   const timestamp = new Date().toISOString();
   nextDoc.meta.updatedAt = timestamp;
 
-  const skipHydrology =
-    mutation.type === 'terrain:modify'
+  const hasNonTerrainRealmMut = mutList.some(
+    (m) =>
+      m.type === 'realm:create' ||
+      m.type === 'realm:merge' ||
+      m.type === 'realm:remove' ||
+      m.type === 'realm:addPolygon' ||
+      m.type === 'realm:clearCustomGeometry' ||
+      m.type === 'territory:transfer' ||
+      m.type === 'province:transferRealm',
+  );
+  const skipHydrology = hasNonTerrainRealmMut
+    ? false
+    : mutation.type === 'terrain:modify'
       ? mutation.skipHydrology === true
       : mutation.type === 'world:batch'
         ? !mutation.mutations.some((m) => m.type === 'terrain:recomputeHydrology') &&
@@ -2452,9 +2788,15 @@ export function applyMutation(
         : false;
 
   // Rebuild RenderScene once at the end and sync materialized realm polygons back to document
-  const scene = buildRenderScene(nextDoc, { skipHydrology });
-  if (ctx.needsRealmMaterialize && !skipHydrology) {
+  const willSyncRealms =
+    ctx.needsRealmMaterialize && (!skipHydrology || hasNonTerrainRealmMut);
+  const scene = buildRenderScene(nextDoc, {
+    skipHydrology,
+    skipDocMemo: willSyncRealms,
+  });
+  if (willSyncRealms) {
     syncMaterializedRealmsToDocument(nextDoc, scene);
+    invalidateRenderSceneCache(nextDoc);
   }
 
   const summary =
@@ -2479,8 +2821,13 @@ export function applyMutation(
   if (era !== undefined) logEntry.era = era;
   if (options?.actor !== undefined) logEntry.actor = options.actor;
 
-  if (options?.recordLog !== false) {
-    nextDoc.timeline.eventLog.push(logEntry);
+  const didMutate =
+    ctx.changedLayers.size > 0 ||
+    ctx.affectedEntityIds.size > 0 ||
+    mutList.some((m) => m.type === 'meta:update' || m.type === 'scale:update');
+
+  if (options?.recordLog !== false && didMutate) {
+    nextDoc.timeline.eventLog = [...nextDoc.timeline.eventLog, logEntry];
   }
 
   return {

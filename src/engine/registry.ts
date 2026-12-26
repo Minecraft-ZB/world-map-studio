@@ -25,6 +25,7 @@ import {
   DEFAULT_COORDINATE_WIDTH,
   createDefaultGeneratorParams,
   type AnnotationEntity,
+  type BiomeId,
   type GeneratorParams,
   type MapDocumentV1,
   type RegionEntity,
@@ -34,12 +35,25 @@ import {
   type ThemeId,
   type Vec2,
 } from '../schema/types';
+import { INTERIOR_FLOORPLAN_PLUGIN } from '../generators/interiorPlanGenerator';
 import { SETTLEMENT_STREET_PLUGIN } from '../generators/settlementStreetGenerator';
 import { generateDocument, getOrBuildMesh } from './generator';
 import { clamp, clamp01 } from './geometry';
 import { buildAirLaneArc } from './pathfinding';
 import { createPrng } from './prng';
 import { deepClone } from './utils';
+
+export interface ChildTerrainContext {
+  elevation: number;
+  elevationMeters: number;
+  biome: BiomeId;
+  temperature: number;
+  moisture: number;
+  roughness?: number;
+  coastDirection?: 'north' | 'east' | 'south' | 'west';
+  seaEdge?: 'north' | 'east' | 'south' | 'west';
+  riverDirection?: 'north' | 'east' | 'south' | 'west';
+}
 
 export interface MapGeneratorContext {
   seed: string;
@@ -60,6 +74,8 @@ export interface MapGeneratorContext {
   settlementKind?: SettlementKind;
   /** Optional multi-tier city blueprint controlling vertical tiers, RPG landmarks, and named streets. */
   cityBlueprint?: CityBlueprintSpec;
+  /** Optional parent world terrain/climate/coastline context inherited on drill-down. */
+  terrainContext?: ChildTerrainContext;
 }
 
 export interface MapGeneratorPlugin {
@@ -601,3 +617,4 @@ registerMapGenerator(BLANK_OCEAN_PLUGIN);
 registerMapGenerator(IMAGE_BACKDROP_PLUGIN);
 registerMapGenerator(CHILD_SKELETON_PLUGIN);
 registerMapGenerator(SETTLEMENT_STREET_PLUGIN);
+registerMapGenerator(INTERIOR_FLOORPLAN_PLUGIN);

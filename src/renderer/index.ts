@@ -126,13 +126,18 @@ export {
   drawStreetLayoutBoundaryAnchors,
   renderStreetLayoutToContext,
   renderStreetLayoutOnionSkinToContext,
-  buildStreetLayoutSvg,
   type StreetLayoutPalette,
   type StreetLabelPlacement,
   type RenderStreetLayoutOptions,
   type RenderStreetLayoutOnionSkinOptions,
-  type BuildStreetLayoutSvgOptions,
 } from './drawStreetLayout';
+
+export {
+  buildStreetLayoutSvg,
+  buildStreetLayoutSvgParts,
+  type BuildStreetLayoutSvgOptions,
+  type StreetLayoutSvgParts,
+} from './drawStreetLayoutSvg';
 
 export {
   CLASSICAL_SERIF_FONT,
@@ -205,8 +210,6 @@ export {
   renderWaterAndCoastlinesToContext,
   renderBaseLayersToContext,
   renderSceneToContext,
-  resolveLabelColor,
-  resolveLabelFontFamily,
   type CanvasSafeInsets,
   type CanvasOnionSkinOptions,
   type CanvasRenderOptions,
@@ -215,10 +218,17 @@ export {
 } from './canvasRenderer';
 
 export {
-  MAX_INTERACTIVE_OVERLAY_NODES,
-  buildInteractiveOverlayModel,
   filterStreetLayoutBoundaryAnchors,
   filterStreetLayoutRoutes,
+  resolveLabelColor,
+  resolveLabelFontFamily,
+  escapeXmlSafe,
+  sanitizeSvgIdSafe,
+} from './renderShared';
+
+export {
+  MAX_INTERACTIVE_OVERLAY_NODES,
+  buildInteractiveOverlayModel,
   type OverlayInteractionState,
   type OverlaySettlementNode,
   type OverlayLabelNode,

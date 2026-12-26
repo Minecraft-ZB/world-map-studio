@@ -13,4 +13,6 @@ export * from './memoryAsset';
 export * from './magicWand';
 export * from './aiMapExtract';
 export * from './aiVisionClient';
+export * from './worldbookParser';
 export * from './worldbookGeoIndexer';
+export * from './worldbookCityMapper';

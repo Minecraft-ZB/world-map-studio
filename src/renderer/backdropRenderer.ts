@@ -634,7 +634,7 @@ export function drawBackdropToContext(
       visibleHashSet.add(tiles[i].hash);
     }
     if (typeof onVisibleTileHashes === 'function') {
-      onVisibleTileHashes(visibleHashSet);
+      // Defer pin notification until after fallback hashes are collected (at most once per frame)
     }
 
     for (let i = 0; i < tiles.length; i += 1) {
@@ -721,11 +721,54 @@ export function drawBackdropToContext(
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
 
-    // 2. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode)
-    if (isDrawableImageSource(source.overviewImage)) {
-      if (drawAlignedImage(ctx, source.overviewImage, bounds, mapper)) {
-        drewOverview = true;
+    // 2. Instant overview fallback (keeps pan/zoom 60FPS while high-res tiles decode).
+    //    When opacity < 1 and ready target tiles exist, clip the overview strictly outside
+    //    ready target tile rects so opaque tiles never double-composite alpha over the overview!
+    const needAlphaClipForTiles =
+      opacity < 0.999 && hasPyramidResolver && readyCount > 0;
+    const drawOutsideReadyRects = (drawFn: () => void): void => {
+      if (!needAlphaClipForTiles) {
+        drawFn();
+        return;
       }
+      ctx.save();
+      ctx.beginPath();
+      if (mapper.canResetTransform) {
+        const bx0 = mapper.mapX(bx);
+        const by0 = mapper.mapY(by);
+        const bwPx = mapper.mapX(bx1) - bx0;
+        const bhPx = mapper.mapY(by1) - by0;
+        ctx.rect(bx0, by0, bwPx, bhPx);
+        for (let i = 0; i < resolvedTarget.length; i += 1) {
+          const { tile, img } = resolvedTarget[i];
+          if (!img) continue;
+          const [tx0, ty0, tx1, ty1] = tile.worldBounds;
+          const dx0 = mapper.mapX(tx0);
+          const dy0 = mapper.mapY(ty0);
+          const dw = mapper.mapX(tx1) - dx0;
+          const dh = mapper.mapY(ty1) - dy0;
+          if (dw > 0 && dh > 0) ctx.rect(dx0, dy0, dw, dh);
+        }
+      } else {
+        ctx.rect(bx, by, bw, bh);
+        for (let i = 0; i < resolvedTarget.length; i += 1) {
+          const { tile, img } = resolvedTarget[i];
+          if (!img) continue;
+          const [tx0, ty0, tx1, ty1] = tile.worldBounds;
+          ctx.rect(tx0, ty0, tx1 - tx0, ty1 - ty0);
+        }
+      }
+      ctx.clip('evenodd');
+      drawFn();
+      ctx.restore();
+    };
+
+    if (isDrawableImageSource(source.overviewImage)) {
+      drawOutsideReadyRects(() => {
+        if (drawAlignedImage(ctx, source.overviewImage!, bounds, mapper)) {
+          drewOverview = true;
+        }
+      });
     }
 
     // 3. Composite viewport-visible 512×512 HD tiles with read-only fallback for missing slots
@@ -823,8 +866,7 @@ export function drawBackdropToContext(
               ctx.clip();
             }
 
-            let addedFallbackPin = false;
-            for (let li = 0; li < lowerLevels.length; li += 1) {
+            for (let li = lowerLevels.length - 1; li >= 0; li -= 1) {
               const fallbackTiles = collectVisibleTilesForLevel(
                 lowerLevels[li],
                 tileSize,
@@ -832,26 +874,32 @@ export function drawBackdropToContext(
                 intersection,
                 0,
               );
+              let drewAnyFromThisLevel = false;
               for (let fi = 0; fi < fallbackTiles.length; fi += 1) {
                 const ft = fallbackTiles[fi];
                 const fImg = fallbackResolver(ft.hash);
                 if (!isDrawableImageSource(fImg)) continue;
                 if (drawAlignedImage(ctx, fImg, ft.worldBounds, mapper)) {
                   tilesDrawn += 1;
+                  drewAnyFromThisLevel = true;
                   if (!visibleHashSet.has(ft.hash)) {
                     visibleHashSet.add(ft.hash);
-                    addedFallbackPin = true;
                   }
                 }
               }
+              // Stop after the highest ready lower level when opacity < 1 to avoid triple alpha stacking
+              if (drewAnyFromThisLevel && opacity < 0.999) {
+                break;
+              }
             }
             ctx.restore();
-
-            if (addedFallbackPin && typeof onVisibleTileHashes === 'function') {
-              onVisibleTileHashes(visibleHashSet);
-            }
           }
         }
+      }
+
+      // Emit pinned visible hashes at most once per frame (REND-22)
+      if (typeof onVisibleTileHashes === 'function' && visibleHashSet.size > 0) {
+        onVisibleTileHashes(visibleHashSet);
       }
 
       // Draw crisp target-level tiles in exact shared-edge integer device pixels
@@ -868,7 +916,8 @@ export function drawBackdropToContext(
   }
 
   // Fallback brightness modulation if CanvasRenderingContext2D.filter is unavailable
-  if (needsBrightness && !supportsFilter && (drewOverview || drewLiveSource || tilesDrawn > 0)) {
+  // Only apply when a full overview or live source painted the whole bounds (avoid tinting transparent cutouts)
+  if (needsBrightness && !supportsFilter && (drewOverview || drewLiveSource)) {
     ctx.globalAlpha = clamp(Math.abs(1 - brightness) * 0.65 * opacity, 0, 0.72);
     ctx.fillStyle = brightness < 1 ? '#000000' : '#ffffff';
     ctx.fillRect(bx, by, bw, bh);

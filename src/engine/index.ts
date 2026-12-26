@@ -46,6 +46,10 @@ import {
   synthesizeFineUrbanBuildings,
 } from '../generators/settlementStreetGenerator';
 import {
+  CUSTOM_GEOMETRY_EXTENSION_KEY,
+  FREE_CANVAS_EXTENSION_KEY,
+} from './extensionKeys';
+import {
   BATHYMETRY_ZONE_THRESHOLDS,
   CITY_BLUEPRINT_EXTENSION_KEY,
   ELEVATION_CONTOUR_LEVELS_METERS,
@@ -135,6 +139,22 @@ import {
   type UpdateSnapshotPatch,
 } from './timeline';
 import {
+  getDocumentRevision,
+  getObjectRevision,
+  getStreetLayoutRevision,
+  stampObjectRevision,
+} from '../schema/revision';
+import {
+  STREET_LAYOUT_PRIMARY_REF_TARGET,
+  STREET_LAYOUT_REF_KEY,
+  createStreetLayoutLayerRef,
+  deduplicateStreetLayoutExtensions,
+  isStreetLayoutLayerRef,
+  resolveAllStreetLayoutsByLayer,
+  resolveStreetLayoutForLayer,
+  type StreetLayoutLayerRef,
+} from './streetLayoutRef';
+import {
   REALM_COLOR_PALETTE,
   darkenHexColor,
   deepClone,
@@ -202,6 +222,20 @@ export {
   getNodeBreadcrumb,
   listMaterializedNodes,
   exportAtlasNodesToBaseMaps,
+  // Multi-Tier StreetLayout Deduplication & O(1) Revision Tracking
+  CUSTOM_GEOMETRY_EXTENSION_KEY,
+  FREE_CANVAS_EXTENSION_KEY,
+  STREET_LAYOUT_REF_KEY,
+  STREET_LAYOUT_PRIMARY_REF_TARGET,
+  isStreetLayoutLayerRef,
+  createStreetLayoutLayerRef,
+  resolveStreetLayoutForLayer,
+  resolveAllStreetLayoutsByLayer,
+  deduplicateStreetLayoutExtensions,
+  getObjectRevision,
+  stampObjectRevision,
+  getDocumentRevision,
+  getStreetLayoutRevision,
   // Undo / Redo & Caches
   createUndoManager,
   clearEngineCaches,
@@ -277,4 +311,5 @@ export type {
   ParseCityBlueprintOptions,
   NormalizeCityBlueprintFallback,
   FineUrbanBuildingSynthesisResult,
+  StreetLayoutLayerRef,
 };

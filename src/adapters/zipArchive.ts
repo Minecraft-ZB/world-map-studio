@@ -20,13 +20,13 @@
 
 import {
   MAX_DOCUMENT_JSON_BYTES,
-  serializeDocument,
   validateAtlasManifest,
   validateDocument,
   type AtlasManifest,
   type MapDocumentV1,
 } from '../schema';
-import { StorageAdapterError, cloneDocument } from './errors';
+import { isUnsafeObjectKey } from '../schema/sanitize';
+import { StorageAdapterError } from './errors';
 
 export const ZIP_METHOD_STORE = 0;
 export const ZIP_METHOD_DEFLATE = 8;
@@ -40,6 +40,10 @@ const ZIP_FLAG_ENCRYPTED = 0x0001;
 const MAX_EOCD_SCAN_BYTES = 22 + 65535;
 const MAX_ZIP32_BYTES = 0xfffffffe;
 const CRC_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks for low-RAM CRC-32
+export const DEFAULT_MAX_ZIP_ASSET_ENTRY_BYTES = 64 * 1024 * 1024; // 64 MB per asset
+export const DEFAULT_MAX_ZIP_TOTAL_ENTRIES = 10_000;
+export const DEFAULT_MAX_ZIP_CENTRAL_DIR_BYTES = 8 * 1024 * 1024; // 8 MB
+export const DEFAULT_MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024; // 512 MB
 
 export interface ZipAssetInput {
   blob: Blob;
@@ -56,7 +60,15 @@ export interface PackWorldMapZipInput {
 export interface UnpackWorldMapZipOptions {
   /** Maximum uncompressed byte size allowed for JSON entries (`manifest.json` / `nodes/*.json`). */
   maxJsonEntryBytes?: number;
-  /** When true, also streams CRC-32 verification over stored binary assets (default false for instant large-file open). */
+  /** Maximum uncompressed byte size allowed per binary asset entry (default 64 MB). */
+  maxAssetEntryBytes?: number;
+  /** Maximum total archive entry count allowed (default 10,000). */
+  maxTotalEntries?: number;
+  /** Maximum Central Directory size in bytes (default 8 MB). */
+  maxCentralDirBytes?: number;
+  /** Maximum cumulative uncompressed byte budget across all decoded entries (default 512 MB). */
+  maxTotalUncompressedBytes?: number;
+  /** When true, also streams CRC-32 verification over stored binary assets (default true). */
   verifyAssetCrc?: boolean;
 }
 
@@ -71,29 +83,54 @@ export interface UnpackedWorldMapZip {
 /* 1. Standard IEEE 802.3 CRC-32 (Chunked / Streaming)                        */
 /* -------------------------------------------------------------------------- */
 
-let crc32Table: Uint32Array | null = null;
+let crc32Tables: [Uint32Array, Uint32Array, Uint32Array, Uint32Array] | null = null;
 
-function getCrc32Table(): Uint32Array {
-  if (crc32Table) {
-    return crc32Table;
+function getCrc32Tables(): [Uint32Array, Uint32Array, Uint32Array, Uint32Array] {
+  if (crc32Tables) {
+    return crc32Tables;
   }
-  const table = new Uint32Array(256);
+  const t0 = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let c = i;
     for (let k = 0; k < 8; k += 1) {
       c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    table[i] = c >>> 0;
+    t0[i] = c >>> 0;
   }
-  crc32Table = table;
-  return table;
+  const t1 = new Uint32Array(256);
+  const t2 = new Uint32Array(256);
+  const t3 = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    t1[i] = ((t0[i] >>> 8) ^ t0[t0[i] & 0xff]) >>> 0;
+    t2[i] = ((t1[i] >>> 8) ^ t0[t1[i] & 0xff]) >>> 0;
+    t3[i] = ((t2[i] >>> 8) ^ t0[t2[i] & 0xff]) >>> 0;
+  }
+  crc32Tables = [t0, t1, t2, t3];
+  return crc32Tables;
 }
 
+/**
+ * Slice-by-4 IEEE 802.3 CRC-32 update (~3-4x faster on large multi-MB assets, zero allocations).
+ */
 export function crc32Update(crc: number, bytes: Uint8Array): number {
-  const table = getCrc32Table();
+  const [t0, t1, t2, t3] = getCrc32Tables();
   let c = crc >>> 0;
-  for (let i = 0; i < bytes.length; i += 1) {
-    c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  let i = 0;
+  const len = bytes.length;
+  const limit = len - 3;
+  while (i < limit) {
+    c ^= bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24);
+    c =
+      (t3[c & 0xff] ^
+        t2[(c >>> 8) & 0xff] ^
+        t1[(c >>> 16) & 0xff] ^
+        t0[(c >>> 24) & 0xff]) >>>
+      0;
+    i += 4;
+  }
+  while (i < len) {
+    c = (t0[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)) >>> 0;
+    i += 1;
   }
   return c >>> 0;
 }
@@ -377,6 +414,12 @@ function buildEndOfCentralDirectory(
   centralDirSize: number,
   centralDirOffset: number,
 ): Uint8Array<ArrayBuffer> {
+  if (entryCount > 0xffff) {
+    throw new StorageAdapterError(
+      'FILE_TOO_LARGE',
+      `归档条目总数（${entryCount}）超过标准 ZIP32 上限（65,535），请拆分工程后导出。`,
+    );
+  }
   const buf = new ArrayBuffer(22);
   const view = new DataView(buf);
   view.setUint32(0, EOCD_SIGNATURE, true);
@@ -391,18 +434,29 @@ function buildEndOfCentralDirectory(
 }
 
 function stripEphemeralPreviewUrls(doc: MapDocumentV1): MapDocumentV1 {
-  const clean = cloneDocument(doc);
-  if (clean.view.backdrop?.previewUrl && clean.view.backdrop.previewUrl.startsWith('blob:')) {
-    delete clean.view.backdrop.previewUrl;
+  const needsRootStrip = Boolean(doc.view.backdrop?.previewUrl?.startsWith('blob:'));
+  const needsZLayerStrip =
+    Array.isArray(doc.zLayers) &&
+    doc.zLayers.some((zLayer) => Boolean(zLayer.backdrop?.previewUrl?.startsWith('blob:')));
+  if (!needsRootStrip && !needsZLayerStrip) {
+    // Fast zero-copy path: skip cloning multi-MB city documents when no ephemeral blob URL is present!
+    return doc;
   }
-  if (Array.isArray(clean.zLayers)) {
-    for (const zLayer of clean.zLayers) {
-      if (zLayer.backdrop?.previewUrl && zLayer.backdrop.previewUrl.startsWith('blob:')) {
-        delete zLayer.backdrop.previewUrl;
-      }
-    }
+  const nextDoc: MapDocumentV1 = { ...doc };
+  if (needsRootStrip && doc.view.backdrop) {
+    const nextBackdrop = { ...doc.view.backdrop };
+    delete nextBackdrop.previewUrl;
+    nextDoc.view = { ...doc.view, backdrop: nextBackdrop };
   }
-  return clean;
+  if (needsZLayerStrip && Array.isArray(doc.zLayers)) {
+    nextDoc.zLayers = doc.zLayers.map((zLayer) => {
+      if (!zLayer.backdrop?.previewUrl?.startsWith('blob:')) return zLayer;
+      const nextZBackdrop = { ...zLayer.backdrop };
+      delete nextZBackdrop.previewUrl;
+      return { ...zLayer, backdrop: nextZBackdrop };
+    });
+  }
+  return nextDoc;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -443,8 +497,8 @@ export async function packWorldMapZip(input: PackWorldMapZipInput): Promise<Blob
 
   const appendJsonEntry = async (entryPath: string, jsonText: string): Promise<void> => {
     assertSafeEntryPath(entryPath);
-    const nameBytes = toOwnedUint8Array(encoder.encode(entryPath));
-    const rawBytes = toOwnedUint8Array(encoder.encode(jsonText));
+    const nameBytes = encoder.encode(entryPath) as Uint8Array<ArrayBuffer>;
+    const rawBytes = encoder.encode(jsonText) as Uint8Array<ArrayBuffer>;
     const uncompressedCrc = crc32(rawBytes);
     const { method, data } = await tryDeflateRaw(rawBytes);
 
@@ -484,7 +538,8 @@ export async function packWorldMapZip(input: PackWorldMapZipInput): Promise<Blob
       );
     }
     const portableDoc = stripEphemeralPreviewUrls(docCheck.document);
-    const nodeJson = serializeDocument(portableDoc, { canonical: true });
+    // Avoid recursive canonical Object.keys().sort() across tens of thousands of building vertices
+    const nodeJson = JSON.stringify(portableDoc);
     await appendJsonEntry(`nodes/${safeNodeId}.json`, nodeJson);
   }
 
@@ -528,6 +583,7 @@ export async function packWorldMapZip(input: PackWorldMapZipInput): Promise<Blob
   let centralDirSize = 0;
   for (const entry of entries) {
     const cdfh = buildCentralDirectoryHeader(entry);
+    checkZip32Limit(centralDirSize + cdfh.byteLength + 22);
     parts.push(cdfh);
     centralDirSize += cdfh.byteLength;
   }
@@ -573,6 +629,20 @@ function locateEocd(tailBytes: Uint8Array): {
     const centralDirSize = view.getUint32(pos + 12, true);
     const centralDirOffset = view.getUint32(pos + 16, true);
 
+    if (
+      diskNumber === 0xffff ||
+      cdStartDisk === 0xffff ||
+      entriesOnDisk === 0xffff ||
+      totalEntries === 0xffff ||
+      centralDirSize === 0xffffffff ||
+      centralDirOffset === 0xffffffff
+    ) {
+      throw new StorageAdapterError(
+        'INVALID_DOCUMENT',
+        '不支持 ZIP64 扩展格式的 .worldmap.zip 归档（超过 4GB 或 65,535 条目），请使用标准 ZIP32 归档。',
+      );
+    }
+
     if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
       throw new StorageAdapterError(
         'INVALID_DOCUMENT',
@@ -592,10 +662,13 @@ function locateEocd(tailBytes: Uint8Array): {
 function parseCentralDirectory(
   cdBytes: Uint8Array,
   expectedEntries: number,
+  warnings: string[],
 ): ParsedCentralDirectoryEntry[] {
-  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+  const utf8LenientDecoder = new TextDecoder('utf-8', { fatal: false });
   const view = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
   const entries: ParsedCentralDirectoryEntry[] = [];
+  const seenNames = new Set<string>();
   let cursor = 0;
 
   for (let i = 0; i < expectedEntries; i += 1) {
@@ -622,6 +695,17 @@ function parseCentralDirectory(
     const commentLen = view.getUint16(cursor + 32, true);
     const localHeaderOffset = view.getUint32(cursor + 42, true);
 
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      throw new StorageAdapterError(
+        'INVALID_DOCUMENT',
+        '检测到 ZIP64 扩展条目（>4GB），当前版本不支持解包 ZIP64 归档。',
+      );
+    }
+
     const headerEnd = cursor + 46 + nameLen + extraLen + commentLen;
     if (headerEnd > cdBytes.byteLength) {
       throw new StorageAdapterError(
@@ -631,8 +715,31 @@ function parseCentralDirectory(
     }
 
     const nameSlice = cdBytes.subarray(cursor + 46, cursor + 46 + nameLen);
-    const name = decoder.decode(nameSlice);
+    let name: string;
+    const hasUtf8Flag = (flags & ZIP_FLAG_UTF8) !== 0;
+    if (hasUtf8Flag) {
+      try {
+        name = utf8FatalDecoder.decode(nameSlice);
+      } catch {
+        throw new StorageAdapterError(
+          'INVALID_DOCUMENT',
+          '归档条目文件名声明为 UTF-8 但包含非法字节序列，已拒绝解包。',
+        );
+      }
+    } else {
+      name = utf8LenientDecoder.decode(nameSlice);
+      if (name.includes('\uFFFD')) {
+        warnings.push(`检测到非 UTF-8 编码的归档文件名（未设置 EFS 标志位）："${name}"`);
+      }
+    }
     assertSafeEntryPath(name);
+    if (seenNames.has(name)) {
+      throw new StorageAdapterError(
+        'INVALID_DOCUMENT',
+        `检测到重复的归档条目路径："${name}"，已拒绝解包以防覆盖投毒。`,
+      );
+    }
+    seenNames.add(name);
 
     entries.push({
       name,
@@ -706,10 +813,29 @@ export async function unpackWorldMapZip(
   }
 
   const maxJsonBytes = options?.maxJsonEntryBytes ?? MAX_DOCUMENT_JSON_BYTES;
+  const maxAssetBytes = options?.maxAssetEntryBytes ?? DEFAULT_MAX_ZIP_ASSET_ENTRY_BYTES;
+  const maxTotalEntries = options?.maxTotalEntries ?? DEFAULT_MAX_ZIP_TOTAL_ENTRIES;
+  const maxCentralDirBytes = options?.maxCentralDirBytes ?? DEFAULT_MAX_ZIP_CENTRAL_DIR_BYTES;
+  const maxTotalUncompressedBytes =
+    options?.maxTotalUncompressedBytes ?? DEFAULT_MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES;
+  const verifyAssetCrc = options?.verifyAssetCrc !== false;
+
   const tailSize = Math.min(file.size, MAX_EOCD_SCAN_BYTES);
   const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
   const { totalEntries, centralDirSize, centralDirOffset } = locateEocd(new Uint8Array(tailBuf));
 
+  if (totalEntries > maxTotalEntries) {
+    throw new StorageAdapterError(
+      'FILE_TOO_LARGE',
+      `归档条目总数（${totalEntries}）超过安全上限（${maxTotalEntries}），已拒绝解包。`,
+    );
+  }
+  if (centralDirSize > maxCentralDirBytes) {
+    throw new StorageAdapterError(
+      'FILE_TOO_LARGE',
+      `归档中央目录体积超过 ${Math.round(maxCentralDirBytes / (1024 * 1024))}MB 安全上限，已拒绝解包。`,
+    );
+  }
   if (centralDirOffset + centralDirSize > file.size) {
     throw new StorageAdapterError(
       'INVALID_DOCUMENT',
@@ -717,14 +843,25 @@ export async function unpackWorldMapZip(
     );
   }
 
-  const cdBuf = await file.slice(centralDirOffset, centralDirOffset + centralDirSize).arrayBuffer();
-  const cdEntries = parseCentralDirectory(new Uint8Array(cdBuf), totalEntries);
-
   const warnings: string[] = [];
+  const cdBuf = await file.slice(centralDirOffset, centralDirOffset + centralDirSize).arrayBuffer();
+  const cdEntries = parseCentralDirectory(new Uint8Array(cdBuf), totalEntries, warnings);
+
   const textDecoder = new TextDecoder('utf-8', { fatal: false });
   let manifest: AtlasManifest | null = null;
-  const nodes: Record<string, MapDocumentV1> = {};
+  const nodes: Record<string, MapDocumentV1> = Object.create(null) as Record<string, MapDocumentV1>;
   const assets = new Map<string, Blob>();
+  let cumulativeUncompressedBytes = 0;
+
+  const consumeUncompressedBudget = (bytes: number, entryName: string): void => {
+    cumulativeUncompressedBytes += bytes;
+    if (cumulativeUncompressedBytes > maxTotalUncompressedBytes) {
+      throw new StorageAdapterError(
+        'FILE_TOO_LARGE',
+        `归档累计解压体积在条目 "${entryName}" 处超过 ${Math.round(maxTotalUncompressedBytes / (1024 * 1024))}MB 安全上限（疑似解压炸弹），已中止解包。`,
+      );
+    }
+  };
 
   const readJsonEntry = async (entry: ParsedCentralDirectoryEntry): Promise<unknown> => {
     if (entry.uncompressedSize > maxJsonBytes) {
@@ -733,21 +870,39 @@ export async function unpackWorldMapZip(
         `归档内 JSON 条目 "${entry.name}" 超过 ${Math.round(maxJsonBytes / (1024 * 1024))}MB 安全上限，已拒绝解包。`,
       );
     }
+    if (entry.method === ZIP_METHOD_STORE) {
+      if (entry.compressedSize !== entry.uncompressedSize || entry.compressedSize > maxJsonBytes) {
+        throw new StorageAdapterError(
+          'INVALID_DOCUMENT',
+          `归档条目 "${entry.name}" STORE 头部尺寸不一致或超出安全上限，已拒绝解包。`,
+        );
+      }
+    }
 
     const { dataStart, dataEnd } = await resolveEntryDataRange(file, entry);
     const slice = file.slice(dataStart, dataEnd);
+    const remainingBudget = Math.max(0, maxTotalUncompressedBytes - cumulativeUncompressedBytes);
+    const effectiveLimit = Math.min(maxJsonBytes, remainingBudget);
 
     let decodedBytes: Uint8Array;
     if (entry.method === ZIP_METHOD_STORE) {
+      if (slice.size > effectiveLimit) {
+        throw new StorageAdapterError(
+          'FILE_TOO_LARGE',
+          `归档条目 "${entry.name}" 超出安全解压上限，已拒绝解包。`,
+        );
+      }
       decodedBytes = new Uint8Array(await slice.arrayBuffer());
     } else if (entry.method === ZIP_METHOD_DEFLATE) {
-      decodedBytes = await inflateRawSlice(slice, maxJsonBytes);
+      decodedBytes = await inflateRawSlice(slice, effectiveLimit);
     } else {
       throw new StorageAdapterError(
         'INVALID_DOCUMENT',
         `归档条目 "${entry.name}" 使用了不受支持的压缩方式（Method ${entry.method}），仅支持 STORE(0) 与 DEFLATE(8)。`,
       );
     }
+
+    consumeUncompressedBudget(decodedBytes.byteLength, entry.name);
 
     const actualCrc = crc32(decodedBytes);
     if (actualCrc !== entry.crc32 >>> 0) {
@@ -800,9 +955,11 @@ export async function unpackWorldMapZip(
 
     if (entry.name.startsWith('nodes/') && entry.name.endsWith('.json')) {
       const rawNodeName = entry.name.slice('nodes/'.length, -'.json'.length);
-      if (!rawNodeName || rawNodeName.includes('/')) {
-        warnings.push(`跳过非常规节点路径："${entry.name}"`);
-        continue;
+      if (!rawNodeName || rawNodeName.includes('/') || isUnsafeObjectKey(rawNodeName)) {
+        throw new StorageAdapterError(
+          'INVALID_DOCUMENT',
+          `检测到非法节点文件名："${entry.name}"，已拒绝解包。`,
+        );
       }
       const parsedJson = await readJsonEntry(entry);
       const checked = validateDocument(parsedJson);
@@ -832,14 +989,40 @@ export async function unpackWorldMapZip(
       const ext = dotIdx > 0 ? filename.slice(dotIdx + 1) : '';
       const mimeType = mimeTypeFromExtension(ext);
 
+      if (entry.uncompressedSize > maxAssetBytes) {
+        throw new StorageAdapterError(
+          'FILE_TOO_LARGE',
+          `归档资产 "${entry.name}" 超过 ${Math.round(maxAssetBytes / (1024 * 1024))}MB 安全上限，已拒绝解包。`,
+        );
+      }
+      if (entry.method === ZIP_METHOD_STORE) {
+        if (
+          entry.compressedSize !== entry.uncompressedSize ||
+          entry.compressedSize > maxAssetBytes
+        ) {
+          throw new StorageAdapterError(
+            'INVALID_DOCUMENT',
+            `归档资产 "${entry.name}" STORE 头部尺寸不一致或超出安全上限，已拒绝解包。`,
+          );
+        }
+      }
+
       const { dataStart, dataEnd } = await resolveEntryDataRange(file, entry);
+      const remainingBudget = Math.max(0, maxTotalUncompressedBytes - cumulativeUncompressedBytes);
+      const effectiveAssetLimit = Math.min(maxAssetBytes, remainingBudget);
 
       let assetBlob: Blob;
       if (entry.method === ZIP_METHOD_STORE) {
         // Zero-copy binary slice straight from the archive Blob — never stringified or parsed!
+        if (dataEnd - dataStart > effectiveAssetLimit) {
+          throw new StorageAdapterError(
+            'FILE_TOO_LARGE',
+            `归档资产 "${entry.name}" 超出安全解压上限，已拒绝解包。`,
+          );
+        }
         assetBlob = file.slice(dataStart, dataEnd, mimeType);
       } else if (entry.method === ZIP_METHOD_DEFLATE) {
-        const inflated = await inflateRawSlice(file.slice(dataStart, dataEnd));
+        const inflated = await inflateRawSlice(file.slice(dataStart, dataEnd), effectiveAssetLimit);
         assetBlob = new Blob([inflated], { type: mimeType });
       } else {
         throw new StorageAdapterError(
@@ -848,7 +1031,9 @@ export async function unpackWorldMapZip(
         );
       }
 
-      if (options?.verifyAssetCrc) {
+      consumeUncompressedBudget(assetBlob.size, entry.name);
+
+      if (verifyAssetCrc) {
         const actualCrc = await computeBlobCrc32(assetBlob);
         if (actualCrc !== entry.crc32 >>> 0) {
           throw new StorageAdapterError(
@@ -870,6 +1055,12 @@ export async function unpackWorldMapZip(
       'INVALID_DOCUMENT',
       '无效的 .worldmap.zip 归档：缺少必需的 manifest.json 图谱清单。',
     );
+  }
+
+  for (const nodeKey of Object.keys(nodes)) {
+    if (!Object.prototype.hasOwnProperty.call(manifest.nodes, nodeKey)) {
+      warnings.push(`归档包含未在 manifest.nodes 中登记的节点文件："nodes/${nodeKey}.json"`);
+    }
   }
 
   return {

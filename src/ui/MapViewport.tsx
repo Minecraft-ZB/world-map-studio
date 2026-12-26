@@ -18,26 +18,6 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import {
-  BookOpen,
-  Check,
-  Crop,
-  Dices,
-  Image as ImageIcon,
-  Landmark,
-  Loader2,
-  Maximize2,
-  Minus,
-  Mountain,
-  Plus,
-  RotateCcw,
-  Ruler,
-  Sparkles,
-  Square,
-  Upload,
-  Waves,
-  X,
-} from 'lucide-react';
 import { queryWorldbookForCity } from '../adapters';
 import {
   computeScaleFromTwoPoints,
@@ -49,9 +29,7 @@ import {
   MONUMENTAL_STREET_SELECTION_PREFIX,
   MapCanvasRenderer,
   ZOOM_LOD_LABELS_ZH,
-  buildInteractiveOverlayModel,
-  buildStarPolygon,
-  computeDisplayZoomPercent,
+  buildInteractiveOverlayModel,  computeDisplayZoomPercent,
   computeDynamicMaxZoom,
   computeNative1to1Scale,
   getZoomLodTier,
@@ -61,15 +39,12 @@ import {
   screenToWorld,
   worldToScreen,
   zoomAtPoint,
-  type CanvasBackdropSource,
-  type OverlayAnnotationNode,
-  type OverlayPinNode,
-  type OverlayRouteHandle,
-  type OverlaySettlementNode,
-} from '../renderer';
+  type CanvasBackdropSource,  type OverlayRouteHandle,} from '../renderer';
 import {
   createTerrainSmoothMutation,
   type BBox,
+  type CityLandmarkCategory,
+  type CityLandmarkSize,
   type CityUrbanZoneArchetype,
   type MapScaleUnit,
   type TerrainPointSample,
@@ -81,528 +56,29 @@ import {
   type BathymetryHoverInfo,
   type UseMapStudioReturn,
 } from '../state';
-import {
-  BATHYMETRY_ZONE_LABELS,
-  ROUTE_KIND_LABELS,
-  SCALE_UNIT_LABELS,
-  SETTLEMENT_KIND_LABELS,
-} from './labelsZh';
+import { ConfirmDialog } from './ConfirmDialog';
 import { formatDistanceWithUnitZh } from './ScaleCalibratePopover';
+import {  ROUTE_KIND_LABELS,  SETTLEMENT_KIND_LABELS,
+} from './labelsZh';
 
 interface MapViewportProps {
   studio: UseMapStudioReturn;
 }
 
-interface DragSettlementState {
-  id: string;
-  startScreen: Vec2;
-  worldPos: Vec2;
-  active: boolean;
-  fromZLayer?: boolean;
-}
-
-interface DragRouteVertexState {
-  routeId: string;
-  pointerId: number;
-  waypoints: Vec2[];
-  activeIndex: number;
-  insertedFromMidpoint: boolean;
-  startScreen: Vec2;
-  moved: boolean;
-}
-
-const ROUTE_HANDLE_HIT_PX = 12;
-const ALL_CALIBRATION_UNITS: readonly MapScaleUnit[] = ['m', 'km', 'mi', 'leagues'];
-
-const CITY_URBAN_ZONE_LEGEND_ITEMS: ReadonlyArray<{
-  id: CityUrbanZoneArchetype;
-  label: string;
-  swatch: string;
-}> = [
-  { id: 'royal_civic', label: '宫廷政务', swatch: '#c2a57c' },
-  { id: 'noble_wealthy', label: '贵族庄园', swatch: '#a5a7a4' },
-  { id: 'commercial_bustling', label: '繁华商市', swatch: '#b57f61' },
-  { id: 'residential_middle', label: '市民坊里', swatch: '#b38c6e' },
-  { id: 'workshop_harbor', label: '工坊港务', swatch: '#8f7561' },
-  { id: 'slum_tenement', label: '贫民棚户', swatch: '#9a8774' },
-];
-
-const CITY_URBAN_ZONE_META: Record<
-  CityUrbanZoneArchetype,
-  { label: string; swatch: string }
-> = {
-  royal_civic: { label: '宫廷政务', swatch: '#c2a57c' },
-  noble_wealthy: { label: '贵族庄园', swatch: '#a5a7a4' },
-  commercial_bustling: { label: '繁华商市', swatch: '#b57f61' },
-  residential_middle: { label: '市民坊里', swatch: '#b38c6e' },
-  workshop_harbor: { label: '工坊港务', swatch: '#8f7561' },
-  slum_tenement: { label: '贫民棚户', swatch: '#9a8774' },
-};
-
-function pointInPolygonSimple(pt: Vec2, ring: readonly Vec2[]): boolean {
-  const n = ring.length;
-  if (n < 3) return false;
-  const px = pt[0];
-  const py = pt[1];
-  let inside = false;
-  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
-    const xi = ring[i][0];
-    const yi = ring[i][1];
-    const xj = ring[j][0];
-    const yj = ring[j][1];
-    const hit = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
-    if (hit) inside = !inside;
-  }
-  return inside;
-}
-
-function buildCircleBrushRing(center: Vec2, radius: number, segments = 16): Vec2[] {
-  const ring: Vec2[] = [];
-  const safeR = Math.max(4, radius);
-  for (let i = 0; i < segments; i += 1) {
-    const theta = (i / segments) * Math.PI * 2;
-    ring.push([
-      Math.round((center[0] + Math.cos(theta) * safeR) * 10) / 10,
-      Math.round((center[1] + Math.sin(theta) * safeR) * 10) / 10,
-    ]);
-  }
-  return ring;
-}
-
-function findNearestRouteHandle(
-  handles: readonly OverlayRouteHandle[] | undefined,
-  screenPt: Vec2,
-  maxDistPx: number,
-  kindFilter?: 'vertex' | 'midpoint',
-): OverlayRouteHandle | null {
-  if (!handles || handles.length === 0) return null;
-  let best: OverlayRouteHandle | null = null;
-  let bestScore = Infinity;
-  for (const handle of handles) {
-    if (kindFilter && handle.kind !== kindFilter) continue;
-    const d = Math.hypot(
-      screenPt[0] - handle.screenPosition[0],
-      screenPt[1] - handle.screenPosition[1],
-    );
-    if (d > maxDistPx) continue;
-    // Slightly prioritize vertex handles over midpoint handles when close
-    const score = handle.kind === 'vertex' ? d - 1.5 : d;
-    if (score < bestScore) {
-      bestScore = score;
-      best = handle;
-    }
-  }
-  return best;
-}
-
-const MIN_ZOOM = 0.35;
-const BASE_MAX_ZOOM = 6;
-const DRAG_THRESHOLD_PX = 5;
-const TERRAIN_BRUSH_THROTTLE_MS = 18;
-const REALM_BRUSH_THROTTLE_MS = 72;
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
-}
-
-function pointsToSvgAttr(points: readonly Vec2[]): string {
-  return points.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-}
-
-function renderSettlementGlyph(
-  node: OverlaySettlementNode,
-  screenPos: Vec2,
-  hasChildMap: boolean,
-  accentColor: string,
-  isDragging = false,
-) {
-  const [x, y] = screenPos;
-  const r = node.radius;
-  const isRuined = node.status === 'ruined';
-
-  // Hand-drawn copperplate landmarks are rendered directly in the Canvas 2D base without app stickers;
-  // render a completely transparent interactive hit target (subtle warm-gold polygon outline glow is drawn separately in SVG!).
-  if (node.isStreetLandmark) {
-    const hitR = Math.max(15, r + 6);
-    return (
-      <g
-        key={node.id}
-        data-entity-id={node.entityId}
-        data-layer="settlements"
-        className="cursor-pointer"
-      >
-        <circle
-          cx={x}
-          cy={y}
-          r={hitR}
-          fill={isDragging ? '#c99a3f' : 'transparent'}
-          fillOpacity={isDragging ? 0.14 : 0}
-          stroke="none"
-        />
-        {hasChildMap && (
-          <g aria-hidden="true">
-            <circle
-              cx={x + hitR * 0.72}
-              cy={y - hitR * 0.72}
-              r={3.8}
-              fill="#b0843c"
-              stroke="#f2e6cb"
-              strokeWidth={1.1}
-            />
-          </g>
-        )}
-        <title>
-          {hasChildMap
-            ? `${node.name}（双击潜入室内平面）`
-            : `${node.name}（单击查看属性 · 双击创建室内平面）`}
-        </title>
-      </g>
-    );
-  }
-
-  return (
-    <g
-      key={node.id}
-      data-entity-id={node.entityId}
-      data-layer="settlements"
-      opacity={isRuined ? 0.74 : 1}
-      className="cursor-pointer"
-    >
-      <circle cx={x} cy={y} r={r + 2.4} fill={node.haloColor} fillOpacity={0.74} />
-      {node.kind === 'capital' ? (
-        <>
-          <circle
-            cx={x}
-            cy={y}
-            r={r * 1.14}
-            fill={node.haloColor}
-            stroke={node.stroke}
-            strokeWidth={1.6}
-          />
-          <polygon
-            points={pointsToSvgAttr(buildStarPolygon(x, y, r * 0.94, r * 0.42, 5))}
-            fill={node.fill}
-            stroke={node.stroke}
-            strokeWidth={1.1}
-            strokeLinejoin="round"
-          />
-        </>
-      ) : node.kind === 'fortress' ? (
-        <path
-          d={`M${x - r * 0.85},${y - r * 0.85}L${x + r * 0.85},${y - r * 0.85}L${x + r * 0.85},${y + r * 0.15}Q${x},${y + r * 1.15} ${x - r * 0.85},${y + r * 0.15}Z`}
-          fill={node.fill}
-          stroke={node.stroke}
-          strokeWidth={1.5}
-          strokeLinejoin="round"
-        />
-      ) : node.kind === 'port' ? (
-        <>
-          <circle
-            cx={x}
-            cy={y}
-            r={r}
-            fill={node.fill}
-            stroke={node.stroke}
-            strokeWidth={1.35}
-          />
-          <path
-            d={`M${x},${y - r * 0.55}L${x},${y + r * 0.52}M${x - r * 0.42},${y - r * 0.18}L${x + r * 0.42},${y - r * 0.18}M${x - r * 0.5},${y + r * 0.18}Q${x},${y + r * 0.72} ${x + r * 0.5},${y + r * 0.18}`}
-            fill="none"
-            stroke={node.stroke}
-            strokeWidth={1.25}
-            strokeLinecap="round"
-          />
-        </>
-      ) : node.kind === 'airport' ? (
-        <>
-          <circle
-            cx={x}
-            cy={y}
-            r={r * 1.08}
-            fill={node.fill}
-            stroke={node.stroke}
-            strokeWidth={1.4}
-          />
-          <path
-            d={`M${x},${y - r * 0.68}L${x + r * 0.16},${y - r * 0.14}L${x + r * 0.68},${y + r * 0.08}L${x + r * 0.68},${y + r * 0.24}L${x + r * 0.14},${y + r * 0.14}L${x + r * 0.1},${y + r * 0.46}L${x + r * 0.34},${y + r * 0.62}L${x + r * 0.34},${y + r * 0.72}L${x},${y + r * 0.62}L${x - r * 0.34},${y + r * 0.72}L${x - r * 0.34},${y + r * 0.62}L${x - r * 0.1},${y + r * 0.46}L${x - r * 0.14},${y + r * 0.14}L${x - r * 0.68},${y + r * 0.24}L${x - r * 0.68},${y + r * 0.08}L${x - r * 0.16},${y - r * 0.14}Z`}
-            fill={node.stroke}
-          />
-        </>
-      ) : node.kind === 'city' ? (
-        <>
-          <circle
-            cx={x}
-            cy={y}
-            r={r}
-            fill={node.fill}
-            stroke={node.stroke}
-            strokeWidth={1.55}
-          />
-          <circle cx={x} cy={y} r={r * 0.42} fill={node.stroke} />
-        </>
-      ) : node.kind === 'village' ? (
-        <circle
-          cx={x}
-          cy={y}
-          r={Math.max(2.6, r * 0.8)}
-          fill={node.haloColor}
-          stroke={node.stroke}
-          strokeWidth={1.2}
-          fillOpacity={0.86}
-        />
-      ) : node.kind === 'landmark' ? (
-        <polygon
-          points={`${x},${y - r} ${x + r * 0.82},${y} ${x},${y + r} ${x - r * 0.82},${y}`}
-          fill={node.fill}
-          stroke={node.stroke}
-          strokeWidth={1.35}
-          strokeLinejoin="round"
-        />
-      ) : (
-        <circle
-          cx={x}
-          cy={y}
-          r={r}
-          fill={node.fill}
-          stroke={node.stroke}
-          strokeWidth={1.3}
-        />
-      )}
-
-      {/* Living World status badge */}
-      {node.statusBadge === 'building' && node.statusColor && (
-        <circle
-          cx={x}
-          cy={y}
-          r={r + 3.8}
-          fill="none"
-          stroke={node.statusColor}
-          strokeWidth={1.65}
-          strokeDasharray="3.2 2.4"
-        />
-      )}
-      {node.statusBadge === 'damaged' && node.statusColor && (
-        <polygon
-          points={`${x + r * 0.95},${y - r * 0.95 - 4.2} ${x + r * 0.95 + 4.2},${y - r * 0.95 + 3.4} ${x + r * 0.95 - 4.2},${y - r * 0.95 + 3.4}`}
-          fill={node.statusColor}
-          stroke={node.haloColor}
-          strokeWidth={1.1}
-          strokeLinejoin="round"
-        />
-      )}
-      {node.statusBadge === 'ruined' && node.statusColor && (
-        <path
-          d={`M${x - r * 0.72},${y - r * 0.72}L${x + r * 0.72},${y + r * 0.72}M${x + r * 0.72},${y - r * 0.72}L${x - r * 0.72},${y + r * 0.72}`}
-          fill="none"
-          stroke={node.statusColor}
-          strokeWidth={1.7}
-          strokeLinecap="round"
-        />
-      )}
-
-      {/* Subtle corner badge strictly for settlements that ALREADY have a materialized child map */}
-      {hasChildMap && (
-        <g aria-hidden="true">
-          <circle
-            cx={x + r * 0.92}
-            cy={y + r * 0.92}
-            r={4.2}
-            fill={accentColor}
-            stroke={node.haloColor}
-            strokeWidth={1.4}
-          />
-          <polygon
-            points={`${x + r * 0.92},${y + r * 0.92 - 2} ${x + r * 0.92 + 2},${y + r * 0.92} ${x + r * 0.92},${y + r * 0.92 + 2} ${x + r * 0.92 - 2},${y + r * 0.92}`}
-            fill="#ffffff"
-          />
-        </g>
-      )}
-
-      <title>{hasChildMap ? `${node.name}（双击潜入内部详图）` : node.name}</title>
-    </g>
-  );
-}
-
-function renderAnnotationGlyph(ann: OverlayAnnotationNode, haloColor: string) {
-  const [x, y] = ann.screenPosition;
-  const r = 6.2;
-
-  if (ann.badgeKind === 'area' && ann.screenPolygon && ann.screenPolygon.length >= 3) {
-    return (
-      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
-        <polygon
-          points={pointsToSvgAttr(ann.screenPolygon)}
-          fill={ann.color}
-          fillOpacity={0.16}
-          stroke={ann.color}
-          strokeWidth={1.6}
-          strokeDasharray="5 4"
-        />
-        <title>{ann.text}</title>
-      </g>
-    );
-  }
-
-  if (ann.badgeKind === 'label') {
-    return null;
-  }
-
-  if (ann.badgeKind === 'warning') {
-    return (
-      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
-        <polygon
-          points={`${x},${y - r * 1.2} ${x + r * 1.15},${y + r * 0.95} ${x - r * 1.15},${y + r * 0.95}`}
-          fill={ann.color}
-          stroke={haloColor}
-          strokeWidth={1.5}
-          strokeLinejoin="round"
-        />
-        <line
-          x1={x}
-          y1={y - r * 0.45}
-          x2={x}
-          y2={y + r * 0.25}
-          stroke="#ffffff"
-          strokeWidth={1.6}
-          strokeLinecap="round"
-        />
-        <circle cx={x} cy={y + r * 0.58} r={1} fill="#ffffff" />
-        <title>{ann.text}</title>
-      </g>
-    );
-  }
-
-  if (ann.badgeKind === 'battle') {
-    const s = r * 0.72;
-    return (
-      <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
-        <circle cx={x} cy={y} r={r * 1.22} fill={haloColor} fillOpacity={0.9} />
-        <circle
-          cx={x}
-          cy={y}
-          r={r * 1.05}
-          fill={ann.color}
-          fillOpacity={0.18}
-          stroke={ann.color}
-          strokeWidth={1.3}
-        />
-        <path
-          d={`M${x - s},${y - s}L${x + s},${y + s}M${x + s},${y - s}L${x - s},${y + s}`}
-          stroke={ann.color}
-          strokeWidth={1.85}
-          strokeLinecap="round"
-        />
-        <title>{ann.text}</title>
-      </g>
-    );
-  }
-
-  // Default teardrop pin / note
-  return (
-    <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
-      <path
-        d={`M${x},${y + r * 0.65}L${x - r * 0.75},${y - r * 0.45}A${r * 0.78},${r * 0.78} 0 1,1 ${x + r * 0.75},${y - r * 0.45}Z`}
-        fill={ann.color}
-        stroke={haloColor}
-        strokeWidth={1.45}
-        strokeLinejoin="round"
-      />
-      <circle cx={x} cy={y - r * 0.55} r={r * 0.28} fill="#ffffff" fillOpacity={0.92} />
-      <title>{ann.text}</title>
-    </g>
-  );
-}
-
-function renderOverlayPin(pin: OverlayPinNode, fontSans: string) {
-  const [x, y] = pin.screenPosition;
-  const r = 8.5;
-
-  return (
-    <g key={`pin_${pin.namespace}_${pin.id}`} data-entity-id={pin.id} data-layer="overlays">
-      {/* Pulse beacon ring */}
-      {pin.pulse && (
-        <circle
-          cx={x}
-          cy={y}
-          r={r + 4}
-          fill="none"
-          stroke={pin.color}
-          strokeWidth={2}
-          className="wms-pulse-ring"
-        />
-      )}
-
-      {/* Optional heading wedge for armies/expeditions */}
-      {pin.heading !== undefined && Number.isFinite(pin.heading) && (
-        <g transform={`translate(${x}, ${y}) rotate(${pin.heading})`}>
-          <polygon
-            points={`${r + 7},0 ${r + 1},-4 ${r + 1},4`}
-            fill={pin.color}
-            stroke={pin.haloColor}
-            strokeWidth={1}
-            strokeLinejoin="round"
-          />
-        </g>
-      )}
-
-      {/* Outer glow */}
-      <circle cx={x} cy={y} r={r + 3.2} fill={pin.color} fillOpacity={0.22} />
-
-      {/* Main token disc */}
-      <circle
-        cx={x}
-        cy={y}
-        r={r}
-        fill={pin.color}
-        stroke={pin.haloColor}
-        strokeWidth={2}
-      />
-
-      {/* Inner semantic glyph */}
-      {pin.glyphKind === 'party' ? (
-        <polygon
-          points={pointsToSvgAttr(buildStarPolygon(x, y, 4.8, 2.2, 4))}
-          fill="#ffffff"
-        />
-      ) : pin.glyphKind === 'army' ? (
-        <path
-          d={`M${x - 3.6},${y - 3.4}L${x + 3.6},${y - 3.4}L${x + 3.6},${y + 0.6}Q${x},${y + 4.8} ${x - 3.6},${y + 0.6}Z`}
-          fill="#ffffff"
-        />
-      ) : pin.glyphKind === 'quest' ? (
-        <path
-          d={`M${x},${y - 4}L${x},${y + 1.2}M${x},${y + 3.6}L${x},${y + 3.8}`}
-          stroke="#ffffff"
-          strokeWidth={2}
-          strokeLinecap="round"
-        />
-      ) : (
-        <circle cx={x} cy={y} r={2.8} fill="#ffffff" />
-      )}
-
-      {/* Crisp label beneath dynamic pin */}
-      <text
-        x={x}
-        y={y + r + 13}
-        textAnchor="middle"
-        dominantBaseline="central"
-        fontFamily={fontSans}
-        fontSize={12.5}
-        fontWeight={600}
-        fill={pin.color}
-        stroke={pin.haloColor}
-        strokeWidth={3.6}
-        strokeLinejoin="round"
-        paintOrder="stroke"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        {pin.label}
-      </text>
-
-      <title>{pin.tooltip ? `${pin.label} — ${pin.tooltip}` : pin.label}</title>
-    </g>
-  );
-}
+import { ViewportCanvasLayer } from './viewport/ViewportCanvasLayer';
+import { ViewportHudOverlays } from './viewport/ViewportHudOverlays';
+import { ViewportSvgOverlay } from './viewport/ViewportSvgOverlay';
+import {  BASE_MAX_ZOOM,  DRAG_THRESHOLD_PX,
+  MIN_ZOOM,
+  REALM_BRUSH_THROTTLE_MS,
+  ROUTE_HANDLE_HIT_PX,
+  TERRAIN_BRUSH_THROTTLE_MS,
+  buildCircleBrushRing,
+  clamp,
+  findNearestRouteHandle,
+  pointInPolygonSimple,  type DragRouteVertexState,
+  type DragSettlementState,
+} from './viewport/viewportGlyphs';
 
 export function MapViewport({ studio }: MapViewportProps) {
   const {
@@ -712,6 +188,7 @@ export function MapViewport({ studio }: MapViewportProps) {
   const [cityZoneLegendOpen, setCityZoneLegendOpen] = useState<boolean>(false);
   const [aiCropDraft, setAiCropDraft] = useState<BBox | null>(null);
   const [canvasImageDragOver, setCanvasImageDragOver] = useState<boolean>(false);
+  const [pendingStreetBackdropFile, setPendingStreetBackdropFile] = useState<File | null>(null);
   const [calibDistDraft, setCalibDistDraft] = useState<string>('500');
   const [calibUnitsDraft, setCalibUnitsDraft] = useState<MapScaleUnit>(
     doc.coordinateSystem.scale.units,
@@ -898,17 +375,31 @@ export function MapViewport({ studio }: MapViewportProps) {
     return () => ro.disconnect();
   }, [handleViewportResize]);
 
-  // Spacebar temporary hand pan
+  // Spacebar temporary hand pan (disabled inside modals, inputs & interactive controls)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
+      if (
+        studio.aiExtractOpen ||
+        studio.cityBlueprintModalState.open ||
+        studio.importExportOpen ||
+        studio.pendingRegenerate !== null ||
+        studio.pendingSnapshotSwitch !== null ||
+        studio.scalePopoverOpen
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          Boolean(
+            typeof target.closest === 'function' &&
+              target.closest('[role="dialog"], [role="alertdialog"], button, a'),
+          ))
       ) {
         return;
       }
@@ -930,7 +421,14 @@ export function MapViewport({ studio }: MapViewportProps) {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [
+    studio.aiExtractOpen,
+    studio.cityBlueprintModalState.open,
+    studio.importExportOpen,
+    studio.pendingRegenerate,
+    studio.pendingSnapshotSwitch,
+    studio.scalePopoverOpen,
+  ]);
 
   const viewportDpr =
     typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
@@ -952,7 +450,25 @@ export function MapViewport({ studio }: MapViewportProps) {
   const maxZoomRef = useRef<number>(dynamicMaxZoom);
   maxZoomRef.current = dynamicMaxZoom;
 
-  // Non-passive wheel listener for cursor-centered zooming (0.35x .. dynamicMaxZoom up to 16x for 14K maps)
+  const dynamicMinZoom = useMemo(() => {
+    if (viewport.viewportWidth <= 0 || viewport.viewportHeight <= 0) return MIN_ZOOM;
+    const fitScale = Math.min(
+      viewport.viewportWidth / Math.max(1, scene.width),
+      viewport.viewportHeight / Math.max(1, scene.height),
+    );
+    return Math.max(0.08, Math.min(MIN_ZOOM, fitScale * 0.75));
+  }, [scene.height, scene.width, viewport.viewportHeight, viewport.viewportWidth]);
+  const minZoomRef = useRef<number>(dynamicMinZoom);
+  minZoomRef.current = dynamicMinZoom;
+
+  // Clear stale hover readouts when switching Z-layers, atlas nodes, or hover visibility modes
+  useEffect(() => {
+    setBathymetryHover(null);
+    setTerrainHover(null);
+    setCityZoneHover(null);
+  }, [activeNodeId, activeZLayerId, shouldShowCityZonePill, shouldShowTerrainHover]);
+
+  // Non-passive wheel listener for cursor-centered zooming (dynamicMinZoom .. dynamicMaxZoom up to 16x for 14K maps)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -967,7 +483,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         viewportRef.current,
         localPoint,
         factor,
-        MIN_ZOOM,
+        minZoomRef.current,
         maxZoomRef.current,
       );
       setViewportDirect(next);
@@ -1179,6 +695,13 @@ export function MapViewport({ studio }: MapViewportProps) {
 
   const applyBrushAtWorld = useCallback(
     (worldPt: Vec2, force = false) => {
+      // Strictly isolate surface-only terrain & realm brushes from non-surface Z-layers
+      if (activeZLayerId !== 'surface') {
+        if (force) {
+          showToast('地形与势力画笔仅作用于「地表」层，请先切回地表层再涂抹', 'warning');
+        }
+        return;
+      }
       const now = performance.now();
       const radius =
         activeTool === 'terrain'
@@ -1377,11 +900,13 @@ export function MapViewport({ studio }: MapViewportProps) {
     },
     [
       activeTool,
+      activeZLayerId,
       applyBrushStep,
       createNewProvince,
       doc.generator.params.seaLevel,
       doc.layers.provinces,
       doc.layers.realms,
+      showToast,
       toolSettings,
     ],
   );
@@ -1778,6 +1303,7 @@ export function MapViewport({ studio }: MapViewportProps) {
           endBrushStroke();
         }
         setDragSettlement(null);
+        setDragRouteVertex(null);
         return;
       }
 
@@ -2013,7 +1539,7 @@ export function MapViewport({ studio }: MapViewportProps) {
         const ratio = dist / prev.lastDist;
 
         let nextVp = panViewport(viewportRef.current, dx, dy);
-        nextVp = zoomAtPoint(nextVp, mid, ratio, MIN_ZOOM, maxZoomRef.current);
+        nextVp = zoomAtPoint(nextVp, mid, ratio, minZoomRef.current, maxZoomRef.current);
         setViewportDirect(nextVp);
 
         pinchStateRef.current = { lastDist: dist, lastMid: mid };
@@ -2971,12 +2497,16 @@ export function MapViewport({ studio }: MapViewportProps) {
   const handleStreetBackdropFile = useCallback(
     (file: File | null | undefined) => {
       if (!file || isEmbed || mode !== 'editor') return;
+      if (scene.streetLayout) {
+        setPendingStreetBackdropFile(file);
+        return;
+      }
       void importBackdropImage(file, {
         mode: 'clean-canvas',
         autoSwitchTracing: true,
       });
     },
-    [importBackdropImage, isEmbed, mode],
+    [importBackdropImage, isEmbed, mode, scene.streetLayout],
   );
 
   const topBannerOffsetClass =
@@ -3118,6 +2648,11 @@ export function MapViewport({ studio }: MapViewportProps) {
             return;
           }
           if (mode === 'editor' && activeZLayer.kind === 'floor') {
+            const lmExt = zStl.extensions?.['wms.landmark'] as
+              | { category?: CityLandmarkCategory; size?: CityLandmarkSize; tierId?: string }
+              | undefined;
+            const renderedLm = scene.streetLayout?.landmarks?.find((lm) => lm.entityId === zStl.id);
+            const lmCategory = lmExt?.category ?? renderedLm?.category;
             void createAndEnterChildNode(
               {
                 entityId: zStl.id,
@@ -3127,7 +2662,26 @@ export function MapViewport({ studio }: MapViewportProps) {
               {
                 title: `${zStl.name}室内平面`,
                 scaleKind: 'interior',
-                generatorId: 'child-skeleton',
+                generatorId: 'interior-floorplan',
+                ...(lmCategory
+                  ? {
+                      cityBlueprint: {
+                        title: zStl.name,
+                        stackMode: 'single' as const,
+                        tiers: [{ id: 'floor-1f', zIndex: 0, label: '一层', shortCode: '1F' }],
+                        landmarks: [
+                          {
+                            id: zStl.id,
+                            name: zStl.name,
+                            category: lmCategory,
+                            tierId: 'floor-1f',
+                            ...(lmExt?.size ?? renderedLm?.size ? { size: lmExt?.size ?? renderedLm?.size } : {}),
+                          },
+                        ],
+                        namedStreets: [],
+                      },
+                    }
+                  : {}),
               },
             );
           }
@@ -3148,6 +2702,11 @@ export function MapViewport({ studio }: MapViewportProps) {
         if (mode === 'editor' && scene.streetLayout) {
           const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
           if (stl) {
+            const lmExt = stl.extensions?.['wms.landmark'] as
+              | { category?: CityLandmarkCategory; size?: CityLandmarkSize; tierId?: string }
+              | undefined;
+            const renderedLm = scene.streetLayout?.landmarks?.find((lm) => lm.entityId === stl.id);
+            const lmCategory = lmExt?.category ?? renderedLm?.category;
             void createAndEnterChildNode(
               {
                 entityId: stl.id,
@@ -3157,10 +2716,36 @@ export function MapViewport({ studio }: MapViewportProps) {
               {
                 title: `${stl.name}室内平面`,
                 scaleKind: 'interior',
-                generatorId: 'child-skeleton',
+                generatorId: 'interior-floorplan',
+                ...(lmCategory
+                  ? {
+                      cityBlueprint: {
+                        title: stl.name,
+                        stackMode: 'single' as const,
+                        tiers: [{ id: 'floor-1f', zIndex: 0, label: '一层', shortCode: '1F' }],
+                        landmarks: [
+                          {
+                            id: stl.id,
+                            name: stl.name,
+                            category: lmCategory,
+                            tierId: 'floor-1f',
+                            ...(lmExt?.size ?? renderedLm?.size ? { size: lmExt?.size ?? renderedLm?.size } : {}),
+                          },
+                        ],
+                        namedStreets: [],
+                      },
+                    }
+                  : {}),
               },
             );
           }
+          return;
+        }
+        if (mode === 'editor' && !scene.streetLayout) {
+          openCityBlueprintModal({
+            mode: 'create-child',
+            targetSettlementId: hit.entityId,
+          });
         }
       }
     },
@@ -3180,6 +2765,7 @@ export function MapViewport({ studio }: MapViewportProps) {
       getChildNodeForEntity,
       getLocalScreenPoint,
       mode,
+      openCityBlueprintModal,
       polygonDraft.length,
       scene,
       toolSettings.realmToolMode,
@@ -3223,1305 +2809,136 @@ export function MapViewport({ studio }: MapViewportProps) {
       />
 
       {/* Layer 1: High-DPR Offscreen-Cached Canvas 2D */}
-      <canvas
-        ref={canvasRef}
-        className="block h-full w-full"
-        aria-label="交互式架空世界地图画布"
+      <ViewportCanvasLayer canvasRef={canvasRef} />
+
+      <ViewportSvgOverlay
+        activeTool={activeTool}
+        activeZLayer={activeZLayer}
+        activeZLayerId={activeZLayerId}
+        aiCropDraft={aiCropDraft}
+        aiCropMode={aiCropMode}
+        aiCropScreenRect={aiCropScreenRect}
+        brushScreenRadius={brushScreenRadius}
+        calibLiveEndScreen={calibLiveEndScreen}
+        calibScreenA={calibScreenA}
+        calibScreenB={calibScreenB}
+        dragRouteVertex={dragRouteVertex}
+        dragSettlement={dragSettlement}
+        geoDraftScreenPoints={geoDraftScreenPoints}
+        getChildNodeForEntity={getChildNodeForEntity}
+        hoveredEntityId={hoveredEntityId}
+        hoveringGeoCloseAnchor={hoveringGeoCloseAnchor}
+        hoveringPolygonCloseAnchor={hoveringPolygonCloseAnchor}
+        isEmbed={isEmbed}
+        mode={mode}
+        overlayModel={overlayModel}
+        pointerScreen={pointerScreen}
+        polygonDraftColor={polygonDraftColor}
+        polygonDraftScreenPoints={polygonDraftScreenPoints}
+        routeDraftScreenStart={routeDraftScreenStart}
+        scene={scene}
+        selection={selection}
+        showBrushPreview={showBrushPreview}
+        theme={theme}
+        toolSettings={toolSettings}
+        twoPointCalibration={twoPointCalibration}
+        viewport={viewport}
       />
 
-      {/* Layer 2: Synchronized Lightweight Interactive SVG Overlay (<300 nodes) */}
-      <svg
-        width={viewport.viewportWidth}
-        height={viewport.viewportHeight}
-        viewBox={`0 0 ${viewport.viewportWidth} ${viewport.viewportHeight}`}
-        className="pointer-events-none absolute inset-0 h-full w-full"
-        aria-hidden="true"
-      >
-        {/* 2.1 Selection & Highlight Pulse Rings */}
-        <g id="wms-ov-highlights">
-          {overlayModel.highlights.map((hl) => (
-            <g key={hl.id}>
-              {hl.pulse && (
-                <circle
-                  cx={hl.screenPosition[0]}
-                  cy={hl.screenPosition[1]}
-                  r={hl.radius + 3}
-                  fill="none"
-                  stroke={hl.color}
-                  strokeWidth={2}
-                  className="wms-pulse-ring"
-                />
-              )}
-              <circle
-                cx={hl.screenPosition[0]}
-                cy={hl.screenPosition[1]}
-                r={hl.radius}
-                fill={hl.color}
-                fillOpacity={hl.kind === 'selected' ? 0.14 : 0.08}
-                stroke={hl.color}
-                strokeWidth={hl.kind === 'selected' ? 2.2 : 1.7}
-                strokeDasharray={hl.kind === 'hovered' ? '4 3' : undefined}
-              />
-            </g>
-          ))}
-        </g>
+      <ViewportHudOverlays
+        activeZLayer={activeZLayer}
+        aiAutoState={aiAutoState}
+        aiCropMode={aiCropMode}
+        atlasBreadcrumb={atlasBreadcrumb}
+        autoCurrentStep={autoCurrentStep}
+        autoLiveProvinces={autoLiveProvinces}
+        autoLiveRealms={autoLiveRealms}
+        autoLiveRoutes={autoLiveRoutes}
+        autoLiveSettlements={autoLiveSettlements}
+        autoPercent={autoPercent}
+        autoProgress={autoProgress}
+        autoTotalSteps={autoTotalSteps}
+        bathymetryHover={bathymetryHover}
+        calibDistDraft={calibDistDraft}
+        calibInlinePopupPos={calibInlinePopupPos}
+        calibInputRef={calibInputRef}
+        calibPreviewTotalWidth={calibPreviewTotalWidth}
+        calibUnitsDraft={calibUnitsDraft}
+        cancelAiCropSelection={cancelAiCropSelection}
+        cancelTwoPointCalibration={cancelTwoPointCalibration}
+        canvasImageDragOver={canvasImageDragOver}
+        canvasSafeInsets={canvasSafeInsets}
+        cityZoneHover={cityZoneHover}
+        cityZoneLegendOpen={cityZoneLegendOpen}
+        dismissBackdropAiHint={dismissBackdropAiHint}
+        doc={doc}
+        dragSettlement={dragSettlement}
+        elevationLegendStops={elevationLegendStops}
+        fitToScreen={fitToScreen}
+        generateDrawerOpen={generateDrawerOpen}
+        handleConfirmTwoPointCalibration={handleConfirmTwoPointCalibration}
+        handleZoomCapsuleClick={handleZoomCapsuleClick}
+        isCalibDistValid={isCalibDistValid}
+        isEmbed={isEmbed}
+        isPanning={isPanning}
+        layersSearchOpen={layersSearchOpen}
+        mode={mode}
+        mountedWorldbook={mountedWorldbook}
+        openAiExtract={openAiExtract}
+        openCityBlueprintModal={openCityBlueprintModal}
+        openScalePopover={openScalePopover}
+        panelsHidden={panelsHidden}
+        rebuildCurrentCityFromWorldbook={rebuildCurrentCityFromWorldbook}
+        rerollStreetLayout={rerollStreetLayout}
+        resetTwoPointCalibrationPoints={resetTwoPointCalibrationPoints}
+        scaleBarTriggerRect={scaleBarTriggerRect}
+        scalePopoverOpen={scalePopoverOpen}
+        selection={selection}
+        setCalibDistDraft={setCalibDistDraft}
+        setCalibUnitsDraft={setCalibUnitsDraft}
+        setCityZoneLegendOpen={setCityZoneLegendOpen}
+        setGenerateDrawerOpen={setGenerateDrawerOpen}
+        shouldShowCityZonePill={shouldShowCityZonePill}
+        shouldShowTerrainHover={shouldShowTerrainHover}
+        showAutoRunningBar={showAutoRunningBar}
+        showClickableScaleBarTrigger={showClickableScaleBarTrigger}
+        showElevationLegend={showElevationLegend}
+        showEmptyBackdropAiHint={showEmptyBackdropAiHint}
+        showStreetQuickBar={showStreetQuickBar}
+        showZoomControls={showZoomControls}
+        stopAutoAiExtraction={stopAutoAiExtraction}
+        streetBackdropInputRef={streetBackdropInputRef}
+        streetWorldbookMatch={streetWorldbookMatch}
+        terrainHover={terrainHover}
+        theme={theme}
+        toggleScalePopover={toggleScalePopover}
+        topBannerOffsetClass={topBannerOffsetClass}
+        twoPointCalibration={twoPointCalibration}
+        zoomByFactor={zoomByFactor}
+        zoomCapsuleAriaLabel={zoomCapsuleAriaLabel}
+        zoomCapsuleTitle={zoomCapsuleTitle}
+        zoomLodLabel={zoomLodLabel}
+        zoomPercent={zoomPercent}
+      />
 
-        {/* 2.1b Warm-Gold Engraved Copperplate Outline Glow for Hovered/Selected Landmarks & Monumental Bridges */}
-        {scene.streetLayout && (hoveredEntityId || selection?.entityId) && (
-          <g id="wms-ov-street-hover-glow">
-            {(scene.streetLayout.landmarks ?? []).map((lm) => {
-              const isSelected = selection?.entityId === lm.entityId;
-              const isHovered = hoveredEntityId === lm.entityId;
-              if (!isSelected && !isHovered) return null;
-              const poly = lm.courtyard && lm.courtyard.length >= 3 ? lm.courtyard : lm.footprint;
-              if (!poly || poly.length < 3) return null;
-              const screenPts = pointsToSvgAttr(poly.map((p) => worldToScreen(p, viewport)));
-              return (
-                <g key={`glow_lm_${lm.id}`} aria-hidden="true">
-                  <polygon
-                    points={screenPts}
-                    fill="#c89a3f"
-                    fillOpacity={isSelected ? 0.14 : 0.08}
-                    stroke="#edd082"
-                    strokeOpacity={isSelected ? 0.65 : 0.45}
-                    strokeWidth={isSelected ? 5.5 : 4.2}
-                    strokeLinejoin="round"
-                  />
-                  <polygon
-                    points={screenPts}
-                    fill="none"
-                    stroke="#b8862b"
-                    strokeOpacity={isSelected ? 0.92 : 0.78}
-                    strokeWidth={isSelected ? 2 : 1.5}
-                    strokeLinejoin="round"
-                  />
-                </g>
-              );
-            })}
-            {(scene.streetLayout.streets ?? []).map((st) => {
-              const keyId = `${MONUMENTAL_STREET_SELECTION_PREFIX}${st.id}`;
-              const isSelected = selection?.entityId === keyId;
-              const isHovered = hoveredEntityId === keyId;
-              if (!isSelected && !isHovered) return null;
-              if (!st.points || st.points.length < 2) return null;
-              const screenPts = pointsToSvgAttr(st.points.map((p) => worldToScreen(p, viewport)));
-              const baseW = Math.max(8, st.width * viewport.scale);
-              return (
-                <g key={`glow_st_${st.id}`} aria-hidden="true">
-                  <polyline
-                    points={screenPts}
-                    fill="none"
-                    stroke="#edd082"
-                    strokeOpacity={isSelected ? 0.55 : 0.38}
-                    strokeWidth={baseW + 6}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                  <polyline
-                    points={screenPts}
-                    fill="none"
-                    stroke="#b8862b"
-                    strokeOpacity={isSelected ? 0.9 : 0.75}
-                    strokeWidth={isSelected ? 2.4 : 1.8}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
-
-        {/* 2.2 Dynamic Overlay Trajectories (rendered beneath pins & settlements) */}
-        <g id="wms-ov-paths">
-          {overlayModel.overlays.map((pin) =>
-            pin.screenPath && pin.screenPath.length >= 2 ? (
-              <polyline
-                key={`path_${pin.namespace}_${pin.id}`}
-                points={pointsToSvgAttr(pin.screenPath)}
-                fill="none"
-                stroke={pin.color}
-                strokeWidth={2.4}
-                strokeOpacity={0.82}
-                strokeDasharray="6 5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="wms-dash-flow"
-              />
-            ) : null,
-          )}
-        </g>
-
-        {/* 2.3 Custom Annotations */}
-        <g id="wms-ov-annotations">
-          {overlayModel.annotations.map((ann) =>
-            renderAnnotationGlyph(ann, theme.typography.haloColor),
-          )}
-        </g>
-
-        {/* 2.4 Settlements (with live position override when user drags a settlement + sub-map corner badge) */}
-        <g id="wms-ov-settlements">
-          {overlayModel.settlements.map((node) => {
-            const isDraggingThis = Boolean(
-              dragSettlement?.active && dragSettlement.id === node.entityId,
-            );
-            const screenPos = isDraggingThis && dragSettlement
-              ? worldToScreen(dragSettlement.worldPos, viewport)
-              : node.screenPosition;
-            const hasChildMap =
-              (activeZLayerId === 'surface' || activeZLayer.kind === 'floor') &&
-              getChildNodeForEntity(node.entityId, 'settlements') !== null;
-            return renderSettlementGlyph(
-              node,
-              screenPos,
-              hasChildMap,
-              theme.ui.accent,
-              isDraggingThis,
-            );
-          })}
-        </g>
-
-        {/* 2.5 Active Route Creation Preview */}
-        {routeDraftScreenStart && pointerScreen && (
-          <g id="wms-ov-route-draft">
-            <line
-              x1={routeDraftScreenStart[0]}
-              y1={routeDraftScreenStart[1]}
-              x2={pointerScreen[0]}
-              y2={pointerScreen[1]}
-              stroke={theme.ui.accent}
-              strokeWidth={2.4}
-              strokeDasharray="7 5"
-              strokeLinecap="round"
-            />
-            <circle
-              cx={routeDraftScreenStart[0]}
-              cy={routeDraftScreenStart[1]}
-              r={6.5}
-              fill={theme.ui.accent}
-              stroke={theme.typography.haloColor}
-              strokeWidth={2}
-            />
-          </g>
-        )}
-
-        {/* 2.6 Terrain / Realm Brush Preview Ring */}
-        {showBrushPreview && pointerScreen && (
-          <g id="wms-ov-brush-preview">
-            <circle
-              cx={pointerScreen[0]}
-              cy={pointerScreen[1]}
-              r={Math.max(8, brushScreenRadius)}
-              fill={
-                activeTool === 'realm' && toolSettings.realmToolMode === 'eraser'
-                  ? '#ef4444'
-                  : activeTool === 'realm'
-                    ? polygonDraftColor
-                    : theme.ui.accent
-              }
-              fillOpacity={0.14}
-              stroke={
-                activeTool === 'realm' && toolSettings.realmToolMode === 'eraser'
-                  ? '#ef4444'
-                  : activeTool === 'realm'
-                    ? polygonDraftColor
-                    : theme.ui.accent
-              }
-              strokeWidth={1.6}
-              strokeDasharray="5 4"
-            />
-          </g>
-        )}
-
-        {/* 2.6b Realm Polygon Drawing Live Preview */}
-        {polygonDraftScreenPoints.length > 0 && (
-          <g id="wms-ov-realm-polygon-draft">
-            {(polygonDraftScreenPoints.length >= 2 && pointerScreen) ||
-            polygonDraftScreenPoints.length >= 3 ? (
-              <polygon
-                points={pointsToSvgAttr(
-                  pointerScreen && !hoveringPolygonCloseAnchor
-                    ? [...polygonDraftScreenPoints, pointerScreen]
-                    : polygonDraftScreenPoints,
-                )}
-                fill={polygonDraftColor}
-                fillOpacity={0.18}
-                stroke="none"
-              />
-            ) : null}
-
-            {polygonDraftScreenPoints.length >= 2 && (
-              <polyline
-                points={pointsToSvgAttr(polygonDraftScreenPoints)}
-                fill="none"
-                stroke={polygonDraftColor}
-                strokeWidth={2.4}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            )}
-
-            {pointerScreen && (
-              <>
-                <line
-                  x1={polygonDraftScreenPoints[polygonDraftScreenPoints.length - 1][0]}
-                  y1={polygonDraftScreenPoints[polygonDraftScreenPoints.length - 1][1]}
-                  x2={
-                    hoveringPolygonCloseAnchor
-                      ? polygonDraftScreenPoints[0][0]
-                      : pointerScreen[0]
-                  }
-                  y2={
-                    hoveringPolygonCloseAnchor
-                      ? polygonDraftScreenPoints[0][1]
-                      : pointerScreen[1]
-                  }
-                  stroke={polygonDraftColor}
-                  strokeWidth={2}
-                  strokeDasharray="6 4"
-                  strokeLinecap="round"
-                />
-                {polygonDraftScreenPoints.length >= 2 && !hoveringPolygonCloseAnchor && (
-                  <line
-                    x1={pointerScreen[0]}
-                    y1={pointerScreen[1]}
-                    x2={polygonDraftScreenPoints[0][0]}
-                    y2={polygonDraftScreenPoints[0][1]}
-                    stroke={polygonDraftColor}
-                    strokeWidth={1.4}
-                    strokeOpacity={0.55}
-                    strokeDasharray="4 4"
-                  />
-                )}
-              </>
-            )}
-
-            {polygonDraftScreenPoints.map((pt, idx) => {
-              const isStart = idx === 0;
-              const showCloseRing = isStart && polygonDraftScreenPoints.length >= 3;
-              return (
-                <g key={idx}>
-                  {showCloseRing && (
-                    <circle
-                      cx={pt[0]}
-                      cy={pt[1]}
-                      r={hoveringPolygonCloseAnchor ? 12 : 9.5}
-                      fill={polygonDraftColor}
-                      fillOpacity={hoveringPolygonCloseAnchor ? 0.28 : 0.14}
-                      stroke={polygonDraftColor}
-                      strokeWidth={hoveringPolygonCloseAnchor ? 2.4 : 1.6}
-                    />
-                  )}
-                  <circle
-                    cx={pt[0]}
-                    cy={pt[1]}
-                    r={isStart ? 5 : 3.8}
-                    fill={isStart ? polygonDraftColor : '#ffffff'}
-                    stroke={isStart ? '#ffffff' : polygonDraftColor}
-                    strokeWidth={2}
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
-
-        {/* 2.6b2 Hand-Drawn River / Lake Live Preview */}
-        {geoDraftScreenPoints.length > 0 && (
-          <g id="wms-ov-geo-draft">
-            {toolSettings.terrainBrushMode === 'lake' &&
-              ((geoDraftScreenPoints.length >= 2 && pointerScreen) ||
-                geoDraftScreenPoints.length >= 3) && (
-                <polygon
-                  points={pointsToSvgAttr(
-                    pointerScreen && !hoveringGeoCloseAnchor
-                      ? [...geoDraftScreenPoints, pointerScreen]
-                      : geoDraftScreenPoints,
-                  )}
-                  fill="#0284c7"
-                  fillOpacity={0.22}
-                  stroke="none"
-                />
-              )}
-            {geoDraftScreenPoints.length >= 2 && (
-              <polyline
-                points={pointsToSvgAttr(geoDraftScreenPoints)}
-                fill="none"
-                stroke="#0284c7"
-                strokeWidth={
-                  toolSettings.terrainBrushMode === 'river'
-                    ? Math.max(2.2, toolSettings.riverBrushWidth * Math.min(2, viewport.scale))
-                    : 2.2
-                }
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            )}
-            {pointerScreen && (
-              <>
-                <line
-                  x1={geoDraftScreenPoints[geoDraftScreenPoints.length - 1][0]}
-                  y1={geoDraftScreenPoints[geoDraftScreenPoints.length - 1][1]}
-                  x2={
-                    hoveringGeoCloseAnchor
-                      ? geoDraftScreenPoints[0][0]
-                      : pointerScreen[0]
-                  }
-                  y2={
-                    hoveringGeoCloseAnchor
-                      ? geoDraftScreenPoints[0][1]
-                      : pointerScreen[1]
-                  }
-                  stroke="#0284c7"
-                  strokeWidth={2}
-                  strokeDasharray="6 4"
-                  strokeLinecap="round"
-                />
-                {toolSettings.terrainBrushMode === 'lake' &&
-                  geoDraftScreenPoints.length >= 2 &&
-                  !hoveringGeoCloseAnchor && (
-                    <line
-                      x1={pointerScreen[0]}
-                      y1={pointerScreen[1]}
-                      x2={geoDraftScreenPoints[0][0]}
-                      y2={geoDraftScreenPoints[0][1]}
-                      stroke="#0284c7"
-                      strokeWidth={1.4}
-                      strokeOpacity={0.55}
-                      strokeDasharray="4 4"
-                    />
-                  )}
-              </>
-            )}
-            {geoDraftScreenPoints.map((pt, idx) => {
-              const isStart = idx === 0;
-              const showCloseRing =
-                toolSettings.terrainBrushMode === 'lake' &&
-                isStart &&
-                geoDraftScreenPoints.length >= 3;
-              return (
-                <g key={`geo_${idx}`}>
-                  {showCloseRing && (
-                    <circle
-                      cx={pt[0]}
-                      cy={pt[1]}
-                      r={hoveringGeoCloseAnchor ? 12 : 9.5}
-                      fill="#0284c7"
-                      fillOpacity={hoveringGeoCloseAnchor ? 0.28 : 0.14}
-                      stroke="#0284c7"
-                      strokeWidth={hoveringGeoCloseAnchor ? 2.4 : 1.6}
-                    />
-                  )}
-                  <circle
-                    cx={pt[0]}
-                    cy={pt[1]}
-                    r={isStart ? 5 : 3.6}
-                    fill={isStart ? '#0284c7' : '#ffffff'}
-                    stroke={isStart ? '#ffffff' : '#0284c7'}
-                    strokeWidth={2}
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
-
-        {/* 2.6c AI 1:1 Local Crop Drag Box */}
-        {aiCropMode && aiCropScreenRect && aiCropDraft && (
-          <g id="wms-ov-ai-crop-rect">
-            <rect
-              x={aiCropScreenRect.x}
-              y={aiCropScreenRect.y}
-              width={Math.max(1, aiCropScreenRect.w)}
-              height={Math.max(1, aiCropScreenRect.h)}
-              fill={theme.ui.accent}
-              fillOpacity={0.14}
-              stroke={theme.ui.accent}
-              strokeWidth={2.2}
-              strokeDasharray="8 5"
-            />
-            <rect
-              x={aiCropScreenRect.x + 6}
-              y={Math.max(8, aiCropScreenRect.y - 24)}
-              width={166}
-              height={20}
-              rx={6}
-              fill="#0f172a"
-              fillOpacity={0.86}
-            />
-            <text
-              x={aiCropScreenRect.x + 14}
-              y={Math.max(8, aiCropScreenRect.y - 24) + 13}
-              fontSize={11}
-              fontFamily="ui-monospace, monospace"
-              fill="#f8fafc"
-            >
-              {`X:${Math.round(aiCropDraft[0])}..${Math.round(aiCropDraft[2])} Y:${Math.round(aiCropDraft[1])}..${Math.round(aiCropDraft[3])}`}
-            </text>
-          </g>
-        )}
-
-        {/* 2.6d Selected Route Editable Vertex & Midpoint '+' Handles */}
-        {mode === 'editor' && !isEmbed && activeZLayerId === 'surface' && (
-          <g id="wms-ov-route-handles">
-            {dragRouteVertex ? (
-              <>
-                <polyline
-                  points={pointsToSvgAttr(
-                    dragRouteVertex.waypoints.map((pt) => worldToScreen(pt, viewport)),
-                  )}
-                  fill="none"
-                  stroke={theme.ui.accent}
-                  strokeWidth={3}
-                  strokeOpacity={0.92}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                {dragRouteVertex.waypoints.map((pt, idx) => {
-                  const sp = worldToScreen(pt, viewport);
-                  const isActive = idx === dragRouteVertex.activeIndex;
-                  const isEnd =
-                    idx === 0 || idx === dragRouteVertex.waypoints.length - 1;
-                  return (
-                    <g key={`drag_v_${idx}`}>
-                      {isActive && (
-                        <circle
-                          cx={sp[0]}
-                          cy={sp[1]}
-                          r={11}
-                          fill={theme.ui.accent}
-                          fillOpacity={0.22}
-                          stroke={theme.ui.accent}
-                          strokeWidth={1.5}
-                        />
-                      )}
-                      <circle
-                        cx={sp[0]}
-                        cy={sp[1]}
-                        r={isActive ? 6.5 : isEnd ? 6 : 5}
-                        fill={isEnd ? '#ffffff' : theme.ui.accent}
-                        stroke={isEnd ? theme.ui.accent : '#ffffff'}
-                        strokeWidth={2.2}
-                      />
-                    </g>
-                  );
-                })}
-              </>
-            ) : overlayModel.selectedRouteHandles &&
-              overlayModel.selectedRouteHandles.length > 0 ? (
-              <>
-                {/* Midpoint '+' insertion handles rendered beneath vertices */}
-                {overlayModel.selectedRouteHandles
-                  .filter((h) => h.kind === 'midpoint')
-                  .map((h) => (
-                    <g
-                      key={`rh_mid_${h.routeId}_${h.index}`}
-                      style={{ pointerEvents: 'auto', cursor: 'copy' }}
-                    >
-                      <circle
-                        cx={h.screenPosition[0]}
-                        cy={h.screenPosition[1]}
-                        r={5.8}
-                        fill="#ffffff"
-                        fillOpacity={0.86}
-                        stroke={theme.ui.accent}
-                        strokeOpacity={0.78}
-                        strokeWidth={1.5}
-                      />
-                      <path
-                        d={`M${h.screenPosition[0] - 2.6},${h.screenPosition[1]}L${h.screenPosition[0] + 2.6},${h.screenPosition[1]}M${h.screenPosition[0]},${h.screenPosition[1] - 2.6}L${h.screenPosition[0]},${h.screenPosition[1] + 2.6}`}
-                        stroke={theme.ui.accent}
-                        strokeWidth={1.5}
-                        strokeLinecap="round"
-                      />
-                      <title>点击或拖动在此段插入新弯点</title>
-                    </g>
-                  ))}
-
-                {/* Vertex drag handles (distinct styling for endpoints vs interior bends) */}
-                {overlayModel.selectedRouteHandles
-                  .filter((h) => h.kind === 'vertex')
-                  .map((h) => (
-                    <g
-                      key={`rh_vtx_${h.routeId}_${h.index}`}
-                      style={{ pointerEvents: 'auto', cursor: 'grab' }}
-                    >
-                      {h.isEndpoint ? (
-                        <>
-                          <circle
-                            cx={h.screenPosition[0]}
-                            cy={h.screenPosition[1]}
-                            r={6.8}
-                            fill="#ffffff"
-                            stroke={theme.ui.accent}
-                            strokeWidth={2.4}
-                          />
-                          <circle
-                            cx={h.screenPosition[0]}
-                            cy={h.screenPosition[1]}
-                            r={2.5}
-                            fill={theme.ui.accent}
-                          />
-                          <title>拖动调整路线起止端点</title>
-                        </>
-                      ) : (
-                        <>
-                          <circle
-                            cx={h.screenPosition[0]}
-                            cy={h.screenPosition[1]}
-                            r={5.6}
-                            fill={theme.ui.accent}
-                            stroke="#ffffff"
-                            strokeWidth={2}
-                          />
-                          <title>拖动调整路线拐点 · 右键点击删除该拐点</title>
-                        </>
-                      )}
-                    </g>
-                  ))}
-              </>
-            ) : null}
-          </g>
-        )}
-
-        {/* 2.6e Two-Point Scale Calibration Live Measuring Line */}
-        {twoPointCalibration.active && calibScreenA && (
-          <g id="wms-ov-scale-calibration">
-            {calibLiveEndScreen && (
-              <>
-                <line
-                  x1={calibScreenA[0]}
-                  y1={calibScreenA[1]}
-                  x2={calibLiveEndScreen[0]}
-                  y2={calibLiveEndScreen[1]}
-                  stroke="#ffffff"
-                  strokeWidth={4.2}
-                  strokeOpacity={0.8}
-                  strokeLinecap="round"
-                />
-                <line
-                  x1={calibScreenA[0]}
-                  y1={calibScreenA[1]}
-                  x2={calibLiveEndScreen[0]}
-                  y2={calibLiveEndScreen[1]}
-                  stroke={theme.ui.accent}
-                  strokeWidth={2.2}
-                  strokeDasharray="7 5"
-                  strokeLinecap="round"
-                />
-              </>
-            )}
-            <circle
-              cx={calibScreenA[0]}
-              cy={calibScreenA[1]}
-              r={6.5}
-              fill={theme.ui.accent}
-              stroke="#ffffff"
-              strokeWidth={2.2}
-            />
-            {calibScreenB && (
-              <circle
-                cx={calibScreenB[0]}
-                cy={calibScreenB[1]}
-                r={6.5}
-                fill={theme.ui.accent}
-                stroke="#ffffff"
-                strokeWidth={2.2}
-              />
-            )}
-          </g>
-        )}
-
-        {/* 2.7 Collision-Avoided Cartographic Labels */}
-        <g id="wms-ov-labels">
-          {overlayModel.labels.map((lbl) => (
-            <text
-              key={lbl.id}
-              x={lbl.screenPosition[0]}
-              y={lbl.screenPosition[1]}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fontFamily={lbl.fontFamily}
-              fontSize={lbl.fontSize}
-              fontWeight={lbl.fontWeight}
-              fontStyle={lbl.italic ? 'italic' : 'normal'}
-              letterSpacing={lbl.letterSpacing > 0.2 ? lbl.letterSpacing : undefined}
-              fill={lbl.fill}
-              fillOpacity={lbl.opacity}
-              stroke={lbl.haloColor}
-              strokeWidth={lbl.haloWidth}
-              strokeLinejoin="round"
-              paintOrder="stroke"
-              style={{ userSelect: 'none' }}
-            >
-              {lbl.text}
-            </text>
-          ))}
-        </g>
-
-        {/* 2.8 Living World Dynamic Overlay Pins */}
-        <g id="wms-ov-pins">
-          {overlayModel.overlays.map((pin) =>
-            renderOverlayPin(pin, theme.typography.sansFamily),
-          )}
-        </g>
-      </svg>
-
-      {/* Direct Canvas Image Drag-and-Drop Overlay */}
-      {canvasImageDragOver && !isEmbed && mode === 'editor' && (
-        <div
-          aria-live="polite"
-          className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-[var(--wms-accent)] bg-[var(--wms-surface)]/80 backdrop-blur-xs"
-        >
-          <div className="wms-glass-elevated flex flex-col items-center gap-2 rounded-2xl border border-[var(--wms-accent)]/50 px-6 py-4 text-center shadow-lg">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]">
-              <Upload className="h-5 w-5" />
-            </div>
-            <div className="text-[14px] font-semibold text-[var(--wms-text)]">
-              松开鼠标，导入高清地图底图
-            </div>
-            <div className="text-[12px] text-[var(--wms-text-muted)]">
-              导入后即可点两下启动「✨ AI 全自动识图」
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Full-Auto AI Live Streaming Progress Banner (shown when watching canvas live) */}
-      {showAutoRunningBar && (
-        <div
-          role="status"
-          aria-live="polite"
-          onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-30 flex w-[min(640px,calc(100vw-20px))] -translate-x-1/2 flex-col gap-1.5 rounded-2xl border border-[var(--wms-accent)]/60 px-3.5 py-2.5 text-[12.5px] text-[var(--wms-text)] shadow-md ${topBannerOffsetClass}`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--wms-accent)]" />
-              <span className="truncate font-medium">
-                {autoProgress?.phase === 'preparing'
-                  ? '🔍 正在准备高清底图原图...'
-                  : autoProgress?.phase === 'roads'
-                    ? `🛣️ 正在全图道路补全追踪（第 ${autoCurrentStep} / ${autoTotalSteps} 步）· 已识别 ${autoLiveRealms} 势力${autoLiveProvinces > 0 ? ` / ${autoLiveProvinces} 行省` : ''} / ${autoLiveSettlements} 城镇 / ${autoLiveRoutes} 路线`
-                    : aiAutoState.mode === 'macro'
-                      ? `🔍 正在宏观全图识图 · 已识别 ${autoLiveRealms} 势力${autoLiveProvinces > 0 ? ` / ${autoLiveProvinces} 行省` : ''} / ${autoLiveSettlements} 城镇 / ${autoLiveRoutes} 路线`
-                      : `🔍 正在精读第 ${autoCurrentStep} / ${autoTotalSteps} 块 · 已识别 ${autoLiveRealms} 势力${autoLiveProvinces > 0 ? ` / ${autoLiveProvinces} 行省` : ''} / ${autoLiveSettlements} 城镇 / ${autoLiveRoutes} 路线`}
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={openAiExtract}
-                aria-label="展开 AI 识图详细进度"
-                className="inline-flex min-h-[28px] items-center rounded-lg border border-[var(--wms-border-strong)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-              >
-                展开详情
-              </button>
-              <button
-                type="button"
-                onClick={stopAutoAiExtraction}
-                aria-label="停止全自动识图并保留已识别成果"
-                className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-danger)]/45 bg-[var(--wms-danger-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-danger)] transition-opacity hover:opacity-90"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                停止并保留
-              </button>
-            </div>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--wms-surface-hover)]">
-            <div
-              className="h-full rounded-full bg-[var(--wms-accent)] transition-[width] duration-300"
-              style={{ width: `${autoPercent}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Gentle Empty-Backdrop Auto AI Prompt Bar */}
-      {showEmptyBackdropAiHint && (
-        <div
-          role="region"
-          aria-label="高清底图 AI 识图引导"
-          onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-30 flex max-w-[calc(100vw-20px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[var(--wms-accent)]/55 px-3.5 py-2 text-[12.5px] text-[var(--wms-text)] shadow-md sm:flex-nowrap sm:rounded-full ${topBannerOffsetClass}`}
-        >
-          <Sparkles className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
-          <span className="truncate font-medium">
-            已导入高清底图，想自动提取国家、行省、城镇和弯曲路网吗？
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              setGenerateDrawerOpen(false);
-              openAiExtract();
-            }}
-            aria-label="立即打开 AI 全自动识图"
-            className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-full bg-[var(--wms-accent)] px-3 py-1 text-[12px] font-semibold text-[var(--wms-accent-text)] shadow-xs transition-opacity hover:opacity-90"
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            ✨ AI 全自动识图
-          </button>
-          <button
-            type="button"
-            onClick={dismissBackdropAiHint}
-            aria-label="关闭 AI 识图提示"
-            title="不再提示"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Two-Point Scale Calibration Top Guide Banner */}
-      {twoPointCalibration.active && (
-        <div
-          role="status"
-          aria-live="polite"
-          onPointerDown={(e) => e.stopPropagation()}
-          className="wms-glass-elevated pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[var(--wms-accent)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--wms-text)] shadow-md sm:flex-nowrap sm:rounded-full"
-        >
-          <Ruler className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
-          <span className="truncate">
-            {!twoPointCalibration.pointA
-              ? '第 1/2 步：请在图上点击起点（滚轮可缩放、按住空格可拖图）'
-              : !twoPointCalibration.pointB
-                ? '第 2/2 步：请在图上点击终点'
-                : '已选定两点，请在下方输入框填写这两点的真实距离'}
-          </span>
-          {twoPointCalibration.pointA && (
-            <button
-              type="button"
-              onClick={resetTwoPointCalibrationPoints}
-              aria-label="重新选择两点"
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1 text-[11.5px] text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"
-            >
-              <RotateCcw className="h-3 w-3" />
-              重选
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={cancelTwoPointCalibration}
-            aria-label="取消两点定尺校准 (Esc)"
-            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wms-surface-hover)] px-2.5 py-1 text-[11.5px] text-[var(--wms-text)] hover:opacity-85"
-          >
-            <X className="h-3.5 w-3.5" />
-            取消 (Esc)
-          </button>
-        </div>
-      )}
-
-      {/* Two-Point Scale Calibration In-Place Distance Input Card */}
-      {twoPointCalibration.active &&
-        twoPointCalibration.pointA &&
-        twoPointCalibration.pointB &&
-        calibInlinePopupPos && (
-          <div
-            role="dialog"
-            aria-label="输入两点真实距离"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              left: `${calibInlinePopupPos.left}px`,
-              top: `${calibInlinePopupPos.top}px`,
-            }}
-            className="wms-glass-elevated pointer-events-auto absolute z-40 flex w-[286px] flex-col gap-2.5 rounded-2xl border border-[var(--wms-accent)]/70 p-3 text-[12.5px] text-[var(--wms-text)] shadow-xl"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--wms-text)]">
-                <Ruler className="h-3.5 w-3.5 text-[var(--wms-accent)]" />
-                输入这两点的真实距离
-              </span>
-              <button
-                type="button"
-                onClick={cancelTwoPointCalibration}
-                aria-label="取消定尺"
-                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <input
-                ref={calibInputRef}
-                type="number"
-                aria-label="两点间真实距离数值"
-                min={0.01}
-                step="any"
-                value={calibDistDraft}
-                onChange={(e) => setCalibDistDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleConfirmTwoPointCalibration();
-                  } else if (e.key === 'Escape') {
-                    e.stopPropagation();
-                    cancelTwoPointCalibration();
-                  }
-                }}
-                placeholder="如 600 或 200"
-                className="min-w-0 flex-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 font-mono text-[13px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
-              />
-              <select
-                aria-label="两点距离单位"
-                value={calibUnitsDraft}
-                onChange={(e) => setCalibUnitsDraft(e.target.value as MapScaleUnit)}
-                className="shrink-0 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1.5 text-[12px] text-[var(--wms-text)] outline-none focus:border-[var(--wms-accent)]"
-              >
-                {ALL_CALIBRATION_UNITS.map((u) => (
-                  <option key={u} value={u}>
-                    {SCALE_UNIT_LABELS[u]}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {calibPreviewTotalWidth !== null && (
-              <div className="rounded-lg bg-[var(--wms-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--wms-text-muted)]">
-                反算后整张地图宽度 ≈{' '}
-                <strong className="font-mono text-[var(--wms-accent)]">
-                  {formatDistanceWithUnitZh(calibPreviewTotalWidth, calibUnitsDraft)}
-                </strong>
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={resetTwoPointCalibrationPoints}
-                className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2.5 py-1.5 text-[12px] text-[var(--wms-text-muted)] hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)]"
-              >
-                重选两点
-              </button>
-              <button
-                type="button"
-                disabled={!isCalibDistValid}
-                onClick={handleConfirmTwoPointCalibration}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--wms-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-45"
-              >
-                <Check className="h-3.5 w-3.5" />
-                确认定尺
-              </button>
-            </div>
-          </div>
-        )}
-
-      {/* Street Sub-Map Canvas Quick Entry Pill (Reroll Seed / Reshape City / Replace Image / Scale) */}
-      {showStreetQuickBar && (
-        <div
-          role="region"
-          aria-label="街道子图快捷操作"
-          onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-20 flex max-w-[calc(100vw-20px)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border border-[var(--wms-border-strong)] px-2 py-1 text-[12px] text-[var(--wms-text)] shadow-sm ${topBannerOffsetClass}`}
-        >
-          <button
-            type="button"
-            onClick={() => rerollStreetLayout()}
-            aria-label="换种子重摇"
-            title="保留外部路口与城池设定，换新种子重新生成街区布局"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--wms-accent-soft)] px-2.5 py-0.5 font-medium text-[var(--wms-accent)] transition-opacity hover:opacity-90"
-          >
-            <Dices className="h-3.5 w-3.5 shrink-0" />
-            <span>换种子重摇</span>
-          </button>
-          <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
-          <button
-            type="button"
-            onClick={() => openCityBlueprintModal({ mode: 'reshape-current' })}
-            aria-label="重塑城池"
-            title="调整城市骨架、城墙环数、水系格局、分层与 RPG 地标"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-          >
-            <Landmark className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            <span>重塑城池</span>
-          </button>
-          {streetWorldbookMatch && (
-            <>
-              <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
-              <button
-                type="button"
-                onClick={() => rebuildCurrentCityFromWorldbook()}
-                aria-label="用世界书重建"
-                title={`按世界书「${mountedWorldbook?.sourceName}」匹配的 ${streetWorldbookMatch.totalMatchedCount} 条设定重建当前城池（Ctrl+Z 可撤销）`}
-                className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-700 transition-opacity hover:opacity-90 dark:text-emerald-300"
-              >
-                <BookOpen className="h-3.5 w-3.5 shrink-0" />
-                <span>用世界书重建</span>
-              </button>
-            </>
-          )}
-          <div className="h-3.5 w-px shrink-0 bg-[var(--wms-border)]" />
-          <button
-            type="button"
-            onClick={() => streetBackdropInputRef.current?.click()}
-            aria-label="改贴现成城图"
-            title="导入本地现成城市/建筑平面图替换当前生成的街道图"
-            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
-          >
-            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            <span className="hidden sm:inline">改贴现成城图</span>
-            <span className="sm:hidden">贴城图</span>
-          </button>
-          <div className="hidden h-3.5 w-px shrink-0 bg-[var(--wms-border)] sm:block" />
-          <button
-            type="button"
-            onClick={openScalePopover}
-            aria-label="比例尺"
-            title="调整当前城图大小与比例尺"
-            className="hidden min-h-[28px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[var(--wms-text-muted)] transition-colors hover:bg-[var(--wms-surface-hover)] hover:text-[var(--wms-text)] sm:inline-flex"
-          >
-            <Ruler className="h-3.5 w-3.5 shrink-0" />
-            <span>比例尺</span>
-          </button>
-        </div>
-      )}
-
-      {/* Clickable Bottom-Left Scale Bar Overlay Button (with soft hover hint) */}
-      {showClickableScaleBarTrigger && (
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={toggleScalePopover}
-          aria-expanded={scalePopoverOpen}
-          aria-label="点击调整世界大小与比例尺"
-          title="点击调整世界大小与比例尺"
-          style={{
-            left: `${scaleBarTriggerRect.left}px`,
-            bottom: `${scaleBarTriggerRect.bottom}px`,
-            width: `${scaleBarTriggerRect.width}px`,
-          }}
-          className={`group pointer-events-auto absolute z-20 flex h-[34px] items-center justify-end rounded-lg border px-1.5 transition-all ${
-            scalePopoverOpen
-              ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)]/40 shadow-xs'
-              : 'border-transparent bg-transparent hover:border-[var(--wms-accent)]/60 hover:bg-[var(--wms-surface)]/45 hover:backdrop-blur-xs'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute -top-7 left-0 whitespace-nowrap rounded-md border border-[var(--wms-border-strong)] bg-[var(--wms-surface-solid)] px-2 py-0.5 text-[11px] font-medium text-[var(--wms-text)] opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
-          >
-            📏 点击调整世界大小与比例尺
-          </span>
-          <Ruler
-            aria-hidden="true"
-            className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)] opacity-0 transition-opacity group-hover:opacity-100"
-          />
-        </button>
-      )}
-
-      {/* AI 1:1 Drag-Crop Mode Banner */}
-      {aiCropMode && (
-        <div
-          role="status"
-          aria-live="polite"
-          onPointerDown={(e) => e.stopPropagation()}
-          className="wms-glass-elevated pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-[var(--wms-accent)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--wms-text)] shadow-md"
-        >
-          <Crop className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
-          <span className="truncate">
-            按住左键拖框选择局部区域，松手即回弹窗导出 1:1 原像素参考图
-          </span>
-          <button
-            type="button"
-            onClick={cancelAiCropSelection}
-            aria-label="取消框选并返回 AI 识图窗口"
-            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--wms-surface-hover)] px-2.5 py-1 text-[12px] text-[var(--wms-text)] hover:opacity-85"
-          >
-            <X className="h-3.5 w-3.5" />
-            取消 (Esc)
-          </button>
-        </div>
-      )}
-
-      {/* Compact Elevation Color-Band Legend (guaranteed zero-collision top-left below TopBar) */}
-      {showElevationLegend && (
-        <div
-          role="region"
-          aria-label="海拔高低色带图例"
-          data-testid="elevation-color-legend"
-          onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass pointer-events-auto absolute z-20 flex w-[256px] max-w-[calc(100vw-164px)] flex-col gap-1.5 rounded-xl border border-[var(--wms-border-strong)] px-2.5 py-2 text-[11px] text-[var(--wms-text)] shadow-sm sm:w-[308px] ${
-            atlasBreadcrumb.length > 1
-              ? 'top-[96px] left-2 sm:left-4 md:top-[64px]'
-              : 'top-[64px] left-2 sm:left-4'
-          } ${generateDrawerOpen ? 'md:left-[332px]' : 'md:left-4'}`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1 font-semibold text-[var(--wms-text)]">
-              <Mountain className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-              海拔高低色带图例
-            </span>
-            {/* Miniature colored contour line + downhill hachure tick swatch */}
-            <span
-              title="等高线短齿（示坡线）指向低海拔下坡方向"
-              className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--wms-text-muted)]"
-            >
-              <svg
-                width="30"
-                height="12"
-                viewBox="0 0 30 12"
-                aria-hidden="true"
-                className="shrink-0 overflow-visible"
-              >
-                <path
-                  d="M1 7 Q15 2 29 7"
-                  fill="none"
-                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                />
-                <line
-                  x1="7"
-                  y1="5.4"
-                  x2="5.8"
-                  y2="9.6"
-                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
-                  strokeWidth="1.25"
-                  strokeLinecap="round"
-                />
-                <line
-                  x1="15"
-                  y1="4.5"
-                  x2="15"
-                  y2="9.2"
-                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
-                  strokeWidth="1.25"
-                  strokeLinecap="round"
-                />
-                <line
-                  x1="23"
-                  y1="5.4"
-                  x2="24.2"
-                  y2="9.6"
-                  stroke={theme.isDark ? '#fb923c' : '#c9581a'}
-                  strokeWidth="1.25"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <span>示坡线→低处</span>
-            </span>
-          </div>
-
-          <div
-            aria-hidden="true"
-            className="h-2 w-full rounded-full border border-black/15 dark:border-white/15"
-            style={{
-              background: theme.isDark
-                ? 'linear-gradient(90deg, #1e3a8a 0%, #1d4ed8 14%, #38bdf8 28%, #4ade80 42%, #fbbf24 58%, #fb923c 72%, #f87171 86%, #f0abfc 100%)'
-                : 'linear-gradient(90deg, #1e3a8a 0%, #0284c7 18%, #38bdf8 28%, #2d8a56 42%, #c98818 58%, #c9581a 72%, #8e2a1b 86%, #5a1e46 100%)',
-            }}
-          />
-
-          <div className="grid grid-cols-3 gap-x-1.5 gap-y-0.5 text-[10px] leading-tight text-[var(--wms-text-muted)] sm:grid-cols-6 sm:gap-x-1">
-            {elevationLegendStops.map((stop) => (
-              <div
-                key={stop.label}
-                title={stop.label}
-                className="flex items-center gap-1 whitespace-nowrap"
-              >
-                <span
-                  aria-hidden="true"
-                  className="h-2 w-2 shrink-0 rounded-full border border-black/15"
-                  style={{ backgroundColor: stop.color }}
-                />
-                <span className="truncate sm:hidden">{stop.label}</span>
-                <span className="hidden truncate sm:inline">{stop.label.split(' ')[0]}</span>
-              </div>
-            ))}
-          </div>
-          <div className="hidden items-center justify-between font-mono text-[9.5px] leading-none text-[var(--wms-text-muted)] sm:flex">
-            <span>-3000m</span>
-            <span>0m</span>
-            <span>200m</span>
-            <span>600m</span>
-            <span>1500m</span>
-            <span>3500m+</span>
-          </div>
-        </div>
-      )}
-
-      {/* Live Surface Elevation / Biome Hover Readout Pill directly above Scale Bar (zero layout shift) */}
-      {shouldShowTerrainHover && terrainHover && !isPanning && !dragSettlement?.active && (
-        <div
-          role="status"
-          aria-live="polite"
-          style={{
-            left: `${
-              doc.view.layerVisibility.decorations
-                ? scaleBarTriggerRect.left
-                : canvasSafeInsets.left + 16
-            }px`,
-            bottom: `${
-              doc.view.layerVisibility.decorations
-                ? scaleBarTriggerRect.bottom + 44
-                : canvasSafeInsets.bottom + 14
-            }px`,
-          }}
-          className="wms-glass pointer-events-none absolute z-20 hidden max-w-[260px] items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--wms-text)] shadow-xs sm:inline-flex"
-        >
-          {terrainHover.isLand && !terrainHover.isLake ? (
-            <Mountain className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-          ) : (
-            <Waves className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-          )}
-          <span className="truncate font-mono">{terrainHover.summaryZh}</span>
-        </div>
-      )}
-
-      {/* Live Bathymetry Depth Readout Pill (visible only while hovering ocean in Bathymetry layer) */}
-      {activeZLayer.kind === 'bathymetry' && bathymetryHover && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="wms-glass-elevated pointer-events-none absolute bottom-[154px] left-2 z-20 inline-flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] md:bottom-[68px] md:left-[72px]"
-        >
-          <Waves className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-          <span className="truncate font-mono">
-            水深约 {Math.round(bathymetryHover.depthMeters).toLocaleString('zh-CN')} m
-          </span>
-          <span className="text-[var(--wms-text-muted)]">·</span>
-          <span className="shrink-0 font-semibold text-[var(--wms-accent)]">
-            {BATHYMETRY_ZONE_LABELS[bathymetryHover.zone]}
-          </span>
-        </div>
-      )}
-
-      {/* Tiny Unobtrusive Collapsible 6-Zone City Legend & Hover Readout Pill (top-right, zero ToastBanner collision) */}
-      {shouldShowCityZonePill && (
-        <div
-          role="region"
-          aria-label="城市功能分区图例"
-          data-testid="city-zone-legend-pill"
-          onPointerDown={(e) => e.stopPropagation()}
-          className={`pointer-events-auto absolute z-20 hidden flex-col items-end gap-1.5 transition-[right] duration-150 sm:flex ${topBannerOffsetClass} ${
-            selection !== null || layersSearchOpen ? 'right-3 md:right-[316px]' : 'right-3 md:right-4'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => setCityZoneLegendOpen((v) => !v)}
-            aria-expanded={cityZoneLegendOpen}
-            title="点击展开 / 收起六类城市功能分区图例"
-            className="wms-glass inline-flex items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11px] font-medium text-[var(--wms-text)] shadow-xs transition-colors hover:bg-[var(--wms-surface-hover)]"
-          >
-            {cityZoneHover && !isPanning && !dragSettlement?.active ? (
-              <>
-                <span
-                  aria-hidden="true"
-                  className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/20"
-                  style={{ backgroundColor: CITY_URBAN_ZONE_META[cityZoneHover.zone].swatch }}
-                />
-                <span className="max-w-[168px] truncate">
-                  {cityZoneHover.districtName
-                    ? `${cityZoneHover.districtName} · ${CITY_URBAN_ZONE_META[cityZoneHover.zone].label}`
-                    : CITY_URBAN_ZONE_META[cityZoneHover.zone].label}
-                </span>
-              </>
-            ) : (
-              <>
-                <span aria-hidden="true" className="flex items-center -space-x-0.5">
-                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#c2a57c]" />
-                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#a5a7a4]" />
-                  <span className="h-2 w-2 rounded-full border border-black/20 bg-[#b57f61]" />
-                </span>
-                <span>分区图例</span>
-              </>
-            )}
-          </button>
-
-          {cityZoneLegendOpen && (
-            <div className="wms-glass-elevated flex w-[174px] flex-col gap-1 rounded-xl border border-[var(--wms-border-strong)] p-2 text-[11px] text-[var(--wms-text)] shadow-md">
-              <div className="mb-0.5 flex items-center justify-between text-[10.5px] font-semibold text-[var(--wms-text-muted)]">
-                <span>功能分区色标</span>
-                <button
-                  type="button"
-                  onClick={() => setCityZoneLegendOpen(false)}
-                  aria-label="收起分区图例"
-                  className="flex h-4 w-4 items-center justify-center rounded hover:bg-[var(--wms-surface-hover)]"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-x-2 gap-y-1">
-                {CITY_URBAN_ZONE_LEGEND_ITEMS.map((item) => (
-                  <div
-                    key={item.id}
-                    className={`flex items-center gap-1.5 rounded px-1 py-0.5 ${
-                      cityZoneHover?.zone === item.id ? 'bg-[var(--wms-accent-soft)] font-semibold' : ''
-                    }`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="h-2.5 w-2.5 shrink-0 rounded-sm border border-black/20"
-                      style={{ backgroundColor: item.swatch }}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Minimal Zoom / LOD / Reset Capsule: top-right on mobile (<768px) cleanly above ToastBanner; bottom-right on desktop & embed */}
-      {showZoomControls && (
-        <div
-          className={`wms-glass pointer-events-auto absolute z-20 flex max-w-[calc(100vw-16px)] items-center gap-0.5 rounded-full p-1 ${
-            isEmbed || panelsHidden
-              ? 'bottom-4 right-4'
-              : 'top-[54px] right-2 sm:top-[60px] sm:right-3 md:top-auto md:bottom-3 md:right-4'
-          }`}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <span
-            aria-label={`当前缩放级别：${zoomLodLabel}`}
-            title="缩放分级：世界 (<80%) · 区域 (80%-200%) · 细部 (>200%)"
-            className="ml-1 shrink-0 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--wms-accent)]"
-          >
-            {zoomLodLabel}
-          </span>
-          <button
-            type="button"
-            onClick={() => zoomByFactor(0.8)}
-            aria-label="缩小地图"
-            title="缩小地图"
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
-          >
-            <Minus className="h-3.5 w-3.5 md:h-4 md:w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleZoomCapsuleClick}
-            aria-label={zoomCapsuleAriaLabel}
-            title={zoomCapsuleTitle}
-            className="min-w-[46px] whitespace-nowrap rounded-full px-1.5 py-0.5 text-center font-mono text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:min-w-[54px] md:px-2 md:py-1 md:text-[13px]"
-          >
-            {zoomPercent}%
-          </button>
-          <button
-            type="button"
-            onClick={() => zoomByFactor(1.25)}
-            aria-label="放大地图"
-            title="放大地图"
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
-          >
-            <Plus className="h-3.5 w-3.5 md:h-4 md:w-4" />
-          </button>
-          <div className="mx-0.5 h-4 w-px bg-[var(--wms-border)]" />
-          <button
-            type="button"
-            onClick={() => fitToScreen(true)}
-            aria-label="适配全图视野 (0)"
-            title="适配全图视野 (0)"
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)] md:h-8 md:w-8"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      <ConfirmDialog
+        open={pendingStreetBackdropFile !== null}
+        title="改贴现成城图？"
+        description={`导入「${pendingStreetBackdropFile?.name ?? ''}」将清空当前自动生成的街道布局并重置撤销历史（支持后续重新生成）。确定继续吗？`}
+        confirmLabel="清空并导入底图"
+        cancelLabel="保留当前街区"
+        onConfirm={() => {
+          const f = pendingStreetBackdropFile;
+          setPendingStreetBackdropFile(null);
+          if (f) {
+            void importBackdropImage(f, {
+              mode: 'clean-canvas',
+              autoSwitchTracing: true,
+            });
+          }
+        }}
+        onCancel={() => setPendingStreetBackdropFile(null)}
+      />
     </div>
   );
 }

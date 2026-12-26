@@ -43,7 +43,9 @@ import {
   type GeoProjectionPreset,
 } from '../schema';
 import type { ImportExportTab, UseMapStudioReturn } from '../state';
+import { ConfirmDialog } from './ConfirmDialog';
 import { MAP_SCALE_LABELS, formatBytesZh } from './labelsZh';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 interface ImportExportModalProps {
   studio: UseMapStudioReturn;
@@ -147,6 +149,11 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   const [pngFrame, setPngFrame] = useState(true);
   const [pngIncludeOverlays, setPngIncludeOverlays] = useState(false);
   const [exportingPng, setExportingPng] = useState(false);
+  const [pendingDeleteDraft, setPendingDeleteDraft] = useState<{
+    id: string;
+    title: string;
+    isCurrent: boolean;
+  } | null>(null);
 
   // SVG export options
   const [svgBg, setSvgBg] = useState<'theme' | 'transparent'>('theme');
@@ -200,6 +207,10 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
     () =>
       `<link rel="stylesheet" href="./dist/world-map-runtime.css" />\n<div id="world-map-host" style="width:100%;height:540px;"></div>\n<script type="module">\n  import { mountWorldMap } from './dist/world-map-runtime.mjs';\n  const map = mountWorldMap(document.getElementById('world-map-host'), {\n    theme: '${theme.isDark ? 'dark' : 'light'}',\n    baseMaps: [baseMapDocument],\n    initialSnapshot: snapshotAtTick,\n    callbacks: {\n      onTimeCursorChange: (tick) => console.log('当前时间刻度', tick),\n    },\n  });\n</script>`,
     [theme.isDark],
+  );
+
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(
+    importExportOpen && pendingDeleteDraft === null,
   );
 
   if (!importExportOpen) {
@@ -375,11 +386,34 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
   };
 
   const copyText = (text: string, label: string) => {
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast(`已复制${label}`, 'success');
+        } else {
+          showToast(`请手动复制${label}`, 'warning');
+        }
+      } catch {
+        showToast(`请手动复制${label}`, 'warning');
+      }
+    };
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(
         () => showToast(`已复制${label}`, 'success'),
-        () => showToast(`请手动复制${label}`, 'warning'),
+        () => fallbackCopy(),
       );
+    } else {
+      fallbackCopy();
     }
   };
 
@@ -392,6 +426,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
       onClick={closeImportExport}
     >
       <div
+        ref={dialogRef}
         className="wms-glass-elevated flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl text-[13px] text-[var(--wms-text)]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -727,7 +762,13 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                             )}
                             <button
                               type="button"
-                              onClick={() => void deleteSavedDraft(item.id)}
+                              onClick={() =>
+                                setPendingDeleteDraft({
+                                  id: item.id,
+                                  title: item.title,
+                                  isCurrent,
+                                })
+                              }
                               aria-label={`删除草稿 ${item.title}`}
                               className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--wms-danger)] hover:bg-[var(--wms-danger-soft)]"
                             >
@@ -1104,6 +1145,11 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
               </div>
 
               <div className="flex flex-col gap-1.5">
+                {studio.hasManualEdits && (
+                  <p className="m-0 rounded-xl border border-[var(--wms-warning)]/45 bg-[var(--wms-warning-soft)] px-3 py-2 text-[12px] leading-relaxed text-[var(--wms-text)]">
+                    提示：当前 URL 嵌入链接仅传递种子、主题与控件参数，<strong>不包含手动编辑、快照或导入底图</strong>。如需完整分享已编辑的活地图，请使用上方「离线 ESM 运行时」或导出 <code>.worldmap.zip</code>。
+                  </p>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[var(--wms-text-muted)]">嵌入地址</span>
                   <button
@@ -1142,6 +1188,25 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingDeleteDraft !== null}
+        title="确认删除本地草稿？"
+        description={
+          pendingDeleteDraft?.isCurrent
+            ? `「${pendingDeleteDraft.title}」正是当前正在编辑的工程。删除后将从浏览器本地存储永久移除。`
+            : `确定从浏览器本地存储永久删除草稿「${pendingDeleteDraft?.title ?? ''}」吗？此操作无法撤销。`
+        }
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        onConfirm={() => {
+          const target = pendingDeleteDraft;
+          setPendingDeleteDraft(null);
+          if (target) {
+            void deleteSavedDraft(target.id);
+          }
+        }}
+        onCancel={() => setPendingDeleteDraft(null)}
+      />
     </div>
   );
 }

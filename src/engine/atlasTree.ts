@@ -40,9 +40,8 @@ import {
   getSettlementMetersPerUnit,
 } from '../generators/settlementStreetGenerator';
 import {
-  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
-  STREET_LAYOUT_EXTENSION_KEY,
   buildRenderScene,
+  normalizedElevationToMeters,
 } from './generator';
 import {
   clamp,
@@ -52,7 +51,7 @@ import {
   scaleUnitToMeters,
 } from './geometry';
 import { cyrb128 } from './prng';
-import { getMapGenerator } from './registry';
+import { getMapGenerator, type ChildTerrainContext } from './registry';
 import { deepClone } from './utils';
 
 /* -------------------------------------------------------------------------- */
@@ -132,6 +131,12 @@ export interface ExportAtlasBaseMapsOptions {
     node: MapNodeStub,
     doc: MapDocumentV1,
   ) => string | undefined;
+  /** Optional dependency-injected converter seam to decouple callers from `src/bridge/converter`. */
+  toBaseMap?: (
+    doc: MapDocumentV1,
+    scene: RenderScene,
+    options: { worldKey: string; originTick: number },
+  ) => BaseMapDocument;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -378,7 +383,6 @@ function spreadOverlappingEdgeAnchors(
     byEdge[a.edge].push(a);
   }
 
-  const minGap = 0.12;
   const result: BoundaryAnchor[] = [];
   const edges: readonly BoundaryAnchorEdge[] = ['north', 'east', 'south', 'west'];
 
@@ -386,6 +390,7 @@ function spreadOverlappingEdgeAnchors(
     const group = byEdge[edge];
     group.sort((a, b) => a.edgeOffset - b.edgeOffset || a.id.localeCompare(b.id));
     if (group.length > 1) {
+      const minGap = Math.min(0.12, 0.84 / (group.length - 1));
       // Forward pass: push overlapping anchors apart
       for (let i = 1; i < group.length; i++) {
         if (group[i].edgeOffset - group[i - 1].edgeOffset < minGap) {
@@ -880,9 +885,7 @@ export function materializeChildNode(
     const isCityLandmarkDrillDown =
       parentScale === 'settlement' &&
       stubOrInput.anchorRef.layer === 'settlements' &&
-      (resolvedEntity.isLandmarkBuilding === true ||
-        Boolean(parentDoc.extensions?.[STREET_LAYOUT_EXTENSION_KEY]) ||
-        Boolean(parentDoc.extensions?.[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY]));
+      resolvedEntity.isLandmarkBuilding === true;
     const resolvedScaleKind =
       stubOrInput.scaleKind ??
       options?.scaleKind ??
@@ -930,6 +933,70 @@ export function materializeChildNode(
     ? computeBoundaryAnchors(parentDoc, parentScene, stub.parentAnchorRef, childBounds)
     : deepClone(stub.boundaryAnchors ?? []);
 
+  // Extract parent world terrain, climate, coastal & river context so child settlements inherit real geography
+  let terrainContext: ChildTerrainContext | undefined;
+  if (stub.parentAnchorRef && parentScene && parentScene.cells.length > 0) {
+    const [px, py] = stub.parentAnchorRef.position;
+    const cid = parentScene.mesh.findCell(px, py);
+    const cell = cid >= 0 ? parentScene.cells[cid] : undefined;
+    if (cell) {
+      const coastAnchor = boundaryAnchors.find(
+        (a) => a.kind === 'coastline' || a.kind === 'sea_lane',
+      );
+      const riverAnchor = boundaryAnchors.find((a) => a.kind === 'river');
+      let seaEdge: BoundaryAnchor['edge'] | undefined = coastAnchor?.edge;
+      if (!seaEdge && cid >= 0) {
+        // Fallback: inspect up to 2 Voronoi hops to detect immediate shoreline bearing
+        const nbs = parentScene.mesh.cellNeighbors[cid] ?? [];
+        let bestDist = Infinity;
+        let bestVec: Vec2 | null = null;
+        const seen = new Set<number>([cid]);
+        let frontier: number[] = [...nbs];
+        for (let hop = 0; hop < 2 && frontier.length > 0; hop += 1) {
+          const nextFrontier: number[] = [];
+          for (const nb of frontier) {
+            if (seen.has(nb)) continue;
+            seen.add(nb);
+            const nc = parentScene.cells[nb];
+            if (!nc) continue;
+            if (!nc.isLand && !nc.isLake) {
+              const d = dist([px, py], nc.center);
+              if (d < bestDist) {
+                bestDist = d;
+                bestVec = [nc.center[0] - px, nc.center[1] - py];
+              }
+            } else {
+              for (const n2 of parentScene.mesh.cellNeighbors[nb] ?? []) {
+                if (!seen.has(n2)) nextFrontier.push(n2);
+              }
+            }
+          }
+          frontier = nextFrontier;
+        }
+        if (bestVec) {
+          seaEdge =
+            Math.abs(bestVec[0]) >= Math.abs(bestVec[1])
+              ? bestVec[0] >= 0
+                ? 'east'
+                : 'west'
+              : bestVec[1] >= 0
+                ? 'south'
+                : 'north';
+        }
+      }
+      terrainContext = {
+        elevation: cell.elevation,
+        elevationMeters: normalizedElevationToMeters(cell.elevation, parentScene.seaLevel),
+        biome: cell.biome,
+        temperature: cell.temperature,
+        moisture: cell.moisture,
+        roughness: parentDoc.generator.params.roughness,
+        ...(seaEdge ? { coastDirection: seaEdge, seaEdge } : {}),
+        ...(riverAnchor ? { riverDirection: riverAnchor.edge } : {}),
+      };
+    }
+  }
+
   const scaleKind = options?.scaleKind ?? stub.scaleKind;
   const title = options?.title?.trim() || stub.title;
   const resolvedBackdrop = options?.backdrop !== undefined ? options.backdrop : inputBackdrop;
@@ -958,7 +1025,11 @@ export function materializeChildNode(
   const metersPerUnit =
     explicitMetersPerUnit ??
     (generatorId === SETTLEMENT_STREET_GENERATOR_ID
-      ? getSettlementMetersPerUnit(settlementKind ?? 'city', scaleKind)
+      ? getSettlementMetersPerUnit(
+          settlementKind ?? 'city',
+          scaleKind,
+          resolvedCityBlueprint?.cityScale,
+        )
       : options?.scaleKind
         ? getDefaultMetersPerUnit(scaleKind)
         : stub.metersPerUnit);
@@ -988,6 +1059,7 @@ export function materializeChildNode(
     ...(resolvedCityBlueprint !== undefined
       ? { cityBlueprint: resolvedCityBlueprint }
       : {}),
+    ...(terrainContext !== undefined ? { terrainContext } : {}),
   });
 
   const finalMetersPerUnit = inferMetersPerUnitFromDoc(childDoc);
@@ -1007,6 +1079,7 @@ export function materializeChildNode(
       ? { parentAnchorRef: deepClone(stub.parentAnchorRef) }
       : {}),
     boundaryAnchors: deepClone(boundaryAnchors),
+    ...(terrainContext ? { terrainContext: deepClone(terrainContext) } : {}),
   };
   if (!childDoc.extensionsUsed.includes('wms.atlas')) {
     childDoc.extensionsUsed = [...childDoc.extensionsUsed, 'wms.atlas'].sort((a, b) =>
@@ -1162,7 +1235,8 @@ export function exportAtlasNodesToBaseMaps(
       getFromRecordOrMap(options?.scenesByNodeId, node.nodeId) ??
       buildRenderScene(doc);
 
-    const baseMap = mapDocumentToBaseMap(doc, scene, {
+    const convertFn = options?.toBaseMap ?? mapDocumentToBaseMap;
+    const baseMap = convertFn(doc, scene, {
       worldKey: node.worldKey,
       originTick: options?.originTick ?? 0,
     });
@@ -1196,7 +1270,7 @@ export function exportAtlasNodesToBaseMaps(
           width: bd.width,
           height: bd.height,
           opacity: clamp01(bd.opacity),
-          brightness: clamp(bd.brightness, 0, 2),
+          brightness: clamp(bd.brightness, 0, 3),
           bounds: bd.bounds
             ? ([...bd.bounds] as BBox)
             : ([

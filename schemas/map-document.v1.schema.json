@@ -33,7 +33,7 @@
         "title": { "type": "string", "minLength": 1, "maxLength": 200 },
         "description": { "type": "string", "maxLength": 4000 },
         "author": { "type": "string", "maxLength": 200 },
-        "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 } },
+        "tags": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 64 } },
         "license": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" },
@@ -44,8 +44,8 @@
       "type": "object",
       "required": ["width", "height", "origin", "scale", "geoProjection"],
       "properties": {
-        "width": { "type": "number", "exclusiveMinimum": 0, "default": 1600 },
-        "height": { "type": "number", "exclusiveMinimum": 0, "default": 1000 },
+        "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000, "default": 1600 },
+        "height": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000, "default": 1000 },
         "origin": { "const": "top-left" },
         "scale": {
           "type": "object",
@@ -77,7 +77,7 @@
           "required": ["template", "cellCount", "seaLevel", "roughness", "moisture", "realmCount", "settlementDensity"],
           "properties": {
             "template": { "enum": ["single-continent", "archipelago", "shattered", "inland-sea", "blank-ocean"] },
-            "cellCount": { "type": "integer", "minimum": 100, "maximum": 50000 },
+            "cellCount": { "type": "integer", "minimum": 16, "maximum": 50000 },
             "seaLevel": { "type": "number", "minimum": 0, "maximum": 1 },
             "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
             "moisture": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -132,7 +132,7 @@
           "required": ["center", "zoom"],
           "properties": {
             "center": { "$ref": "#/$defs/Vec2" },
-            "zoom": { "type": "number", "exclusiveMinimum": 0 }
+            "zoom": { "type": "number", "exclusiveMinimum": 0, "maximum": 64 }
           }
         },
         "activeZLayerId": { "type": "string", "minLength": 1 },
@@ -419,6 +419,7 @@
           "minItems": 2,
           "items": { "$ref": "#/$defs/Vec2" }
         },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1 },
         "summary": { "type": "string" },
         "source": { "$ref": "#/$defs/EntitySource" },
         "locked": { "type": "boolean" },
@@ -593,15 +594,122 @@
             {
               "if": { "properties": { "type": { "const": "realm:create" } } },
               "then": {
+                "required": ["realm"],
                 "properties": {
                   "realm": {
                     "type": "object",
+                    "required": ["name", "type", "color", "labelAnchor"],
                     "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "name": { "type": "string", "minLength": 1 },
+                      "type": { "enum": ["empire", "kingdom", "republic", "federation", "city_state", "guild", "order", "tribal", "unclaimed"] },
+                      "color": { "$ref": "#/$defs/HexColor" },
+                      "borderColor": { "$ref": "#/$defs/HexColor" },
+                      "capitalId": { "type": ["string", "null"] },
+                      "labelAnchor": { "$ref": "#/$defs/Vec2" },
                       "allowAnyCanvas": { "type": "boolean" }
                     }
                   }
                 }
               }
+            },
+            {
+              "if": { "properties": { "type": { "const": "settlement:create" } } },
+              "then": {
+                "required": ["settlement"],
+                "properties": {
+                  "settlement": {
+                    "type": "object",
+                    "required": ["name", "kind", "position"],
+                    "properties": {
+                      "name": { "type": "string", "minLength": 1 },
+                      "kind": { "enum": ["capital", "city", "town", "village", "fortress", "port", "airport", "ruin", "landmark"] },
+                      "position": { "$ref": "#/$defs/Vec2" }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": { "properties": { "type": { "const": "settlement:update" } } },
+              "then": { "required": ["id", "patch"], "properties": { "id": { "type": "string", "minLength": 1 }, "patch": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "settlement:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 }, "removeConnectedRoutes": { "type": "boolean" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:create" } } },
+              "then": {
+                "required": ["route"],
+                "properties": {
+                  "route": {
+                    "type": "object",
+                    "required": ["name", "kind"],
+                    "properties": {
+                      "name": { "type": "string", "minLength": 1 },
+                      "kind": { "enum": ["road", "railway", "sea_lane", "air_lane"] },
+                      "progress": { "type": "number", "minimum": 0, "maximum": 1 }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:update" } } },
+              "then": { "required": ["id", "patch"], "properties": { "id": { "type": "string", "minLength": 1 }, "patch": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "route:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:update" } } },
+              "then": { "required": ["id", "patch"], "properties": { "id": { "type": "string", "minLength": 1 }, "patch": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:merge" } } },
+              "then": { "required": ["sourceRealmId", "targetRealmId"], "properties": { "sourceRealmId": { "type": "string", "minLength": 1 }, "targetRealmId": { "type": "string", "minLength": 1 } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "realm:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 }, "reassignToRealmId": { "type": ["string", "null"] } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:create" } } },
+              "then": { "required": ["province"], "properties": { "province": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string", "minLength": 1 } } } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:update" } } },
+              "then": { "required": ["id", "patch"], "properties": { "id": { "type": "string", "minLength": 1 }, "patch": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "province:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "region:upsert" } } },
+              "then": { "required": ["region"], "properties": { "region": { "type": "object", "required": ["name", "kind", "labelAnchor", "geometry"] } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "region:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "annotation:upsert" } } },
+              "then": { "required": ["annotation"], "properties": { "annotation": { "type": "object", "required": ["kind", "text", "position"] } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "annotation:remove" } } },
+              "then": { "required": ["id"], "properties": { "id": { "type": "string", "minLength": 1 } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "meta:update" } } },
+              "then": { "required": ["patch"], "properties": { "patch": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "world:batch" } } },
+              "then": { "required": ["mutations"], "properties": { "mutations": { "type": "array", "minItems": 1, "maxItems": 200 } } }
             }
           ]
         },
@@ -660,7 +768,8 @@
         },
         "mode": { "enum": ["append", "replace"] },
         "smoothPasses": { "type": "integer", "minimum": 0, "maximum": 6 },
-        "updateSettlements": { "type": "boolean" }
+        "updateSettlements": { "type": "boolean" },
+        "subtractOthers": { "type": "boolean" }
       }
     },
     "RealmClearCustomGeometryMutation": {
@@ -828,7 +937,7 @@
       "type": "object",
       "required": ["tileSize", "maxZoomLevel", "levels"],
       "properties": {
-        "tileSize": { "type": "integer", "minimum": 64 },
+        "tileSize": { "type": "integer", "minimum": 64, "maximum": 4096 },
         "maxZoomLevel": { "type": "integer", "minimum": 0 },
         "overviewHash": { "type": "string" },
         "overviewWidth": { "type": "integer", "minimum": 1 },
@@ -850,7 +959,7 @@
         "height": { "type": "integer", "minimum": 1 },
         "byteSize": { "type": "integer", "minimum": 0 },
         "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
-        "brightness": { "type": "number", "minimum": 0, "maximum": 2 },
+        "brightness": { "type": "number", "minimum": 0, "maximum": 3 },
         "bounds": { "$ref": "#/$defs/BBox" },
         "calibratedUnitsPerLogicalUnit": { "type": "number", "exclusiveMinimum": 0 },
         "tilePyramid": { "$ref": "#/$defs/ImageTilePyramidMeta" },
@@ -863,7 +972,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "kind": { "enum": ["sky", "surface", "bathymetry", "subterranean", "floor"] },
-        "zIndex": { "type": "integer" },
+        "zIndex": { "type": "number" },
         "label": { "type": "string", "minLength": 1 },
         "enabled": { "type": "boolean" },
         "annotations": { "type": "array", "items": { "$ref": "#/$defs/AnnotationEntity" } },
