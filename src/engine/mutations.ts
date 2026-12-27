@@ -977,7 +977,7 @@ function executeSingleMutation(
           const pairHash =
             (fromSettle.id.length * 73856093) ^ (toSettle.id.length * 19349663) ^ id.length;
 
-          let computed = synthesizeNonCrossingLandPath(
+          const computed = synthesizeNonCrossingLandPath(
             terrain,
             hasUsableLand,
             guard,
@@ -991,35 +991,8 @@ function executeSingleMutation(
             pairHash,
             { allowWaterFallback: false },
           );
-          if (!computed || computed.length < 2) {
-            computed = synthesizeNonCrossingLandPath(
-              terrain,
-              hasUsableLand,
-              guard,
-              input.fromId ?? null,
-              input.toId ?? null,
-              fromSettle.position,
-              toSettle.position,
-              input.kind,
-              doc.coordinateSystem.width,
-              doc.coordinateSystem.height,
-              pairHash,
-              { allowWaterFallback: true },
-            );
-          }
-          if (!computed || computed.length < 2) {
-            computed = findTerrainPath(
-              terrain,
-              fromSettle.position,
-              toSettle.position,
-              input.kind,
-              { allowFallback: true },
-            );
-          }
-          waypoints = computed ?? [
-            [fromSettle.position[0], fromSettle.position[1]],
-            [toSettle.position[0], toSettle.position[1]],
-          ];
+          if (!computed || computed.length < 2) return;
+          waypoints = computed;
         } else {
           const computed = findTerrainPath(
             terrain,

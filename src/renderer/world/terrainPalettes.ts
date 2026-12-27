@@ -11,7 +11,20 @@ import type {
   ThemeTokens,
   Vec2,
 } from '../../schema';
+import { normalizedElevationToMeters } from '../../engine/world/contoursAndBathymetry';
 import { clamp, CONTOUR_BANDS } from './shared';
+
+/** Source maps need visible ice fields, forests and drylands beneath the
+ * political colour wash. Keep this consistent in the canvas and SVG export. */
+export function sourceBiomeColor(scene: RenderScene, theme: ThemeTokens, id: RenderedBiomeCell['biome']) {
+  if (scene.reconstructed && theme.id === 'parchment-fantasy') {
+    if (id === 'snow') return '#f1faff';
+    if (id === 'tropical_forest') return '#80ab70';
+    if (id === 'temperate_forest') return '#abc18e';
+    if (id === 'desert') return '#f4ce88';
+  }
+  return theme.biomes[id] ?? theme.land.base;
+}
 
 export interface BiomeBoundaryEdge {
   readonly a: Vec2;
@@ -464,7 +477,27 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
   }
 
   const neighborsTable = scene.mesh?.cellNeighbors ?? [];
-  const rawHillshade = new Float32Array(cellCount);
+  const indexOfCell = (id: number) => fallbackIndexMap ? (fallbackIndexMap.get(id) ?? -1) : id;
+  // Smooth heights before differentiation. Exclude open water from the
+  // stencil so a straight beach does not cast a mountain shadow inland.
+  let smooth = Float64Array.from(scene.cells, c => c.elevation);
+  for (let pass = 0; pass < 2; pass++) {
+    const next = smooth.slice();
+    for (let i = 0; i < cellCount; i++) {
+      const cell = scene.cells[i];
+      if (!cell.isLand || cell.isLake) continue;
+      let sum = 0, count = 0;
+      for (const id of neighborsTable[cell.cellId] ?? []) {
+        const j = indexOfCell(id);
+        if (scene.cells[j]?.isLand && !scene.cells[j].isLake) {
+          sum += smooth[j];
+          count++;
+        }
+      }
+      if (count) next[i] = smooth[i] * 0.56 + 0.44 * sum / count;
+    }
+    smooth = next;
+  }
 
   for (let i = 0; i < cellCount; i += 1) {
     const cell = scene.cells[i];
@@ -487,9 +520,8 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
       const dx = nbCell.center[0] - cx;
       const dy = nbCell.center[1] - cy;
       const d2 = dx * dx + dy * dy;
-      if (d2 > 1e-4) {
-        const nbElev = nbCell.isLand && !nbCell.isLake ? nbCell.elevation : sea;
-        const dz = nbElev - cell.elevation;
+      if (d2 > 1e-4 && nbCell.isLand && !nbCell.isLake) {
+        const dz = smooth[indexOfCell(nbId)] - smooth[i];
         gx += (dz * dx) / d2;
         gy += (dz * dy) / d2;
         nbCount += 1;
@@ -531,31 +563,12 @@ export function getDerivedTerrainCache(scene: RenderScene): DerivedTerrainCache 
       // Northwest light (315° azimuth): slopes rising toward SE face NW sun -> sunlit (>0)
       const dot = (sx + sy) * Math.SQRT1_2;
       const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
-      // Balanced sqrt(rel) relief boost makes both lowland foothills and tall cordilleras pop in 3D
-      rawHillshade[i] = clamp(dot * (0.52 + Math.sqrt(rel) * 0.96), -1, 1);
+      const meters = normalizedElevationToMeters(cell.elevation, sea);
+      const altitude = clamp((meters - 850) / 600, 0, 1);
+      const slope = clamp((Math.hypot(sx, sy) - 0.045) / 0.11, 0, 1);
+      const weight = altitude * slope;
+      hillshade[i] = clamp(dot * (0.8 + Math.sqrt(rel)), -1, 1) * weight * weight * (3 - 2 * weight);
     }
-  }
-
-  // 1-pass gentle neighbor smoothing eliminates harsh faceted Voronoi hex shading while preserving crisp ridges
-  for (let i = 0; i < cellCount; i += 1) {
-    const cell = scene.cells[i];
-    if (!cell.isLand || cell.isLake) continue;
-    const nbs = neighborsTable[cell.cellId];
-    if (!nbs || nbs.length === 0) {
-      hillshade[i] = rawHillshade[i];
-      continue;
-    }
-    let nbSum = 0;
-    let nbValid = 0;
-    for (let j = 0; j < nbs.length; j += 1) {
-      const nbId = nbs[j];
-      const nbIdx = fallbackIndexMap ? (fallbackIndexMap.get(nbId) ?? -1) : nbId;
-      if (nbIdx >= 0 && nbIdx < cellCount && scene.cells[nbIdx]?.isLand && !scene.cells[nbIdx]?.isLake) {
-        nbSum += rawHillshade[nbIdx];
-        nbValid += 1;
-      }
-    }
-    hillshade[i] = nbValid > 0 ? clamp(rawHillshade[i] * 0.68 + (nbSum / nbValid) * 0.32, -1, 1) : rawHillshade[i];
   }
 
   const result: DerivedTerrainCache = {

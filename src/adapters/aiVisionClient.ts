@@ -3467,7 +3467,7 @@ function buildCityBlueprintPlannerPrompts(
     '{',
     '  "title": "城池中文名",',
     `  "stackMode": "${stackModes} 三选一（single=单层平铺；tiered_citadel=阶梯多层塔城，逐层向内收窄抬升；stacked_decks=同宽叠层巨构如上下城）",`,
-    `  "morphology": "${morphologies} 五选一（organic_medieval=中世纪有机古城；imperial_grid=东方长安/罗马棋盘帝都；river_metropolis=穿城大河都城；crescent_harbor=弯月海湾港都；canal_venice=纵横运河水城）",`,
+    `  "morphology": "${morphologies} 九选一（haussmann_baroque=巴黎式大道、japanese_castletown=日式城下町、soviet_mikrorayon=苏式微区、modern_metropolis=现代都会、organic_medieval=中世纪有机古城；imperial_grid=东方长安/罗马棋盘帝都；river_metropolis=穿城大河都城；crescent_harbor=弯月海湾港都；canal_venice=纵横运河水城）",`,
     `  "wallRings": ${wallRingsList}（数字 0=无城墙开放；1=单环城墙；2=外城+内城双重城墙；3=外郭+内城+宫城三重城墙）`,
     `  "waterFeatureMode": "${waterModes} 七选一（auto=自动；none=无水；through_river=穿城大河；river_island=河心岛分流；canal_network=纵横运河网；coastal_harbor=弯月海湾；moat_ring=环形护城河）",`,
     `  "cityScale": "${scaleTiers} 三选一（town=小镇；grand_city=大城；megacity=巨都/大帝都）",`,

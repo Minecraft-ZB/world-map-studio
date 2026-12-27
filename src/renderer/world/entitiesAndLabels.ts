@@ -107,7 +107,7 @@ export function buildStreetCacheSignature(
       .map((lm) => `${lm.id}:${landmarkNameOverrides?.get(lm.entityId) ?? lm.name}`)
       .join(',');
   }
-  return `${scene.activeZLayerId ?? ''}|${sl.style}|m:${sl.morphology ?? ''}|mu:${sl.metersPerUnit ?? ''}|fs:${sl.fineBuildingSeed ?? ''}|cs:${sl.cityScale ?? ''}|pr:${sl.prosperity ?? ''}|${tm?.layerId ?? ''}|z:${tm?.zIndex ?? 0}|r:${tm?.radiusRatio ?? 1}|${scene.seed}|b:${sl.blocks.length}|bg:${bldgCount}|s:${sl.streets.length}|w:${wfCount}|wl:${wallSig}|sb:${subCount}|ms:${stallCount}|tr:${treeCount}|dl:${distCount}|lm:${lmCount}|vl:${vlCount}|n:${nameSig}`;
+  return `${scene.activeZLayerId ?? ''}|${sl.style}|phase:${sl.structure?.phase??""}|m:${sl.morphology ?? ''}|mu:${sl.metersPerUnit ?? ''}|fs:${sl.fineBuildingSeed ?? ''}|cs:${sl.cityScale ?? ''}|pr:${sl.prosperity ?? ''}|${tm?.layerId ?? ''}|z:${tm?.zIndex ?? 0}|r:${tm?.radiusRatio ?? 1}|${scene.seed}|b:${sl.blocks.length}|bg:${bldgCount}|s:${sl.streets.length}|w:${wfCount}|wl:${wallSig}|sb:${subCount}|ms:${stallCount}|tr:${treeCount}|dl:${distCount}|lm:${lmCount}|vl:${vlCount}|n:${nameSig}`;
 }
 
 export function filterUncoveredVerticalPortals(
@@ -613,7 +613,7 @@ export function isSettlementVisibleAtLod(
   // world tier (`scale < 0.8`): capitals, major cities, and major airport hubs
   return (
     settlement.kind === 'capital' ||
-    (settlement.kind === 'city' && settlement.importance >= 4) ||
+    ((settlement.kind === 'city' || settlement.kind === 'port') && settlement.importance >= 4) ||
     (settlement.kind === 'airport' && settlement.importance >= 3)
   );
 }

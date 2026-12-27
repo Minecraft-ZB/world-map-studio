@@ -1,0 +1,451 @@
+/* World Map Studio — SillyTavern Extension Scoped Styles (.wms-st-*) */
+
+.wms-st-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.wms-st-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wms-st-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.wms-st-status {
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.wms-st-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(56, 189, 248, 0.14);
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.wms-st-btn:hover {
+  background: rgba(56, 189, 248, 0.26);
+}
+
+.wms-st-file-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.wms-st-file-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+#wms-st-map-popover {
+  padding: 0;
+  margin: auto;
+  width: min(94vw, 1280px);
+  height: min(88vh, 860px);
+  min-width: 320px;
+  min-height: 360px;
+  border: 1px solid #2d3b4e;
+  border-radius: 12px;
+  background: #0b0f14;
+  color: #e2e8f0;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+#wms-st-map-popover[data-wms-theme='light'],
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] {
+  border-color: #c7b293;
+  background: #f3e7d3;
+  color: #2a1e14;
+  box-shadow: 0 24px 60px rgba(43, 33, 24, 0.34);
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] {
+  color-scheme: light;
+  border-color: #cbd5e1;
+  background: #f7f9fc;
+  color: #1e293b;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.26);
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] {
+  color-scheme: light;
+  border-color: #cbd5e1;
+  background: #f8f7f4;
+  color: #0f172a;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+
+#wms-st-map-popover::backdrop {
+  background: rgba(6, 9, 13, 0.58);
+  backdrop-filter: blur(2px);
+}
+
+.wms-st-popover-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+.wms-st-popover-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 48px;
+  min-height: 48px;
+  padding: 0 12px;
+  background: #131a24;
+  border-bottom: 1px solid #2d3b4e;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.wms-st-popover-bar::-webkit-scrollbar {
+  display: none;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-popover-bar,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-popover-bar {
+  background: #f8efe0;
+  border-bottom-color: #c7b293;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-popover-bar {
+  background: #ffffff;
+  border-bottom-color: #cbd5e1;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-popover-bar {
+  background: #ffffff;
+  border-bottom-color: #cbd5e1;
+}
+
+.wms-st-bar-group {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wms-st-bar-group:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.wms-st-bar-group:last-child {
+  flex: 0 0 auto;
+}
+
+.wms-st-popover-title {
+  font-family: 'Cormorant', 'Songti SC', 'STSong', Georgia, serif;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  margin-right: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wms-st-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #2d3b4e;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.wms-st-badge-tick {
+  font-family: 'Source Code Pro', Consolas, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-badge-tick,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-badge-tick {
+  border-color: #c7b293;
+  background: #e9d6be;
+  color: #502c12;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-badge-tick {
+  border-color: #cbd5e1;
+  background: #e0ecf5;
+  color: #1b4965;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-badge-tick {
+  border-color: #cbd5e1;
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.wms-st-badge-blind[data-blind='true'] {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-badge-blind[data-blind='true'],
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-badge-blind[data-blind='true'] {
+  border-color: rgba(4, 120, 87, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+  color: #065f46;
+}
+
+.wms-st-badge-blind[data-blind='false'] {
+  border-color: rgba(245, 158, 11, 0.52);
+  background: rgba(245, 158, 11, 0.18);
+}
+
+.wms-st-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid #2d3b4e;
+  background: rgba(11, 15, 20, 0.45);
+  gap: 2px;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-segmented,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-segmented {
+  border-color: #c7b293;
+  background: #efe2cd;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-segmented {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-segmented {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+}
+
+.wms-st-bar-btn {
+  border: 1px solid #2d3b4e;
+  background: rgba(148, 163, 184, 0.1);
+  color: inherit;
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+
+.wms-st-seg-btn {
+  border-color: transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 3px 9px;
+}
+
+.wms-st-bar-btn[data-active='true'] {
+  border-color: #e5a93c;
+  background: #e5a93c;
+  color: #2a1800;
+  font-weight: 600;
+}
+
+.wms-st-bar-btn:hover {
+  background: rgba(229, 169, 60, 0.2);
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-bar-btn:not(.wms-st-seg-btn),
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-bar-btn:not(.wms-st-seg-btn) {
+  border-color: #c7b293;
+  background: #fdf8ee;
+  color: #2a1e14;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-bar-btn[data-active='true'],
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-bar-btn[data-active='true'] {
+  border-color: #8c4a27;
+  background: #8c4a27;
+  color: #fdf9f0;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-bar-btn:not([data-active='true']):hover,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-bar-btn:not([data-active='true']):hover {
+  background: #e9d6be;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-bar-btn:not(.wms-st-seg-btn) {
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-bar-btn[data-active='true'] {
+  border-color: #1b4965;
+  background: #1b4965;
+  color: #ffffff;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-bar-btn:not([data-active='true']):hover {
+  background: #e0ecf5;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-bar-btn:not(.wms-st-seg-btn) {
+  border-color: #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-bar-btn[data-active='true'] {
+  border-color: #0284c7;
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.wms-st-select {
+  border: 1px solid #2d3b4e;
+  background: #1b2432;
+  color: inherit;
+  border-radius: 7px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-select,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-select {
+  border-color: #c7b293;
+  background: #fdf8ee;
+  color: #2a1e14;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-select {
+  border-color: #cbd5e1;
+  background: #ffffff;
+  color: #1e293b;
+}
+
+#wms-st-map-popover[data-wms-preset='tracing-overlay'] .wms-st-select {
+  border-color: #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.wms-st-mount {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.wms-st-popover-close {
+  border: 1px solid #2d3b4e;
+  background: transparent;
+  color: inherit;
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease-out;
+}
+
+#wms-st-map-popover[data-wms-theme='light'] .wms-st-popover-close,
+#wms-st-map-popover[data-wms-preset='parchment-fantasy'] .wms-st-popover-close {
+  border-color: #c7b293;
+  color: #2a1e14;
+}
+
+#wms-st-map-popover[data-wms-preset='modern-atlas'] .wms-st-popover-close {
+  border-color: #cbd5e1;
+  color: #1e293b;
+}
+
+.wms-st-popover-close:hover {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(244, 63, 94, 0.5);
+}
+
+/* Keep header strictly single-row and `关闭 ×` 100% visible at 640px–860px popover widths */
+@media (max-width: 920px) {
+  .wms-st-popover-bar {
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .wms-st-bar-group {
+    gap: 4px;
+  }
+
+  .wms-st-popover-title {
+    font-size: 13px;
+  }
+
+  .wms-st-badge {
+    padding: 1px 6px;
+    font-size: 10.5px;
+  }
+
+  .wms-st-bar-btn,
+  .wms-st-seg-btn,
+  .wms-st-popover-close,
+  .wms-st-select {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 780px) {
+  .wms-st-badge-tick {
+    display: none;
+  }
+
+  .wms-st-badge-blind {
+    display: none;
+  }
+
+  .wms-st-popover-bar {
+    height: 44px;
+    min-height: 44px;
+    gap: 5px;
+    padding: 0 7px;
+  }
+
+  .wms-st-popover-title {
+    font-size: 12.5px;
+  }
+}

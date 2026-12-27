@@ -210,6 +210,10 @@ export interface CoordinateSystem {
 }
 
 export interface GeneratorParams {
+  /** Missing in pre-upgrade documents. Keep their original geography. */
+  hydrologyModel?: 'classic' | 'relief';
+  /** New modern maps only. Absent in existing projects, which retain point symbols. */
+  modernExtent?: 'world' | 'region';
   template: ContinentTemplate;
   /** Target Voronoi cell count (default 4500; presets 2500 / 4500 / 8000). */
   cellCount: number;
@@ -239,6 +243,8 @@ export interface CellOverride {
   elevation?: number;
   /** Additive elevation adjustment (applied before clamping to [0, 1]). */
   elevationDelta?: number;
+  /** Permanent regional ice explicitly mapped below the alpine snowline. */
+  regionalIce?: boolean;
   /** Explicit biome override painted by user or mutation. */
   biome?: BiomeId;
 }
@@ -389,6 +395,7 @@ export interface ViewportState {
 
 export interface ViewState {
   themeId: ThemeId;
+  cityProjection?: 'birdseye' | 'plan';
   layerVisibility: LayerVisibility;
   viewport: ViewportState;
   activeZLayerId?: string;

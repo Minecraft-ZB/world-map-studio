@@ -211,15 +211,15 @@ export function isUnderworldStreetLayout(
  * (`stackMode === 'tiered_citadel'`, `radiusRatio < 0.98`, and has a valid `terraceOuterRing`).
  */
 export function isUpperTieredCitadel(
-  layout?: Pick<StreetLayoutScene, 'tierMeta'> | null,
+  layout?: Pick<StreetLayoutScene, 'tierMeta' | 'island'> | null,
 ): boolean {
   const tm = layout?.tierMeta;
   if (!tm) return false;
   return (
-    tm.stackMode === 'tiered_citadel' &&
+    (tm.stackMode === 'tiered_citadel' || !!layout?.island) &&
     tm.zIndex >= 0 &&
     tm.role !== 'underworld' &&
-    tm.radiusRatio < 0.98 &&
+    (tm.radiusRatio < 0.98 || !!layout?.island) &&
     Array.isArray(tm.terraceOuterRing) &&
     tm.terraceOuterRing.length >= 3
   );
@@ -831,7 +831,7 @@ export function getStreetLayoutPalette(
     gateStroke: '#4e3d2e',
     railGateAccent: '#4b3a2b',
     harborGateAccent: '#58707a',
-    terraceOuterBackdrop: '#ded2b8',
+    terraceOuterBackdrop: layout?.style==='sky_island'?'#b9d1df':'#ded2b8',
     terraceLowerShadowFill: 'rgba(110, 88, 58, 0.18)',
     terraceLowerShadowStroke: 'rgba(92, 72, 48, 0.36)',
     terraceCliffShadow: 'rgba(54, 38, 22, 0.30)',
@@ -867,6 +867,7 @@ export function getStreetLayoutBackdropColor(
   theme: ThemeTokens,
   layout?: Pick<StreetLayoutScene, 'style' | 'groundTint' | 'tierMeta'> | null,
 ): string {
+  if (layout?.style === 'sky_island') return '#acc9cb';
   const palette = getStreetLayoutPalette(theme, layout ?? undefined);
   if (isUnderworldStreetLayout(layout)) {
     return palette.outerMeadow;

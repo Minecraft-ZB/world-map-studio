@@ -10,6 +10,7 @@ import type {
   StreetWallRing,
   Vec2,
 } from '../../schema';
+import { canvasBrush, drawRaisedCurtain } from './engraving';
 import { jitterPolyline, orientRingForNonZero } from './geometry/ringMath';
 import {
   clampVal,
@@ -604,6 +605,7 @@ export function drawWallRingCanvas(
   palette: StreetLayoutPalette,
   scaleComp: number,
   unitScale = 1,
+  bird = false,
 ): void {
   const style = resolveWallRoleStyle(role, palette);
   const thickness = Math.max(1.8 * unitScale + 1.1, (wall.thickness || 7) * style.thicknessMult);
@@ -628,7 +630,8 @@ export function drawWallRingCanvas(
   ctx.lineCap = 'butt';
   ctx.lineJoin = 'round';
 
-  if (segments.length > 0) {
+  if (bird) drawRaisedCurtain(canvasBrush(ctx),segments,bastions,thickness,style.isInner);
+  else if (segments.length > 0) {
     // 1. Soft translucent SE wall cast shadow
     ctx.strokeStyle = palette.wallShadow;
     ctx.lineWidth = thickness + Math.max(0.8, 2.6 * unitScale);
@@ -682,7 +685,7 @@ export function drawWallRingCanvas(
   const bastionR = Math.max(1.4, thickness * (style.isInner ? 0.72 : 0.68));
   const bShX = 1.9 * unitScale;
   const bShY = 2.1 * unitScale;
-  for (let i = 0; i < bastions.length; i += 1) {
+  for (let i = 0; !bird && i < bastions.length; i += 1) {
     const [bx, by] = bastions[i];
     if (style.isPalace) {
       // Square imperial palace watchtower (`角楼`) with gilded roof trim

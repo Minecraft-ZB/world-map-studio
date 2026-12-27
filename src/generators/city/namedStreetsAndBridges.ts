@@ -545,6 +545,7 @@ export function ensureZeroBareWaterCrossings(layout: StreetLayoutScene): void {
       continue;
     }
     const isQuay = st.id.includes('quay');
+    if(st.sourceRouteId){out.push(st);continue;}
     const sb = bboxOfPts(st.points);
     if (sb.maxX + 1.0 < wMinX || sb.minX - 1.0 > wMaxX || sb.maxY + 1.0 < wMinY || sb.minY - 1.0 > wMaxY) {
       out.push(st);

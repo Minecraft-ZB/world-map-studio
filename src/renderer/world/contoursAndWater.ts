@@ -171,7 +171,7 @@ export function renderElevationAndBathymetryContoursToContext(
         ctx.stroke();
       }
 
-      ctx.globalAlpha = lodAlpha;
+      ctx.globalAlpha = lodAlpha * (hasBackdrop || isTracing ? 1 : 0.65);
       ctx.strokeStyle = resolveElevationContourColor(level.elevationMeters, theme.isDark);
       ctx.lineWidth = minorPx * invScale;
       ctx.stroke();
@@ -206,7 +206,7 @@ export function renderElevationAndBathymetryContoursToContext(
             : hasBackdrop || isTracing
               ? 1.68
               : 1.56;
-      const indexPx = baseIndexPx * indexWidthLod;
+      const indexPx = baseIndexPx * indexWidthLod * (hasBackdrop || isTracing ? 1 : 0.78);
       const needsHalo = hasBackdrop || isTracing || theme.isDark || isAlpine;
       if (needsHalo) {
         ctx.globalAlpha = 1;
@@ -215,7 +215,7 @@ export function renderElevationAndBathymetryContoursToContext(
         ctx.stroke();
       }
 
-      ctx.globalAlpha = 0.97;
+      ctx.globalAlpha = hasBackdrop || isTracing ? 0.97 : 0.72;
       ctx.strokeStyle = resolveElevationContourColor(level.elevationMeters, theme.isDark);
       ctx.lineWidth = indexPx * invScale;
       ctx.stroke();

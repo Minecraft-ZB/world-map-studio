@@ -32,6 +32,7 @@ import {
   stripClosingDuplicate,
   vertexKey,
 } from '../geometry';
+import { normalizedElevationToMeters } from './contoursAndBathymetry';
 import { MinHeap } from '../heap';
 import { normalizeMultiPolygonWinding } from '../polygonBoolean';
 import { createPrng, cyrb128 } from '../prng';
@@ -306,7 +307,11 @@ export function getOrBuildProceduralRealms(
     const aboveSea =
       seaLevel < 0.99 ? Math.max(0, (elevation[i] - seaLevel) / (1 - seaLevel)) : 0;
 
+    const meters = normalizedElevationToMeters(elevation[i], seaLevel);
+    if (meters > 1100) continue;
     let score = 2.0;
+    if (meters >= 120 && meters <= 650) score += 2;
+    if (mesh.cellNeighbors[i].some(j => normalizedElevationToMeters(elevation[j], seaLevel) > 1100)) score -= 6;
     if (b === 'grassland' || b === 'temperate_forest' || b === 'farmland') score += 3.2;
     else if (b === 'savanna' || b === 'taiga') score += 1.8;
     else if (b === 'tropical_forest') score += 1.2;

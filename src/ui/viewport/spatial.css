@@ -1,0 +1,140 @@
+.sv-open {
+  position:absolute; z-index:26; right:18px; bottom:90px; display:flex; align-items:center;
+  gap:8px; padding:10px 16px; font-weight:650; font-size:14px; background:#1e4847; color:#fff4d7;
+  border:1px solid #f9eed6c9; border-radius:24px; box-shadow:0 3px 12px #3a271835; cursor:pointer;
+}
+.sv-open:hover { background:#146057 }
+.sv-dialog {
+  --paper:#f5f1df; --rule:#b9d3c62b; --faint:#b3cbc7; --amber:#ffda91;
+  position:fixed; inset:0; margin:auto; display:flex; flex-direction:column; width:100vw; height:100dvh;
+  max-width:none; max-height:none; padding:0; color:var(--paper); border:0; background:#122a31;
+  font:14px/1.5 system-ui,sans-serif; color-scheme:dark;
+}
+.sv-dialog * { box-sizing:border-box }
+.sv-dialog h2,.sv-dialog h3,.sv-dialog p { margin:0 }
+.sv-dialog header,.sv-dialog button,.sv-controls,.sv-bar,.sv-controls label,.sv-bar strong,.sv-zoom,.sv-key,.sv-actions {
+  display:flex; align-items:center; gap:9px;
+}
+.sv-dialog header {
+  padding:12px 24px; background:#0d232a; border-bottom:1px solid var(--rule);
+}
+.sv-dialog header>svg,.sv-bar svg { color:var(--amber) }
+.sv-dialog header span,.sv-bar>span,.sv-controls label { color:var(--faint); font-size:13px }
+.sv-dialog h2 { font-size:19px; font-weight:650; margin-right:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.sv-dialog section { display:flex; flex:1; min-height:0; }
+.sv-dialog button,.sv-dialog select {
+  border:1px solid var(--rule); color:inherit; font:inherit; background:#284248;
+  min-height:36px; border-radius:8px; padding:6px 11px; cursor:pointer; justify-content:center; transition:background .15s;
+}
+.sv-dialog button:hover { background:#395759 }
+.sv-dialog button:focus-visible { outline:2px solid var(--amber); outline-offset:2px }
+.sv-dialog button.sv-main,.sv-stages button[aria-pressed=true] {
+  background:var(--amber); color:#31291e; font-weight:650;
+}
+.sv-dialog button.sv-main:hover { background:#ffebb7 }
+.sv-drawing { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
+.sv-bar,.sv-controls { justify-content:space-between; flex-wrap:wrap; padding:12px 22px; background:#142f36; }
+.sv-bar { border-bottom:1px solid var(--rule) }
+.sv-stages { display:flex; gap:6px }
+.sv-stages span { font:italic 15px Georgia,serif; opacity:.8 }
+.sv-controls { border-top:1px solid var(--rule); gap:24px }
+.sv-controls label { flex:1; white-space:nowrap; gap:16px }
+.sv-controls input { min-width:0; flex:1; accent-color:var(--amber); cursor:pointer }
+.sv-sheet {
+  position:relative; flex:1; min-height:0; overflow:hidden;
+  background:radial-gradient(ellipse at 53% 58%,#3e626755,transparent 70%),
+    linear-gradient(#b4d6ce0c 1px,transparent 1px) center/44px 44px,
+    linear-gradient(90deg,#b4d6ce0c 1px,transparent 1px) center/44px 44px,#10262e;
+}
+.sv-sheet canvas { width:100%; height:100%; position:absolute; inset:0; touch-action:none; cursor:grab }
+.sv-sheet canvas:active { cursor:grabbing }
+.sv-zoom,.sv-key,.sv-flight-status { position:absolute; background:#0b2129df; border:1px solid var(--rule); border-radius:9px }
+.sv-zoom { right:16px; bottom:14px; gap:0 }
+.sv-zoom button { border:0; background:transparent; font-size:12px }
+.sv-key,.sv-flight-status { color:#d9e5dd; font-size:12px; bottom:14px; left:18px; padding:8px 12px; pointer-events:none }
+.sv-key span { display:flex; align-items:center; gap:6px }
+.sv-key i { width:5px; height:13px; background:var(--amber); border-radius:1px }
+.sv-key span+span i { background:#b76f43; transform:rotate(32deg) }
+.sv-flight .sv-key i { width:16px; height:3px; background:#6bd6c2; transform:none }
+.sv-flight .sv-key span+span i { border-top:2px dashed #efad81; background:transparent }
+.sv-flight-status { top:16px; bottom:auto; font-variant-numeric:tabular-nums }
+.sv-side {
+  flex:none; width:clamp(278px,23vw,356px); display:flex; flex-direction:column; padding:24px;
+  gap:20px; background:#19353c; border-left:1px solid var(--rule); overflow:auto;
+}
+.sv-kicker { color:var(--amber); font-size:12px; letter-spacing:2px; margin-bottom:8px }
+.sv-side h3 { font-size:21px; font-weight:600; margin-bottom:5px }
+.sv-side p,.sv-hint,.sv-side small { color:var(--faint); font-size:13px }
+.sv-side small { display:block; margin-top:3px; font-size:12px }
+.sv-levels { display:grid; gap:9px }
+.sv-levels button { text-align:left; gap:14px; padding:13px; background:#102a3180; justify-content:flex-start }
+.sv-levels button[aria-pressed=true] { border-color:var(--amber); background:#384a42 }
+.sv-levels button b { color:var(--amber); font:600 20px Georgia,serif }
+.sv-levels button span { font-weight:600; font-size:15px; overflow-wrap:anywhere }
+.sv-levels small { font-weight:400 }
+.sv-hint { line-height:1.85; border-top:1px solid var(--rule); padding-top:14px }
+.sv-hint small { opacity:.8 }
+.sv-actions { flex-direction:column; margin-top:auto }
+.sv-actions button { width:100%; min-height:42px }
+@media (max-width:940px),(max-height:660px) {
+  .sv-side { padding:15px; gap:12px }
+  .sv-bar,.sv-controls { padding:9px 12px; gap:8px }
+  .sv-dialog header { padding:8px 12px }
+  .sv-dialog button { font-size:13px }
+  .sv-dialog .sv-key { font-size:11px; padding:6px; left:8px; bottom:8px }
+  .sv-zoom { bottom:8px; right:8px }
+}
+@media (max-width:760px) {
+  .sv-dialog section { flex-direction:column }
+  .sv-dialog header span,.sv-kicker,.sv-controls button span,.sv-levels small:nth-child(2),.sv-stages span,.sv-hint { display:none }
+  .sv-dialog header>svg { flex:none; width:18px }
+  .sv-dialog h2 { font-size:16px }
+  .sv-dialog button,.sv-dialog select { padding:5px 9px; gap:5px; min-height:32px }
+  .sv-side { width:100%; border:0; padding:8px 10px max(8px,env(safe-area-inset-bottom)); gap:8px; max-height:36dvh }
+  .sv-details,.sv-actions { display:flex; flex-direction:row; gap:5px; justify-content:space-between; align-items:center }
+  .sv-details h3 { font-size:14px; margin:0 }
+  .sv-details p,.sv-levels small,.sv-controls label,.sv-bar>span { font-size:11px }
+  .sv-levels { display:flex; flex-direction:row-reverse; gap:5px; overflow:auto; flex-shrink:0 }
+  .sv-levels button { flex:1 0 30%; padding:8px 2px; text-align:center; flex-direction:column; gap:0 }
+  .sv-levels button span { font-size:12px }
+  .sv-levels button b { font-size:14px }
+  .sv-levels button small { margin:0; font-size:10px }
+  .sv-actions button { flex:1; min-height:38px }
+  .sv-controls { flex-wrap:nowrap; gap:6px }
+  .sv-controls label { min-width:0; gap:6px }
+  .sv-bar { justify-content:center; gap:6px }
+  .sv-zoom button { padding:5px }
+  .sv-dialog .sv-key { font-size:10px; gap:6px; padding:5px }
+  .sv-open { bottom:100px; right:8px; padding:8px 10px; font-size:12px }
+  .sv-flight-status { left:8px; top:8px; font-size:11px }
+}
+@media (max-height:540px) and (max-width:760px) {
+  .sv-dialog section { flex-direction:row }
+  .sv-side { max-height:none; width:162px }
+  .sv-actions,.sv-details,.sv-levels { flex-direction:column; overflow:visible }
+  .sv-actions button { flex:auto }
+  .sv-dialog .sv-key,.sv-numbers { display:none }
+}
+
+.sv-plan-stages {
+  position:absolute; bottom:105px; left:18px; z-index:24; padding:6px; border-radius:14px;
+  box-shadow:0 3px 14px #26343828; border:1px solid #f4edcc; color:#58432a;
+  background:#fbf3e1ee; text-align:center; font-size:13px;
+}
+.sv-plan-stages div{display:flex;gap:2px}
+.sv-plan-stages button{cursor:pointer;padding:7px 10px;border-radius:9px}
+.sv-plan-stages button:hover{background:#d9d9be}
+.sv-plan-stages button[aria-pressed=true]{background:#1e4847;color:#fff5d9;font-weight:650}
+.sv-plan-stages small{display:block;font-size:11px;margin:5px auto 1px;color:#77512a}
+.sv-launch{bottom:139px;background:#305e62}
+@media(max-width:760px){
+  .sv-plan-stages{left:7px;bottom:151px;font-size:11px;padding:3px}
+  .sv-plan-stages button{padding:5px 6px}
+  .sv-plan-stages small{font-size:10px;margin:2px}
+  .sv-launch{bottom:148px;right:8px}
+}
+@media (max-width:600px) and (min-height:620px) {
+  .sv-plan-stages { top:185px; bottom:auto }
+  .sv-plan-stages ~ .sv-open { top:164px; bottom:auto; right:8px }
+  .sv-plan-stages ~ .sv-launch { top:205px }
+}

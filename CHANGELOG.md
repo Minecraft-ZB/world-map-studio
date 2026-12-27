@@ -5,6 +5,23 @@ All notable changes to **World Map Studio** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- 世界、区域、城市与街区之间可逐级查看和编辑。车站、线路与规划区支持外部指定，关联修改可一起撤销和重做。分享副本可移除历史记录。
+- 现代城市群支持跨城交通、多跑道机场与航线。浮空城市支持分层查看和在世界地图上试飞。
+- 城市形态图集提供九种构型对照。独立生成模块和本地酒馆扩展的使用方法见[接入文档](docs/EMBEDDING.md)。
+
+### Changed
+
+- 新建与重建时可以选择水文算法。港湾、河道和湖岸结合当地证据与地形推演，区域和街道图沿用上级水岸。打开旧工程时保留既有布局。
+- 测试前自动构建离线运行包，完整检查包含扩展的模拟宿主验证。
+
+### Contributors
+
+感谢 [magictest260426-ai（p一串）](https://github.com/magictest260426-ai) 在 [PR #1](https://github.com/Minecraft-ZB/world-map-studio/pull/1) 中贡献城市构型、建筑与地块生成、水文、独立生成模块和酒馆扩展等工作。主分支分批适配了这些改动，保留[原始提交](https://github.com/Minecraft-ZB/world-map-studio/commit/e8100bf3d636e48e6b462e360c1c3244fe060799)供查阅。
+
 ## [0.2.0] - 2026-12-22
 
 首个里程碑公开版本，完成从程序化活地图工作台、14K 底图切片与 AI 视觉提取，到**百万人口级有机帝国首都引擎**与 **WorldLoom 四层时序双向桥接**的端到端交付。

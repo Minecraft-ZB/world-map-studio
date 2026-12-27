@@ -59,7 +59,7 @@ import {
 import { computeImperialEwAxisY } from './wallBuilder';
 import type { CityZonePlan } from './zoningAndDistricts';
 
-function getLandmarkHalfSizes(size: CityLandmarkSize, mpu = 3.0): [number, number] {
+export function getLandmarkHalfSizes(size: CityLandmarkSize, mpu = 3.0): [number, number] {
   const isMega = mpu >= 4.5;
   switch (size) {
     case 'monumental':
@@ -101,7 +101,7 @@ function preferredZoneForLandmarkCategory(category: CityLandmarkCategory): CityU
   }
 }
 
-function buildLandmarkFootprint(
+export function buildLandmarkFootprint(
   cx: number,
   cy: number,
   size: CityLandmarkSize,

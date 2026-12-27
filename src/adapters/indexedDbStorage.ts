@@ -1,3 +1,4 @@
+import { shareIdenticalLayers } from '../engine/streetLayoutRef';
 /**
  * World Map Studio — IndexedDB v2 Three-Store Storage Engine & Binary Asset Pool
  *
@@ -1124,7 +1125,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
             const nodeRecord: StoredDocumentNodeRecord = {
               id,
               recordType: 'document',
-              document: cleanDoc,
+              document: shareIdenticalLayers(cleanDoc),
               revision,
               version: nextVersion,
               updatedAt,
@@ -1628,7 +1629,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter, BinaryBlobStore 
         recordType: 'atlas-node',
         atlasId,
         nodeId,
-        document: doc,
+        document: shareIdenticalLayers(doc),
         updatedAt: doc.meta.updatedAt,
       };
     }

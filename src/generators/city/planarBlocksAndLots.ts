@@ -58,6 +58,7 @@ import {
   polylineLength,
   segIntersectParams,
 } from './polylineOps';
+import { buildGrowthField, growthAt } from './cityGrowth';
 import type { WaterBuildResult } from './hydrology';
 import type { CityZonePlan, MicroTerrainField } from './zoningAndDistricts';
 import {
@@ -353,7 +354,7 @@ export function buildBlocksAndAlleys(
   urbanBoundaryRing: readonly Vec2[],
   l1Streets: readonly StreetSegment[],
   rng: Prng,
-  opts: { farmland: boolean; zonePlan?: CityZonePlan | null; microTerrain?: MicroTerrainField | null },
+  opts: { farmland: boolean; stationSites?: Vec2[][]; zonePlan?: CityZonePlan | null; microTerrain?: MicroTerrainField | null },
 ): SubdividedBlocksResult {
   const blocks: StreetBlockZone[] = [];
   const blockStreets: StreetSegment[] = [];
@@ -392,7 +393,7 @@ export function buildBlocksAndAlleys(
         decimatePolyline(line, 16),
         wh + band + 0.5,
         0,
-        ri === 0 ? { p: outerCenter, sign: 1 } : undefined,
+        ri === 0 && !config.blueprint?.spatialPlan?.extramural ? { p: outerCenter, sign: 1 } : undefined,
       );
     }
   });
@@ -415,6 +416,11 @@ export function buildBlocksAndAlleys(
           : 0.90;
     pushObstaclePolyline(obstacles, st.points, st.width * 0.5 + casingClear, st.width);
   }
+  // Protect the station reservation before subdividing adjacent lots into houses and lanes.
+  for (const [a,b,c,d] of opts.stationSites ?? []) {
+    const mid = (p:Vec2, q:Vec2):Vec2 => [(p[0]+q[0])/2,(p[1]+q[1])/2];
+    pushObstaclePolyline(obstacles, [mid(a,d),mid(b,c)], Math.hypot(a[0]-d[0],a[1]-d[1])/2 + 0.5);
+  }
 
   // ---- Ward cuts: rivers/canals, gate-to-core arterials, ceremonial axes, inner walls
   let wards: Vec2[][] = [boundaryOpen.slice()];
@@ -431,7 +437,7 @@ export function buildBlocksAndAlleys(
   for (const st of l1Streets) {
     if (st.id.startsWith('st-imp-axis-')) wards = applyWardSplitLine(wards, extendPolyline(st.points, 4, 4), false);
   }
-  for (let ri = 1; ri < walls.length; ri += 1) {
+  for (let ri = config.blueprint?.spatialPlan?.extramural ? 0 : 1; ri < walls.length; ri += 1) {
     const w = walls[ri];
     if (w.segments && w.segments.length > 0) {
       for (const seg of w.segments) wards = applyWardSplitLine(wards, extendPolyline(seg, 60, 60), false);
@@ -470,6 +476,9 @@ export function buildBlocksAndAlleys(
     isCanalMega,
     isHarborMega,
   );
+  if (!isImperial && (!config.blueprint || !!config.blueprint.spatialPlan)) {
+    cityEval.growth = buildGrowthField(coreCenter,maxRadius,walls,l1Streets);
+  }
   const houseMinW = (isMega ? 10.2 : 9.6) / mpu;
   const houseMinD = (isMega ? 11.5 : 10.5) / mpu;
   const bsp = runObstacleBsp(
@@ -618,7 +627,7 @@ export function buildBlocksAndAlleys(
       ? walls[0].segments
       : null;
   let hasUnwalledDryArc = false;
-  if (outerDrawnSegs && water.waterCaches.length > 0) {
+  if (!config.blueprint?.spatialPlan?.extramural && outerDrawnSegs && water.waterCaches.length > 0) {
     const bn = boundaryOpen.length;
     for (let bi = 0; bi < bn && !hasUnwalledDryArc; bi += 1) {
       const p = boundaryOpen[bi];
@@ -795,6 +804,10 @@ export function buildBlocksAndAlleys(
       hasCourtyardGarden: undefined,
     };
     const dn = clamp(dist(c, coreCenter) / Math.max(1, maxRadius), 0, 1);
+    if (cityEval.growth) {
+      blk.development = zoneArchetype === 'workshop_harbor' ? 'industrial'
+        : zoneArchetype === 'noble_wealthy' ? 'garden' : growthAt(cityEval.growth,...c).old ? 'historic' : 'extension';
+    }
     if (kind !== 'park' && kind !== 'plaza' && kind !== 'farm') {
       if (zoneArchetype === 'noble_wealthy') {
         const dIn = clamp(10 / mpu, 1.8, 4.2);

@@ -504,7 +504,7 @@ export function buildWallsStep(
     2:
       config.citadelPlinthRatio && config.citadelPlinthRatio > 0.3
         ? [1.0, clamp(config.citadelPlinthRatio + 0.08, 0.76, 0.83)]
-        : [1.0, 0.5],
+        : [1.0, config.blueprint?.spatialPlan?.extramural ? 0.36 : 0.5],
     3: [1.0, 0.64, 0.30],
   };
 
@@ -1092,7 +1092,7 @@ export function buildWallsStep(
       gates,
       thickness,
       ringRole: role,
-      label: labelMap[role],
+      label: config.blueprint?.spatialPlan?.walls[r] || labelMap[role],
       ...(hasMoat ? { hasMoat: true, moatInnerRing, moatOuterRing } : {}),
       bastions,
       ...(clipped.segments.length > 0 ? { segments: clipped.segments } : {}),

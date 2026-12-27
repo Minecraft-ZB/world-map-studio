@@ -5,6 +5,7 @@
  * Pure TypeScript — ZERO React, ZERO DOM, ZERO browser globals.
  */
 
+import { growthAt, type GrowthField } from './cityGrowth';
 import type { CityUrbanZoneArchetype } from '../../schema/engine-contract';
 import type { Vec2 } from '../../schema/types';
 import { polygonCentroid } from '../../engine/geometry';
@@ -104,6 +105,7 @@ interface BspChord {
 }
 
 interface BspCityEval {
+  growth?: GrowthField;
   zonePlan: CityZonePlan | null;
   zoneState: ZoneResolveState | null;
   isImperial: boolean;
@@ -343,6 +345,13 @@ function bspEvalDimsAt(ev: BspCityEval, x: number, y: number): void {
   } else if (ev.isMultiTierGround) {
     shortM *= 1.005;
     longM *= 1.005;
+  }
+  if (ev.growth) {
+    const {wave,old}=growthAt(ev.growth,x,y);
+    const warehouse = zone === 'workshop_harbor';
+    const scale = warehouse ? 1.21 : old ? 1.005 : 1.116;
+    shortM *= scale * (1 + 0.19 * wave);
+    longM *= scale * (warehouse ? 1.28 : old ? 1.04 : 1.14) * (1 - 0.25 * wave);
   }
   ev.dimShort = shortM * ev.invMpu;
   ev.dimLong = longM * ev.invMpu;
@@ -812,9 +821,11 @@ function bspNormalSplit(
   let uExt = uExtInit;
   let vExt = vExtInit;
   let splitV = splitShortAxis ? vExt <= uExt : vExt > uExt;
+  const growth = cityEval.growth && growthAt(cityEval.growth,cenX,cenY);
   if (!splitShortAxis && params.preferTangentialSplit && hasDims) {
-    const rdx = cenX - params.gridOrigin[0];
-    const rdy = cenY - params.gridOrigin[1];
+    const origin = growth?.origin ?? params.gridOrigin;
+    const rdx = cenX - origin[0];
+    const rdy = cenY - origin[1];
     const rLen = Math.sqrt(rdx * rdx + rdy * rdy);
     if (rLen > 18) {
       const rux = rdx / rLen;
@@ -822,7 +833,7 @@ function bspNormalSplit(
       let radAlignU = Math.abs(cs * rux + sn * ruy);
       let radAlignV = Math.abs(-sn * rux + cs * ruy);
       const maxExt = uExt > vExt ? uExt : vExt;
-      // Align ward grain ONCE when first entering free subdivision (not yet inherited); deeper children strictly inherit (cs, sn)!
+      // Aim free parcels at the nearest early settlement or crossing.
       if (!params.orthogonal && !hasInheritedFrame && Math.abs(radAlignU - radAlignV) < 0.30 && maxExt > dimShort * 1.15) {
         cs = rux;
         sn = ruy;
@@ -873,6 +884,11 @@ function bspNormalSplit(
   } else {
     bspEvalStreetAndSkew(cityEval, depth, cenX, cenY, longExt);
     localSkew = cityEval.skewVal;
+    if (growth) {
+      // Measure the parcel, since inherited wall/river cuts consume arbitrary recursion depth.
+      const broad = longExt > dimLong * 1.65;
+      localSkew = growth.old ? (broad ? 0.41 : 0.224) : (broad ? 0.302 : 0.094);
+    }
     hasStreet = true;
     stWidth = cityEval.stWidth;
     stKind = cityEval.stKind;
@@ -908,7 +924,8 @@ function bspNormalSplit(
       s0 = mid;
     }
   } else {
-    s0 = sMin + range * rng.range(0.38, 0.62);
+    const minRatio = growth && range > dimShort*2.3 ? (growth.old ? 0.275 : 0.32) : 0.38;
+    s0 = sMin + range * rng.range(minRatio, 1-minRatio);
   }
   const gh = hasStreet ? stWidth * 0.5 + stGapMargin : 0;
   const sHi = s0 + gh;
@@ -1028,8 +1045,10 @@ function bspNormalSplit(
   }
   const okR = lnR >= 3 && (area2R < 0 ? -area2R : area2R) >= minA * 2;
   if (!okL && !okR) return false;
-  // Inherit coherent local ward grain (cs, sn) across urban child blocks so every interior T-junction meets cleanly at ~90° (eliminating < 35° sliver wedges!)
-  const keepFrame = hasStreet && !params.orthogonal;
+  // Large parent tracts can change alignment. Keep the grain of the final few
+  // plots on each frontage to prevent very acute slivers at neighbouring cuts.
+  const reorient = growth && longExt > dimLong*(growth.old ? 1.35 : 2.1);
+  const keepFrame = hasStreet && !params.orthogonal && !reorient;
   if (okL) s.stack.push(keepFrame ? { poly: left, depth: depth + 1, obsFree: childObsFree, frameCs: cs, frameSn: sn } : { poly: left, depth: depth + 1, obsFree: childObsFree });
   if (okR) s.stack.push(keepFrame ? { poly: right, depth: depth + 1, obsFree: childObsFree, frameCs: cs, frameSn: sn } : { poly: right, depth: depth + 1, obsFree: childObsFree });
   if (hasStreet && okL && okR && cMax - cMin >= 1.5) {

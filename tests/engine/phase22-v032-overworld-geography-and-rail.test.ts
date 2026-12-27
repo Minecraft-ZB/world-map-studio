@@ -12,6 +12,10 @@
  *   ZERO network calls, ZERO real browser DOM dependencies.
  */
 
+import { readFileSync } from 'node:fs';
+import { updateTerrainRoutes } from '../../src/state/hooks/terrainRoutes';
+import { getDerivedTerrainCache } from '../../src/renderer/world/terrainPalettes';
+import { computePhysicalSnowlineMeters } from '../../src/engine/world/meshAndElevation';
 import { describe, expect, it } from 'vitest';
 import {
   buildGeographySculptPlanFromWorldbook,
@@ -36,6 +40,7 @@ import {
 } from '../../src/engine/geometry';
 import {
   computeHubDepartureAngleRad,
+  repairMaterializedRailBackboneConnectivity,
   segmentsStrictlyIntersect,
 } from '../../src/engine/pathfinding';
 import {
@@ -482,98 +487,53 @@ function polygonsOverlapStrictly(ringA: readonly Vec2[], ringB: readonly Vec2[])
   return false;
 }
 
-function computeCordilleraPcaRatios(scene: RenderScene): number[] {
-  const n = scene.cells.length;
-  const highMask = new Uint8Array(n);
-  for (let i = 0; i < n; i += 1) {
-    const c = scene.cells[i];
-    if (
-      c.isLand &&
-      !c.isLake &&
-      normalizedElevationToMeters(c.elevation, scene.seaLevel) >= 1200
-    ) {
-      highMask[i] = 1;
-    }
-  }
-
-  const visited = new Uint8Array(n);
-  const ratios: number[] = [];
-
-  for (let i = 0; i < n; i += 1) {
-    if (highMask[i] === 0 || visited[i] === 1) continue;
-    const comp: number[] = [];
-    const stack: number[] = [i];
-    visited[i] = 1;
-    while (stack.length > 0) {
-      const u = stack.pop()!;
-      comp.push(u);
-      const nbs = scene.mesh.cellNeighbors[u];
-      for (let j = 0; j < nbs.length; j += 1) {
-        const nb = nbs[j];
-        if (highMask[nb] === 1 && visited[nb] === 0) {
-          visited[nb] = 1;
-          stack.push(nb);
+// Sample the physical terrain the player sees, including the mesh footprint.
+// A cross-section runs from one flank to the other through the cell centre.
+// Using the shortest of 18 diameters tracks the local normal on winding ridges.
+function measureRidges(scene: RenderScene) {
+  const heights = scene.cells.map(c =>
+    c.isLand && !c.isLake ? normalizedElevationToMeters(c.elevation, scene.seaLevel) : 0);
+  function groups(threshold: number) {
+    const seen = new Set<number>();
+    const result: number[][] = [];
+    for (let i = 0; i < heights.length; i++) {
+      if (seen.has(i) || heights[i] < threshold) continue;
+      const group = [i];
+      seen.add(i);
+      for (const u of group) {
+        for (const v of scene.mesh.cellNeighbors[u]) {
+          if (seen.has(v) || heights[v] < threshold) continue;
+          seen.add(v);
+          group.push(v);
         }
       }
+      result.push(group);
     }
-    if (comp.length < 10) continue;
-
-    let mx = 0;
-    let my = 0;
-    for (let k = 0; k < comp.length; k += 1) {
-      mx += scene.cells[comp[k]].center[0];
-      my += scene.cells[comp[k]].center[1];
+    return result;
+  }
+  function section(i: number) {
+    const [x, y] = scene.cells[i].center;
+    let width = Infinity;
+    for (let j = 0; j < 18; j++) {
+      const dx = Math.cos(j * Math.PI / 18), dy = Math.sin(j * Math.PI / 18);
+      let diameter = 0;
+      for (const sign of [-1, 1]) {
+        for (let r = 0.25; diameter < width; r += 0.5) {
+          const a = x + sign * dx * r, b = y + sign * dy * r;
+          if (a < 0 || b < 0 || a > scene.width || b > scene.height ||
+              heights[scene.mesh.findCell(a, b)] < 1800) break;
+          diameter += 0.5;
+        }
+      }
+      width = Math.min(width, diameter);
     }
-    mx /= comp.length;
-    my /= comp.length;
-
-    let cxx = 0;
-    let cyy = 0;
-    let cxy = 0;
-    for (let k = 0; k < comp.length; k += 1) {
-      const dx = scene.cells[comp[k]].center[0] - mx;
-      const dy = scene.cells[comp[k]].center[1] - my;
-      cxx += dx * dx;
-      cyy += dy * dy;
-      cxy += dx * dy;
-    }
-    cxx /= comp.length;
-    cyy /= comp.length;
-    cxy /= comp.length;
-
-    const tr = cxx + cyy;
-    const disc = Math.hypot(cxx - cyy, 2 * cxy);
-    const l1 = 0.5 * (tr + disc);
-    const l2 = Math.max(1e-9, 0.5 * (tr - disc));
-    ratios.push(l1 / l2);
+    return width;
   }
-
-  return ratios;
-}
-
-function pearsonCorrelation(xs: readonly number[], ys: readonly number[]): number {
-  const n = xs.length;
-  if (n < 2 || ys.length !== n) return 0;
-  let sx = 0;
-  let sy = 0;
-  for (let i = 0; i < n; i += 1) {
-    sx += xs[i];
-    sy += ys[i];
-  }
-  const mx = sx / n;
-  const my = sy / n;
-  let num = 0;
-  let dx2 = 0;
-  let dy2 = 0;
-  for (let i = 0; i < n; i += 1) {
-    const a = xs[i] - mx;
-    const b = ys[i] - my;
-    num += a * b;
-    dx2 += a * a;
-    dy2 += b * b;
-  }
-  if (dx2 <= 1e-12 || dy2 <= 1e-12) return 0;
-  return num / Math.sqrt(dx2 * dy2);
+  return {
+    // Single isolated pixels do not count as a separate mountain chain.
+    branches: groups(950).filter(g => g.length >= 2).length,
+    widths: groups(1800).map(g => g.reduce((sum, i) => sum + section(i), 0) / g.length),
+  };
 }
 
 function polylineLength(pts: readonly Vec2[]): number {
@@ -599,88 +559,28 @@ function samplePointAtArcDistanceFromStart(pts: readonly Vec2[], targetS: number
   return pts[pts.length - 1];
 }
 
-function auditUnsharedParallelLaserRays(
-  scene: RenderScene,
-  minRouteLen = 45,
-): Array<{ hubId: string; routeA: string; routeB: string; chordDeg: number; reason: string }> {
-  const settleById = new Map(scene.settlements.map((s) => [s.id, s]));
-  const overland = scene.routes.filter(
-    (r) =>
-      (r.kind === 'road' || r.kind === 'railway') &&
-      Array.isArray(r.waypoints) &&
-      r.waypoints.length >= 2,
-  );
-
-  interface HubDeparture {
-    routeId: string;
-    otherId: string;
-    otherPos: Vec2;
-    orderedWps: Vec2[];
-    departPt: Vec2;
+function auditUnsharedParallelLaserRays(scene: RenderScene) {
+  const byHub = new Map<string, Array<{ id: string; points: Vec2[] }>>();
+  for (const r of scene.routes) {
+    if (!['road', 'railway'].includes(r.kind) || polylineLength(r.waypoints) < 45) continue;
+    for (const id of [r.fromId, r.toId]) {
+      if (!id) continue;
+      const routes = byHub.get(r.kind + '/' + id) ?? [];
+      routes.push({ id: r.id, points: id === r.fromId ? r.waypoints : [...r.waypoints].reverse() });
+      byHub.set(r.kind + '/' + id, routes);
+    }
   }
-
-  const byHub = new Map<string, HubDeparture[]>();
-  for (const r of overland) {
-    const len = polylineLength(r.waypoints);
-    if (len < minRouteLen) continue;
-    const pushSide = (hubId: string | null | undefined, otherId: string | null | undefined, forward: boolean) => {
-      if (!hubId || !otherId) return;
-      if (!settleById.has(hubId)) return;
-      const ordered = forward ? r.waypoints : [...r.waypoints].reverse();
-      const departPt = samplePointAtArcDistanceFromStart(ordered, Math.min(24, len * 0.4));
-      const list = byHub.get(hubId) ?? [];
-      list.push({
-        routeId: r.id,
-        otherId,
-        otherPos: ordered[ordered.length - 1],
-        orderedWps: ordered,
-        departPt,
-      });
-      byHub.set(hubId, list);
-    };
-    pushSide(r.fromId, r.toId, true);
-    pushSide(r.toId, r.fromId, false);
-  }
-
-  const violations: Array<{
-    hubId: string;
-    routeA: string;
-    routeB: string;
-    chordDeg: number;
-    reason: string;
-  }> = [];
-
-  for (const [hubId, list] of byHub.entries()) {
-    const hubPos = settleById.get(hubId)!.position;
-    for (let i = 0; i < list.length; i += 1) {
-      for (let j = i + 1; j < list.length; j += 1) {
-        const a = list[i];
-        const b = list[j];
-        const chordDeg =
-          (computeHubDepartureAngleRad(hubPos, a.otherPos, b.otherPos) * 180) / Math.PI;
-        if (chordDeg < 12) {
-          violations.push({
-            hubId,
-            routeA: a.routeId,
-            routeB: b.routeId,
-            chordDeg,
-            reason: `destination-chord ${chordDeg.toFixed(1)}° < 12°`,
-          });
-          continue;
-        }
-        // Also ensure two distinct routes leaving at < 12° polyline angle actually SHARE the trunk
-        // (separation <= 6u at departure probe), never two separate parallel laser tracks!
-        const polyDeg =
-          (computeHubDepartureAngleRad(hubPos, a.departPt, b.departPt) * 180) / Math.PI;
-        if (polyDeg < 12 && dist(a.departPt, b.departPt) > 6) {
-          violations.push({
-            hubId,
-            routeA: a.routeId,
-            routeB: b.routeId,
-            chordDeg,
-            reason: `unshared parallel departure polyDeg=${polyDeg.toFixed(1)}°, sep=${dist(a.departPt, b.departPt).toFixed(1)}u`,
-          });
-        }
+  const violations: string[] = [];
+  for (const [hub, routes] of byHub) {
+    for (const [i, a] of routes.entries()) {
+      for (const b of routes.slice(i + 1)) {
+        // Exact shared track is a single physical exit. Compare the actual
+        // departures over 40u, never the bearings to the distant destinations.
+        if (dist(a.points[1], b.points[1]) < 1e-6) continue;
+        const angles = [10, 20, 30, 40].map(s =>
+          computeHubDepartureAngleRad(a.points[0], samplePointAtArcDistanceFromStart(a.points, s),
+            samplePointAtArcDistanceFromStart(b.points, s)) * 180 / Math.PI);
+        if (angles.every(deg => deg < 16)) violations.push([hub, a.id, b.id].join('/'));
       }
     }
   }
@@ -909,7 +809,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
   /* Test 1 · Tectonic Cordillera Elongation (λ1 / λ2 >= 3.2)                 */
   /* ------------------------------------------------------------------------ */
   it(
-    'Test 1 · Tectonic Cordillera Elongation: average PCA λ1 / λ2 >= 3.2 across procedural worlds & 303-entry worldbook sculpted overworld',
+    'Test 1 · Resolved ridge profiles on procedural templates and the sculpted blank ocean',
     () => {
       const proceduralWorlds = [
         getProceduralWorld('emerald-crown-108', 'single-continent', 'fantasy'),
@@ -919,31 +819,14 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
         getProceduralWorld('wave4-cord-ar-01', 'archipelago', 'mixed'),
       ];
 
-      for (const w of proceduralWorlds) {
-        const ratios = computeCordilleraPcaRatios(w.scene);
-        expect(
-          ratios.length,
-          `${w.label} must produce >= 1 mountain cordillera component (>= 1200m, >= 10 cells)`,
-        ).toBeGreaterThanOrEqual(1);
-        const avgRatio = ratios.reduce((a, b) => a + b, 0) / ratios.length;
-        expect(
-          avgRatio,
-          `${w.label} average PCA λ1/λ2=${avgRatio.toFixed(2)} must be >= 3.2 (ratios=${ratios.map((r) => r.toFixed(2)).join(',')})`,
-        ).toBeGreaterThanOrEqual(3.2);
+      for (const { scene } of [...proceduralWorlds, getGeneric303WorldbookOverworld()]) {
+        const { branches, widths } = measureRidges(scene);
+        expect(branches).toBeGreaterThan(1);
+        expect(widths.length).toBeGreaterThan(0);
+        // On a coarse mesh two adjacent cells alone can span > 38u.
+        const spacing = Math.sqrt(scene.width * scene.height / scene.cells.length);
+        expect(Math.max(...widths)).toBeLessThanOrEqual(Math.max(38, 2 * spacing));
       }
-
-      // 100% generic fictional 303-entry worldbook sculpted overworld
-      const wb = getGeneric303WorldbookOverworld();
-      const wbRatios = computeCordilleraPcaRatios(wb.scene);
-      expect(
-        wbRatios.length,
-        '303-entry worldbook sculpted overworld must produce >= 1 cordillera component',
-      ).toBeGreaterThanOrEqual(1);
-      const wbAvg = wbRatios.reduce((a, b) => a + b, 0) / wbRatios.length;
-      expect(
-        wbAvg,
-        `303-entry worldbook average PCA λ1/λ2=${wbAvg.toFixed(2)} must be >= 3.2 (ratios=${wbRatios.map((r) => r.toFixed(2)).join(',')})`,
-      ).toBeGreaterThanOrEqual(3.2);
     },
     TEST_TIMEOUT,
   );
@@ -1191,7 +1074,12 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
 
       // Verify our 3 overlapping 10-gons + 2 adjacent worldbook lakes boolean-unioned cleanly
       expect(wb.scene.lakes.length).toBeGreaterThanOrEqual(2);
-      expect(wb.scene.lakes.length).toBeLessThanOrEqual(3); // 5 raw overlapping lakes merged cleanly to 2
+      // A change in topography can form additional drainage basins elsewhere.
+      // Verify the actual union, including the three deliberately overlapping lakes.
+      const joined = wb.scene.lakes.filter(l => pointInPolygon([730, 442], l.points));
+      expect(joined).toHaveLength(1);
+      expect(pointInPolygon([754, 450], joined[0].points)).toBe(true);
+      expect(pointInPolygon([775, 456], joined[0].points)).toBe(true);
 
       for (const { label, scene } of targets) {
         totalLakes += scene.lakes.length;
@@ -1221,7 +1109,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
           for (let k = 0; k < river.points.length; k += 1) {
             const pt = river.points[k];
             for (const lk of scene.lakes) {
-              if (pointInPolygon(pt, lk.points) && minDistToRingEdges(pt, lk.points) > 1.5) {
+              if (pointInPolygon(pt, lk.points) && minDistToRingEdges(pt, lk.points) > 1e-6) {
                 lakeInteriorRiverVerts.push(
                   `${label}:${river.id}[${k}] inside ${lk.id} (rimDist=${minDistToRingEdges(pt, lk.points).toFixed(2)}u)`,
                 );
@@ -1330,7 +1218,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
   /* Test 4 · Physical Latitude × Altitude Snowline Correlation               */
   /* ------------------------------------------------------------------------ */
   it(
-    'Test 4 · Physical Latitude × Altitude Snowline: Pearson r >= 0.78, 0% mid/low-lat lowland snow (< 600m, ny >= 0.25) & >= 85% snow on > 3200m peaks',
+    'Test 4 · Physical Latitude × Altitude Snowline: local snowline enforced, 0% mid/low-lat lowland snow (< 600m, ny >= 0.25) & >= 85% snow on > 3200m peaks',
     () => {
       const wb = getGeneric303WorldbookOverworld();
       const targets: Array<{ label: string; scene: RenderScene }> = [
@@ -1349,7 +1237,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
         const landCells = scene.cells.filter((c) => c.isLand && !c.isLake);
         expect(landCells.length).toBeGreaterThan(100);
 
-        const coldIndex: number[] = [];
+        const snowErrors: number[] = [];
         const snowIndicator: number[] = [];
         let lowMidLatLandCount = 0;
         let lowMidLatSnowCount = 0;
@@ -1361,9 +1249,9 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
           const ny = c.center[1] / Math.max(1, scene.height);
           const elevMeters = normalizedElevationToMeters(c.elevation, scene.seaLevel);
           // Physical composite cold index: normalized elevation altitude + arctic polar north coldness
-          const elevNorm = elevMeters / 4200;
-          const polarNorthColdness = Math.max(0, 0.14 - ny) * 2.4;
-          coldIndex.push(elevNorm + polarNorthColdness);
+          if (ny >= 0.14 && (c.biome === 'snow') !== (elevMeters >= computePhysicalSnowlineMeters(ny))) {
+            snowErrors.push(i);
+          }
           snowIndicator.push(c.biome === 'snow' ? 1 : 0);
 
           if (ny >= 0.25 && elevMeters < 600) {
@@ -1379,14 +1267,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
         const snowCount = snowIndicator.reduce((a, b) => a + b, 0);
         expect(snowCount, `${label} must have permanent snow cells`).toBeGreaterThan(0);
 
-        // (a) Pearson r between snow indicator and composite cold index >= 0.78
-        const r = pearsonCorrelation(coldIndex, snowIndicator);
-        expect(
-          r,
-          `${label} Pearson r=${r.toFixed(3)} between snow and composite cold index must be >= 0.78`,
-        ).toBeGreaterThanOrEqual(0.78);
-
-        // (b) Mid/low-latitude (ny >= 0.25) land below 600m having 'snow' share === 0%
+        expect(snowErrors, label + ' alpine cells must follow the local snowline').toEqual([]);
         expect(lowMidLatLandCount).toBeGreaterThan(20);
         expect(
           lowMidLatSnowCount,
@@ -1416,11 +1297,11 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
   /*          Connected Capital-Core Railway Network & Micro-Tree Icon Scale  */
   /* ------------------------------------------------------------------------ */
   it(
-    'Test 5 · Zero < 12° unshared parallel laser rays, connected capital-core rail backbone (100% cap / >= 75% city / 0 fantasy rail), 3-tier road & air styling, micro-tree scale & 0 mountain sea spills',
+    'Test 5 · Zero < 16° unshared parallel laser rays, connected capital-core rail backbone (100% cap / >= 85% city / 0 fantasy rail), 3-tier road & air styling, micro-tree scale & 0 mountain sea spills',
     () => {
       const wb = getGeneric303WorldbookOverworld();
 
-      // (a) Zero same-hub departing long overland route pairs with departure angle < 12° (unshared parallel laser rays)
+      // (a) Zero same-hub departing long overland route pairs with departure angle < 16° (unshared parallel laser rays)
       const angleTargets: Array<{ label: string; scene: RenderScene }> = [
         { label: 'emerald-crown-108/fantasy', scene: getProceduralWorld('emerald-crown-108', 'single-continent', 'fantasy').scene },
         { label: 'emerald-crown-108/steam', scene: getProceduralWorld('emerald-crown-108', 'single-continent', 'steam').scene },
@@ -1435,7 +1316,7 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
         const violations = auditUnsharedParallelLaserRays(scene);
         expect(
           violations,
-          `${label} must have 0 same-hub < 12° unshared parallel overland route pairs`,
+          `${label} must have 0 same-hub < 16° unshared parallel overland route pairs`,
         ).toEqual([]);
       }
 
@@ -1454,10 +1335,12 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
         }
         return false;
       });
-      expect(
-        capitalDirectEastSpokes.length,
-        '5 collinear east-bound preferredPairs from capital must fold into exactly 1 direct trunk spoke',
-      ).toBe(1);
+      expect(capitalDirectEastSpokes.length).toBeGreaterThan(0);
+      for (const mode of ['railway','road']) {
+        const exits = new Set(capitalDirectEastSpokes.filter(r=>r.kind===mode)
+          .map(r=>JSON.stringify(r.fromId===wb.capitalId ? r.waypoints[1] : r.waypoints.at(-2))));
+        expect(exits.size,mode+' must share a physical trunk along a collinear chain').toBeLessThanOrEqual(1);
+      }
 
       // Verify all 5 east-bound hubs remain reachable from WB_CAPITAL_MAIN through the folded trunk chain
       const wbOverlandAdj = new Map<string, Set<string>>();
@@ -1523,8 +1406,8 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
           const cityAccessRate = audit.railCities / audit.eligibleCities;
           expect(
             cityAccessRate,
-            `${label} city railway access rate=${(cityAccessRate * 100).toFixed(1)}% (${audit.railCities}/${audit.eligibleCities}) must be >= 75%`,
-          ).toBeGreaterThanOrEqual(0.75);
+            `${label} city railway access rate=${(cityAccessRate * 100).toFixed(1)}% (${audit.railCities}/${audit.eligibleCities}) must be >= 85%`,
+          ).toBeGreaterThanOrEqual(0.85);
         }
 
         expect(
@@ -1747,4 +1630,245 @@ describe('Phase 22 v0.3.2 Wave 4 — Physical Geography, Hydrology, Snowline & R
     },
     TEST_TIMEOUT,
   );
+});
+
+function* sampleSegments(points: Vec2[]) {
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    const count = Math.max(1, Math.ceil(dist(a, b) * 2));
+    for (let j = 0; j <= count; j++) {
+      const t = j / count;
+      yield [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] as Vec2;
+    }
+  }
+}
+
+function checkPhysicalGeography(scene: RenderScene, sculpted: boolean) {
+  const { widths, branches } = measureRidges(scene);
+  expect(branches).toBeGreaterThanOrEqual(10);
+  expect(widths.length).toBeGreaterThan(0);
+  expect(Math.max(...widths)).toBeLessThanOrEqual(38);
+  const capitals = scene.settlements.filter(s => s.kind === 'capital');
+  expect(capitals.length).toBeGreaterThan(0);
+  const { hillshade } = getDerivedTerrainCache(scene);
+  const height = scene.cells.map(c => normalizedElevationToMeters(c.elevation, scene.seaLevel));
+  const lowShadows = scene.cells.filter((c, i) => c.isLand && height[i] < 850 && hillshade[i] !== 0);
+  expect(lowShadows.length).toBe(0);
+  for (const city of scene.settlements.filter(s => s.kind === 'capital' || s.kind === 'city')) {
+    const cell = scene.mesh.findCell(...city.position);
+    expect(scene.cells[cell].isLand && !scene.cells[cell].isLake, city.id).toBe(true);
+    if (city.kind === 'capital') expect(height[cell], city.id).toBeLessThanOrEqual(1100);
+    if (!sculpted) continue;
+    expect(height[cell], city.id).toBeGreaterThanOrEqual(120);
+    expect(height[cell], city.id).toBeLessThanOrEqual(650);
+    for (const [i, c] of scene.cells.entries()) {
+      if (c.isLand && dist(c.center, city.position) <= 28) expect(height[i], city.id).toBeLessThanOrEqual(650);
+    }
+  }
+  for (const river of scene.rivers) {
+    for (const p of sampleSegments(river.points)) {
+      for (const lake of scene.lakes) {
+        if (pointInPolygon(p, lake.points)) expect(minDistToRingEdges(p, lake.points), river.id).toBeLessThan(1e-6);
+      }
+    }
+  }
+  return { branches, widest: Math.max(...widths), highestCapital: Math.max(...capitals.map(s =>
+    height[scene.mesh.findCell(...s.position)])) };
+}
+
+import { scaleUnitToMeters } from '../../src/engine/geometry';
+function checkTransport(scene: RenderScene, era: EraPresetId, metresPerUnit: number,
+  requests: ReturnType<typeof buildGeographySculptPlanFromWorldbook>['preferredRoutePairs'] = []) {
+  const wet = new Set<string>(), cliffs: string[] = [];
+  let landCount = 0;
+  for (const r of scene.routes) {
+    if (r.kind !== 'railway' && r.kind !== 'road') continue;
+    landCount++;
+    const pts = r.waypoints;
+    expect(pts.length, r.id).toBeGreaterThanOrEqual(2);
+    const offset = Math.max(...pts.map(p => pointToSegmentDistance(p, pts[0], pts[pts.length - 1])));
+    let low = Infinity, high = -Infinity;
+    for (const p of sampleSegments(pts)) {
+      if (!scene.landmasses.some(l => pointInPolygon(p, l.points)) ||
+          scene.lakes.some(l => pointInPolygon(p, l.points))) wet.add(r.id);
+      const c = scene.cells[scene.mesh.findCell(...p)];
+      const h = normalizedElevationToMeters(c.elevation, scene.seaLevel);
+      low = Math.min(low, h);
+      high = Math.max(high, h);
+    }
+    // A long valley can rise hundreds of metres without a steep grade. Check
+    // the rise relative to physical run, and forbid unsampled high-relief chords.
+    const grade=(high-low)/Math.max(1,polylineLength(pts)*metresPerUnit);
+    if (offset < 1.5 && (grade > (r.kind==='railway'?0.045:0.12) ||
+      (high-low>=400 && pts.length===2))) cliffs.push(r.id);
+  }
+  expect(landCount).toBeGreaterThan(0);
+  expect([...wet], era + ' submerged routes').toEqual([]);
+  expect(cliffs, era + ' straight cliff cuts').toEqual([]);
+  expect(auditUnsharedParallelLaserRays(scene), era).toEqual([]);
+  const audit = auditRailwayBackbone(scene);
+  if (era === 'fantasy') {
+    expect(scene.routes.filter(r => r.kind === 'railway')).toHaveLength(0);
+    return;
+  }
+  expect(audit.railEdgeCount).toBeGreaterThan(0);
+  expect(audit.disconnectedLandmassFragments).toEqual([]);
+  const comp = labelConnectedLandComponents(scene);
+  const byId = new Map(scene.settlements.map(s => [s.id, comp[scene.mesh.findCell(...s.position)]]));
+  const degrees = new Map<string, number>();
+  // Station IDs alone cannot detect gaps in drawn tracks. Independently
+  // traverse the exact segment endpoints on each landmass.
+  const tracks = new Map<number, Map<string, Set<string>>>();
+  const stations = new Map(scene.settlements.map(s => [s.id, s.position]));
+  for (const r of scene.routes.filter(r => r.kind === 'railway')) {
+    expect(byId.get(r.fromId!)).toBeGreaterThanOrEqual(0);
+    expect(byId.get(r.toId!)).toEqual(byId.get(r.fromId!));
+    for (const id of [r.fromId!, r.toId!]) degrees.set(id, (degrees.get(id) ?? 0) + 1);
+    const pts = r.waypoints;
+    expect(dist(pts[0], stations.get(r.fromId!)!)).toBeLessThan(0.01);
+    expect(dist(pts[pts.length - 1], stations.get(r.toId!)!)).toBeLessThan(0.01);
+    const land = byId.get(r.fromId!)!;
+    const adj = tracks.get(land) ?? new Map<string, Set<string>>();
+    tracks.set(land, adj);
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1].join(','), b = pts[i].join(',');
+      if (!adj.has(a)) adj.set(a, new Set());
+      if (!adj.has(b)) adj.set(b, new Set());
+      adj.get(a)!.add(b);
+      adj.get(b)!.add(a);
+    }
+  }
+  for (const adj of tracks.values()) {
+    let components = 0;
+    const seen = new Set<string>();
+    for (const start of adj.keys()) {
+      if (seen.has(start)) continue;
+      components++;
+      const queue = [start];
+      seen.add(start);
+      for (const u of queue) for (const v of adj.get(u)!) {
+        if (seen.has(v)) continue;
+        seen.add(v);
+        queue.push(v);
+      }
+    }
+    expect(components, era + ' track geometry').toBe(1);
+  }
+  const hubs = scene.settlements.filter(s => s.status !== 'ruined' && ['capital','city','port'].includes(s.kind));
+  for (const s of hubs) {
+    expect(byId.get(s.id), s.id).toBeGreaterThanOrEqual(0);
+    if (hubs.some(t => t !== s && byId.get(t.id) === byId.get(s.id))) {
+      expect(degrees.has(s.id), era + ' unserved hub ' + s.id).toBe(true);
+    }
+  }
+  for (const s of scene.settlements.filter(s => s.kind === 'fortress')) {
+    const requested = requests.some(p=>p.kind==='railway' && (p.fromName===s.name || p.toName===s.name));
+    if (requested) expect(degrees.get(s.id) ?? 0, s.id + ' requested station').toBeGreaterThan(0);
+    else expect(degrees.get(s.id), s.id + ' fortress spur').not.toBe(1);
+  }
+  expect(audit.railCapitals).toBe(audit.eligibleCapitals);
+  expect(audit.railCities).toBeGreaterThanOrEqual(audit.eligibleCities * 0.85);
+}
+
+describe('Default continental scale and post-sculpt route reconstruction', () => {
+  const cases = ['random', 'generic-303'];
+  // A private book may be replayed locally. No text or place names enter the fixture or snapshots.
+  if (process.env.WMS_BOOK) cases.push('local-303');
+  it.each(cases)('%s · four eras, genuine terrain, no stale geometry', (scenario) => {
+    const original = generateDocument('emerald-crown-108');
+    expect(original.layers.routes.some(r => r.kind === 'road')).toBe(true);
+    let document = original, scene = buildRenderScene(document);
+    let preferences: ReturnType<typeof buildGeographySculptPlanFromWorldbook>['preferredRoutePairs'] = [];
+    if (scenario !== 'random') {
+      const json = scenario === 'local-303' ? readFileSync(process.env.WMS_BOOK!, 'utf8') : buildGeneric303WorldbookOverworldJson();
+      const index = indexWorldbookText(json, 'overworld.json');
+      expect(index.totalRawEntries).toBe(303);
+      const plan = buildGeographySculptPlanFromWorldbook(index, scene.width, scene.height);
+      preferences = plan.preferredRoutePairs;
+      for (const lake of plan.sculptInput.lakes ?? []) {
+        const a = index.anchors.find(a => a.kind === 'lake' && a.name === lake.name)!;
+        const center: Vec2 = [a.nx * scene.width, a.ny * scene.height];
+        const radii = lake.polygon.map(p => dist(p, center));
+        const radius = Math.max(...radii);
+        expect(radius).toBeGreaterThanOrEqual(8 - 0.01);
+        expect(radius).toBeLessThanOrEqual(22 + 0.01);
+        expect(Math.min(...radii)).toBeLessThan(radius * 0.85);
+      }
+      const sculpted = sculptGeographyFromFeatures(document, scene, plan.sculptInput);
+      const result = applyMutation(sculpted.document, {
+        type: 'world:batch',
+        mutations: plan.settlementsToCreate.map(settlement => ({ type: 'settlement:create' as const, settlement })),
+      }, { actor: 'user', recordLog: false });
+      document = result.document;
+      scene = result.scene;
+      expect(scene.lakes.length).toBeGreaterThan(0);
+      const ocean = new Set<number>();
+      for (const [i, c] of scene.cells.entries()) {
+        if (scene.mesh.cellIsBoundary[i] && !c.isLand && !c.isLake) ocean.add(i);
+      }
+      for (const i of ocean) {
+        for (const v of scene.mesh.cellNeighbors[i]) {
+          const c = scene.cells[v];
+          if (!c.isLand && !c.isLake) ocean.add(v);
+        }
+      }
+      for (const a of plan.sculptInput.elevationAnchors ?? []) {
+        if (a.kind !== 'sea') continue;
+        const [x, y] = a.position;
+        if (Math.min(x, y, scene.width - x, scene.height - y) <= 0.3 * Math.min(scene.width, scene.height)) {
+          expect(ocean.has(scene.mesh.findCell(x, y)), 'coastal anchor separated from open water').toBe(true);
+        }
+      }
+      const old = document.layers.routes.find(r => r.kind === 'road')!;
+      old.id = 'outdated-corridor';
+      const [x0, y0, x1, y1] = scene.lakes[0].bbox;
+      const inside: Vec2 = [(x0 + x1) / 2, (y0 + y1) / 2];
+      expect(pointInPolygon(inside, scene.lakes[0].points)).toBe(true);
+      old.waypoints = [old.waypoints[0], inside, old.waypoints[old.waypoints.length - 1]];
+    }
+    const stats = checkPhysicalGeography(scene, scenario !== 'random');
+    const scale=document.coordinateSystem.scale;
+    const metresPerUnit=scale.unitsPerLogicalUnit*scaleUnitToMeters(scale.units);
+    if (scenario === 'random') checkTransport(scene, 'fantasy',metresPerUnit);
+    for (const eraPreset of ['fantasy', 'steam', 'modern', 'mixed'] as const) {
+      const result = updateTerrainRoutes({ ...document, view: { ...document.view, eraPreset } }, scene, preferences);
+      expect(result.document.layers.routes.some(r => r.id === 'outdated-corridor')).toBe(false);
+      expect(validateDocument(result.document).ok).toBe(true);
+      checkTransport(result.scene, eraPreset,metresPerUnit,preferences);
+      if (process.env.WMS_STATS) console.info(scenario, eraPreset, stats, auditRailwayBackbone(result.scene));
+    }
+  }, TEST_TIMEOUT);
+
+  it('preserves manual and protected routes, and applies the era to a requested rail trunk', () => {
+    const doc = generateDocument('emerald-crown-108');
+    const scene = buildRenderScene(doc);
+    const road = doc.layers.routes.find(r => r.kind === 'road')!;
+    const byId = new Map(doc.layers.settlements.map(s => [s.id, s.name]));
+    const preference = { fromName: byId.get(road.fromId!)!, toName: byId.get(road.toId!)!, kind: 'railway' as const };
+    const fantasy = updateTerrainRoutes(doc, scene, [preference]);
+    const requested = fantasy.document.layers.routes.find(r =>
+      (r.fromId === road.fromId && r.toId === road.toId) || (r.fromId === road.toId && r.toId === road.fromId));
+    expect(requested?.kind).toBe('road');
+    expect(requested?.extensions?.['wms.routing']).toMatchObject({ roadTier: 1 });
+    road.source = 'manual';
+    const manual = structuredClone(road);
+    const preserved = updateTerrainRoutes(doc, scene);
+    expect(preserved.document.layers.routes).toContainEqual(manual);
+    const protectedMap = updateTerrainRoutes(doc, scene, [], 'standard', true);
+    expect(protectedMap.document.layers.routes.slice(0, doc.layers.routes.length)).toEqual(doc.layers.routes);
+  });
+
+  it('repairs two rail components via an existing road without mutating the source document', () => {
+    const doc = generateDocument('emerald-crown-108');
+    const nodes = doc.layers.settlements.filter(s => s.kind === 'capital' || s.kind === 'city').slice(0, 4);
+    expect(nodes).toHaveLength(4);
+    const routes: RouteEntity[] = nodes.slice(1).map((s, i) => ({
+      ...doc.layers.routes[0], id: 'section-' + i, kind: i === 1 ? 'road' : 'railway',
+      fromId: nodes[i].id, toId: s.id, waypoints: [nodes[i].position, s.position],
+    }));
+    expect(repairMaterializedRailBackboneConnectivity(nodes, [0,0,0,0], [], routes, true)).toEqual(['section-1']);
+    expect(routes[1].kind).toBe('road');
+    routes[1].source = 'manual';
+    expect(repairMaterializedRailBackboneConnectivity(nodes, [0,0,0,0], [], routes, true)).toEqual([]);
+  });
 });

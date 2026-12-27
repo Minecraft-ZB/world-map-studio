@@ -1542,7 +1542,7 @@ function removeCollinearInEditWindow(
  * - Returns `null` ONLY if an unexpected topological/numerical validation fails,
  *   allowing the caller to fall back cleanly to the local rasterizer.
  */
-function exactVectorBooleanPolygons(
+export function exactVectorBooleanPolygons(
   subjectPolys: readonly Vec2[][][],
   clipPolys: readonly Vec2[][][],
   op: 'union' | 'difference',

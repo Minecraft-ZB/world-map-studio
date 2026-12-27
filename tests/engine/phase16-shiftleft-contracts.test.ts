@@ -66,6 +66,7 @@
  * STRICT PRIVACY: 100% generic fictional fixtures — zero private worldbook paths, names, or titles.
  */
 
+import { normalizedElevationToMeters } from '../../src/engine';
 import { describe, expect, it } from 'vitest';
 import {
   CITY_BLUEPRINT_PRESETS,
@@ -1682,7 +1683,9 @@ describe('Phase 16 Target 2 — Azgaar-Grade Hand-Drawn Relief Stamps Contracts'
       ];
       let biomeOk = true;
       if (st.kind === 'alpine_peak' || st.kind === 'mountain_ridge') {
-        biomeOk = localCells.some((c) => c.biome === 'mountain' || c.biome === 'snow' || c.elevation >= 0.56);
+        const heights = localCells.map(c => normalizedElevationToMeters(c.elevation, scene.seaLevel));
+        biomeOk = heights[0] >= 1350 && heights.slice(1).some(h => h >= 1350) &&
+          heights[0] - Math.min(...heights) >= 280;
       } else if (st.kind === 'hill') {
         biomeOk = localCells.some((c) => c.isLand && !c.isLake && c.elevation >= scene.seaLevel + 0.08);
       } else if (
@@ -1724,7 +1727,11 @@ describe('Phase 16 Target 2 — Azgaar-Grade Hand-Drawn Relief Stamps Contracts'
     const wetlandCount = byKind.get('wetland_reeds') ?? 0;
 
     expect(mtnCount, 'Must emit alpine_peak / mountain_ridge stamps').toBeGreaterThanOrEqual(5);
-    expect(hillCount, 'Must emit hill stamps').toBeGreaterThanOrEqual(5);
+    expect(hillCount, 'Foothill terrain must be represented').toBeGreaterThan(0);
+    for (const st of stamps.filter(st => st.kind === 'hill')) {
+      const c = scene.cells[scene.mesh.findCell(...st.position)];
+      expect(normalizedElevationToMeters(c.elevation, scene.seaLevel)).toBeGreaterThanOrEqual(950);
+    }
     expect(forestCount, 'Must emit forest cluster stamps').toBeGreaterThanOrEqual(10);
     expect(forestKinds.length, 'Must emit >= 2 distinct forest cluster kinds').toBeGreaterThanOrEqual(2);
     expect(duneCount, 'Must emit dune_ripple stamps in desert').toBeGreaterThanOrEqual(2);

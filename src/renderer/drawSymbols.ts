@@ -5,6 +5,7 @@
  * Deterministic geometry helpers are shared between Canvas 2D and Headless SVG export.
  */
 
+import { airportSymbol } from './airportSymbol';
 import type {
   AnnotationEntity,
   BathymetryContourLevel,
@@ -693,7 +694,8 @@ export function buildStarPolygon(
  */
 export function resolveAnnotationBadgeKind(
   annotation: AnnotationEntity,
-): 'pin' | 'label' | 'warning' | 'battle' | 'area' | 'note' {
+): 'pin' | 'label' | 'warning' | 'battle' | 'area' | 'note' | 'airport' {
+  if (annotation.extensions?.['wms.planRef']?.kind==='airport') return 'airport';
   const iconHint = (
     annotation.style?.icon ??
     annotation.style?.badge ??
@@ -1592,6 +1594,16 @@ export function drawAnnotationMarker(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  if (badge==='airport') {
+    for(const {points,fill,outline} of airportSymbol(annotation.position,annotation.polygon,scaleComp,Number(annotation.extensions?.['wms.planRef']?.runways))){
+      ctx.beginPath();ctx.moveTo(...points[0]);
+      for(const p of points.slice(1))ctx.lineTo(...p);
+      ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+      if(outline){ctx.strokeStyle=outline;ctx.lineWidth=1.2*scaleComp;ctx.stroke();}
+    }
+    ctx.restore();
+    return;
+  }
   if (badge === 'area' && annotation.polygon && annotation.polygon.length >= 3) {
     ctx.beginPath();
     annotation.polygon.forEach((pt, idx) => {

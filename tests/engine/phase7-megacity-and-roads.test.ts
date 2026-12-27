@@ -357,7 +357,7 @@ function makeOpenAiTextOkResponse(content: string): Response {
 /* -------------------------------------------------------------------------- */
 
 describe('Phase 7 ①: 5 distinct city morphologies & deterministic same-seed parity', () => {
-  it('generates structurally distinct layouts for all 5 morphologies with 100% same-seed determinism', () => {
+  it('generates structurally distinct layouts for all 9 morphologies with 100% same-seed determinism', () => {
     clearEngineCaches();
     expect(ALL_CITY_MORPHOLOGIES).toEqual([
       'organic_medieval',
@@ -365,6 +365,10 @@ describe('Phase 7 ①: 5 distinct city morphologies & deterministic same-seed pa
       'river_metropolis',
       'crescent_harbor',
       'canal_venice',
+      'haussmann_baroque',
+      'japanese_castletown',
+      'soviet_mikrorayon',
+      'modern_metropolis',
     ]);
 
     const anchors = makeFourGateAnchors(1600, 1000);
@@ -392,12 +396,35 @@ describe('Phase 7 ①: 5 distinct city morphologies & deterministic same-seed pa
       ],
     };
 
+    const makeWave7MorphBp = (
+      morphology: (typeof ALL_CITY_MORPHOLOGIES)[number],
+      title: string,
+      wallRings: 0 | 1 | 2 | 3 = 0,
+      waterFeatureMode: CityBlueprintSpec['waterFeatureMode'] = 'none',
+    ): CityBlueprintSpec => ({
+      title,
+      settlementKind: 'capital',
+      stackMode: 'single',
+      morphology,
+      wallRings,
+      waterFeatureMode,
+      cityScale: 'grand_city',
+      prosperity: 'bustling',
+      tiers: [{ id: 'floor-1f', zIndex: 0, label: '1F', shortCode: '1F', role: 'outer', radiusRatio: 1.0 }],
+      landmarks: [],
+      namedStreets: [],
+    });
+
     const blueprintsByMorphology: Record<(typeof ALL_CITY_MORPHOLOGIES)[number], CityBlueprintSpec> = {
       organic_medieval: presetById.get('triple-ring-imperial-metropolis')!,
       imperial_grid: presetById.get('eastern-imperial-grid-capital')!,
       river_metropolis: riverMetropolisBp,
       crescent_harbor: presetById.get('crescent-harbor-trade-port')!,
       canal_venice: presetById.get('river-island-canal-venice')!,
+      haussmann_baroque: makeWave7MorphBp('haussmann_baroque', '奥斯曼星环都城', 0, 'none'),
+      japanese_castletown: makeWave7MorphBp('japanese_castletown', '日本城下町', 2, 'moat_ring'),
+      soviet_mikrorayon: makeWave7MorphBp('soviet_mikrorayon', '苏联微区城', 0, 'none'),
+      modern_metropolis: makeWave7MorphBp('modern_metropolis', '现代都会', 0, 'none'),
     };
 
     const layouts: Record<string, StreetLayoutScene> = {};
@@ -1315,11 +1342,13 @@ describe('Phase 7 ⑧: World overworld dense planar-clean roads & AI road comple
     for (const r of allRoutes) {
       if (r.kind !== 'road' && r.kind !== 'railway') continue;
       const wps = r.waypoints ?? [];
-      const pA = (r.fromId ? posById.get(r.fromId) : undefined) ?? wps[0];
-      const pB =
-        (r.toId ? posById.get(r.toId) : undefined) ??
-        (wps.length > 0 ? wps[wps.length - 1] : undefined);
-      if (pA && pB) landSegs.push([pA, pB]);
+      if (wps.length >= 2) {
+        for (let k = 1; k < wps.length; k++) landSegs.push([wps[k - 1], wps[k]]);
+      } else {
+        const a = r.fromId && posById.get(r.fromId);
+        const b = r.toId && posById.get(r.toId);
+        if (a && b) landSegs.push([a, b]);
+      }
     }
     let crossings = 0;
     for (let i = 0; i < landSegs.length; i += 1) {
@@ -1405,7 +1434,7 @@ describe('Phase 7 ⑧: World overworld dense planar-clean roads & AI road comple
     // Construct a large 28+ settlement world with 0 initial routes
     const baseWorld = generateDocument('p7-smart-road-large-01', {
       template: 'single-continent',
-      cellCount: 1600,
+      cellCount: 3000,
       realmCount: 8,
       settlementDensity: 1.0,
       roadDensity: 'sparse',
@@ -1485,11 +1514,11 @@ describe('Phase 7 ⑧: World overworld dense planar-clean roads & AI road comple
     expect(addedDense).toBeGreaterThan(0);
     expect(addedDenseRepeat).toBe(0);
 
-    // Strictly zero duplicate settlement pairs
+    // One physical link per mode for an unordered pair.
     const pairKeys = new Set<string>();
     for (const r of workingDoc.layers.routes) {
       if (r.fromId && r.toId) {
-        const key = r.fromId < r.toId ? `${r.fromId}::${r.toId}` : `${r.toId}::${r.fromId}`;
+        const key = [r.kind, ...[r.fromId, r.toId].sort()].join('::');
         expect(pairKeys.has(key), `duplicate route pair detected: ${key}`).toBe(false);
         pairKeys.add(key);
       }

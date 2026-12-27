@@ -181,6 +181,31 @@ function nearestPointOnCoastlines(
   return best;
 }
 
+/** A smoothed shoreline may fall in an uphill cell. Follow the first
+ * reachable shoreline without extending a river into the lake interior. */
+function downhillLakeMouth(
+  from: Vec2,
+  lake: RenderedCoastline | null | undefined,
+  lakes: readonly RenderedCoastline[],
+  maxDistance: number,
+  downhill: (p: Vec2) => boolean,
+): Vec2 | null {
+  if (!lake) return null;
+  const nearest = nearestPointOnClosedRing(from, lake.points);
+  if (!nearest || nearest.dist > maxDistance) return null;
+  let best: Vec2 | null = null;
+  for (const p of [nearest.pt, ...lake.points]) {
+    if (dist(p, from) > maxDistance) continue;
+    const hit = findFirstCoastlineCrossing(from, p, lakes);
+    const q = hit?.pt ?? p;
+    if (!downhill(q)) continue;
+    best = q;
+    maxDistance = dist(q, from);
+    if (maxDistance <= nearest.dist + 1e-6) break;
+  }
+  return best;
+}
+
 function isPointInsideAnyCoastline(
   pt: Vec2,
   rings: readonly RenderedCoastline[],
@@ -317,7 +342,7 @@ export function getOrBuildHydroCoreStage(
   const customGeo = extractCustomGeographyFromDoc(doc);
   const customLakesSig = fingerprintCustomLakes(customGeo?.lakes);
   const customRiversSig = fingerprintCustomRivers(customGeo?.rivers);
-  const coreKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${elevOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
+  const coreKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${params.hydrologyModel ?? "classic"}|${elevOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
 
   if (!skipHydrology) {
     const cached = hydroCoreCache.get(coreKey);
@@ -329,6 +354,7 @@ export function getOrBuildHydroCoreStage(
     seed,
     safeTemplate,
     params.roughness,
+    params.seaLevel,
   );
   const n = mesh.cellCount;
   const seaLevel = clamp01(params.seaLevel);
@@ -500,28 +526,53 @@ export function getOrBuildHydroCoreStage(
     }
   }
 
-  // Shallow sea detection: ocean cells within 2 hops of land (or high seafloor)
+  // Keep historical worlds stable. Measure shelves in map units on new relief maps.
+  const relief = params.hydrologyModel === 'relief';
   const isShallow = new Uint8Array(n);
-  const waterDistFromLand = new Int32Array(n).fill(999);
-  qHead = 0;
-  qTail = 0;
-  for (let i = 0; i < n; i++) {
-    if (isLand[i] === 1) {
-      waterDistFromLand[i] = 0;
-      queue[qTail++] = i;
+  if (relief && !skipHydrology) {
+    // A nine-bucket query around each ocean cell avoids a mesh-resolution hop cap.
+    const radius = Math.max(46, Math.min(width, height) * 0.085);
+    const stride = Math.ceil(width / radius) + 3;
+    const key = (i: number) => Math.floor(mesh.points[i*2] / radius) + stride * Math.floor(mesh.points[i*2+1] / radius);
+    const coasts = new Map<number, number[]>();
+    for (let i=0; i<n; i++) {
+      if (!isLand[i] || !mesh.cellNeighbors[i].some(id => isOcean[id] === 1)) continue;
+      const k = key(i), bucket = coasts.get(k);
+      if (bucket) bucket.push(i); else coasts.set(k, [i]);
     }
-  }
-  while (qHead < qTail) {
-    const u = queue[qHead++];
-    const d = waterDistFromLand[u];
-    if (d >= 2) continue;
-    const nbs = mesh.cellNeighbors[u];
-    for (let j = 0; j < nbs.length; j++) {
-      const nb = nbs[j];
-      if (isOcean[nb] === 1 && waterDistFromLand[nb] > d + 1) {
-        waterDistFromLand[nb] = d + 1;
-        isShallow[nb] = 1;
-        queue[qTail++] = nb;
+    for (let i=0; i<n; i++) {
+      if (!isOcean[i]) continue;
+      const k = key(i);
+      for (let dy=-1; dy<=1 && !isShallow[i]; dy++) for (let dx=-1; dx<=1; dx++) {
+        if (coasts.get(k + dy*stride + dx)?.some(j =>
+          (mesh.points[2*i]-mesh.points[2*j])**2 + (mesh.points[2*i+1]-mesh.points[2*j+1])**2 <= radius*radius)) {
+          isShallow[i] = 1;
+          break;
+        }
+      }
+    }
+  } else {
+    const waterDistFromLand = new Int32Array(n).fill(999);
+    qHead = 0;
+    qTail = 0;
+    for (let i = 0; i < n; i++) {
+      if (isLand[i] === 1) {
+        waterDistFromLand[i] = 0;
+        queue[qTail++] = i;
+      }
+    }
+    while (qHead < qTail) {
+      const u = queue[qHead++];
+      const d = waterDistFromLand[u];
+      if (d >= 2) continue;
+      const nbs = mesh.cellNeighbors[u];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (isOcean[nb] === 1 && waterDistFromLand[nb] > d + 1) {
+          waterDistFromLand[nb] = d + 1;
+          isShallow[nb] = 1;
+          queue[qTail++] = nb;
+        }
       }
     }
   }
@@ -707,9 +758,11 @@ export function getOrBuildHydroCoreStage(
       temperature[i] = clamp01(latTemp - altLapse + climNoise * 0.04);
 
       // Coastal moisture decay + climate variation
-      const coastFactor = Math.exp(-distFromWater[i] * 0.15);
+      const coastFactor = Math.exp(-distFromWater[i] * (relief ? 0.14 : 0.15));
+      const windward = clamp01(0.55 + (0.5 - nx) * 0.65);
       moisture[i] = clamp01(
-        globalMoisture * 0.68 + coastFactor * 0.34 + climNoise * 0.16 - aboveSea * 0.14,
+        relief ? globalMoisture * 0.62 + coastFactor * 0.26 + climNoise * 0.16 + aboveSea * (0.16 + windward * 0.22)
+          : globalMoisture * 0.68 + coastFactor * 0.34 + climNoise * 0.16 - aboveSea * 0.14,
       );
 
       if (isLand[i] === 1) {
@@ -721,7 +774,9 @@ export function getOrBuildHydroCoreStage(
     landIndices.sort((a, b) => filledElevation[b] - filledElevation[a]);
     for (let k = 0; k < landIndices.length; k++) {
       const cid = landIndices[k];
-      flux[cid] += 0.45 + moisture[cid] * 0.9;
+      const altitude = relief && seaLevel < 0.99 ? (elevation[cid] - seaLevel) / (1 - seaLevel) : 0;
+      const recharge = altitude >= 0.42 ? 0.9 + altitude * 1.45 : 0;
+      flux[cid] += 0.45 + moisture[cid] * 0.9 + recharge;
       const target = downhill[cid];
       if (target >= 0) {
         flux[target] += flux[cid];
@@ -1534,7 +1589,7 @@ export function getOrBuildHydroCoreStage(
       }
 
       // Guard vertex 0 against starting deep inside any lake
-      while (startIdx < monoPts.length && isPointDeepInsideAnyLake(monoPts[startIdx], lakes, 0.8)) {
+      while (startIdx < monoPts.length && isPointDeepInsideAnyLake(monoPts[startIdx], lakes, 1e-6)) {
         startIdx += 1;
       }
       if (startIdx >= monoPts.length) return null;
@@ -1554,25 +1609,11 @@ export function getOrBuildHydroCoreStage(
           const hitLake = findFirstCoastlineCrossing(prev, cur, lakes, ignoreLakeId);
           const curInLake = isPointInsideAnyCoastline(cur, lakes, ignoreLakeId);
           if (hitLake || curInLake) {
-            let mouthPt: Vec2 = hitLake ? hitLake.pt : cur;
-            // If curInLake without hitLake, project onto lake boundary so we stay flush at shoreline
-            if (!hitLake && curInLake && minDistToClosedRingEdges(cur, curInLake.points) > 0.6) {
-              const nearEdge = nearestPointOnClosedRing(prev, curInLake.points);
-              if (nearEdge) mouthPt = nearEdge.pt;
-            }
-            if (sampleRiverMeters(mouthPt) > lastMeters) {
-              const dx = cur[0] - mouthPt[0];
-              const dy = cur[1] - mouthPt[1];
-              const dLen = Math.hypot(dx, dy);
-              if (dLen > 1e-4) {
-                const step = Math.min(0.25, dLen);
-                mouthPt = [mouthPt[0] + (dx / dLen) * step, mouthPt[1] + (dy / dLen) * step];
-              }
-            }
-            if (
-              sampleRiverMeters(mouthPt) <= lastMeters &&
-              !isPointDeepInsideAnyLake(mouthPt, lakes, 1.0)
-            ) {
+            const lake = curInLake ?? lakes.find(l => l.id === hitLake?.id);
+            const mouthPt = hitLake && sampleRiverMeters(hitLake.pt) <= lastMeters
+              ? hitLake.pt
+              : downhillLakeMouth(prev, lake, lakes, 38, p => sampleRiverMeters(p) <= lastMeters);
+            if (mouthPt) {
               const mk = roundPtKey(mouthPt);
               if (!clippedKeys.has(mk)) {
                 clippedKeys.add(mk);
@@ -1667,28 +1708,14 @@ export function getOrBuildHydroCoreStage(
           }
         } else if (sinkKind === 'lake' && plan.sinkLakeIdx >= 0) {
           const targetLk = lakes[plan.sinkLakeIdx];
-          const nearRim = targetLk ? nearestPointOnClosedRing(tailPt, targetLk.points) : null;
-          if (nearRim && nearRim.dist <= 38) {
-            let rimPt = nearRim.pt;
-            if (sampleRiverMeters(rimPt) > lastMeters) {
-              const dx = rimPt[0] - tailPt[0];
-              const dy = rimPt[1] - tailPt[1];
-              const dLen = Math.hypot(dx, dy);
-              if (dLen > 1e-4) {
-                rimPt = [rimPt[0] + (dx / dLen) * 0.25, rimPt[1] + (dy / dLen) * 0.25];
-              }
+          const rimPt = downhillLakeMouth(tailPt, targetLk, lakes, 38, p => sampleRiverMeters(p) <= lastMeters);
+          if (rimPt) {
+            const ck = roundPtKey(rimPt);
+            if (!clippedKeys.has(ck)) {
+              clippedKeys.add(ck);
+              clipped.push(rimPt);
             }
-            if (
-              sampleRiverMeters(rimPt) <= lastMeters &&
-              !isPointDeepInsideAnyLake(rimPt, lakes, 1.0)
-            ) {
-              const ck = roundPtKey(rimPt);
-              if (!clippedKeys.has(ck)) {
-                clippedKeys.add(ck);
-                clipped.push(rimPt);
-              }
-              actualSink = 'lake';
-            }
+            actualSink = 'lake';
           }
         } else if ((sinkKind === 'trunk' || sinkKind === 'custom_trunk') && snappedTrunkVertex) {
           if (dist(tailPt, snappedTrunkVertex) <= 0.5) {
@@ -1923,7 +1950,7 @@ export function getOrBuildHydrologyStage(
   const customGeo = extractCustomGeographyFromDoc(doc);
   const customLakesSig = fingerprintCustomLakes(customGeo?.lakes);
   const customRiversSig = fingerprintCustomRivers(customGeo?.rivers);
-  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
+  const hydroKey = `${seed}|${width}|${height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${params.hydrologyModel ?? "classic"}|${cellOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
 
   if (!skipHydrology) {
     const cached = hydroCache.get(hydroKey);
@@ -1957,7 +1984,7 @@ export function getOrBuildHydrologyStage(
     if (ov?.biome !== undefined) {
       // Guard warm/mid-latitude lowlands (< 600m, ny >= 0.22) from stale lowland 'snow' stamps
       if (
-        ov.biome === 'snow' &&
+        ov.biome === 'snow' && !ov.regionalIce &&
         isLand[i] === 1 &&
         isLake[i] === 0 &&
         ny >= 0.22 &&
@@ -2572,9 +2599,7 @@ export function traceDownhillRiversFromElevation(
           const hitLake = findFirstCoastlineCrossing(prevPt, pt, lakeCoastlines);
           const curInLake = isPointInsideAnyCoastline(pt, lakeCoastlines);
           if (hitLake || curInLake) {
-            const mouthPt: Vec2 = hitLake
-              ? [Math.round(hitLake.pt[0] * 100) / 100, Math.round(hitLake.pt[1] * 100) / 100]
-              : pt;
+            const mouthPt = hitLake?.pt ?? pt;
             const mCid = mesh.findCell(mouthPt[0], mouthPt[1]);
             if (
               mCid >= 0 &&
@@ -2644,6 +2669,12 @@ export function traceDownhillRiversFromElevation(
           if (sCid >= 0 && targetElev[sCid] <= lastE && !findFirstCoastlineCrossing(lastPt, snappedTrunkPt, lakeCoastlines)) {
             validated.push(snappedTrunkPt);
           }
+        } else if (sinkKind === 'lake' && lakeCoastlines.length) {
+          const sink = mesh.cellCenters[chain[chain.length - 1]];
+          const lake = isPointInsideAnyCoastline(sink, lakeCoastlines);
+          const mouth = downhillLakeMouth(lastPt, lake, lakeCoastlines, 2 * Math.sqrt(width * height / n),
+            p => targetElev[mesh.findCell(...p)] <= lastE);
+          if (mouth && dist(lastPt, mouth) > 1e-6) validated.push(mouth);
         } else if (sinkKind === 'ocean' && landmasses.length > 0 && isPointInsideAnyCoastline(lastPt, landmasses)) {
           const nearCoast = nearestPointOnCoastlines(lastPt, landmasses);
           if (nearCoast && nearCoast.dist > 0.5 && nearCoast.dist <= 38) {

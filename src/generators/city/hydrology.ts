@@ -1,3 +1,4 @@
+import {surveyedWater} from './surveyQuays';
 /**
  * World Map Studio — Organic City Engine: Step 1 — Water, Islands, Harbor Piers, Through-Rivers & Canal Networks
  * (`src/generators/city/hydrology.ts`)
@@ -536,7 +537,18 @@ export function buildThroughRiverWater(
   const wPhase1 = rng.range(-0.32, 0.32);
   const wPhase2 = rng.range(0, Math.PI * 2);
 
-  if (riverAnchors.length >= 1) {
+  const bend=config.blueprint?.spatialPlan?.riverBend;
+  if(!riverAnchors.length && bend && mode==='through_river') {
+    // A river skirting two flanks does not bisect the centre. Mirror a
+    // north-to-west bend according to the sides named in the survey.
+    for(let i=0;i<=samples;i++){
+      const t=i/samples, s=1-t;
+      const x=0.82*s*s*s+3*0.91*s*s*t+3*0.94*s*t*t-0.02*t*t*t;
+      const y=-0.02*s*s*s+3*0.71*s*s*t+3*0.91*s*t*t+0.82*t*t*t;
+      centerline.push([width*(bend[1]==='e'?x:1-x),height*(bend[0]==='s'?y:1-y)]);
+      halfWidths.push(baseHalfW*(1+0.12*Math.sin(t*10+wPhase1)));
+    }
+  } else if (riverAnchors.length >= 1) {
     // Align river upstream/downstream centerline endpoints directly to incoming parent river anchors (<= 20° error!)
     const mapCx = width * 0.5;
     const mapCy = height * 0.5;
@@ -1462,6 +1474,9 @@ export function buildWaterStep(
   anchors: readonly BoundaryAnchor[],
   rng: Prng,
 ): WaterBuildResult {
+  if(config.survey){
+    return surveyedWater(width,height,config.survey.water,config.eraPreset!=='modern');
+  }
   if (config.waterFeatureMode === 'coastal_harbor' || config.morphology === 'crescent_harbor') {
     return buildHarborWater(
       width,

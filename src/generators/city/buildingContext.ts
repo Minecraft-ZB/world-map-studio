@@ -741,6 +741,10 @@ export function buildBuildingCtx(layout: StreetLayoutScene, mpu: number, needUrb
       if (cOpen.length >= 3) landmarks.push({ open: cOpen, box: bboxOfPts(cOpen), clear: 0.55 });
     }
   }
+  for (const yard of layout.stationYards ?? []) {
+    const open = stripClosingDuplicate(yard.site);
+    landmarks.push({open, box:bboxOfPts(open), clear:0.75});
+  }
   // Include monumental bridge semicircular overlook balconies so roofs never clip under protruding balconies
   for (const st of layout.streets) {
     const isElevatedMon = Boolean(st.elevated) || st.style === 'monumental_bridge' || st.style === 'viaduct';

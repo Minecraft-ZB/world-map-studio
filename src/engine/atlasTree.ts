@@ -1,3 +1,12 @@
+import { normalizedElevationToMeters } from './elevationScale';
+import type { ChildTerrainContext } from './registry';
+import { ALL_CITY_LANDMARK_CATEGORIES } from '../schema/engine-contract';
+import { planCity, uncertainLayout } from '../generators/city/cityPlan';
+import type { CityPlan } from '../schema/cityPlan';
+import { CHANNEL_KEY,features } from './atlas/features';
+import { ATLAS_WINDOW, finishCity, surveyParent } from './atlas/window';
+import { getWindow } from './atlas/terrain';
+import { metroSeed, metroScale } from './metro';
 /**
  * World Map Studio — Infinite Lazy-Generated Recursive Atlas Tree & Boundary Anchor Projection
  * (`src/engine/atlasTree.ts`)
@@ -11,6 +20,7 @@ import { mapDocumentToBaseMap } from '../bridge/converter';
 import type { BaseMapDocument } from '../bridge/map-bridge-contract';
 import {
   ATLAS_MANIFEST_FORMAT,
+  PREMISES_METERS_PER_UNIT,
   getDefaultMetersPerUnit,
   type AtlasManifest,
   type BackdropImageConfig,
@@ -40,6 +50,7 @@ import {
   getSettlementMetersPerUnit,
 } from '../generators/settlementStreetGenerator';
 import {
+  CITY_BLUEPRINT_EXTENSION_KEY,
   STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY,
   STREET_LAYOUT_EXTENSION_KEY,
   buildRenderScene,
@@ -103,6 +114,7 @@ export type MaterializeTargetInput =
     };
 
 export interface MaterializeChildNodeOptions {
+  cityPlan?: CityPlan;
   generatorId?: string;
   title?: string;
   themeId?: ThemeId;
@@ -130,6 +142,7 @@ export interface RefreshChildNodeBoundaryAnchorsResult {
   document: MapDocumentV1;
   boundaryAnchors: BoundaryAnchor[];
   changed: boolean;
+  preservedEdits?: boolean;
 }
 
 export interface ExportAtlasBaseMapsOptions {
@@ -180,6 +193,29 @@ function shortDeterministicHash(input: string): string {
   return `${h0.toString(36).slice(0, 4)}${h1.toString(36).slice(0, 4)}`;
 }
 
+/** Revision excludes view state. Panning, changing floors and reopening an
+ * archive must not reset a child map. Changed geometry is refreshed as a
+ * whole only if the child is still the original generated sheet. */
+export function geographyRevision(doc:MapDocumentV1):string {
+  // Archive writers sort entity arrays and keys, but path vertex order matters.
+  // A local plan already propagates its own geometry. Its overview symbols
+  // must never invalidate and reroll an unrelated neighbouring city.
+  const sorted=<T extends {id:string}>(list:readonly T[]=[])=>list.filter(v=>
+    !('extensions' in v&&(v.extensions as MapDocumentV1['extensions']|undefined)?.['wms.planRef']))
+    .sort((a,b)=>a.id.localeCompare(b.id));
+  const {layers,coordinateSystem:c}=doc;
+  const snapshot=[doc.generator.seed,doc.generator.params,c.scale,c.width,c.height,doc.view.eraPreset,
+    getWindow(doc)?.parentRevision,sorted(layers.settlements),sorted(layers.routes),sorted(layers.annotations),
+    sorted(layers.regions),sorted(layers.realms),sorted(layers.provinces),doc.overrides,sorted(doc.verticalPortals),
+    doc.zLayers?.map(z=>[z.id,sorted(z.settlements),sorted(z.routes),sorted(z.annotations),z.platforms]),
+    doc.extensions[CUSTOM_GEOGRAPHY_EXTENSION_KEY],doc.extensions[CHANNEL_KEY],
+    doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY]??doc.extensions[STREET_LAYOUT_EXTENSION_KEY]];
+  return cyrb128(JSON.stringify(snapshot,(_key,value)=>{
+    if(!value||typeof value!=='object'||Array.isArray(value))return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]]));
+  })).join('-');
+}
+
 function resolveEntityPositionAndName(
   parentDoc: MapDocumentV1,
   anchorRef: MapNodeParentAnchorRef,
@@ -198,6 +234,11 @@ function resolveEntityPositionAndName(
       })
     : [];
 
+  if (anchorRef.layer === 'regions' && anchorRef.focusSettlementId) {
+    return resolveEntityPositionAndName(parentDoc, {
+      layer:'settlements',entityId:anchorRef.focusSettlementId,position:anchorRef.position,
+    });
+  }
   if (anchorRef.layer === 'settlements') {
     for (const zl of orderedZLayers) {
       const zFound = zl.settlements?.find((s) => s.id === anchorRef.entityId);
@@ -512,7 +553,7 @@ export function ensureNodeStub(
     options?.metersPerUnit ?? getDefaultMetersPerUnit(scaleKind);
   const worldKey = options?.worldKey?.trim() || `${parent.worldKey}::${nodeId}`;
   const seed = options?.seed?.trim() || `${parent.seed}::${nodeId}`;
-  const defaultGeneratorId =
+  const defaultGeneratorId = scaleKind==='interior' ? 'interior-floorplan' :
     anchorRef.layer === 'settlements' &&
     (scaleKind === 'settlement' || scaleKind === 'district')
       ? SETTLEMENT_STREET_GENERATOR_ID
@@ -527,6 +568,7 @@ export function ensureNodeStub(
     parentNodeId,
     parentAnchorRef: {
       entityId: anchorRef.entityId,
+      ...(anchorRef.focusSettlementId?{focusSettlementId:anchorRef.focusSettlementId}:{}),
       layer: anchorRef.layer,
       position: [anchorRef.position[0], anchorRef.position[1]],
     },
@@ -561,6 +603,7 @@ export function computeBoundaryAnchors(
   parentScene: RenderScene | null | undefined,
   anchorRef: MapNodeParentAnchorRef,
   childBounds?: { width: number; height: number },
+  blueprint?: CityBlueprintSpec,
 ): BoundaryAnchor[] {
   const width = Math.max(100, childBounds?.width ?? DEFAULT_COORDINATE_WIDTH);
   const height = Math.max(100, childBounds?.height ?? DEFAULT_COORDINATE_HEIGHT);
@@ -623,7 +666,7 @@ export function computeBoundaryAnchors(
     vec: Vec2 | null,
     targetId?: string | null,
   ) => {
-    if (!vec) return;
+    if (!vec || (route.kind === 'railway' && blueprint?.spatialPlan?.railAccess === 'none')) return;
     const angleRad = Math.atan2(vec[1], vec[0]);
     const targetName = targetId ? settlementById.get(targetId)?.name : undefined;
     pushAnchor(angleRad, route.kind, {
@@ -639,6 +682,8 @@ export function computeBoundaryAnchors(
   const matchedZLayer = resolved.zLayerId
     ? parentDoc.zLayers?.find((z) => z.id === resolved.zLayerId)
     : undefined;
+  const onSurface=!matchedZLayer || matchedZLayer.kind==='surface';
+  if (matchedZLayer?.settlements) for(const s of matchedZLayer.settlements) settlementById.set(s.id,s);
   if (matchedZLayer?.routes) {
     for (const r of matchedZLayer.routes) {
       if (!seenRouteIds.has(r.id)) {
@@ -647,11 +692,19 @@ export function computeBoundaryAnchors(
       }
     }
   }
-  for (const r of parentDoc.layers.routes) {
+  // A non-surface layer owns its connections even at identical horizontal coordinates.
+  for (const r of onSurface ? parentDoc.layers.routes : []) {
     if (!seenRouteIds.has(r.id)) {
       seenRouteIds.add(r.id);
       candidateRoutes.push(r);
     }
+  }
+
+  // Exports canonicalize routes by id. Give modern city entrances the same
+  // ordering up front, including the tie-break for two lines on one bearing.
+  // Do not renumber legacy world connections when reopening an old project.
+  if (blueprint?.cityModel === 'modern' || (parentDoc.generator.params.modernExtent && parentDoc.view.eraPreset === 'modern')) {
+    candidateRoutes.sort((a, b) => a.id.localeCompare(b.id));
   }
 
   for (const route of candidateRoutes) {
@@ -676,7 +729,16 @@ export function computeBoundaryAnchors(
       continue;
     }
 
-    // Spatial proximity fallback for unnamed or pass-through routes
+    // Passing a building or settlement does not grant a stop there. Unbound
+    // hand-drawn lines may terminate at a settlement without an entity id.
+    if (anchorRef.layer === 'settlements') {
+      const tolerance = 0.5;
+      if (!route.fromId && dist(origin, wps[0]) <= tolerance)
+        emitRouteDirection(route, sampleOutgoingVector(origin, wps, 0, 1), route.toId);
+      else if (!route.toId && dist(origin, wps[wps.length - 1]) <= tolerance)
+        emitRouteDirection(route, sampleOutgoingVector(origin, wps, wps.length - 1, -1), route.fromId);
+      continue;
+    }
     if (distanceToPolyline(origin, wps) <= routeProximityTol) {
       let nearestIdx = 0;
       let nearestD = Infinity;
@@ -710,10 +772,14 @@ export function computeBoundaryAnchors(
     }
   }
 
+  // A river within city-scale search distance need not enter an individual
+  // property. Only direct transport connections project onto its boundary.
+  if (blueprint?.spatialPlan?.premises) return spreadOverlappingEdgeAnchors(anchors, width, height);
+
   // 2. Scan nearby rivers from parent RenderScene AND custom `wms.geography` rivers fallback
   const candidateRivers: Array<{ id: string; name?: string; points: Vec2[] }> = [];
   const seenRiverIds = new Set<string>();
-  if (parentScene && parentScene.rivers.length > 0) {
+  if (onSurface && parentScene && parentScene.rivers.length > 0) {
     for (const river of parentScene.rivers) {
       if (river.points.length >= 2 && !seenRiverIds.has(river.id)) {
         seenRiverIds.add(river.id);
@@ -724,7 +790,7 @@ export function computeBoundaryAnchors(
   const customGeo = parentDoc.extensions?.[CUSTOM_GEOGRAPHY_EXTENSION_KEY] as
     | CustomGeographyExtension
     | undefined;
-  if (customGeo && Array.isArray(customGeo.rivers)) {
+  if (onSurface && customGeo && Array.isArray(customGeo.rivers)) {
     for (const river of customGeo.rivers) {
       if (
         river &&
@@ -739,21 +805,28 @@ export function computeBoundaryAnchors(
     }
   }
 
-  if (candidateRivers.length > 0) {
-    const riverTol = 42;
+  if (blueprint?.cityModel==='floating') return anchors.filter(a=>a.kind==='air_lane');
+  const mpu=metroScale(resolved.settlementKind??'city','settlement',blueprint,parentDoc.view.eraPreset)??getSettlementMetersPerUnit(resolved.settlementKind??'city','settlement',blueprint?.cityScale);
+  const reachMeters=Math.min(width,height)*mpu*0.42;
+  const cityRadius=reachMeters/inferMetersPerUnitFromDoc(parentDoc);
+  const dry=blueprint?.waterFeatureMode==='none';
+  if (!dry && candidateRivers.length > 0) {
+    // The parent map and its child have different units. Only a channel
+    // reaching the urban footprint (plus the painted bank) is a city river.
+    const riverTol = cityRadius + 0.35;
+    candidateRivers.sort((a,b)=>distanceToPolyline(origin,a.points)-distanceToPolyline(origin,b.points));
     let riverAnchorsAdded = 0;
     for (const river of candidateRivers) {
       if (riverAnchorsAdded >= 2 || river.points.length < 2) break;
-      if (distanceToPolyline(origin, river.points) > riverTol) continue;
+      const widthHint=customGeo?.rivers?.find(r=>r.id===river.id)?.width;
+      const bank=typeof widthHint==='number'?widthHint*0.5:0;
+      if (distanceToPolyline(origin, river.points) > riverTol+bank) continue;
 
       let nearestIdx = 0;
       let nearestD = Infinity;
-      for (let i = 0; i < river.points.length; i++) {
-        const d = dist(origin, river.points[i]);
-        if (d < nearestD) {
-          nearestD = d;
-          nearestIdx = i;
-        }
+      for (let i=1;i<river.points.length;i++){
+        const d=distanceToPolyline(origin,[river.points[i-1],river.points[i]]);
+        if(d<nearestD){nearestD=d;nearestIdx=i;}
       }
 
       const upVec = sampleOutgoingVector(origin, river.points, nearestIdx, -1);
@@ -765,7 +838,7 @@ export function computeBoundaryAnchors(
         });
         riverAnchorsAdded++;
       }
-      const downVec = sampleOutgoingVector(origin, river.points, nearestIdx, 1);
+      const downVec = sampleOutgoingVector(origin, river.points, nearestIdx-1, 1);
       if (downVec && riverAnchorsAdded < 2) {
         pushAnchor(Math.atan2(downVec[1], downVec[0]), 'river', {
           targetName: river.name,
@@ -774,11 +847,12 @@ export function computeBoundaryAnchors(
         });
         riverAnchorsAdded++;
       }
+      if(riverAnchorsAdded) break;
     }
   }
 
   // 3. Detect nearby ocean coastline direction (within 2 Voronoi hops)
-  if (parentScene) {
+  if (!dry && onSurface && parentScene) {
     const originCell = parentScene.mesh.findCell(origin[0], origin[1]);
     if (originCell >= 0) {
       const seaVectors: Vec2[] = [];
@@ -788,6 +862,7 @@ export function computeBoundaryAnchors(
       const inspectSeaCell = (cid: number, weight: number) => {
         const cell = parentScene.cells[cid];
         if (!cell || cell.isLand || cell.isLake) return;
+        if(resolved.settlementKind!=='port' && distanceToPolyline(origin,parentScene.mesh.cellPolygons[cid])>cityRadius+0.35) return;
         const dx = cell.center[0] - origin[0];
         const dy = cell.center[1] - origin[1];
         const len = Math.hypot(dx, dy);
@@ -901,6 +976,7 @@ export function materializeChildNode(
           : 'settlement');
     const defaultGenForInput = effectiveBackdrop
       ? 'image-backdrop'
+      : resolvedScaleKind==='interior' ? 'interior-floorplan'
       : effectiveBlueprint
         ? SETTLEMENT_STREET_GENERATOR_ID
         : stubOrInput.anchorRef.layer === 'settlements' &&
@@ -913,7 +989,8 @@ export function materializeChildNode(
       title: stubOrInput.title ?? options?.title ?? resolvedEntity.name,
       scaleKind: resolvedScaleKind,
       metersPerUnit: stubOrInput.metersPerUnit ?? options?.metersPerUnit,
-      seed: stubOrInput.seed,
+      seed: stubOrInput.seed ?? (parentDoc.generator.params.modernExtent && parentDoc.view.eraPreset==='modern' &&
+        stubOrInput.anchorRef.layer==='settlements' ? metroSeed(getWindow(parentDoc)?.sourceSeed??parentDoc.generator.seed,stubOrInput.anchorRef.entityId) : undefined),
       generatorId:
         stubOrInput.generatorId ?? options?.generatorId ?? defaultGenForInput,
     });
@@ -934,19 +1011,27 @@ export function materializeChildNode(
     inputSettlementKind ??
     resolvedParentEntity?.settlementKind;
 
-  const boundaryAnchors: BoundaryAnchor[] = stub.parentAnchorRef
-    ? computeBoundaryAnchors(parentDoc, parentScene, stub.parentAnchorRef, childBounds)
-    : deepClone(stub.boundaryAnchors ?? []);
-
+  let resolvedCityBlueprint = options?.cityBlueprint ?? inputCityBlueprint;
+  const floatingSite=stub.parentAnchorRef?.layer==='settlements' && parentDoc.zLayers
+    ?.find(z=>z.id===resolvedParentEntity?.zLayerId && z.kind==='sky')
+    ?.settlements?.find(s=>s.id===stub.parentAnchorRef?.entityId);
+  if(floatingSite && !resolvedCityBlueprint?.cityModel) {
+    const survey=floatingSite.extensions?.['wms.skySite'];
+    resolvedCityBlueprint={stackMode:'single',tiers:[],landmarks:[],namedStreets:[],...resolvedCityBlueprint,
+      cityModel:'floating',sky:{...survey,ruined:floatingSite.status==='ruined'}};
+  }
   const scaleKind = options?.scaleKind ?? stub.scaleKind;
   const title = options?.title?.trim() || stub.title;
   const resolvedBackdrop = options?.backdrop !== undefined ? options.backdrop : inputBackdrop;
   const resolvedThemeId = options?.themeId ?? inputThemeId;
-  const resolvedCityBlueprint = options?.cityBlueprint ?? inputCityBlueprint;
-  const generatorId =
+  const takeWindow=!resolvedBackdrop && !!stub.parentAnchorRef &&
+    (scaleKind==='region'||(scaleKind==='district' && !!(parentDoc.extensions[STREET_LAYOUT_EXTENSION_KEY]||
+      parentDoc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY])));
+  const generatorId = takeWindow ? ATLAS_WINDOW :
     options?.generatorId ??
     (resolvedBackdrop
       ? 'image-backdrop'
+      : scaleKind==='interior' && (!stub.generatorId || stub.generatorId==='child-skeleton' || stub.generatorId==='interior-floorplan') ? 'interior-floorplan'
       : resolvedCityBlueprint
         ? SETTLEMENT_STREET_GENERATOR_ID
         : stub.generatorId || 'child-skeleton');
@@ -966,14 +1051,25 @@ export function materializeChildNode(
   const metersPerUnit =
     explicitMetersPerUnit ??
     (generatorId === SETTLEMENT_STREET_GENERATOR_ID
-      ? getSettlementMetersPerUnit(
+      ? metroScale(settlementKind??'city',scaleKind,resolvedCityBlueprint,parentDoc.view.eraPreset) ?? (resolvedCityBlueprint?.spatialPlan?.premises ? PREMISES_METERS_PER_UNIT : getSettlementMetersPerUnit(
           settlementKind ?? 'city',
           scaleKind,
           resolvedCityBlueprint?.cityScale,
-        )
+        ))
       : options?.scaleKind
         ? getDefaultMetersPerUnit(scaleKind)
         : stub.metersPerUnit);
+
+  const inheritCity=generatorId===SETTLEMENT_STREET_GENERATOR_ID && scaleKind==='settlement' &&
+    parentDoc.scaleKind==='region' && !!getWindow(parentDoc) && !!stub.parentAnchorRef;
+  const survey=(takeWindow||inheritCity) && resolvedParentEntity
+    ? surveyParent(parentDoc,parentScene??buildRenderScene(parentDoc),{...stub,scaleKind,title},
+      resolvedParentEntity.position,childBounds.width,childBounds.height,
+      inheritCity?metersPerUnit:explicitMetersPerUnit,resolvedCityBlueprint)
+    : undefined;
+  const boundaryAnchors: BoundaryAnchor[]=survey?.anchors??(stub.parentAnchorRef
+    ? computeBoundaryAnchors(parentDoc,parentScene,stub.parentAnchorRef,childBounds,resolvedCityBlueprint)
+    : deepClone(stub.boundaryAnchors??[]));
 
   const plugin =
     getMapGenerator(generatorId) ?? getMapGenerator('child-skeleton');
@@ -981,12 +1077,87 @@ export function materializeChildNode(
     throw new Error(`Map generator plugin "${generatorId}" is not registered.`);
   }
 
-  const childDoc = plugin.generate({
+  // Extract parent world terrain, climate, coastal & river context so child settlements inherit real geography
+  let terrainContext: ChildTerrainContext | undefined;
+  if (scaleKind === 'settlement' && stub.parentAnchorRef && parentScene && parentScene.cells.length > 0) {
+    const [px, py] = resolvedParentEntity?.position ?? stub.parentAnchorRef.position;
+    const cid = parentScene.mesh.findCell(px, py);
+    const cell = cid >= 0 ? parentScene.cells[cid] : undefined;
+    if (cell) {
+      const coastAnchor = boundaryAnchors.find(
+        (a) => a.kind === 'coastline' || a.kind === 'sea_lane',
+      );
+      const riverAnchor = boundaryAnchors.find((a) => a.kind === 'river');
+      let seaEdge: BoundaryAnchor['edge'] | undefined = coastAnchor?.edge;
+      if (!seaEdge && !survey && cid >= 0) {
+        // Fallback: inspect up to 2 Voronoi hops to detect immediate shoreline bearing
+        const nbs = parentScene.mesh.cellNeighbors[cid] ?? [];
+        let bestDist = Infinity;
+        let bestVec: Vec2 | null = null;
+        const seen = new Set<number>([cid]);
+        let frontier: number[] = [...nbs];
+        for (let hop = 0; hop < 2 && frontier.length > 0; hop += 1) {
+          const nextFrontier: number[] = [];
+          for (const nb of frontier) {
+            if (seen.has(nb)) continue;
+            seen.add(nb);
+            const nc = parentScene.cells[nb];
+            if (!nc) continue;
+            if (!nc.isLand && !nc.isLake) {
+              const d = dist([px, py], nc.center);
+              if (d < bestDist) {
+                bestDist = d;
+                bestVec = [nc.center[0] - px, nc.center[1] - py];
+              }
+            } else {
+              for (const n2 of parentScene.mesh.cellNeighbors[nb] ?? []) {
+                if (!seen.has(n2)) nextFrontier.push(n2);
+              }
+            }
+          }
+          frontier = nextFrontier;
+        }
+        if (bestVec) {
+          seaEdge =
+            Math.abs(bestVec[0]) >= Math.abs(bestVec[1])
+              ? bestVec[0] >= 0
+                ? 'east'
+                : 'west'
+              : bestVec[1] >= 0
+                ? 'south'
+                : 'north';
+        }
+      }
+      terrainContext = {
+        elevation: cell.elevation,
+        elevationMeters: normalizedElevationToMeters(cell.elevation, parentScene.seaLevel),
+        biome: cell.biome,
+        temperature: cell.temperature,
+        moisture: cell.moisture,
+        roughness: parentDoc.generator.params.roughness,
+        ...(seaEdge ? { coastDirection: seaEdge, seaEdge } : {}),
+        ...(riverAnchor ? { riverDirection: riverAnchor.edge } : {}),
+      };
+    }
+  }
+
+
+  const interior = plugin.id === 'interior-floorplan';
+  const anchorId = stub.parentAnchorRef?.entityId;
+  const place = interior && anchorId ? parentDoc.layers.settlements.find(t => t.id===anchorId)
+    ?? parentDoc.zLayers?.find(z=>z.id===resolvedParentEntity?.zLayerId)?.settlements?.find(t=>t.id===anchorId) : undefined;
+  const category = place?.extensions?.['wms.landmark']?.category ??
+    (interior && anchorId ? parentScene?.streetLayout?.landmarks?.find(l=>l.entityId===anchorId)?.category : undefined);
+  let childDoc = plugin.generate({
+    interiorCategory: ALL_CITY_LANDMARK_CATEGORIES.find(c=>c===category),
+    terrainContext,
+    atlasWindow:survey,
+    survey:survey?.constraints,
     seed: stub.seed,
     title,
     themeId: effectiveThemeId,
     scaleKind,
-    metersPerUnit,
+    metersPerUnit: interior ? explicitMetersPerUnit : metersPerUnit,
     params: options?.params,
     backdrop: resolvedBackdrop,
     boundaryAnchors,
@@ -1005,6 +1176,17 @@ export function materializeChildNode(
       : {}),
   });
 
+  if(inheritCity&&survey)finishCity(childDoc,survey);
+  if(options?.cityPlan){
+    if(survey)survey.t.bindings={original:deepClone(features(childDoc))};
+    childDoc=planCity(childDoc,options.cityPlan).document;
+  }
+  if(survey){
+    const window=getWindow(childDoc)??survey.t;
+    window.bindings={original:deepClone(features(childDoc)),...(options?.cityPlan?{pinned:true}:{})};
+    window.parentRevision=geographyRevision(parentDoc);
+    window.generatedRevision=geographyRevision(childDoc);
+  }
   const finalMetersPerUnit = inferMetersPerUnitFromDoc(childDoc);
 
   // Guarantee atlas metadata & boundary anchors are stored on the document
@@ -1019,9 +1201,10 @@ export function materializeChildNode(
     worldKey: stub.worldKey,
     parentNodeId: stub.parentNodeId,
     ...(stub.parentAnchorRef
-      ? { parentAnchorRef: deepClone(stub.parentAnchorRef) }
+      ? { parentAnchorRef: deepClone({...stub.parentAnchorRef,position:resolvedParentEntity?.position??stub.parentAnchorRef.position}) }
       : {}),
     boundaryAnchors: deepClone(boundaryAnchors),
+    ...(terrainContext ? {terrainContext} : {}),
   };
   if (!childDoc.extensionsUsed.includes('wms.atlas')) {
     childDoc.extensionsUsed = [...childDoc.extensionsUsed, 'wms.atlas'].sort((a, b) =>
@@ -1034,6 +1217,9 @@ export function materializeChildNode(
     ...stub,
     title,
     scaleKind,
+    ...(stub.parentAnchorRef && resolvedParentEntity ? {
+      parentAnchorRef:{...stub.parentAnchorRef,position:resolvedParentEntity.position}
+    } : {}),
     metersPerUnit: finalMetersPerUnit,
     generatorId: plugin.id,
     status: 'materialized',
@@ -1098,6 +1284,34 @@ export function refreshChildNodeBoundaryAnchors(
     throw new Error(`Atlas node "${childNodeId}" not found in manifest.`);
   }
 
+  // A captured window has surveyed intersections. Replacing only its labels
+  // with radial projections would detach them from their source geometry.
+  const survey=getWindow(childDoc);
+  if(survey){
+    const keep={manifest,node:existingNode,document:childDoc,
+      boundaryAnchors:existingNode.boundaryAnchors??[],changed:false};
+    if(!survey.parentRevision || survey.parentRevision===geographyRevision(parentDoc))return keep;
+    const ref=existingNode.parentAnchorRef;
+    const edited=(childDoc.extensions[STREET_LAYOUT_EXTENSION_KEY]&&uncertainLayout(childDoc)) ||
+      survey.bindings?.pinned || childDoc.timeline.snapshots.length>0 || childDoc.view.backdrop ||
+      Object.keys(childDoc.assets).length>0 || survey.generatedRevision!==geographyRevision(childDoc);
+    const missing=ref && (ref.layer==='settlements'||ref.focusSettlementId) &&
+      !resolveEntityPositionAndName(parentDoc,ref).name;
+    if(edited||missing||!ref)return {...keep,preservedEdits:true};
+    const {width,height}=childDoc.coordinateSystem;
+    const onLayer=parentDoc.view.activeZLayerId===survey.frame.layer?parentDoc:{
+      ...parentDoc,view:{...parentDoc.view,activeZLayerId:survey.frame.layer}};
+    const result=materializeChildNode(manifest,onLayer,parentScene,childNodeId,{
+      childBounds:{width,height},themeId:childDoc.view.themeId,activate:false,
+      cityBlueprint:childDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as unknown as CityBlueprintSpec|undefined
+    });
+    const current=childDoc.view.activeZLayerId;
+    if(current&&result.document.zLayers?.some(z=>z.id===current))result.document.view.activeZLayerId=current;
+    result.document.view.viewport=childDoc.view.viewport;
+    result.document.view.layerVisibility=childDoc.view.layerVisibility;
+    result.document.view.cityProjection=childDoc.view.cityProjection;
+    return {...result,changed:true};
+  }
   const existingAtlasExt = (childDoc.extensions?.['wms.atlas'] ?? {}) as Record<
     string,
     unknown
@@ -1111,8 +1325,9 @@ export function refreshChildNodeBoundaryAnchors(
     height: childDoc.coordinateSystem.height,
   };
 
+  const blueprint = childDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as unknown as CityBlueprintSpec | undefined;
   const boundaryAnchors: BoundaryAnchor[] = anchorRef
-    ? computeBoundaryAnchors(parentDoc, parentScene, anchorRef, childBounds)
+    ? computeBoundaryAnchors(parentDoc, parentScene, anchorRef, childBounds, blueprint)
     : deepClone(existingNode.boundaryAnchors ?? []);
 
   const prevStubAnchors = existingNode.boundaryAnchors;

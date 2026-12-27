@@ -4,6 +4,7 @@
  * Extracted cleanly from `useMapStudio.ts` with zero behavioral change.
  */
 
+import { populateSkyLayer } from '../../engine/world/skyIslands';
 import { useCallback } from 'react';
 import {
   CITY_BLUEPRINT_EXTENSION_KEY,
@@ -118,6 +119,7 @@ export function useZLayers(core: StudioCore, deps: UseZLayersDeps) {
         }
       }
 
+      if(kind==='sky') populateSkyLayer(nextDoc,targetLayer);
       nextDoc.zLayers = layers;
       nextDoc.view = {
         ...nextDoc.view,

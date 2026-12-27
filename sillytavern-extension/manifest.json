@@ -1,0 +1,12 @@
+{
+  "display_name": "World Map Studio",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "magictest260426-ai & World Map Studio contributors",
+  "version": "0.2.0",
+  "homePage": "https://github.com/Minecraft-ZB/world-map-studio",
+  "auto_update": false
+}

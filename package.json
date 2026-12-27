@@ -23,15 +23,19 @@
   ],
   "scripts": {
     "dev": "vite",
-    "build": "vite build && npm run build:runtime",
+    "build": "vite build && npm run build:st-ext",
     "build:runtime": "vite build --config vite.runtime.config.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
+    "pretest": "npm run build:runtime",
     "test": "vitest run",
     "test:watch": "vitest",
     "hygiene": "node scripts/check-hygiene.mjs",
-    "check": "npm run typecheck && npm run lint && npm test && npm run hygiene && npm run build"
+    "check": "npm run typecheck && npm run lint && npm test -- --no-file-parallelism && npm run hygiene && npm run build && npm run test:st-ext",
+    "build:sdk": "vite build --config vite.sdk.config.ts",
+    "build:st-ext": "npm run build:runtime && npm run build:sdk && node scripts/package-st-extension.mjs",
+    "test:st-ext": "node scripts/check-st-extension.mjs"
   },
   "dependencies": {
     "delaunator": "^5.0.1",
@@ -50,10 +54,24 @@
     "@vitejs/plugin-react": "^4.5.0",
     "eslint": "^9.27.0",
     "globals": "^16.1.0",
+    "jsdom": "^26.1.0",
     "tailwindcss": "^4.1.7",
+    "tsx": "4.23.16",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.32.1",
     "vite": "^6.3.5",
     "vitest": "^3.1.4"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/sdk.ts",
+      "import": "./dist/world-map-sdk.mjs"
+    },
+    "./runtime": {
+      "types": "./src/runtime/runtimeBundleEntry.ts",
+      "import": "./dist/world-map-runtime.mjs"
+    },
+    "./runtime.css": "./dist/world-map-runtime.css",
+    "./sdk": "./dist/world-map-sdk.mjs"
   }
 }

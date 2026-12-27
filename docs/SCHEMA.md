@@ -1,8 +1,36 @@
 # 活地图文档 Schema 与 WorldMutation 协议（SCHEMA）
 
+- 新生成的城市和有对应来源记录的街区携带 `wms.layoutSource.version = 1`。没有该记录、图册缺失有效的历史基准或标有 `bindings.legacy` 时，已有街道、地块和设施按来源不明处理。新工程自动命名的支路保存 `generatedName` 原值。改名后即使没有附加手改标记，也不再允许规划切掉这条路。
+- 整册规划成功的 `report.affectedNodes` 记录这一批实际改动的地图编号。区域图和世界图的 `annotations` 存车站点与占地、规划区面，`routes` 存道路与轨道折线。各对象的 `extensions['wms.planRef']` 保存 `city`（来源城市节点）、`batch`、`item`、`kind` 和 `layerId`。通过直属父图的坐标变换逐级换算。区分同一位置的地面与浮空对象时，要读取所在图层。新增街区从最新城市裁切。已有街区按前后两次裁切的差异更新，另存的局部编辑和删除记录继续保留。
+- 现代城市的 `StreetSegment.railService` 用 `intercity` 表示上级城际线路或指定铁路，`commuter` 表示穿城市域线，`metro` 表示地下轨道，`tram` 表示有轨电车。生成线路用 `serviceCode` 区分 S、M、T 和编号。车站坐标存入 `stops`，共享车站存入 `transfers`，裁切时两者一起换算。电车的 `hostStreetId` 指向所依附的城市道路。普通线路相交不自动视为换乘。
+
 > Schema 格式：`world-map-studio/document` · 文档版本：`1.0.0`（软件版本 `v0.3.0`） · 静态 JSON Schema：`schemas/map-document.v1.schema.json` · 推荐文件后缀：`.worldmap.json`（完全兼容 `.wms.json` / `.json`）
 
 > 若需对接 SillyTavern / WorldLoom（世界织机）的四层时序模型（`BaseMapDocument` + `WorldMapSnapshotAtTick`），请同步参阅 [docs/BRIDGE-CONTRACT.md](./BRIDGE-CONTRACT.md)。
+
+### 分享副本的数据边界
+
+分享沿用原工程格式，生成新的 `atlasId` 和各图的 `meta.id`，保留图册内部的节点编号和空间对应关系。图册仅包含从根图可达、已经生成且挂靠对象仍存在的地图。已移除城镇挂靠的缓存图和未生成的占位节点不打包。旧工程无需迁移。没有历史的旧文件以现有图层为准。
+
+- 副本没有 `wms.undoHistory`。每张图的 `timeline.base` 从当前图层和地形修改重建，旧章节、事件日志和重做栈均不带入。保留现有规划设施的编号、几何和保护标记，移除原始请求、生成蓝图和旧世界书重建材料。未知扩展不随副本转存，依赖插件的功能可能受影响。
+- 各层保留当前显示的水系与道路，删除前的坐标、分段删除记录、旧同步基线和废弃桥段几何不保留。区域与街区用现有内容建立新同步起点。程序生成的世界河流有删改时，`wms.channelEdits.live` 正向列出现存编号。编辑前已在其他地图独立保留的内容仍属当前内容，需先完成期望的同步。
+- 底图按当前引用保留原件，清除未使用资源、预览和瓦片缓存。文件仍包含当前的名称、注释、作者、种子、隐藏层与在用图片本身，可能包含图片内嵌信息。分享清理只处理本软件存储的工程历史，不负责匿名化或擦除其他已保存文件。
+
+### 现代机场
+
+城市布局的可选 `airports` 数组保存场界、跑道、滑行道、机坪、机位、机库、航站楼和进场环路。坐标均使用本图单位。`planId` 标识规划设施，`accessId` 指向进场道路。`runways` 为一到四条平行跑道的实际多边形，`runway` 保留第一条以兼容旧工程。旧布局无 `runways` 时读取 `[runway]`。多跑道机场以 `accessTunnel` 记录外部进场路与中央航站楼间的下穿段。
+
+世界与区域图中，城市机场是带 `wms.planRef.kind = 'airport'` 的标注，保留场界、城市图编号和跑道数。区域机场沿用 `kind: 'airport'` 的聚落，新图在 `wms.airService` 中记录服务城镇和推演跑道数。两类编号都可作为城际 `air_lane` 的 `fromId`、`toId`。带 `wms.planRef.kind = 'air_lane'` 的航线直接使用现有 `waypoints`，区域裁剪后也不再抬弧。旧空艇与浮空城航路沿用原来的渲染规则。详见[民航规划接口](EMBEDDING.md#多城市机场和城际航线)。
+
+### 工程内的编辑历史
+
+完整工程和工作台本地草稿在图册清单 `manifest.extensions['wms.undoHistory']` 写入可选的 `{ version: 1, payload, check }`。单张地图的文档版本保持不变。没有记录的旧工程直接使用现有地图，不从站名、规划编号或演进日志推断旧状态。
+
+- `payload` 是 JSON 字符串。`atlas` 和 `root` 指明所属图册及根节点。`sheets` 按节点保存父节点、当前可编辑内容的校验值和两条操作序列 `undo`、`redo`。每条都按最近一步在前排列，每张图合计最多保留 50 步。
+- `delta` 表示与相邻状态相比要恢复的内容，片段可以是文本或前一份文本的 `[起点, 长度]`。扩展单独记录在 `changes`，没有变化的布局复用原值。章节、事件日志和资产由当前工程提供，浏览时的缩放和平移不决定一笔规划能否撤销。
+- 同一笔跨图操作通过 `link` 引用同一条 `links` 记录。即使两笔操作的 `planId` 相同，也分别核对。在任一图超出历史深度或产生新分支后，保存时去掉其他图上已无法成组执行的记录及该方向上更远的操作。
+- 重开时检查清单、参与图、父子关系、当前内容和每步恢复结果。历史不一致则保留当前地图，整套跳过。校验值用于发现意外变化，不能证明文件的来源。清单最大 20 MiB，展开的历史文本和变动扩展累计上限为 268,435,456 个 UTF-16 代码单元。超限会报告保存失败，请保留上次成功的工程。
+- 完整文件可能保留之前删掉的内容。轻量分享不携带整册历史。接口行为和保存示例见[整册规划、撤销和保存](EMBEDDING.md#整册规划撤销和保存)。
 
 ## 1. 设计原则
 
@@ -53,6 +81,10 @@
   - `RenderedCoastline.hydrologyType?: 'exorheic' | 'endorheic_salt'` 与 `outletRiverId?: string`：区分外流淡水湖（带唯一外泄河流 ID）与内流咸水终末湖。
   - `StreetBlockZone.microElevationMeters?: number`：记录城市街区在底层微地形中的海拔米数，驱动权贵高地与低洼贫民区等 6 类城廓分区及建筑形态。
   - `WmsBaseMapGeometry.runtimeScene?: WmsRuntimeSceneSnapshot`：`mapDocumentToBaseMap()` 预烘焙的纯 JSON 场景快照（海岸线、湖泊、河流、彩色等高线与示坡线、铜版画浮雕印章含火山、行省、垂直 Z 层、城市街道与底图金字塔），供 `< 250 KB` 离线运行时零引擎直出渲染。
+
+### 城市规划扩展
+
+`extensions['wms.cityPlans'].batches` 依序保存已应用批次的 `{ plan, report }`。试算和冲突不产生记录。城市布局仍保存在 `wms.streetLayout`，多层布局保存在 `wms.streetLayoutsByLayer`。生成的街道、地块和站场用 `planId` 标记归属，街道、地块及建筑可用 `manual` 或 `locked` 保护。缺少规划扩展的工程可继续读取。宿主接入见 [城市规划指令](./EMBEDDING.md#在已有城市上指定地点线路和用地)，输入限制见 [cityPlan.ts](../src/schema/cityPlan.ts)。
 
 ## 4. 统一活地图变更指令（`WorldMutation`）
 

@@ -470,6 +470,8 @@ export function ViewportInteractiveOverlays({
             const isDraggingThis = Boolean(
               dragSettlement?.active && dragSettlement.id === node.entityId,
             );
+            if(!isDraggingThis&&activeZLayer.kind==='sky'&&doc.view.layerVisibility.terrain&&
+              activeZLayer.settlements?.some(s=>s.id===node.entityId&&s.extensions?.['wms.skySite']?.areaKm2))return null;
             const screenPos =
               isDraggingThis && dragSettlement
                 ? worldToScreen(dragSettlement.worldPos, viewport)

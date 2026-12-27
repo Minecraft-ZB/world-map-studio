@@ -4,7 +4,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**'],
+    ignores: ['sillytavern-extension/runtime/**', 'dist/**', 'node_modules/**', 'coverage/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -50,6 +50,7 @@ export default tseslint.config(
       'scripts/**/*.mjs',
       'vite.config.ts',
       'vite.runtime.config.ts',
+      'vite.sdk.config.ts',
       'vitest.config.ts',
       'eslint.config.js',
     ],

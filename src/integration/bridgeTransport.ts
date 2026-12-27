@@ -5,7 +5,7 @@
  * Pure TypeScript, zero React dependencies.
  * Optionally bridges a `WorldMapController` across iframe/window boundaries
  * using strict origin allowlisting (never wildcard `*`), without altering the
- * existing 16 `world-map-studio/v1` protocol commands.
+ * existing `world-map-studio/v1` protocol commands.
  */
 
 import {

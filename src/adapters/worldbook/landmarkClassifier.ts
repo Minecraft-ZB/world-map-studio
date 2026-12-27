@@ -332,6 +332,8 @@ export function stripNeighborLandmarkClausesForCompass(content: string): string 
 
 export function inferLandmarkCategory(name: string, content: string): CityLandmarkCategory {
   const cleanName = name.trim().replace(/[（(][^()（）]*[）)]$/, '').trim();
+  // A port can have smuggling, a shrine can have guards. The subject outranks incidental activities.
+  if (/(?:港|码头|船埠|商埠)$/.test(cleanName) && /(?:河畔|沿岸|码头|船|栈桥|货运|泊位|港口)/.test(content)) return 'harbor';
   // Priority 1: trailing facility head noun wins over mid-string institutional modifiers
   for (const rule of LANDMARK_HEAD_SUFFIX_RULES) {
     if (rule.re.test(cleanName)) return rule.category;

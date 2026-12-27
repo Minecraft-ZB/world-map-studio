@@ -796,6 +796,11 @@ const SEED_NOUNS = [
   'spire',
 ];
 
+/** Reading the same book twice must not silently reroll the streets. */
+export function resolveCityRebuildSeed(previous:string, options:{seed?:string;isReroll:boolean}):string {
+  return options.seed?.trim() || (options.isReroll ? generateRandomSeed() : previous);
+}
+
 export function generateRandomSeed(): string {
   const adj = SEED_ADJECTIVES[Math.floor(Math.random() * SEED_ADJECTIVES.length)];
   const noun = SEED_NOUNS[Math.floor(Math.random() * SEED_NOUNS.length)];
@@ -808,6 +813,7 @@ export function hasDocumentManualEdits(
   atlasManifest?: AtlasManifest | null,
   nodesById?: Record<string, MapDocumentV1> | null,
 ): boolean {
+  if(doc.extensions['wms.cityPlans'])return true;
   if (atlasManifest && atlasManifest.nodes) {
     const manifestNodes = Object.values(atlasManifest.nodes);
     if (manifestNodes.length > 1) return true;
@@ -1570,6 +1576,11 @@ export function buildCityBlueprintFromWorldbookQuery(
     preferredStackMode: options.preferredStackMode ?? 'single',
   });
 
+  const below = queryRes.spatialPlan?.below;
+  if (below && !parsed.tiers.some(t => t.zIndex < 0)) {
+    if (parsed.stackMode === 'single') parsed.stackMode = 'tiered_citadel';
+    parsed.tiers.push({ id: 'floor-b1', zIndex: -1, shortCode: 'B1', label: below, role: 'underworld' });
+  }
   const realLandmarks: CityLandmarkSpec[] = [];
   const seenLmKeys = new Set<string>();
   let lmSeq = 1;
@@ -1581,7 +1592,7 @@ export function buildCityBlueprintFromWorldbookQuery(
     if (!cleanName || seenLmKeys.has(key)) continue;
     seenLmKeys.add(key);
     const meta = CITY_LANDMARK_CATEGORY_META[lm.category];
-    const safeSummary =
+    const safeSummary = queryRes.spatialPlan?.premises ? undefined :
       lm.summary !== undefined
         ? sanitizeBoundedText(lm.summary, 600)
         : meta?.defaultSummary;
@@ -1589,7 +1600,9 @@ export function buildCityBlueprintFromWorldbookQuery(
       id: `wb_lm_${lmSeq++}`,
       name: cleanName,
       category: lm.category,
-      tierId: pickPreferredTierIdForWorldbookLandmark(parsed.tiers, lm.category),
+      tierId: below && queryRes.matchedEntries.some(e => e.uid === lm.sourceEntryUid && e.cleanTitle.includes(below))
+        ? parsed.tiers.find(t => t.zIndex < 0)!.id
+        : pickPreferredTierIdForWorldbookLandmark(parsed.tiers.filter(t => !below || t.zIndex >= 0), lm.category),
       size: meta?.defaultSize ?? 'medium',
       districtHint: meta?.defaultDistrict,
       ...(lm.ringHint ? { ringHint: lm.ringHint } : {}),
@@ -1669,15 +1682,17 @@ export function buildCityBlueprintFromWorldbookQuery(
   const normalized = normalizeCityBlueprintSpec(
     {
       title: displayTitle,
+      spatialPlan: queryRes.spatialPlan,
+      districtZones: queryRes.districtZones,
       settlementKind: options.settlementKind,
       stackMode: parsed.stackMode,
       tiers: parsed.tiers,
-      morphology: queryRes.suggestedMorphology ?? parsed.morphology,
+      morphology: queryRes.suggestedMorphology ?? (parsed.morphology && ['river_metropolis','canal_venice','crescent_harbor'].includes(parsed.morphology) ? undefined : parsed.morphology),
       wallRings:
         queryRes.suggestedWallRings !== undefined
           ? queryRes.suggestedWallRings
           : parsed.wallRings,
-      waterFeatureMode: queryRes.suggestedWaterMode ?? parsed.waterFeatureMode,
+      waterFeatureMode: queryRes.suggestedWaterMode ?? 'auto',
       cityScale: queryRes.suggestedCityScale ?? parsed.cityScale,
       prosperity: queryRes.suggestedProsperity ?? parsed.prosperity,
       landmarks: realLandmarks,
@@ -1771,6 +1786,14 @@ export function computeSceneFitViewport(
   worldPadding = 24,
 ): ViewportTransform {
   if (scene.streetLayout) {
+    if(scene.streetLayout.districtFrame){
+      return fitSceneToViewport(scene.width,scene.height,viewportWidth,viewportHeight,worldPadding);
+    }
+    if(scene.streetLayout.structure){
+      return fitCitySceneToViewport(scene.width,scene.height,viewportWidth,viewportHeight,{
+        contentBounds:[0,0,scene.width,scene.height],topInset:130,bottomInset:76,
+      });
+    }
     const outerRing =
       scene.streetLayout.walls?.[0]?.outerRing ?? scene.streetLayout.wall?.outerRing;
     let contentBounds: BBox | undefined;
@@ -1861,6 +1884,8 @@ export function createInitialStudioBundle(): {
     locale: launch.locale,
     initialFocus: launch.focus,
     initialSnapshot: launch.snapshot,
+    temporary: typeof window !== 'undefined' && window.self !== window.top &&
+      new URLSearchParams(window.location.search).get('draft') === 'temporary',
     explicitSeedProvided: Boolean(launch.seed),
   };
 

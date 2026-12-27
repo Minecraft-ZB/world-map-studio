@@ -123,11 +123,21 @@ const LANDMARK_SIZE_LABELS: Record<CityLandmarkSize, string> = {
 };
 
 const CITY_MORPHOLOGY_OPTIONS: Record<CityMorphology, { label: string; desc: string }> = {
+  haussmann_baroque: {label:'巴黎式放射大道',desc:'以星形广场为中心，沿林荫大道布置切角街楼'},
+  japanese_castletown: {label:'日式城下町',desc:'护城河环抱内苑，武家宅邸向外过渡到町人商街'},
+  soviet_mikrorayon: {label:'苏式微区',desc:'环路与步行绿地分流，住宅围绕公园与球场布置'},
+  modern_metropolis: {label:'现代都会',desc:'高层塔楼、中央公园、滨水商业区与广场'},
   organic_medieval: { label: '中世纪有机古城', desc: '自然放射干道与不规则历史街区' },
   imperial_grid: { label: '东方/罗马棋盘帝都', desc: '中轴对称坊市棋盘与规整宫城' },
   river_metropolis: { label: '穿城大河都城', desc: '大河蜿蜒穿城，石桥连通两岸繁华区' },
   crescent_harbor: { label: '弯月海湾港都', desc: '环抱海湾的阶梯港口与远洋栈桥' },
   canal_venice: { label: '纵横运河水城', desc: '河心岛与交错运河网构成的水上商都' },
+};
+
+const VARIANTS:Partial<Record<CityMorphology,Array<[NonNullable<CityBlueprintSpec['morphologySubtype']>, string]>>> = {
+  canal_venice: [['amsterdam_ring','环形运河'], ['jiangnan_watertown','江南水乡']],
+  japanese_castletown: [['edo_spiral','江户水堀'], ['kyoto_basin','京都盆地']],
+  modern_metropolis: [['manhattan_cliff','中央公园'], ['riverbend_cbd','江湾商务区'], ['cellular_squares','街坊广场']],
 };
 
 const CITY_WALL_RING_OPTIONS: Record<CityWallRingCount, { label: string; desc: string }> = {
@@ -651,8 +661,10 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
   const [cityTitle, setCityTitle] = useState<string>(initialCityTitle);
   const [promptText, setPromptText] = useState<string>('');
   const [blueprint, setBlueprint] = useState<CityBlueprintSpec>(() =>
-    deepClone(CITY_BLUEPRINT_PRESETS[0].blueprint),
+    normalizeCityBlueprintSpec({stackMode:'single'}),
   );
+  const model=blueprint.cityModel ?? (doc.view.eraPreset==='modern' && !blueprint.presetId && blueprint.stackMode==='single' &&
+    ['town','city','capital','port'].includes(initialSettlementKind)?'modern':'historic');
   const [customSeed, setCustomSeed] = useState<string>('');
   const [worldbookName, setWorldbookName] = useState<string | null>(null);
   const [worldbookExcerpt, setWorldbookExcerpt] = useState<string>('');
@@ -727,6 +739,13 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
       setBlueprint(initialBp);
       setPromptText(initialBp.rawPrompt ?? '');
     } else {
+      const survey=targetSettlement?.extensions?.['wms.skySite'];
+      if(survey){
+        setBlueprint(normalizeCityBlueprintSpec({cityModel:'floating',sky:survey,
+          title:initialCityTitle,settlementKind:initialSettlementKind,stackMode:'single'}));
+        setPromptText('');
+        return;
+      }
       // Auto-hydrate directly from mounted worldbook whenever it matches this city (ZERO fake presets!)
       if (mountedWorldbook) {
         const autoQuery = queryWorldbookForCity(mountedWorldbook, initialCityTitle, {
@@ -765,22 +784,12 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
         }
       }
 
-      // Pick a fitting default preset based on settlement kind ONLY when no worldbook lore matches
-      const defaultPreset =
-        (initialSettlementKind === 'port'
-          ? CITY_BLUEPRINT_PRESETS.find(
-              (p) =>
-                p.id === 'crescent-harbor-trade-port' ||
-                p.blueprint.morphology === 'crescent_harbor' ||
-                p.blueprint.settlementKind === 'port',
-            )
-          : CITY_BLUEPRINT_PRESETS[0]) ?? CITY_BLUEPRINT_PRESETS[0];
-      const nextBp = normalizeCityBlueprintSpec(deepClone(defaultPreset.blueprint), {
-        title: initialCityTitle,
-        settlementKind: initialSettlementKind,
-      });
-      setBlueprint(nextBp);
-      setPromptText(defaultPreset.samplePrompt);
+      // Unspecified city details come from the parent map, never an example template.
+      setBlueprint(normalizeCityBlueprintSpec({
+        title:initialCityTitle,settlementKind:initialSettlementKind,stackMode:'single',
+        waterFeatureMode:'auto',
+      }));
+      setPromptText('');
     }
   }, [
     isOpen,
@@ -1106,7 +1115,11 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
     });
     setBlueprint((prev) => ({
       ...parsed,
+      cityModel: parsed.cityModel ?? prev.cityModel,
+      sky: parsed.sky ?? prev.sky,
       morphology: parsed.morphology ?? prev.morphology,
+      morphologySubtype: parsed.morphology ? parsed.morphologySubtype : prev.morphologySubtype,
+      urbanPattern: parsed.urbanPattern ?? prev.urbanPattern,
       wallRings: parsed.wallRings ?? prev.wallRings,
       waterFeatureMode: parsed.waterFeatureMode ?? prev.waterFeatureMode,
       cityScale: parsed.cityScale ?? prev.cityScale,
@@ -1520,6 +1533,82 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
             </div>
           )}
 
+          <section className="flex flex-col gap-2" aria-label="城市生成方式">
+            <div className="grid grid-cols-3 gap-2">
+              {([
+                ['historic','城市构型','九种格局与建筑风格'],
+                ['modern','现代城市','干道、轨道与功能街区'],
+                ['floating','浮空岛','云海、分层与升降机'],
+              ] as const).map(([key,label,desc])=>
+                <button type="button" key={key} aria-label={label} aria-pressed={model===key}
+                  className={'min-w-0 rounded-xl border px-2 py-2.5 text-left sm:px-3 '+(model===key?
+                    'border-[var(--wms-accent)] bg-[var(--wms-accent)] text-white':
+                    'border-[var(--wms-border)] bg-[var(--wms-surface)] hover:border-[var(--wms-accent)]')}
+                  onClick={()=>{
+                    if(model===key) return;
+                    if(blueprint.presetId) setPromptText('');
+                    setBlueprint(prev=>normalizeCityBlueprintSpec({
+                      ...(prev.presetId?{title:prev.title,settlementKind:prev.settlementKind,stackMode:'single'}:prev),
+                      cityModel:key, urbanPattern:undefined, morphologySubtype:undefined, morphology:undefined,
+                      ...(model==='floating' && key!=='floating'?{stackMode:'single',tiers:[]}:{}),
+                      ...(key==='floating'?{sky:prev.sky??{areaKm2:28,altitudeM:2400}}:{}),
+                      ...(key==='modern'?{stackMode:'single',wallRings:0,morphology:undefined}:{}),
+                    }));
+                  }}>
+                  <span className="block font-semibold">{label}</span>
+                  <span className="mt-0.5 hidden text-xs opacity-80 sm:block">{desc}</span>
+                </button>
+              )}
+            </div>
+            {model==='floating' && <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--wms-border)] p-3">
+              {([['areaKm2','岛面面积（平方公里）',28],['altitudeM','参考高度（米）',2400]] as const).map(([key,title,fallback])=>
+                <label key={key} className="flex flex-col gap-1 text-xs">{title}
+                  <input className="w-36 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-2 py-1.5"
+                    type="number" min={0.01} step="any" placeholder={String(fallback)} value={blueprint.sky?.[key]??''}
+                    onChange={e=>{const value=e.target.valueAsNumber;
+                      setBlueprint(prev=>({...prev,sky:{...prev.sky,[key]:value>0?value:undefined}}));
+                    }}/>
+                </label>)}
+              <label className="flex items-center gap-2"><input type="checkbox" checked={!!blueprint.sky?.ruined}
+                onChange={e=>{const ruined=e.target.checked;setBlueprint(prev=>({...prev,sky:{...prev.sky,ruined}}))}}/>废弃遗迹</label>
+              <label className="flex flex-col gap-1 text-xs">卫星岛数量（0–32）
+                <input type="number" className="w-32" min={0} max={32} value={blueprint.sky?.satellites??0}
+                  onChange={e=>{const satellites=Math.max(0,Math.min(32,Math.floor(e.target.valueAsNumber||0)));
+                    setBlueprint(prev=>({...prev,sky:{...prev.sky,satellites,groupSource:undefined}}));}}/>
+              </label>
+              {blueprint.sky?.ruined&&<label className="flex items-center gap-2"><input type="checkbox" checked={blueprint.sky?.disaster==='rupture'}
+                onChange={e=>{const disaster=e.target.checked?'rupture':'decay';setBlueprint(prev=>({...prev,sky:{...prev.sky,disaster}}))}}/>自毁断裂</label>}
+              <span className="w-full text-xs text-[var(--wms-text-muted)]">面积按主岛基座计。默认推演三层，可在下方自定分层。{blueprint.sky?.drifting?'大地图可试飞。未给定航迹时使用模拟路线。':''}</span>
+            </div>}
+            {model==='modern' && <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="flex items-center gap-2">覆盖范围
+                  <select aria-label="现代城市范围" className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5"
+                    value={blueprint.cityScale??''} onChange={e=>{const scale=e.target.value as CityScaleTier;
+                      setBlueprint(prev=>({...prev,cityScale:scale||undefined}));}}>
+                    <option value="">按城市级别</option><option value="town">城镇 · 12 公里</option>
+                    <option value="grand_city">大城市 · 48 公里</option><option value="megacity">都市圈 · 120 公里</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-2">路网形态
+                  <select aria-label="现代路网形态" className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5"
+                    value={blueprint.metroForm??''} onChange={e=>{const form=e.target.value as CityBlueprintSpec['metroForm'];
+                      setBlueprint(prev=>({...prev,metroForm:form||undefined}));}}>
+                    <option value="">随种子变化</option><option value="corridor">多中心走廊</option>
+                    <option value="orbital">环线放射</option><option value="linear">带状街网</option><option value="avenues">斜向大道</option>
+                  </select>
+                </label>
+              </div>
+              <label className="flex flex-wrap items-center gap-2">地表水系
+              <select aria-label="现代城市水系" className="rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface)] px-3 py-1.5"
+                value={blueprint.waterFeatureMode??'auto'} onChange={e=>{const mode=e.target.value as CityWaterFeatureMode;
+                  setBlueprint(prev=>({...prev,waterFeatureMode:mode}));}}>
+                {Object.entries(CITY_WATER_MODE_OPTIONS).map(([k,v])=><option key={k} value={k}>{v.label}</option>)}
+              </select><span className="text-xs opacity-80">自动模式沿用大地图的河道和海岸。</span>
+              </label>
+            </div>}
+          </section>
+          {model==='historic' && <>
           {/* ---------- TOP ZONE: Stack Mode 3 Cards + 3 One-Click RPG Presets ---------- */}
           <section className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2">
@@ -1600,7 +1689,10 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                         aria-pressed={active}
                         title={info.desc}
                         onClick={() =>
-                          setBlueprint((prev) => ({ ...prev, morphology: morph }))
+                          setBlueprint((prev) => ({ ...prev, cityModel:'historic', urbanPattern:true, morphology: morph,
+                            morphologySubtype:undefined, waterFeatureMode:'auto',
+                            ...(['modern_metropolis','soviet_mikrorayon','haussmann_baroque'].includes(morph)?{wallRings:0 as const}:{})
+                          }))
                         }
                         className={`min-h-[30px] whitespace-nowrap rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
                           active
@@ -1615,6 +1707,16 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 </div>
               </div>
 
+              {blueprint.morphology && VARIANTS[blueprint.morphology] && <label className="flex items-center gap-3 text-xs md:col-span-2">
+                街区风格
+                <select className="min-h-9 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2"
+                  value={blueprint.morphologySubtype ?? 'default'}
+                  onChange={e => {const value=e.target.value as CityBlueprintSpec['morphologySubtype'];
+                    setBlueprint(prev=>({...prev,urbanPattern:true,morphologySubtype:value}));}}>
+                  <option value="default">按地形选择</option>
+                  {VARIANTS[blueprint.morphology]?.map(([value,title])=><option key={value} value={value}>{title}</option>)}
+                </select>
+              </label>}
               {/* 2. Planar Wall Rings */}
               <div className="flex flex-col gap-1.5">
                 <span className="text-[11.5px] font-semibold text-[var(--wms-text-muted)]">
@@ -1788,6 +1890,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
             </div>
           </section>
 
+          </>}
           {/* ---------- MIDDLE ZONE: Plain-Language Prompt + Worldbook + Parse / AI Plan ---------- */}
           <section className="flex flex-col gap-2 rounded-2xl border border-[var(--wms-border)] bg-[var(--wms-surface)] p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2027,6 +2130,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  disabled={model==='modern' || (model==='floating' && blueprint.tiers.length>=7)}
                   onClick={() => handleAddTier(false)}
                   aria-label="新增地上楼层"
                   className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"
@@ -2036,6 +2140,7 @@ export function CityBlueprintModal({ studio }: CityBlueprintModalProps) {
                 </button>
                 <button
                   type="button"
+                  disabled={model!=='historic'}
                   onClick={() => handleAddTier(true)}
                   aria-label="新增地下楼层"
                   className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--wms-border)] bg-[var(--wms-surface-elevated)] px-2 py-1 text-[11.5px] font-medium text-[var(--wms-text)] hover:bg-[var(--wms-surface-hover)]"

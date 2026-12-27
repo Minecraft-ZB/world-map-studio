@@ -1,3 +1,5 @@
+import {harborFront} from './surveyQuays';
+import { alignRoads } from '../../engine/atlas/citySurvey';
 /**
  * World Map Studio — Organic City Engine: Step 9 — Full-Morphology City Pipeline & Multi-Tier Vertical Builders
  * (`src/generators/city/landmarksAndMultiTier.ts`)
@@ -5,6 +7,11 @@
  * Pure TypeScript — ZERO React, ZERO DOM, ZERO browser globals.
  */
 
+import { expandFringe, growStreetNetwork } from './cityGrowth';
+import { planCivicSites, settleWards } from './civicPlan';
+import { serveOuterTerminus } from './terminus';
+import { bringRailInside } from './railAccess';
+import { connectCivicSites, clipPrecincts, buildStationYards } from './civicStreets';
 import type {
   BoundaryAnchor,
   EraPresetId,
@@ -110,7 +117,9 @@ export function buildCityByMorphology(
     return buildRuralVillage(settlementKind, placeBaseTitle, width, height, anchors, config, rng);
   }
 
-  const isHarbor = config.morphology === 'crescent_harbor' || config.waterFeatureMode === 'coastal_harbor';
+  const front=config.survey&&harborFront(width,height,config.survey.water);
+  if(front)config={...config,seaAngleRad:front.harborSeaAngleRad,seaEdge:front.harborSeaEdge};
+  const isHarbor = config.survey ? !!front : config.morphology === 'crescent_harbor' || config.waterFeatureMode === 'coastal_harbor';
   const seaEdge = config.seaEdge ?? 'south';
   const isObliqueHarbor = isHarbor && config.seaAngleRad !== undefined && minCardinalDiffDeg(config.seaAngleRad) > 12;
   const jitterX = config.cityScale === 'megacity' ? 0.022 : 0.055;
@@ -142,10 +151,24 @@ export function buildCityByMorphology(
   const water = buildWaterStep(width, height, coreCenter, config, anchors, rng);
 
   // STEP 2 — Organic Curved Walls (opened around quays / bridges) + Patrol Buffer
-  const wallRes = buildWallsStep(width, height, coreCenter, config, water, anchors, rng);
+  const externalWards = config.blueprint?.spatialPlan?.extramural && config.wallRings > 0 && !isHarbor;
+  const ramparts = externalWards
+    ? { ...config, rxRatio: config.rxRatio * 0.77, ryRatio: config.ryRatio * 0.76 }
+    : config;
+  const wallRes = buildWallsStep(width, height, coreCenter, ramparts, water, anchors, rng);
+  if (externalWards) {
+    wallRes.urbanBoundaryRing = buildWallsStep(width, height, coreCenter, { ...config, wallRings: 0 },
+      water, anchors, rng).urbanBoundaryRing;
+  }
+  if (config.blueprint?.spatialPlan?.river && (config.waterFeatureMode === 'canal_network' || water.waterFeatures[0]?.kind === 'river') && water.waterFeatures[0]) {
+    water.waterFeatures[0].kind = 'river';
+    water.waterFeatures[0].name = config.blueprint.spatialPlan.river;
+  }
 
   // STEP 2a — Clamp walled coastal-harbor piers strictly inside ACTUAL coastal wall terminal endpoints (all 360° directions!)
-  if (isHarbor && wallRes.walls.length > 0 && water.harborCoastline && water.waterFeatures[0]) {
+  const harbor=water.waterFeatures.find(w=>w.kind==='harbor');
+  const serviced=settlementKind==='port'||config.hasHarborLandmark||config.morphology==='crescent_harbor';
+  if (isHarbor && (wallRes.walls.length > 0 || (front && serviced)) && water.harborCoastline && harbor && (!front||serviced)) {
     const w0 = wallRes.walls[0];
     const wSeaEdge = water.harborSeaEdge ?? 'south';
     const wSeaDir = water.harborSeaDir ?? [0, 1];
@@ -156,12 +179,12 @@ export function buildCityByMorphology(
     const coordOf = (p: Vec2): number =>
       wOblique ? p[0] * tangX + p[1] * tangY : isVertCoast ? p[1] : p[0];
     const coastTerms: Vec2[] = [];
-    for (const t of w0.watergateTowers ?? []) {
+    for (const t of w0?.watergateTowers ?? []) {
       if (minDistToPolylineXY(t[0], t[1], water.harborCoastline) <= 44) {
         coastTerms.push(t);
       }
     }
-    if (coastTerms.length < 2 && w0.segments && w0.segments.length > 0) {
+    if (coastTerms.length < 2 && w0?.segments && w0?.segments.length > 0) {
       for (const seg of w0.segments) {
         if (seg.length < 2) continue;
         for (const ep of [seg[0], seg[seg.length - 1]]) {
@@ -177,7 +200,7 @@ export function buildCityByMorphology(
       coastMinC = Math.min(...coastTerms.map(coordOf));
       coastMaxC = Math.max(...coastTerms.map(coordOf));
     } else {
-      const outerOpen = stripClosingDuplicate(w0.outerRing);
+      const outerOpen = stripClosingDuplicate(w0?.outerRing ?? wallRes.urbanBoundaryRing);
       const nearCoast = outerOpen.filter((p) => minDistToPolylineXY(p[0], p[1], water.harborCoastline!) <= 64);
       const refPts = nearCoast.length >= 2 ? nearCoast : outerOpen;
       const coords = refPts.map(coordOf);
@@ -185,7 +208,7 @@ export function buildCityByMorphology(
       coastMaxC = Math.max(...coords);
     }
     const seaAnchor = anchors.find((a) => a.kind === 'sea_lane' || a.kind === 'coastline');
-    water.waterFeatures[0].piers = buildAnchoredHarborPiers(
+    harbor.piers = buildAnchoredHarborPiers(
       water.harborCoastline,
       width,
       rng.fork('harbor-piers-clamped'),
@@ -203,7 +226,7 @@ export function buildCityByMorphology(
     (config.morphology === 'canal_venice' || config.waterFeatureMode === 'canal_network') &&
     wallRes.walls.length > 0
   ) {
-    const outerCache = buildPolyCache(wallRes.walls[0].outerRing);
+    const outerCache = buildPolyCache(wallRes.urbanBoundaryRing);
     const isInsideSafe = (pt: Vec2, margin: number): boolean =>
       pointInPolyCache(pt[0], pt[1], outerCache) && minDistToOpenRing(pt[0], pt[1], outerCache.open) >= margin;
     const keptBridgeKeys = new Set<string>();
@@ -213,7 +236,7 @@ export function buildCityByMorphology(
       return ok;
     });
     for (const wf of water.waterFeatures) {
-      if (wf.kind !== 'canal') continue;
+      if (wf.kind !== 'canal' && wf.kind !== 'river') continue;
       if (wf.bridges) {
         wf.bridges = wf.bridges.filter((br) => {
           const halfL = (br.length ?? 20) * 0.5;
@@ -245,6 +268,10 @@ export function buildCityByMorphology(
     outerTaper: isCitadelTopo ? 0.12 : 0.04,
   });
 
+  const blueprint = config.blueprint;
+  // Authored templates can specify a separate palace ring and pre-routed monumental streets.
+  // A spatial plan instead supplies containment facts that must precede parcel subdivision.
+  const canPlan = blueprint?.spatialPlan && !blueprint.tiers.some(t => t.zIndex > 0);
   // STEP 3 — Gate-to-Core Staggered T/Y Arterials + Non-Uniform Bridges + External Gate Roads
   const l1Streets = buildArterialsAndExternalRoads(
     width,
@@ -257,6 +284,27 @@ export function buildCityByMorphology(
     rng,
   );
 
+  if(config.survey)alignRoads(l1Streets,config.survey,anchors);
+  const civic = canPlan ? planCivicSites(blueprint, wallRes.walls, wallRes.urbanBoundaryRing,
+    water, microTerrain, acropolisHub, config.metersPerUnit, l1Streets) : undefined;
+  if(!config.survey)bringRailInside(l1Streets,wallRes.walls,water.waterFeatures,civic?.precincts ?? [],
+    blueprint?.spatialPlan?.railAccess,config.metersPerUnit);
+  if (civic) connectCivicSites(civic, l1Streets, wallRes.walls, water.waterFeatures);
+  const terminalName=blueprint?.spatialPlan?.railAccess==='outer' && blueprint.spatialPlan.railTerminus;
+  const central=terminalName ? serveOuterTerminus(width,height,anchors,l1Streets,water.waterFeatures,
+    wallRes.walls,civic?.precincts??[],terminalName) : undefined;
+  const stationYards = central ?? buildStationYards(l1Streets, water.waterFeatures, wallRes.walls, civic?.precincts ?? []);
+  if(terminalName && !central && anchors.filter(a=>a.kind==='railway').length>1)
+    civic?.planningWarnings.push('城外没有可容纳全部进站方向的连续用地，已保留分站');
+  const organic = config.morphology !== 'imperial_grid' && (!blueprint || canPlan);
+  const mayExpand = externalWards || (!isHarbor && !wallRes.walls.length);
+  if (organic && (config.cityScale === 'megacity' || (canPlan && config.cityScale === 'grand_city'))) {
+    if (mayExpand) {
+      wallRes.urbanBoundaryRing=expandFringe(wallRes.urbanBoundaryRing,coreCenter,width,height,l1Streets,1);
+    }
+    growStreetNetwork(seed,wallRes.urbanBoundaryRing,wallRes.walls,water.waterFeatures,
+      civic?.precincts ?? [],stationYards.map(y=>y.site),l1Streets);
+  }
   // STEP 3b — 6-Archetype Contiguous Urban Zone Planner driven by micro-elevation + L1 arterials & bridges!
   const zonePlan = buildCityZonePlan(
     coreCenter,
@@ -280,10 +328,14 @@ export function buildCityByMorphology(
     wallRes.urbanBoundaryRing,
     l1Streets,
     rng,
-    { farmland: true, zonePlan, microTerrain },
+    { farmland: true, zonePlan, microTerrain, stationSites: stationYards.map(y => y.site) },
   );
 
-  const districtLabels = buildDistrictLabels(
+  const streets = [...l1Streets, ...sub.blockStreets];
+  if (civic) clipPrecincts(streets,civic.precincts);
+  const districtLabels = civic && blueprint?.spatialPlan?.wards.length
+    ? settleWards(blueprint.spatialPlan.wards.map(w=>({...w,zone:w.zone ?? config.districtZones[w.name]})),civic,sub.blocks,streets)
+    : buildDistrictLabels(
     config,
     coreCenter,
     wallRes.urbanBoundaryRing,
@@ -292,6 +344,8 @@ export function buildCityByMorphology(
     zonePlan,
     sub.blocks,
   );
+  if(central?.length && terminalName) districtLabels.unshift({name:terminalName,
+    position:central[0].forecourt[0],kind:'commercial'});
   const microContours = buildMicroContours(width, height, seed, microTerrain);
 
   const style: StreetLayoutScene['style'] =
@@ -300,13 +354,17 @@ export function buildCityByMorphology(
   const streetLayout: StreetLayoutScene = {
     settlementKind,
     style,
+    eraPreset: config.eraPreset,
     morphology: config.morphology,
     metersPerUnit: config.metersPerUnit,
     cityScale: config.cityScale,
     prosperity: config.prosperity,
     ...(wallRes.walls.length > 0 ? { wall: wallRes.walls[0], walls: wallRes.walls } : { walls: [] }),
     waterFeatures: water.waterFeatures,
-    streets: [...l1Streets, ...sub.blockStreets],
+    streets,
+    ...(stationYards.length ? { stationYards } : {}),
+    ...(externalWards || (mayExpand && organic && config.cityScale==='megacity') ? { urbanBoundary:wallRes.urbanBoundaryRing } : {}),
+    ...(civic ? { landmarks:civic.landmarks, precincts:civic.precincts, planningWarnings:civic.planningWarnings } : {}),
     blocks: sub.blocks,
     suburbZones: sub.suburbZones,
     districtLabels,
@@ -351,6 +409,7 @@ export function buildCityByMorphology(
   return {
     streetLayout,
     settlements: [
+      ...(civic?.settlements ?? []),
       {
         id: 'center-settlement',
         name: placeBaseTitle,
@@ -859,6 +918,13 @@ export function computeAlignedVerticalLinks(
           ];
     }
 
+    if (isUnderworldLink && upper.streetLayout.precincts?.length) {
+      const core = upper.streetLayout.precincts.find(p=>p.purpose==='palace');
+      if (core) {
+        const [[x1,y1],,[x2,y2]]=core.polygon;
+        rawTargets = [[[x1-7,(y1+y2)/2],'西井'],[[x2+7,(y1+y2)/2],'东井']];
+      }
+    }
     const snapCleanLanding = (target: Vec2): Vec2 => {
       const clamped: Vec2 = [clamp(target[0], 70, width - 70), clamp(target[1], 70, height - 70)];
       const isOk = (pt: Vec2): boolean => {
@@ -868,6 +934,7 @@ export function computeAlignedVerticalLinks(
         if (upperWaters.some((wc) => pointInPolyCache(pt[0], pt[1], wc) || polyCacheWithinDist(pt[0], pt[1], wc, 10))) {
           return false;
         }
+        if (upper.streetLayout.precincts?.some(p=>pointInPolyCache(...pt,buildPolyCache(p.polygon)))) return false;
         if (existingLinksOnBoth.some((el) => dist(el.position, pt) < 36)) return false;
         return true;
       };

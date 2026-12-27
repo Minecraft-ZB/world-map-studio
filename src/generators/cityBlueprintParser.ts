@@ -12,6 +12,8 @@ import {
   ALL_CITY_LANDMARK_CATEGORIES,
   ALL_CITY_LANDMARK_RING_HINTS,
   ALL_CITY_MORPHOLOGIES,
+  ALL_CITY_MORPHOLOGY_SUBTYPES,
+  type CityMorphologySubtype,
   ALL_CITY_PROSPERITY_TIERS,
   ALL_CITY_SCALE_TIERS,
   ALL_CITY_STACK_MODES,
@@ -1088,6 +1090,37 @@ const VALID_WALL_RING_SET = new Set<number>(ALL_CITY_WALL_RING_COUNTS);
 const VALID_WATER_FEATURE_MODE_SET = new Set<string>(ALL_CITY_WATER_FEATURE_MODES);
 const VALID_CITY_SCALE_SET = new Set<string>(ALL_CITY_SCALE_TIERS);
 const VALID_PROSPERITY_SET = new Set<string>(ALL_CITY_PROSPERITY_TIERS);
+import type { CitySpatialPlan } from '../schema';
+function normalizeSpatialPlan(plan: Record<string, unknown>): CitySpatialPlan {
+  const clean = (s: unknown) => typeof s === 'string' ? s.trim().slice(0, 80) : '';
+  return {
+    railAccess: plan.railAccess==='outer'||plan.railAccess==='urban'||plan.railAccess==='none'?plan.railAccess:undefined,
+    railTerminus: clean(plan.railTerminus)||undefined,
+    riverBend: plan.riverBend==='ne'||plan.riverBend==='nw'||plan.riverBend==='se'||plan.riverBend==='sw'?plan.riverBend:undefined,
+    transit: plan.transit===true || undefined,
+    premises: isRecord(plan.premises) && clean(plan.premises.name) ? {
+      name:clean(plan.premises.name), source:clean(plan.premises.source),
+      category:ALL_CITY_LANDMARK_CATEGORIES.find(c=>c===(plan.premises as Record<string,unknown>).category)??'custom',
+      capacity:typeof plan.premises.capacity==='number' && Number.isSafeInteger(plan.premises.capacity) && plan.premises.capacity>0 ? plan.premises.capacity:undefined,
+      garden:clean(plan.premises.garden)||undefined,
+      floors:(Array.isArray(plan.premises.floors)?plan.premises.floors:[]).filter(isRecord)
+        .filter(f=>Number.isInteger(f.level)&&Number(f.level)>0&&Number(f.level)<=24&&Array.isArray(f.rooms))
+        .map(f=>({level:Number(f.level),rooms:(f.rooms as unknown[]).slice(0,32).map(clean).filter(Boolean)}))
+        .filter((f,i,all)=>f.rooms.length>0&&all.findIndex(x=>x.level===f.level)===i)
+        .sort((a,b)=>a.level-b.level)
+    }:undefined,
+    walls: Array.isArray(plan.walls) ? plan.walls.slice(0, 3).map(clean) : [],
+    extramural: plan.extramural === true,
+    publicGates: typeof plan.publicGates==='number' && Number.isInteger(plan.publicGates) && plan.publicGates>0 && plan.publicGates<=24 ? plan.publicGates : undefined,
+    below: clean(plan.below) || undefined, river: clean(plan.river) || undefined,
+    wards: (Array.isArray(plan.wards) ? plan.wards : []).slice(0, 48).filter(isRecord).map(w => ({
+      name: clean(w.name), street: w.street === true,
+      ring: VALID_RING_HINT_SET.has(clean(w.ring)) ? w.ring as CityLandmarkRingHint : undefined,
+      zone: VALID_URBAN_ZONE_ARCHETYPE_SET.has(clean(w.zone)) ? w.zone as CityUrbanZoneArchetype : undefined,
+      direction: VALID_COMPASS_HINT_SET.has(w.direction as CityCompassHint) ? w.direction as CityCompassHint : undefined,
+    })).filter(w => w.name),
+  };
+}
 const VALID_RING_HINT_SET = new Set<string>(ALL_CITY_LANDMARK_RING_HINTS);
 const VALID_COMPASS_HINT_SET = new Set<CityCompassHint>([
   'north',
@@ -2677,6 +2710,73 @@ function detectWallRingsFromPrompt(
 const INLAND_NO_SEA_RE =
   /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i;
 
+function detectMorphologyAndSubtypeFromPrompt(
+  text: string,
+
+): { morphology?: CityMorphology; morphologySubtype?: CityMorphologySubtype } {
+
+  if (
+    /(?:巴黎|豪斯曼|奧斯曼式|凡尔赛|凡爾賽|星形广场|星形廣場|凯旋门|凱旋門|巴洛克|曼萨德|曼薩德|haussmann|baroque|versailles|etoile|boulevard\s+grid)/i.test(
+      text,
+    )
+  ) {
+    return { morphology: 'haussmann_baroque' };
+  }
+  if (
+    /(?:江户|江戶|京都|城下町|天守|皇居|町屋|水堀|神社林|镇守之森|鎮守之森|castletown|castle\s*town|\bedo\b|kyoto|machiya)/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:京都|kyoto|平安京)/i.test(text)
+      ? 'kyoto_basin'
+      : /(?:江户|江戶|东京|東京|皇居|水堀|\bedo\b|tokyo|spiral)/i.test(text)
+        ? 'edo_spiral'
+        : undefined;
+    return { morphology: 'japanese_castletown', ...(subtype ? { morphologySubtype: subtype } : {}) };
+  }
+  if (
+    /(?:苏联|蘇聯|微区|微區|米克罗拉永|米克羅拉永|板楼|板樓|赫鲁晓夫楼|赫魯曉夫樓|公社新村|现代主义住区|mikrorayon|microdistrict|panelki|khrushchyovka|soviet)/i.test(
+      text,
+    )
+  ) {
+    return { morphology: 'soviet_mikrorayon' };
+  }
+  if (
+    /(?:曼哈顿|曼哈頓|摩天大楼|摩天大樓|摩天楼|摩天樓|陆家嘴|陸家嘴|萨凡纳|薩凡納|金融城|\bcbd\b|skyscraper|manhattan|modern[\s_-]*metropolis|savannah)/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:曼哈顿|曼哈頓|manhattan)/i.test(text)
+      ? 'manhattan_cliff'
+      : /(?:陆家嘴|陸家嘴|金融城|riverbend|lujiazui)/i.test(text)
+        ? 'riverbend_cbd'
+        : /(?:萨凡纳|薩凡納|细胞广场|細胞廣場|savannah|cellular)/i.test(text)
+          ? 'cellular_squares'
+          : undefined;
+    return { morphology: 'modern_metropolis', ...(subtype ? { morphologySubtype: subtype } : {}) };
+  }
+  if (
+    /棋盘|长安|唐风|坊市|中轴|对称|纵横大街|仪仗皇城|罗马方城|方城|皇城布局|imperial[\s_-]*grid|grid[\s_-]*city|orthogonal/i.test(
+      text,
+    )
+  ) {
+    return { morphology: 'imperial_grid' };
+  }
+  if (
+    /水城|运河网|纵横运河|威尼斯|运河城|水上都市|河道纵横|阿姆斯特丹|荷兰|荷蘭|江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|canal[\s_-]*venice|venice|canal\s*city|amsterdam|dutch|jiangnan|wuzhen|suzhou/i.test(
+      text,
+    )
+  ) {
+    const subtype: CityMorphologySubtype | undefined = /(?:阿姆斯特丹|荷兰|荷蘭|amsterdam|dutch)/i.test(text)
+      ? 'amsterdam_ring'
+      : /(?:江南|乌镇|烏鎮|苏州|蘇州|水乡|水鄉|jiangnan|wuzhen|suzhou)/i.test(text)
+        ? 'jiangnan_watertown'
+        : undefined;
+    return { morphology: 'canal_venice', ...(subtype ? { morphologySubtype: subtype } : {}) };
+  }
+  return {};
+}
+
 function detectMorphologyFromPrompt(
   rawText: string,
   positiveText: string,
@@ -3153,7 +3253,8 @@ export function parseCityBlueprintPrompt(
   const tiers: CityTierSpec[] = plan.tiers.map((t) => ({ ...t }));
   const tierMap = new Map<string, CityTierSpec>(tiers.map((t) => [t.id, t]));
 
-  const detectedMorphology = detectMorphologyFromPrompt(
+  const design = detectMorphologyAndSubtypeFromPrompt(positiveText);
+  const detectedMorphology = design.morphology ?? detectMorphologyFromPrompt(
     rawPrompt,
     positiveText,
     settlementKind,
@@ -3557,6 +3658,10 @@ export function parseCityBlueprintPrompt(
       title,
       settlementKind,
       stackMode: plan.stackMode,
+      ...(/(?:浮空|悬空|漂浮|空中|天空)(?:的)?(?:大|巨)?(?:群?岛|都?市|城)/u.test(rawPrompt)
+        ? { cityModel:'floating',sky:{ruined:/遗迹|废弃|废墟/u.test(rawPrompt)} }
+        : /(?:现代|近未来|当代)(?:化|的)?(?:大|港口)?(?:都?市|城|街区)/u.test(rawPrompt) ? {cityModel:'modern'} : {}),
+      ...(design.morphologySubtype ? {morphologySubtype:design.morphologySubtype} : {}),
       ...(detectedMorphology !== undefined ? { morphology: detectedMorphology } : {}),
       ...(detectedWallRings !== undefined ? { wallRings: detectedWallRings } : {}),
       ...(detectedWaterMode !== undefined ? { waterFeatureMode: detectedWaterMode } : {}),
@@ -3677,6 +3782,18 @@ export function normalizeCityBlueprintSpec(
         ? 'tiered_citadel'
         : 'single';
 
+  if(rec.cityModel==='modern') stackMode='single';
+  if(rec.cityModel==='floating') {
+    if(stackMode!=='stacked_decks') stackMode='tiered_citadel';
+    if(tentativeTiers.length<2){
+      // A list of buildings is not a list of floors. Only explicit tiers name levels.
+      tentativeTiers.length=0;
+      ['基座城区','中层台地','核心高台'].forEach((label,i)=>{
+        tentativeTiers.push({id:'sky-'+(i+1),zIndex:i,label,shortCode:(i+1)+'F',role:'deck'});
+      });
+    }
+    tentativeTiers.splice(7);
+  }
   if (tentativeTiers.length === 0) {
     const defaultCount =
       stackMode === 'tiered_citadel' ? 3 : stackMode === 'stacked_decks' ? 2 : 1;
@@ -3828,6 +3945,9 @@ export function normalizeCityBlueprintSpec(
       category,
       tierId,
       size,
+      ...(Array.isArray(item.dimensionsMeters) && item.dimensionsMeters.length===2 &&
+        item.dimensionsMeters.every(n=>typeof n==='number' && n>=2 && n<=3000)
+        ? { dimensionsMeters: [item.dimensionsMeters[0],item.dimensionsMeters[1]] as [number,number] } : {}),
       districtHint,
       ...(ringHint !== undefined ? { ringHint } : {}),
       ...(compassHint !== undefined ? { compassHint } : {}),
@@ -3995,6 +4115,9 @@ export function normalizeCityBlueprintSpec(
     ...(rawSettlementKind !== undefined ? { settlementKind: rawSettlementKind } : {}),
     stackMode,
     ...(morphology !== undefined ? { morphology } : {}),
+    ...(rec.urbanPattern === true ? {urbanPattern:true} : {}),
+    ...(typeof rec.morphologySubtype === 'string' && ALL_CITY_MORPHOLOGY_SUBTYPES.includes(rec.morphologySubtype as CityMorphologySubtype)
+      ? {morphologySubtype:rec.morphologySubtype as CityMorphologySubtype} : {}),
     ...(wallRings !== undefined ? { wallRings } : {}),
     ...(waterFeatureMode !== undefined ? { waterFeatureMode } : {}),
     ...(cityScale !== undefined ? { cityScale } : {}),
@@ -4004,6 +4127,28 @@ export function normalizeCityBlueprintSpec(
     namedStreets,
     ...(districts !== undefined ? { districts } : {}),
     ...(districtZones !== undefined ? { districtZones } : {}),
+    ...(rec.cityModel==='modern' && (rec.metroForm==='corridor'||rec.metroForm==='orbital'||
+      rec.metroForm==='avenues'||rec.metroForm==='linear') ? {metroForm:rec.metroForm} : {}),
+    ...(rec.cityModel==='modern'||rec.cityModel==='floating'||rec.cityModel==='historic' ? {cityModel:rec.cityModel} : {}),
+    ...(isRecord(rec.sky) && rec.cityModel==='floating' ? { sky: {
+      areaKm2:typeof rec.sky.areaKm2==='number' && rec.sky.areaKm2>0 && rec.sky.areaKm2<=1000000?rec.sky.areaKm2:undefined,
+      altitudeM:typeof rec.sky.altitudeM==='number' && rec.sky.altitudeM>0 && rec.sky.altitudeM<=1000000?rec.sky.altitudeM:undefined,
+      shapeSeed:typeof rec.sky.shapeSeed==='string'?rec.sky.shapeSeed.slice(0,256):undefined,
+      alias:typeof rec.sky.alias==='string'?rec.sky.alias.slice(0,80):undefined,
+      features:Array.isArray(rec.sky.features)?rec.sky.features.filter(x=>typeof x==='string').slice(0,24).map(x=>x.slice(0,70)):undefined,
+      source:typeof rec.sky.source==='string'?rec.sky.source.slice(0,64):undefined,
+      satellites:typeof rec.sky.satellites==='number' && Number.isFinite(rec.sky.satellites)?Math.max(0,Math.min(32,Math.floor(rec.sky.satellites))):0,
+      groupSource:typeof rec.sky.groupSource==='string'?rec.sky.groupSource.slice(0,64):undefined,
+      disaster:rec.sky.disaster==='rupture'?'rupture':'decay',
+      seal:rec.sky.seal===true,storm:rec.sky.storm===true,
+      ...(isRecord(rec.sky.flight)&&typeof rec.sky.flight.periodSeconds==='number'&&Number.isFinite(rec.sky.flight.periodSeconds)
+        &&rec.sky.flight.periodSeconds>0&&Array.isArray(rec.sky.flight.offsetsKm)&&rec.sky.flight.offsetsKm.length>=2
+        &&rec.sky.flight.offsetsKm.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite))
+        &&rec.sky.flight.offsetsKm[0].every((v:number)=>v===0)
+        ?{flight:{periodSeconds:rec.sky.flight.periodSeconds,offsetsKm:rec.sky.flight.offsetsKm.map(p=>[p[0],p[1]])}}:{}),
+      drifting:rec.sky.drifting===true,ruined:rec.sky.ruined===true,
+    }} : {}),
+    ...(isRecord(rec.spatialPlan) ? { spatialPlan: normalizeSpatialPlan(rec.spatialPlan) } : {}),
     ...(rawPrompt !== undefined ? { rawPrompt } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
   };

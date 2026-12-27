@@ -82,6 +82,7 @@ export interface PlacedDistrictLabelItem {
 }
 
 export interface MegacityLabelSolution {
+  linear: Array<{name:string; at:Vec2; angle:number; size:number; water:boolean}>;
   landmarks: PlacedLandmarkLabelItem[];
   verticalLinks: PlacedVerticalLinkPillItem[];
   districts: PlacedDistrictLabelItem[];
@@ -668,6 +669,7 @@ export function solveMegacityLabels(
     return hits;
   };
 
+  const wardRings = layout.precincts?.length ? resolveStreetWallRings(layout).map(w => w.outerRing) : [];
   const placedLandmarks: PlacedLandmarkLabelItem[] = [];
   const placedLabelBoxes: BBox[] = [];
 
@@ -678,7 +680,8 @@ export function solveMegacityLabels(
 
     const center = resolveLandmarkAnchorPoint(lm);
     const badgeR = resolveLandmarkBadgeRadius(lm.size, scaleComp);
-    const fs = resolveLandmarkTitleFontSize(lm.size, scaleComp);
+    const isPlanned = layout.precincts?.some(p => p.id === lm.id);
+    const fs = resolveLandmarkTitleFontSize(lm.size, scaleComp) * (isPlanned && scaleComp > 0.78 ? 0.91 : 1);
     const fw = lm.size === 'monumental' || lm.size === 'large' ? 700 : 600;
     const textW = estimateTextWidth(displayName, fs, false, 0.25);
     const textH = fs * 1.24;
@@ -704,6 +707,7 @@ export function solveMegacityLabels(
 
     // Clear the full main-hall + wing eave outline (and SE drop shadow) at every zoom level
     // instead of capping southDrop/northLift below large/monumental roof extents.
+    if (layout.projection==='birdseye') fpMinY -= lm.category==='palace' ? 37 : 12;
     const eaveGap = Math.max(2.6, 4.5 * scaleComp);
     const southDrop = Math.max(
       badgeR + halfH + 4 * scaleComp,
@@ -755,6 +759,8 @@ export function solveMegacityLabels(
       // Enforce 2px breathing gutter against already-placed labels so text pills never touch
       const gutterBox = inflateBox(box, 1.8 * scaleComp);
       let hardOverlap = 0;
+      if (layout.projection==='birdseye' && box[3] > fpMinY && box[1] < fpMaxY && box[2] > fpMinX && box[0] < fpMaxX) hardOverlap += 10000;
+      if (isPlanned && wardRings.some(r => pointInRing(center, r) !== pointInRing(cand, r))) hardOverlap += 9000;
       if (enforceLmOuterWall && !isLmBoxInsideOuterWall(cand, box)) {
         hardOverlap += 12000;
       }
@@ -791,6 +797,7 @@ export function solveMegacityLabels(
       // Stay tightly anchored near the owning landmark & avoid sitting atop dense ordinary residential roofs
       const driftDist = Math.hypot(cand[0] - center[0], cand[1] - center[1]);
       softPenalty += driftDist * 0.24;
+      if (isPlanned) softPenalty += Math.max(0, driftDist - southDrop) * 12;
       const ordRoofHits = countOrdinaryRoofOverlaps(box);
       if (ordRoofHits > 0) {
         softPenalty += ordRoofHits * 34;
@@ -855,6 +862,10 @@ export function solveMegacityLabels(
       { pos: [center[0] - 14 * scaleComp, center[1] - northLift * 1.15], bias: 24 },
       { pos: [center[0] + 14 * scaleComp, center[1] - northLift * 1.15], bias: 25 },
     ];
+    // The unbuilt apron of a civic lot is an ideal caption strip at city scale.
+    if (isPlanned) for (const shift of [0, -0.35, 0.35]) {
+      closeCandidates.push({pos:[center[0] + halfW * shift, fpMaxY + halfH + 0.7], bias: -38 + Math.abs(shift) * 90});
+    }
     if (enforceLmOuterWall && outerWallCenter) {
       const inDx = outerWallCenter[0] - center[0];
       const inDy = outerWallCenter[1] - center[1];
@@ -1054,13 +1065,15 @@ export function solveMegacityLabels(
     const halfH = th * 0.5 + 2.5 * scaleComp;
 
     const [dx0, dy0] = dl.position;
-    // Urban districts must NEVER escape outside the outermost city wall into farmland!
+    // A label must remain on the same side of every rampart as its ward.
+    const wardWalls = layout.urbanBoundary ? (layout.walls ?? []).map(w=>w.outerRing) : [];
     const enforceOuterWall =
       outerWallRing !== null &&
       dl.kind !== 'farm' &&
-      (pointInRing([dx0, dy0], outerWallRing) || dl.ringRole !== undefined);
+      (pointInRing([dx0, dy0], outerWallRing) || (!layout.urbanBoundary && dl.ringRole !== undefined));
 
     const isInsideOuterWall = (pt: Vec2, b: BBox): boolean => {
+      if (wardWalls.some(r=>pointInRing(pt,r)!==pointInRing(dl.position,r))) return false;
       if (!enforceOuterWall || !outerWallRing) return true;
       if (!pointInRing(pt, outerWallRing)) return false;
       const insetX = Math.min(halfW * 0.6, 12 * scaleComp);
@@ -1223,6 +1236,7 @@ export function solveMegacityLabels(
     let chosenCenter: Vec2 | null = null;
     let chosenBox: BBox | null = null;
 
+    let leastCover = Infinity;
     for (let c = 0; c < pillCandidates.length; c += 1) {
       const cand = pillCandidates[c];
       const box: BBox = [
@@ -1234,10 +1248,16 @@ export function solveMegacityLabels(
       if (box[1] < northSafeY || box[0] < marginX || box[2] > sceneW - marginX || box[3] > sceneH - marginBottom) {
         continue;
       }
-      if (!occupancyGrid.hasOverlap(box, 1.0 * scaleComp)) {
+      if (occupancyGrid.hasOverlap(box, 1.0 * scaleComp)) continue;
+      // Keep the entrance visible even where two dense courtyards meet. Prefer
+      // the first unobstructed side, falling back to the least covered masonry.
+      const cover=layout.projection==='birdseye' ? footprintObstacles.reduce((sum,f)=>
+        sum+boxOverlapAreaBBox(box,f.box),0) : 0;
+      if (cover < leastCover) {
         chosenCenter = cand;
         chosenBox = box;
-        break;
+        leastCover=cover;
+        if (cover===0) break;
       }
     }
 
@@ -1258,7 +1278,37 @@ export function solveMegacityLabels(
     }
   }
 
+  // Name actual rivers and ramparts on their own tangent, clear of bridges and gatehouses.
+  const linear: MegacityLabelSolution['linear'] = [];
+  const caption = (name:string, lines:Vec2[][], water:boolean, crossings:Vec2[]) => {
+    const size = (water ? 11.4 : 9.6) * scaleComp;
+    const width = estimateTextWidth(name,size,false,0.25);
+    for (const pts of lines) {
+      const lengths = [0];
+      for (let i=1;i<pts.length;i++) lengths.push(lengths[i-1] + Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]));
+      const length = lengths.at(-1)!;
+      const sample = (t:number) => sampleStreetPolylineAtDistance(pts,lengths,t);
+      for (const f of [0.5,0.38,0.62,0.26,0.74,0.15,0.85]) {
+        if (Math.min(f,1-f)*length < width/2+5) continue;
+        const p=sample(length*f), a=sample(length*f-width/2), b=sample(length*f+width/2);
+        if (Math.hypot(b[0]-a[0],b[1]-a[1]) < width*0.94 ||
+            crossings.some(([x,y])=>Math.hypot(x-p[0],y-p[1])<width/2+10)) continue;
+        const angle=Math.atan((b[1]-a[1])/(b[0]-a[0] || 0.001));
+        const at:Vec2 = water ? p : [p[0]+Math.sin(angle)*(size*0.69+4),p[1]-Math.cos(angle)*(size*0.69+4)];
+        const box=computeRotatedStreetBox(at,width,size*1.25,angle,scaleComp);
+        if (occupancyGrid.hasOverlap(box,2*scaleComp) || (!water && orientedLabelHitsWater(obstacleField,
+          {center:at,halfW:width/2,halfH:size*0.6,angle},1))) continue;
+        occupancyGrid.register(box,1.5);
+        linear.push({name,at,angle,size,water});
+        return;
+      }
+    }
+  };
+  for (const w of layout.waterFeatures) if (w.name && w.centerline) caption(w.name,[w.centerline],true,w.bridges?.map(b=>b.position) ?? []);
+  for (const w of resolveStreetWallRings(layout)) if (w.label) caption(w.label,w.segments ?? [w.outerRing],false,w.gates.map(g=>g.position));
+
   return {
+    linear,
     landmarks: placedLandmarks,
     verticalLinks: placedVerticalLinks,
     districts: placedDistricts,
@@ -1409,9 +1459,12 @@ export function solveStreetLayoutBoundaryAnchorPlaques(
   const placedBoxes: BBox[] = [];
   const results: SolvedBoundaryAnchorPlaque[] = [];
 
+  const signed = new Set<string>();
   for (let i = 0; i < anchors.length; i += 1) {
     const a = anchors[i];
     const text = formatStreetBoundaryAnchorText(a);
+    if (signed.has(text)) continue;
+    signed.add(text);
     const measuredW = options.measureTextWidth
       ? options.measureTextWidth(text)
       : estimateTextWidth(text, fontSize, false, 0.25);

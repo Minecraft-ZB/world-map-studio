@@ -7,6 +7,15 @@
  * timeline snapshots, 50-step Undo/Redo manager, and precision hit-testing.
  */
 
+export { planCity, runPlanCommand } from '../generators/city/cityPlan';
+export { runAtlasPlan } from './atlas/plan';
+export { runAviationPlan } from './atlas/aviation';
+export { shareAtlas } from './atlas/share';
+export { saveHistory, openHistory, withoutHistory, type HistoryStatus } from './atlas/history';
+export { sampleWorldAtTime, portalEndpoints, flightPlan, withFlightPlans } from './world/platforms';
+export { islandBodies, islandOutlines } from './world/skyIslands';
+export { cityAtPhase, spatialDecks } from './world/structure';
+export { surveyWings } from '../generators/city/skyCompounds';
 import type {
   FineUrbanBuildingSynthesisResult,
   WorldEngineAPI,
@@ -278,3 +287,5 @@ export type {
   NormalizeCityBlueprintFallback,
   FineUrbanBuildingSynthesisResult,
 };
+
+export { buildInteriorFloorplanSpec, generateInteriorFloorplanDocument, resolveInteriorArchetype, INTERIOR_FLOORPLAN_GENERATOR_ID } from '../generators/interiorPlanGenerator';

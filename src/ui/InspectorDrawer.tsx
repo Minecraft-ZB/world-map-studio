@@ -868,7 +868,8 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
         doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ||
         doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY],
     );
-    const isFloorLandmark = isInsideStreetCity || isFromZLayer;
+    const isSkySite=isFromZLayer && activeZLayer.kind==='sky';
+    const isFloorLandmark = isInsideStreetCity || (isFromZLayer && !isSkySite);
     const landmarkExt = stl.extensions?.['wms.landmark'] as
       | { category?: CityLandmarkCategory; size?: CityLandmarkSize; tierId?: string }
       | undefined;
@@ -891,7 +892,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
               ? '中型建筑'
               : null;
 
-    const streetMapCtaLabel =
+    const streetMapCtaLabel = isSkySite ? '生成浮空岛分层地图' :
       stl.kind === 'village'
         ? '一键快捷生成乡村街道图'
         : stl.kind === 'town'
@@ -919,7 +920,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                 generatorId: 'child-skeleton',
               }
             : {
-                title: `${stl.name}街道图`,
+                title: stl.name+(isSkySite?' · 浮空岛':'街道图'),
                 generatorId: 'settlement-street',
               },
         );
@@ -1116,7 +1117,7 @@ export function InspectorContent({ studio }: { studio: UseMapStudioReturn }) {
                 )}
               </span>
             ) : (
-              <span className="text-[var(--wms-text-muted)]">独立立体层地标</span>
+              <span className="text-[var(--wms-text-muted)]">{isSkySite?'浮空岛聚落':'独立立体层地标'}</span>
             )}
             {isFromZLayer && (
               <span className="rounded-full bg-[var(--wms-surface-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--wms-accent)]">

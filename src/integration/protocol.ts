@@ -6,6 +6,8 @@
  */
 
 import { z } from 'zod';
+import { aviationSchema, planCommandSchema } from '../schema/cityPlan';
+import { geographySchema } from '../schema/geography';
 import {
   ALL_CONTINENT_TEMPLATES,
   ALL_LAYER_IDS,
@@ -39,6 +41,12 @@ export const ALL_WMS_COMMAND_TYPES = [
   'host:init',
   'map:load',
   'map:generate',
+  'city:plan',
+  'aviation:plan',
+  'atlas:load',
+  'atlas:export',
+  'atlas:navigate',
+  'atlas:history',
   'map:getDocument',
   'view:focusEntity',
   'view:highlightEntities',
@@ -321,12 +329,14 @@ const hostInitPayloadSchema = z
   .default({});
 
 const mapGeneratePayloadSchema = z.object({
+  geography: geographySchema.optional(),
   seed: z.string().min(1).max(256),
   params: z
     .object({
       template: continentTemplateSchema.optional(),
       cellCount: z.number().int().min(100).max(50_000).optional(),
       seaLevel: finiteNumber.min(0).max(1).optional(),
+      hydrologyModel: z.enum(['classic', 'relief']).optional(),
       roughness: finiteNumber.min(0).max(1).optional(),
       moisture: finiteNumber.min(0).max(1).optional(),
       realmCount: z.number().int().min(0).max(32).optional(),
@@ -433,6 +443,16 @@ export function validateCommandPayload<T extends WmsCommandType>(
   rawPayload: unknown,
 ): CommandPayloadValidationResult<T> {
   const warnings: ValidationIssue[] = [];
+  if(type==='atlas:load'){
+    // A browser Blob is opaque to the JSON sanitizer. Extract only these
+    // primitives. The archive reader validates every document independently.
+    if(isObjectRecord(rawPayload)&&typeof Blob!=='undefined'&&rawPayload.archive instanceof Blob&&
+      rawPayload.archive.size>=22&&rawPayload.archive.size<=128*1024*1024&&
+      (rawPayload.nodeId===undefined||typeof rawPayload.nodeId==='string'&&rawPayload.nodeId.length<=256)){
+      return {ok:true,payload:{archive:rawPayload.archive,nodeId:rawPayload.nodeId} as WmsCommandMap[T],warnings};
+    }
+    return {ok:false,code:WMS_ERROR_CODES.INVALID_DOCUMENT,message:'请传入有效的图册工程包',warnings};
+  }
   const sanitized = sanitizeUnsafeObject(rawPayload);
   if (sanitized.strippedPaths.length > 0) {
     warnings.push({
@@ -580,6 +600,12 @@ export function validateCommandPayload<T extends WmsCommandType>(
   const schemaMap: Partial<Record<WmsCommandType, z.ZodTypeAny>> = {
     'host:init': hostInitPayloadSchema,
     'map:generate': mapGeneratePayloadSchema,
+    'city:plan': planCommandSchema,
+    'aviation:plan': aviationSchema,
+    'atlas:export': z.object({mode:z.enum(['personal','share']).optional()}).strict(),
+    'atlas:navigate': z.object({nodeId:z.string().min(1).max(256)}).strict(),
+    'atlas:history': z.object({planId:z.string().min(1).max(80),direction:z.enum(['undo','redo']),
+      expectedRevision:z.number().int().nonnegative().optional()}).strict(),
     'map:getDocument': mapGetDocumentPayloadSchema,
     'view:focusEntity': viewFocusEntityPayloadSchema,
     'view:highlightEntities': viewHighlightEntitiesPayloadSchema,

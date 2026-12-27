@@ -1,3 +1,4 @@
+import {ruralBanks} from './surveyQuays';
 /**
  * World Map Studio — Organic City Engine: Step 8 — Patchwork Farmland, Rural Villages, Market Towns, Airports & Ruins
  * (`src/generators/city/nonCapitalSettlements.ts`)
@@ -62,6 +63,7 @@ import {
   polyPolyCloserThan,
   polySegCloserThan,
   signedArea,
+  convexHull2D,
 } from './geometry';
 import {
   buildWallSegCaches,
@@ -301,8 +303,14 @@ export function buildRuralVillage(
   const waterFeatures: StreetWaterFeature[] = [];
   const waterCaches: PolyCache[] = [];
 
+  if(config.survey){
+    waterFeatures.push(...config.survey.water);
+    ruralBanks(width,height,waterFeatures,streets);
+    waterCaches.push(...waterFeatures.map(w=>buildPolyCache(w.polygon)));
+    streets.push(...config.survey.roads.map(r=>r.kind==='arterial'?{...r,kind:'dirt_path' as const}:r));
+  }
   // 1. Curved organic winding country roads connecting directly (<= 4u!) to EVERY incoming overland road anchor
-  const roadAnchors = anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
+  const roadAnchors = config.survey ? [] : anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
   const usedAngles: number[] = [];
   const pushCountryRoad = (target: Vec2, idx: number, kind: 'dirt_path' | 'rail' = 'dirt_path'): void => {
     const endPt: Vec2 = roundPt([clamp(target[0], 0, width), clamp(target[1], 0, height)]);
@@ -351,12 +359,13 @@ export function buildRuralVillage(
     if (dx < -1e-6) bestT = Math.min(bestT, -cx / dx);
     if (dy > 1e-6) bestT = Math.min(bestT, (height - cy) / dy);
     if (dy < -1e-6) bestT = Math.min(bestT, -cy / dy);
+    if(config.survey)bestT=Math.min(bestT,rng.range(110,270));
     pushCountryRoad([cx + dx * bestT, cy + dy * bestT], roadIdx, 'dirt_path');
     roadIdx += 1;
   }
 
   // Add 2 organic curved hamlet side-lanes branching from main roads for farmhouse clusters
-  const mainRoads = streets.slice();
+  const mainRoads = streets.filter(s=>s.kind!=='rail');
   for (let li = 0; li < Math.min(2, mainRoads.length); li += 1) {
     const baseRoad = mainRoads[li];
     const s = samplePolylineAtT(baseRoad.points, rng.range(0.18, 0.28));
@@ -375,7 +384,7 @@ export function buildRuralVillage(
   }
 
   // 2. Optional village pond tucked away from roads and hamlet crossroads
-  for (let attempt = 0; attempt < 16; attempt += 1) {
+  for (let attempt = 0; !config.survey && config.waterFeatureMode!=='none' && attempt < 16; attempt += 1) {
     const ang = rng.range(0, Math.PI * 2);
     const rad = rng.range(130, 210);
     const px = clamp(cx + Math.cos(ang) * rad, 110, width - 110);
@@ -477,32 +486,6 @@ export function buildRuralVillage(
   }
 
   // Group placed village buildings into tight organic convex-hull hamlet yards (ZERO harsh 90° beige AABB rectangles!)
-  const convexHull2D = (pts: readonly Vec2[]): Vec2[] => {
-    if (pts.length <= 3) return pts.slice();
-    const sorted = pts.slice().sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
-    const cross2 = (o: Vec2, a: Vec2, b: Vec2): number =>
-      (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-    const lower: Vec2[] = [];
-    for (let i = 0; i < sorted.length; i += 1) {
-      const p = sorted[i];
-      while (lower.length >= 2 && cross2(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
-        lower.pop();
-      }
-      lower.push(p);
-    }
-    const upper: Vec2[] = [];
-    for (let i = sorted.length - 1; i >= 0; i -= 1) {
-      const p = sorted[i];
-      while (upper.length >= 2 && cross2(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
-        upper.pop();
-      }
-      upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    return [...lower, ...upper];
-  };
-
   // BFS spatial clustering (<= 46u, never merging across a road centerline!) so each yard wraps one tight hamlet cluster
   const bCents = allBuildings.map((b) => polygonCentroid(stripClosingDuplicate(b.polygon)));
   const bVisited = new Uint8Array(allBuildings.length);
@@ -660,7 +643,7 @@ export function buildMarketTownLayout(
   const townSeaAngle = resolveCoastalBearing(anchors, width, height);
   const townRiverAnchors = anchors.filter((a) => a.kind === 'river');
   const isCoastalTown = townSeaAngle !== undefined;
-  const isRiverTown = !isCoastalTown && townRiverAnchors.length > 0;
+  const isRiverTown = !isCoastalTown && config.waterFeatureMode!=='none' && (townRiverAnchors.length > 0 || config.waterFeatureMode==='through_river');
 
   const seaShiftX = isCoastalTown ? -Math.cos(townSeaAngle) * 115 : 0;
   const seaShiftY = isCoastalTown ? -Math.sin(townSeaAngle) * 85 : 0;
@@ -676,7 +659,12 @@ export function buildMarketTownLayout(
 
   let harborRes: WaterBuildResult | null = null;
   let riverRes: WaterBuildResult | null = null;
-  if (isCoastalTown) {
+  if(config.survey){
+    waterFeatures.push(...config.survey.water);
+    ruralBanks(width,height,waterFeatures,streets);
+    waterCaches.push(...waterFeatures.map(w=>buildPolyCache(w.polygon)));
+    streets.push(...config.survey.roads);
+  }else if (isCoastalTown) {
     harborRes = buildHarborWater(
       width,
       height,
@@ -795,7 +783,7 @@ export function buildMarketTownLayout(
   }
 
   // 1. Curved dirt_path country roads radiating from town edge to ALL parent road anchors + >= 4 directions
-  const roadAnchors = anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
+  const roadAnchors = config.survey ? [] : anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
   const rayAngles: number[] = [];
   const addApproach = (edgeTarget: Vec2, idx: number, kind: 'dirt_path' | 'rail'): void => {
     const endPt: Vec2 = roundPt([clamp(edgeTarget[0], 0, width), clamp(edgeTarget[1], 0, height)]);
@@ -860,6 +848,7 @@ export function buildMarketTownLayout(
   }
   const defaults = [-Math.PI * 0.5, 0.06, Math.PI * 0.52, Math.PI - 0.08, -Math.PI * 0.78, Math.PI * 0.25];
   for (const baseA of defaults) {
+    if(config.survey)break;
     if (streets.filter((s) => s.kind === 'dirt_path').length >= 4) break;
     const a = baseA + rng.range(-0.15, 0.15);
     if (isCoastalTown && Math.cos(a) * Math.cos(townSeaAngle) + Math.sin(a) * Math.sin(townSeaAngle) > 0.30) {
@@ -1365,8 +1354,9 @@ export function buildAirportLayout(
     width: r2(mToUClamped(16, mpu, 4.5, 6.2)),
   });
 
-  const roadAnchors = anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
-  if (roadAnchors.length > 0) {
+  const roadAnchors = config.survey ? [] : anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
+  if(config.survey)streets.push(...config.survey.roads);
+  else if (roadAnchors.length > 0) {
     roadAnchors.forEach((anchor, ai) => {
       const target: Vec2 = roundPt(
         Array.isArray(anchor.position) && anchor.position.length === 2
@@ -1436,7 +1426,7 @@ export function buildAirportLayout(
     cityScale: 'grand_city',
     prosperity: 'bustling',
     walls: [],
-    waterFeatures: [],
+    waterFeatures: config.survey?.water??[],
     streets,
     blocks,
     landmarks,
@@ -1541,8 +1531,9 @@ export function buildRuinLayout(
 
   // Cracked overgrown trails passing through breached wall gaps toward parent road anchors
   const streets: StreetSegment[] = [];
-  const roadAnchors = anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
-  if (roadAnchors.length > 0) {
+  const roadAnchors = config.survey ? [] : anchors.filter((a) => a.kind === 'road' || a.kind === 'railway');
+  if(config.survey)streets.push(...config.survey.roads);
+  else if (roadAnchors.length > 0) {
     roadAnchors.forEach((a, ai) => {
       const target: Vec2 = roundPt(
         Array.isArray(a.position) && a.position.length === 2 ? a.position : [cx, 0],
@@ -1645,7 +1636,7 @@ export function buildRuinLayout(
     metersPerUnit: mpu,
     wall: brokenWall,
     walls: [brokenWall],
-    waterFeatures: [],
+    waterFeatures: config.survey?.water??[],
     streets,
     blocks,
     trees,

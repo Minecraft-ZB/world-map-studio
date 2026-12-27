@@ -1,9 +1,11 @@
+import { populateAirServices } from './aviation';
 /**
  * World Map Studio — Top-Level Document Generation & World Geography Sculpting
  *
  * Pure TypeScript, zero DOM / React dependencies, 100% deterministic.
  */
 
+import { fitTerrain, type TerrainConstraints } from '../reconstruction/terrain';
 import type { EraPresetId } from '../../schema/atlas';
 import type { RenderScene, RenderedRealm } from '../../schema/engine-contract';
 import {
@@ -33,6 +35,7 @@ import {
   clamp,
   clamp01,
   closeRing,
+  dist,
   computeBBox,
   distSq,
   pointInPolygon,
@@ -60,6 +63,7 @@ import {
   computePhysicalSnowlineMeters,
   type HydrologyStageData,
   extractCustomGeographyFromDoc,
+  getOrBuildBaseElevation,
   mergeAndSmoothCustomLakeEntities,
 } from './meshAndElevation';
 import {
@@ -74,6 +78,7 @@ import {
 } from './realmsAndProvinces';
 import { generateProceduralCivilization } from './civilizationAndRoutes';
 import { getOrBuildHydrologyStage, traceDownhillRiversFromElevation } from './hydrologyAndRivers';
+import { formBasinsAndBays } from './settlementRelief';
 import { buildRenderScene } from './sceneBuilder';
 
 /**
@@ -174,7 +179,9 @@ export function generateDocument(
       ? params.roadDensity
       : (defaultParams.roadDensity ?? 'standard');
   const mergedParams: GeneratorParams = {
+    hydrologyModel: params?.hydrologyModel ?? (options?.eraPreset === 'modern' ? 'classic' : 'relief'),
     template: normalizedTemplate,
+    ...(options?.eraPreset==='modern'?{modernExtent:params?.modernExtent==='region'?'region' as const:'world' as const}:{}),
     cellCount: clamp(
       Math.round(params?.cellCount ?? defaultParams.cellCount),
       100,
@@ -193,11 +200,12 @@ export function generateDocument(
   };
 
   const coordinateSystem = createDefaultCoordinateSystem();
+  if(mergedParams.modernExtent==='region')coordinateSystem.scale={units:'km',unitsPerLogicalUnit:.5};
   const titleRng = createPrng(normalizedSeed).fork('names').fork('world');
   const title =
     options?.title && options.title.trim().length > 0
       ? options.title.trim()
-      : generateWorldTitle(titleRng);
+      : mergedParams.modernExtent==='region'?'现代城市群':generateWorldTitle(titleRng);
 
   // Deterministic document ID derived from seed hash
   const idRng = createPrng(normalizedSeed).fork('meta');
@@ -228,8 +236,8 @@ export function generateDocument(
     },
     overrides: createEmptyOverrides(),
     view: {
-      themeId: options?.themeId ?? 'parchment-fantasy',
-      layerVisibility: createDefaultLayerVisibility(),
+      themeId: options?.themeId ?? (mergedParams.modernExtent?'modern-atlas':'parchment-fantasy'),
+      layerVisibility: { ...createDefaultLayerVisibility(),...(mergedParams.modernExtent ? {reliefStamps:false}: {}) },
       viewport: {
         center: [coordinateSystem.width / 2, coordinateSystem.height / 2],
         zoom: 1,
@@ -272,7 +280,7 @@ export function generateDocument(
   // Run Stages 1-3 (cached) & Stage 4 procedural realms
   const hydro = getOrBuildHydrologyStage(doc);
   const { mesh } = hydro;
-  const hydroPrefix = `${normalizedSeed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${mergedParams.template}|${mergedParams.roughness.toFixed(4)}|${mergedParams.seaLevel.toFixed(4)}|${mergedParams.moisture.toFixed(4)}|none`;
+  const hydroPrefix = `${normalizedSeed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${mergedParams.template}|${mergedParams.roughness.toFixed(4)}|${mergedParams.seaLevel.toFixed(4)}|${mergedParams.moisture.toFixed(4)}|${mergedParams.hydrologyModel ?? "classic"}|none`;
   const procRealms = getOrBuildProceduralRealms(
     hydro,
     normalizedSeed,
@@ -281,7 +289,7 @@ export function generateDocument(
   );
 
   // Materialize procedural RealmEntity objects
-  const realmTypes: readonly RealmType[] = [
+  const realmTypes: readonly RealmType[] = mergedParams.modernExtent ? ['republic','federation'] : [
     'empire',
     'kingdom',
     'republic',
@@ -300,7 +308,7 @@ export function generateDocument(
     const type = realmTypes[r % realmTypes.length];
     const color = REALM_COLOR_PALETTE[r % REALM_COLOR_PALETTE.length];
     const borderColor = darkenHexColor(color, 0.65);
-    const name = generateRealmName(realmNameRng, type, r, usedRealmNames);
+    const name = generateRealmName(realmNameRng, type, r, usedRealmNames,mergedParams.modernExtent);
     const anchor: Vec2 = [mesh.points[capCell * 2], mesh.points[capCell * 2 + 1]];
     void realmRng.next();
 
@@ -344,6 +352,7 @@ export function generateDocument(
   doc.layers.settlements = civ.settlements;
   doc.layers.routes = civ.routes;
   doc.layers.regions = civ.regions;
+  if(mergedParams.modernExtent)populateAirServices(doc);
 
   // Stage 5B: Partition large procedural realms into secondary administrative provinces
   // (activated for standard/large worlds `cellCount >= 1600` whenever any realm has >= 48 cells,
@@ -415,7 +424,9 @@ export interface GeographySculptMacroSlope {
 }
 
 export interface GeographySculptInput {
+  reconstruction?: TerrainConstraints;
   baseLandFill?: boolean;
+  settlementSites?: Array<Pick<SettlementEntity, 'kind' | 'position'>>;
   macroSlope?: GeographySculptMacroSlope;
   elevationAnchors?: SculptElevationAnchor[];
   biomeZones?: SculptBiomeZone[];
@@ -484,6 +495,11 @@ export function sculptGeographyFromFeatures(
   );
   const spineRng = createPrng(nextDoc.generator.seed).fork('sculpt-cordillera');
 
+  const sites = [...doc.layers.settlements, ...(input.settlementSites ?? [])];
+  const cities = sites.filter(s => s.kind === 'city' || s.kind === 'capital');
+  const spacing = Math.sqrt(width * height / n);
+  const scale = Math.min(bw, bh) / 1000;
+  const shelfMask = new Uint8Array(n);
   const origElev = new Float64Array(n);
   const targetElev = new Float64Array(n);
   const touched = new Uint8Array(n);
@@ -496,7 +512,13 @@ export function sculptGeographyFromFeatures(
 
   // 1. Optional continental base land fill (lifts interior above seaLevel while tapering edges into sea)
   if (input.baseLandFill === true) {
+    // Keep the original fault belts and foothills even where the macro slope
+    // calls for a plain. On a blank ocean, seed a continental relief field.
+    const basement = getOrBuildBaseElevation(mesh, doc.generator.seed,
+      doc.generator.params.template === 'blank-ocean' ? 'single-continent' : doc.generator.params.template,
+      doc.generator.params.roughness, seaLevel);
     const coastalMargin = input.macroSlope?.coastalRing ? 0.14 : 0.08;
+    const headlands = (input.elevationAnchors ?? []).filter(a => a.kind === 'peak' || a.kind === 'mountain');
     for (let i = 0; i < n; i += 1) {
       const x = mesh.points[i * 2];
       const y = mesh.points[i * 2 + 1];
@@ -511,9 +533,20 @@ export function sculptGeographyFromFeatures(
       }
 
       const edgeDist = Math.min(nx, 1 - nx, ny, 1 - ny);
-      const edgeTaper = clamp01((edgeDist + nVal * 0.035) / Math.max(0.02, coastalMargin));
+      // Keep coastal ranges on a headland attached to the mainland. Lifting
+      // only the crest at the old waterline produces a wall of enclosed lakes.
+      const coast = fbm2D(reliefNoise, nx * 5 - 2.2, ny * 5 + 2.6, { octaves: 3 });
+      let inland = edgeDist + nVal * 0.052 + coast * 0.036;
+      for (const anchor of headlands) {
+        const gap = Math.hypot(x - anchor.position[0], y - anchor.position[1]);
+        inland = Math.max(inland, coastalMargin * (1.12 - gap / (155 * scale)));
+      }
+      const edgeTaper = clamp01(inland / coastalMargin);
       const smoothEdge = edgeTaper * edgeTaper * (3 - 2 * edgeTaper);
-      const landTarget = seaLevel + 0.095 + nVal * 0.055;
+      if (basement[i] < seaLevel) shelfMask[i] = 1;
+      const relief = Math.max(0, basement[i] - seaLevel);
+      const landTarget = seaLevel + 0.081 + nVal * 0.06
+        + 0.32 * Math.min(0.13, relief) + 0.87 * Math.max(0, relief - 0.13);
       const seaTarget = Math.max(0.06, seaLevel - 0.16 + nVal * 0.03);
       targetElev[i] = clamp01(seaTarget + (landTarget - seaTarget) * smoothEdge);
       touched[i] = 1;
@@ -523,6 +556,14 @@ export function sculptGeographyFromFeatures(
   const inputBiomeZones = input.biomeZones ?? [];
   const rawAnchors = input.elevationAnchors ?? [];
   const anchors: SculptElevationAnchor[] = [...rawAnchors];
+  if (input.baseLandFill) {
+    for (const region of nextDoc.layers.regions) {
+      if (region.kind !== 'mountain_range' && !/山|峰|岭|脉|岳|高原/.test(region.name)) continue;
+      if (!anchors.some(a => a.name === region.name && (a.kind === 'peak' || a.kind === 'mountain'))) {
+        anchors.push({ kind: 'mountain', position: region.labelAnchor, name: region.name, radius: 100 * scale });
+      }
+    }
+  }
 
   // Physical snowline enforcement for worldbook/manual 'snow' and mid/south 'tundra' biomeZones:
   // Never leave a mid/south 'snow' anchor flat on warm lowlands — automatically uplift into an
@@ -634,13 +675,6 @@ export function sculptGeographyFromFeatures(
               cur < desired
                 ? cur + (desired - cur) * Math.min(1, gaussian * 1.35)
                 : cur + 0.03 * intensity * gaussian;
-            break;
-          }
-          case 'sea': {
-            const seaFloor = Math.max(0.03, seaLevel - (0.28 + 0.14 * intensity));
-            const pull = Math.min(1, gaussian * 1.45);
-            const depressed = cur - (cur - seaFloor) * pull - 0.12 * intensity * gaussian;
-            next = Math.min(cur, depressed);
             break;
           }
           case 'plateau': {
@@ -797,7 +831,7 @@ export function sculptGeographyFromFeatures(
     }
   }
 
-  applyNonOrogenicAnchorGroup(anchors.filter((a) => a.kind === 'sea'));
+  // Bays are cut after uplift so no later ridge can plug the outlet.
   // Re-assert gentle terrestrial dry-land cushion under compact inland settlement/lake-rim anchors
   // (where NOT directly inside an explicit sea-anchor core) so neighboring bay/sea carvings never
   // drown inland capitals or leave custom freshwater lakes floating out in open ocean.
@@ -893,20 +927,15 @@ export function sculptGeographyFromFeatures(
       while (q.length > 0) {
         const u = q.shift()!;
         const aU = valid[u];
-        const rU = Math.max(24, Number.isFinite(aU.radius) ? aU.radius : 120);
         for (let v = 0; v < valid.length; v += 1) {
           if (visitedAnchor[v] === 1) continue;
           const aV = valid[v];
-          const rV = Math.max(24, Number.isFinite(aV.radius) ? aV.radius : 120);
-          const linkDist = Math.min(
-            diag * (isHillGroup ? 0.2 : 0.25),
-            Math.max(150, (rU + rV) * (isHillGroup ? 1.55 : 1.95)),
-          );
+          const linkDist = diag * 0.09;
           const d = Math.hypot(
             aU.position[0] - aV.position[0],
             aU.position[1] - aV.position[1],
           );
-          if (d <= linkDist && comp.length < 5) {
+          if (d <= linkDist) {
             visitedAnchor[v] = 1;
             comp.push(v);
             q.push(v);
@@ -917,7 +946,33 @@ export function sculptGeographyFromFeatures(
     }
 
     const builtSpines: Array<{ spine: TectonicCordilleraSpine; isHighAlpine: boolean }> = [];
-    const worldFoldingFreq = 5.4 / Math.max(400, diag);
+    const worldFoldingFreq = 0.006 / scale;
+    // Deflect the centre line around urban basins before carving the flanks.
+    const skirtCities = (points: ReadonlyArray<readonly [number, number]>): Vec2[] => {
+      const out: Vec2[] = [];
+      for (let k = 0; k < points.length; k++) {
+        const p = points[k];
+        const q = points[k + 1] ?? p;
+        const dx = q[0] - p[0], dy = q[1] - p[1];
+        const length = Math.hypot(dx, dy);
+        const steps = Math.max(1, Math.ceil(length / (18 * scale)));
+        for (let j = 0; j < steps; j++) {
+          let x = p[0] + dx * j / steps, y = p[1] + dy * j / steps;
+          for (const city of cities) {
+            const [cx, cy] = city.position;
+            const d = Math.hypot(x - cx, y - cy);
+            const radius = 38 * scale;
+            if (d >= radius) continue;
+            const sign = dx * (y - cy) - dy * (x - cx) < 0 ? -1 : 1;
+            const push = (radius - d) * sign / (length || 1);
+            x -= dy * push;
+            y += (length ? dx : 1) * push;
+          }
+          out.push([x, y]);
+        }
+      }
+      return out;
+    };
 
     // Score candidate strike angle for standalone anchors: prefer continent tangent while
     // steering cleanly away from explicit sea/desert/basin centers and already-built spines
@@ -1030,12 +1085,7 @@ export function sculptGeographyFromFeatures(
           clampToBounds(ax + dirX * spineLen * 0.5 - perpX * sagitta, ay + dirY * spineLen * 0.5 - perpY * sagitta),
         ];
 
-        // Aspect ratio strictly 5.5:1 - 8.2:1 (full width = ~2.1 * halfWidth -> len / (2.1*halfW) >= 5.5)
-        const halfWidth = clamp(
-          spineLen / spineRng.range(11.8, 14.8),
-          isHillGroup ? 16 : 24,
-          isHillGroup ? 36 : 48,
-        );
+        const halfWidth = scale * (isHillGroup ? spineRng.range(4, 7) : spineRng.range(8, 13));
         const targetPeakMeters = isHillGroup
           ? 700 + 360 * intensity
           : isPeak
@@ -1045,18 +1095,17 @@ export function sculptGeographyFromFeatures(
         const peakHeight = Math.max(0.14, targetPeakNorm - seaLevel);
 
         const spine = buildCurvedCordilleraSpine({
-          controlPoints: ctrlPts,
+          controlPoints: skirtCities(ctrlPts),
           halfWidth,
           peakHeight,
           steepSide: sagSign === 1 ? 1 : -1,
-          controlWeights: [0.72, 0.96, 1.08, 0.95, 0.7],
           saddleCount: 2,
-          spurCount: isHillGroup ? 1 : 2,
+          spurCount: isHillGroup ? 1 : spineRng.nextInt(5, 10),
           rng: spineRng,
         });
         builtSpines.push({ spine, isHighAlpine: !isHillGroup });
       } else {
-        // Multi-anchor cluster -> order along MST longest diameter path into one continuous curved cordillera
+        // Keep every MST edge, including the shorter forks at a junction.
         const kCount = comp.length;
         // Build MST over cluster anchors
         const inTree = new Uint8Array(kCount);
@@ -1087,141 +1136,151 @@ export function sculptGeographyFromFeatures(
           }
         }
 
-        // Find tree diameter (longest path across the MST) via two BFS passes
-        const bfsFarthest = (start: number): { farthest: number; parent: Int32Array } => {
-          const distArr = new Float64Array(kCount).fill(-1);
-          const parent = new Int32Array(kCount).fill(-1);
-          distArr[start] = 0;
-          const q = [start];
-          let farthest = start;
-          while (q.length > 0) {
-            const u = q.shift()!;
-            for (const v of adj[u]) {
-              if (distArr[v] >= 0) continue;
-              const aU = valid[comp[u]].position;
-              const aV = valid[comp[v]].position;
-              distArr[v] = distArr[u] + Math.hypot(aU[0] - aV[0], aU[1] - aV[1]);
-              parent[v] = u;
-              if (distArr[v] > distArr[farthest]) farthest = v;
-              q.push(v);
+        // Each edge of the spanning tree contributes a ridge, including forks.
+        for (let u = 0; u < kCount; u++) {
+          for (const v of adj[u]) {
+            if (u >= v) continue;
+            const chainAnchors = [valid[comp[u]], valid[comp[v]]];
+            const ctrlPts: Array<readonly [number, number]> = [];
+
+            const first = chainAnchors[0];
+            const second = chainAnchors[1];
+            const startAng = Math.atan2(
+              first.position[1] - second.position[1],
+              first.position[0] - second.position[0],
+            );
+            const startExt = clamp(
+              Math.max(45, (first.radius || 100) * 0.72),
+              50,
+              120,
+            );
+            ctrlPts.push(
+              clampToBounds(
+                first.position[0] + Math.cos(startAng) * startExt,
+                first.position[1] + Math.sin(startAng) * startExt,
+              ),
+            );
+
+            for (let m = 0; m < chainAnchors.length; m += 1) {
+              const curA = chainAnchors[m];
+              ctrlPts.push([curA.position[0], curA.position[1]]);
+
+              if (m < chainAnchors.length - 1) {
+                const nxtA = chainAnchors[m + 1];
+                const dx = nxtA.position[0] - curA.position[0];
+                const dy = nxtA.position[1] - curA.position[1];
+                const segLen = Math.hypot(dx, dy);
+                if (segLen > 40) {
+                  const bendSign = (m + cIdx) % 2 === 0 ? 1 : -1;
+                  const bend = bendSign * segLen * spineRng.range(0.06, 0.12);
+                  const mx = (curA.position[0] + nxtA.position[0]) * 0.5 - (dy / segLen) * bend;
+                  const my = (curA.position[1] + nxtA.position[1]) * 0.5 + (dx / segLen) * bend;
+                  ctrlPts.push(clampToBounds(mx, my));
+                }
+              }
             }
-          }
-          return { farthest, parent };
-        };
-        const pass1 = bfsFarthest(0);
-        const pass2 = bfsFarthest(pass1.farthest);
-        const chainIdx: number[] = [];
-        for (let cur = pass2.farthest; cur >= 0; cur = pass2.parent[cur]) {
-          chainIdx.push(cur);
-        }
-        chainIdx.reverse();
 
-        // Build smooth curved control points through ordered chain anchors + graceful tapered wings
-        const chainAnchors = chainIdx.map((idx) => valid[comp[idx]]);
-        const ctrlPts: Array<readonly [number, number]> = [];
-        const ctrlWeights: number[] = [];
+            const last = chainAnchors[chainAnchors.length - 1];
+            const prev = chainAnchors[chainAnchors.length - 2];
+            const endAng = Math.atan2(
+              last.position[1] - prev.position[1],
+              last.position[0] - prev.position[0],
+            );
+            const endExt = clamp(Math.max(45, (last.radius || 100) * 0.72), 50, 120);
+            ctrlPts.push(
+              clampToBounds(
+                last.position[0] + Math.cos(endAng) * endExt,
+                last.position[1] + Math.sin(endAng) * endExt,
+              ),
+            );
 
-        const first = chainAnchors[0];
-        const second = chainAnchors[1];
-        const startAng = Math.atan2(
-          first.position[1] - second.position[1],
-          first.position[0] - second.position[0],
-        );
-        const startExt = clamp(
-          Math.max(45, (first.radius || 100) * 0.72),
-          50,
-          120,
-        );
-        ctrlPts.push(
-          clampToBounds(
-            first.position[0] + Math.cos(startAng) * startExt,
-            first.position[1] + Math.sin(startAng) * startExt,
-          ),
-        );
-        ctrlWeights.push(0.58);
+            const maxIntensity = Math.max(
+              ...chainAnchors.map((ca) => clamp(ca.intensity ?? 0.84, 0.1, 1.0)),
+            );
+            const hasPeak = chainAnchors.some((ca) => ca.kind === 'peak');
+            const halfWidth = scale * (isHillGroup ? spineRng.range(4, 7) : spineRng.range(8, 13));
+            const targetPeakMeters = isHillGroup
+              ? 720 + 360 * maxIntensity
+              : hasPeak
+                ? 3700 + 500 * maxIntensity
+                : 3000 + 850 * maxIntensity;
+            const targetPeakNorm = metersToNormalizedElevation(targetPeakMeters, seaLevel);
+            const peakHeight = Math.max(0.16, targetPeakNorm - seaLevel);
 
-        for (let m = 0; m < chainAnchors.length; m += 1) {
-          const curA = chainAnchors[m];
-          const w = curA.kind === 'peak' ? 1.08 : isHillGroup ? 0.96 : 1.0;
-          ctrlPts.push([curA.position[0], curA.position[1]]);
-          ctrlWeights.push(w);
-
-          if (m < chainAnchors.length - 1) {
-            const nxtA = chainAnchors[m + 1];
-            const dx = nxtA.position[0] - curA.position[0];
-            const dy = nxtA.position[1] - curA.position[1];
-            const segLen = Math.hypot(dx, dy);
-            if (segLen > 40) {
-              const bendSign = (m + cIdx) % 2 === 0 ? 1 : -1;
-              const bend = bendSign * segLen * spineRng.range(0.06, 0.12);
-              const mx = (curA.position[0] + nxtA.position[0]) * 0.5 - (dy / segLen) * bend;
-              const my = (curA.position[1] + nxtA.position[1]) * 0.5 + (dx / segLen) * bend;
-              ctrlPts.push(clampToBounds(mx, my));
-              ctrlWeights.push(0.82);
-            }
+            const spine = buildCurvedCordilleraSpine({
+              controlPoints: skirtCities(ctrlPts),
+              halfWidth,
+              peakHeight,
+              steepSide: cIdx % 2 === 0 ? 1 : -1,
+              saddleCount: Math.min(2, chainAnchors.length),
+              spurCount: isHillGroup ? 1 : spineRng.nextInt(5, 8),
+              rng: spineRng,
+            });
+            builtSpines.push({ spine, isHighAlpine: !isHillGroup });
           }
         }
-
-        const last = chainAnchors[chainAnchors.length - 1];
-        const prev = chainAnchors[chainAnchors.length - 2];
-        const endAng = Math.atan2(
-          last.position[1] - prev.position[1],
-          last.position[0] - prev.position[0],
-        );
-        const endExt = clamp(Math.max(45, (last.radius || 100) * 0.72), 50, 120);
-        ctrlPts.push(
-          clampToBounds(
-            last.position[0] + Math.cos(endAng) * endExt,
-            last.position[1] + Math.sin(endAng) * endExt,
-          ),
-        );
-        ctrlWeights.push(0.58);
-
-        let estLen = 0;
-        for (let k = 1; k < ctrlPts.length; k += 1) {
-          estLen += Math.hypot(
-            ctrlPts[k][0] - ctrlPts[k - 1][0],
-            ctrlPts[k][1] - ctrlPts[k - 1][1],
-          );
-        }
-        const maxIntensity = Math.max(
-          ...chainAnchors.map((ca) => clamp(ca.intensity ?? 0.84, 0.1, 1.0)),
-        );
-        const hasPeak = chainAnchors.some((ca) => ca.kind === 'peak');
-        const halfWidth = clamp(
-          estLen / spineRng.range(11.5, 14.5),
-          isHillGroup ? 16 : 26,
-          isHillGroup ? 36 : 52,
-        );
-        const targetPeakMeters = isHillGroup
-          ? 720 + 360 * maxIntensity
-          : hasPeak
-            ? 3700 + 500 * maxIntensity
-            : 3000 + 850 * maxIntensity;
-        const targetPeakNorm = metersToNormalizedElevation(targetPeakMeters, seaLevel);
-        const peakHeight = Math.max(0.16, targetPeakNorm - seaLevel);
-
-        const spine = buildCurvedCordilleraSpine({
-          controlPoints: ctrlPts,
-          halfWidth,
-          peakHeight,
-          steepSide: cIdx % 2 === 0 ? 1 : -1,
-          controlWeights: ctrlWeights,
-          saddleCount: Math.min(2, chainAnchors.length),
-          spurCount: isHillGroup ? 1 : 3,
-          rng: spineRng,
-        });
-        builtSpines.push({ spine, isHighAlpine: !isHillGroup });
       }
     }
 
     // Apply all built curved cordillera spines smoothly onto Voronoi cells
+    if (!isHillGroup && input.baseLandFill) {
+      const folds = createPrng(nextDoc.generator.seed).fork('secondary-folds');
+      const addFold = (cx: number, cy: number, bearing: number, span: number) => {
+        const dx = Math.cos(bearing), dy = Math.sin(bearing);
+        const bend = folds.range(-0.23, 0.23) * span;
+        const controls = [-0.5, -0.25, 0, 0.25, 0.5].map(t => {
+          const offset = 4 * t * t * bend + folds.range(-0.04, 0.04) * span;
+          return clampToBounds(cx + t * span * dx - offset * dy, cy + t * span * dy + offset * dx);
+        });
+        const spine = buildCurvedCordilleraSpine({
+          controlPoints: skirtCities(controls),
+          halfWidth: folds.range(5, 8.5) * scale,
+          peakHeight: metersToNormalizedElevation(folds.range(1500, 2550), seaLevel) - seaLevel - 0.055,
+          steepSide: folds.next() < 0.5 ? 1 : -1,
+          saddleCount: span > 180 * scale ? 2 : 1,
+          spurCount: folds.nextInt(1, 3), rng: folds,
+        });
+        builtSpines.push({ spine, isHighAlpine: false });
+      };
+      // A named range has short, offset companion folds as well as its main
+      // divide. Use a separate stream so adding a fold never moves a main peak.
+      for (const a of valid) {
+        if (!/山|峰|岭|脉|岳|高原/.test(a.name ?? '')) continue;
+        const [x, y] = a.position;
+        const angle = Math.atan2(y - mapCy, x - mapCx);
+        for (const side of [-1, 1]) {
+          const r = side * folds.range(32, 68) * scale;
+          addFold(x + Math.cos(angle) * r, y + Math.sin(angle) * r,
+            angle + Math.PI / 2 + folds.range(-0.48, 0.48), folds.range(93, 175) * scale);
+        }
+      }
+      // Newly exposed shelf has no pre-existing continental relief. Scatter
+      // separated fault blocks there, preserving explicit lowland basins.
+      const occupied = valid.map(a => a.position);
+      for (let trial = 0; trial < 180 && occupied.length < valid.length + 9; trial++) {
+        const id = folds.nextInt(0, n - 1);
+        const p = mesh.cellCenters[id];
+        if (!shelfMask[id] || targetElev[id] < seaLevel + 0.05 ||
+            lowReliefSuppression[id] > 0.25 || seaSuppression[id] > 0 ||
+            occupied.some(a => dist(a, p) < 145 * scale)) continue;
+        occupied.push(p);
+        addFold(p[0], p[1], Math.atan2(p[1] - mapCy, p[0] - mapCx) +
+          Math.PI / 2 + folds.range(-0.74, 0.74), folds.range(155, 270) * scale);
+      }
+    }
+
     for (let i = 0; i < n; i += 1) {
-      if (seaSuppression[i] > 0.72) continue;
+      if (seaSuppression[i] > 0.72 || (input.baseLandFill && targetElev[i] < seaLevel)) continue;
       const px = mesh.points[i * 2];
       const py = mesh.points[i * 2 + 1];
       let bestUplift = 0;
       let bestHighRatio = 0;
+      const baseFloor = Math.max(targetElev[i], seaLevel + 0.03);
+      // Invert both elevation envelopes used below at the target pass.
+      const liftToPass = (m: number) => {
+        const pass = metersToNormalizedElevation(m, seaLevel);
+        return Math.min((pass - seaLevel - 0.04) / 1.16, (pass - baseFloor) / 0.94);
+      };
 
       for (let s = 0; s < builtSpines.length; s += 1) {
         const { spine, isHighAlpine } = builtSpines[s];
@@ -1231,6 +1290,8 @@ export function sculptGeographyFromFeatures(
           py,
           tectonicFoldNoise,
           worldFoldingFreq,
+          spacing * 0.38,
+          liftToPass,
         );
         if (u > 1e-4) {
           if (u > bestUplift) {
@@ -1252,7 +1313,6 @@ export function sculptGeographyFromFeatures(
       if (effUplift <= 1e-4) continue;
 
       const cur = targetElev[i];
-      const baseFloor = Math.max(cur, seaLevel + 0.03);
       // Lift cordillera crests cleanly above local snowline (2400..4200m) while preserving foothill valleys
       const lifted = isHillGroup
         ? Math.max(seaLevel + 0.02 + effUplift, baseFloor + effUplift * 0.55)
@@ -1286,13 +1346,20 @@ export function sculptGeographyFromFeatures(
     if (mountainDominance[i] > 0.42) continue;
     const capElev = lowReliefCapMax - (lowReliefCapMax - lowReliefCapMin) * clamp01(supp * 0.55);
     if (targetElev[i] > capElev) {
-      const blend = clamp01((supp - 0.2) * 1.25) * (1 - mountainDominance[i]);
+      const reliefWeight = 1 - clamp01((targetElev[i] - lowReliefCapMax) * 4.5);
+      const blend = clamp01((supp - 0.2) * 0.56) * (1 - mountainDominance[i]) * reliefWeight;
       targetElev[i] = clamp01(targetElev[i] + (capElev - targetElev[i]) * blend);
       touched[i] = 1;
     }
   }
 
   // Commit sculpted elevation overrides and sync `targetElev` to exact 4-decimal committed values
+  if (input.baseLandFill || anchors.length || inputBiomeZones.length) {
+    formBasinsAndBays(mesh, targetElev, seaLevel, sites, anchors, scale, Boolean(input.baseLandFill));
+  }
+
+  const regionalClimate = input.reconstruction
+    ? fitTerrain(nextDoc, mesh, targetElev, input.reconstruction) : undefined;
   let modifiedCells = 0;
   for (let i = 0; i < n; i += 1) {
     if (touched[i] === 0 && Math.abs(targetElev[i] - origElev[i]) <= 1e-4) continue;
@@ -1423,6 +1490,12 @@ export function sculptGeographyFromFeatures(
       nextDoc.overrides.cells[key] = nextOv;
     }
   }
+
+  regionalClimate?.forEach((biome, id) => {
+    nextDoc.overrides.cells[id] = {
+      ...nextDoc.overrides.cells[id], biome, ...(biome === 'snow' ? { regionalIce: true } : {}),
+    };
+  });
 
   // 8. Merge custom rivers & lakes into doc.extensions['wms.geography'] and mark hasSculptedTerrain
   const existingGeo = extractCustomGeographyFromDoc(nextDoc);

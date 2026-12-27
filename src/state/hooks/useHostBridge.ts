@@ -1,10 +1,20 @@
 /**
- * World Map Studio — Living World 16-Command / 9-Event `world-map-studio/v1` Host Bridge Hook
+ * World Map Studio — Living World `world-map-studio/v1` Host Bridge Hook
  *
  * Extracted cleanly from `useMapStudio.ts` with zero behavioral change.
  */
 
-import { useEffect } from 'react';
+import { runAtlasPlan } from '../../engine/atlas/plan';
+import { runAviationPlan } from '../../engine/atlas/aviation';
+import { createUndoManager } from '../../engine/timeline';
+import { packWorldMapZip, unpackWorldMapZip } from '../../adapters/zipArchive';
+import { saveHistory, type HistoryStatus } from '../../engine/atlas/history';
+import { shareAtlas } from '../../engine/atlas/share';
+import type { AtlasManifest } from '../../schema';
+import { useCallback, useEffect } from 'react';
+import type { PlanCommand, AviationCommand } from '../../schema';
+import { coordinatePlan } from '../../adapters/worldbook/reconstruction';
+import { reconstructWorld } from './reconstructWorld';
 import {
   buildRenderScene,
   createSnapshot,
@@ -49,12 +59,17 @@ import {
 } from './studioHelpers';
 
 export interface UseHostBridgeDeps {
+  replaceAtlasState:(manifest:AtlasManifest,nodes:Record<string,MapDocumentV1>,active:string)=>HistoryStatus | undefined;
+  navigateToAtlasNode:(id:string)=>void;
+  undo:()=>void;
+  redo:()=>void;
   clearOverlayNamespace: (namespace?: string) => number;
   focusEntity: (
     layer: 'regions' | 'realms' | 'provinces' | 'settlements' | 'routes' | 'annotations',
     entityId: string,
     options?: { zoom?: number; highlight?: boolean; animate?: boolean },
   ) => { focused: boolean; bounds?: [number, number, number, number] };
+  resetAtlasToSingleDoc: (doc: MapDocumentV1) => void;
   replaceDocumentState: (
     nextDoc: MapDocumentV1,
     nextScene: RenderScene,
@@ -71,6 +86,7 @@ export interface UseHostBridgeDeps {
 
 export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
   const {
+    atlasManifestRef,activeNodeIdRef,nodesByIdRef,undoManagersByNodeRef,setNodesById,setAtlasManifest,
     setDocument,
     setRevision,
     setHighlightedEntityIds,
@@ -92,13 +108,55 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
     animateViewportTo,
   } = core;
   const {
+    replaceAtlasState,navigateToAtlasNode,undo,redo,
     clearOverlayNamespace,
     focusEntity,
     replaceDocumentState,
+    resetAtlasToSingleDoc,
     runMutation,
     scheduleAutoSave,
     setTheme,
   } = deps;
+
+  const applyPlan=useCallback((result:ReturnType<typeof runAtlasPlan>|ReturnType<typeof runAviationPlan>,planId:string)=>{
+    const active=activeNodeIdRef.current;
+    const source={...nodesByIdRef.current,[active]:docRef.current};
+    if(result.nodes&&result.manifest){
+      const next=result.nodes[active];
+      const scene=buildRenderScene(next);
+      hasUserActedRef.current=true;
+      const members=result.response.report!.affectedNodes!;
+      const step={child:active,parent:members[1]??active,members,planId};
+      for(const id of members){
+        const manager=id===active?undoManagerRef.current:
+          undoManagersByNodeRef.current.get(id)??createUndoManager(source[id]);
+        manager.push(result.nodes[id],step);
+        undoManagersByNodeRef.current.set(id,manager);
+      }
+      nodesByIdRef.current=result.nodes;
+      setNodesById(result.nodes);
+      atlasManifestRef.current=result.manifest;
+      setAtlasManifest(result.manifest);
+      syncUndoFlags();
+      replaceDocumentState(next,scene,'generate');
+    }
+  },[activeNodeIdRef,nodesByIdRef,docRef,atlasManifestRef,revisionRef,hasUserActedRef,
+    undoManagerRef,undoManagersByNodeRef,setNodesById,setAtlasManifest,syncUndoFlags,replaceDocumentState]);
+
+  const planCity=useCallback((payload:PlanCommand)=>{
+    const id=activeNodeIdRef.current;
+    const result=runAtlasPlan(atlasManifestRef.current,{...nodesByIdRef.current,[id]:docRef.current},
+      id,revisionRef.current,payload);
+    applyPlan(result,payload.plan.id);
+    return result.response;
+  },[applyPlan,activeNodeIdRef,atlasManifestRef,nodesByIdRef,docRef,revisionRef]);
+  const planAviation=useCallback((payload:AviationCommand)=>{
+    const id=activeNodeIdRef.current;
+    const result=runAviationPlan(atlasManifestRef.current,{...nodesByIdRef.current,[id]:docRef.current},
+      id,revisionRef.current,payload);
+    applyPlan(result,payload.id);
+    return result.response;
+  },[applyPlan,activeNodeIdRef,atlasManifestRef,nodesByIdRef,docRef,revisionRef]);
 
   useEffect(() => {
     const metaEnv = (
@@ -129,6 +187,7 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
         'map:load': (payload) => {
           hasUserActedRef.current = true;
           const rebuilt = buildRenderScene(payload.document);
+          resetAtlasToSingleDoc(payload.document);
           replaceDocumentState(payload.document, rebuilt, 'import', {
             resetUndo: true,
             fitViewport: true,
@@ -140,12 +199,55 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
           };
         },
 
+        'atlas:load': async ({archive,nodeId})=>{
+          const rev=revisionRef.current;
+          const {manifest,nodes,assets}=await unpackWorldMapZip(archive);
+          const active=nodeId??manifest.activeNodeId;
+          if(assets.size||Object.values(nodes).some(d=>Object.keys(d.assets).length))
+            throw Error('含外部贴图的工程请在编辑器导入，以保留资源');
+          if(!Object.hasOwn(nodes,active)||!Object.hasOwn(manifest.nodes,active)||
+            Object.values(manifest.nodes).some(n=>n.status==='materialized'&&!Object.hasOwn(nodes,n.nodeId)))
+            throw Error('图册节点不完整');
+          if(revisionRef.current!==rev)throw Error('读取期间地图已变化，已保留当前编辑');
+          hasUserActedRef.current=true;
+          const history=replaceAtlasState(manifest,nodes,active);
+          return {nodeId:active,mapId:docRef.current.meta.id,revision:revisionRef.current,nodes:Object.keys(nodes),history};
+        },
+        'atlas:export': async ({mode='personal'})=>{
+          const revision=revisionRef.current,nodeId=activeNodeIdRef.current;
+          const nodes={...nodesByIdRef.current,[nodeId]:docRef.current};
+          const base={...atlasManifestRef.current,activeNodeId:nodeId};
+          const project=mode==='share'?shareAtlas(base,nodes):
+            {manifest:saveHistory(base,nodes,undoManagersByNodeRef.current),nodes};
+          if(Object.values(project.nodes).some(d=>Object.keys(d.assets).length))
+            throw Error('含外部贴图的工程请在编辑器导出，以保留资源');
+          const archive=await packWorldMapZip({...project,assets:new Map()});
+          if(revision!==revisionRef.current)throw Error('导出期间地图已变化，请重新导出');
+          return {archive,nodeId:project.manifest.activeNodeId,revision,mode};
+        },
+        'atlas:navigate': ({nodeId})=>{
+          if(!Object.hasOwn(nodesByIdRef.current,nodeId))throw Error('未找到已展开的地图');
+          navigateToAtlasNode(nodeId);
+          return {nodeId:activeNodeIdRef.current,mapId:docRef.current.meta.id,revision:revisionRef.current};
+        },
+        'atlas:history': ({direction,planId,expectedRevision})=>{
+          const rev=revisionRef.current;
+          if((expectedRevision===undefined||rev===expectedRevision)&&undoManagerRef.current.linkedStep(direction)?.planId===planId)
+            (direction==='undo'?undo:redo)();
+          return {applied:revisionRef.current!==rev,revision:revisionRef.current};
+        },
+        'city:plan': planCity,
+        'aviation:plan': planAviation,
+
         'map:generate': (payload) => {
           hasUserActedRef.current = true;
-          const nextDoc = generateDocument(payload.seed, payload.params, {
-            themeId: docRef.current.view.themeId,
-          });
-          const rebuilt = buildRenderScene(nextDoc);
+          const themeId = docRef.current.view.themeId;
+          const fitted = payload.geography ? reconstructWorld(coordinatePlan(payload.geography), {
+            seed: payload.seed, params: payload.params, themeId, eraPreset: docRef.current.view.eraPreset,
+          }) : null;
+          const nextDoc = fitted?.document ?? generateDocument(payload.seed, payload.params, { themeId });
+          const rebuilt = fitted?.scene ?? buildRenderScene(nextDoc);
+          if (fitted) resetAtlasToSingleDoc(nextDoc);
           replaceDocumentState(nextDoc, rebuilt, 'generate', {
             resetUndo: true,
             fitViewport: true,
@@ -441,6 +543,7 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
       bridgeRef.current = null;
     };
   }, [
+    planCity,planAviation,
     animateViewportTo,
     bridgeRef,
     clearOverlayNamespace,
@@ -452,6 +555,7 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
     highlightsRef,
     overlaysRef,
     replaceDocumentState,
+    resetAtlasToSingleDoc,
     revisionRef,
     runMutation,
     sceneRef,
@@ -466,5 +570,8 @@ export function useHostBridge(core: StudioCore, deps: UseHostBridgeDeps) {
     syncUndoFlags,
     undoManagerRef,
     viewportRef,
+    atlasManifestRef,activeNodeIdRef,nodesByIdRef,undoManagersByNodeRef,setNodesById,setAtlasManifest,
+    replaceAtlasState,navigateToAtlasNode,undo,redo,
   ]);
+  return {planCity,planAviation};
 }

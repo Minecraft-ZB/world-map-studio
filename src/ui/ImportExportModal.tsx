@@ -510,16 +510,14 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                     <div className="flex items-start justify-between gap-2">
                       <h3 className="m-0 inline-flex items-center gap-1.5 text-[14px] font-semibold">
                         <Archive className="h-4 w-4 shrink-0 text-[var(--wms-accent)]" />
-                        完整高保真工程包
+                        自用存档
                       </h3>
                       <span className="shrink-0 rounded-full bg-[var(--wms-accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--wms-accent)]">
-                        {exportEstimate
-                          ? `约 ${formatBytesZh(exportEstimate.zipBytes)}`
-                          : '估算中...'}
+                        {materializedNodes.length} 张地图
                       </span>
                     </div>
                     <p className="m-0 text-[12.5px] leading-relaxed text-[var(--wms-text-muted)]">
-                      无损原图二进制直存 + 全部已展开子图（{materializedNodes.length} 张）与立体层，彻底突破 20MB 单 JSON 限制，适合本地存档与二次创作。
+                      保留地图、底图、章节和撤销记录。重开后可以撤销和重做，也能找回历史中已删除的内容。
                     </p>
                   </div>
                   <button
@@ -533,8 +531,23 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                     className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--wms-accent)] px-3.5 py-2 text-[13px] font-medium text-[var(--wms-accent-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     <Download className="h-4 w-4 shrink-0" />
-                    {exportingZip ? '正在打包 .worldmap.zip...' : '下载 .worldmap.zip'}
+                    {exportingZip ? '正在打包…' : '保存完整工程 .worldmap.zip'}
                   </button>
+                  <div className="border-t border-[var(--wms-border-strong)] pt-3">
+                    <h3 className="m-0 text-[14px] font-semibold">分享副本</h3>
+                    <p className="my-1.5 text-[12.5px] leading-relaxed text-[var(--wms-text-muted)]">
+                      清除撤销和重做、旧章节、日志、删除记录、未使用的图片和未知扩展。保留现有图层（含隐藏层）、文字、作者信息和在用底图。原工程不变。
+                    </p>
+                    <button type="button" disabled={exportingZip}
+                      onClick={() => {
+                        setExportingZip(true);
+                        void exportZipArchive('share').finally(() => setExportingZip(false));
+                      }}
+                      className="mt-1 inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--wms-accent)] px-3 py-2 text-[13px] font-semibold text-[var(--wms-accent)] disabled:opacity-50">
+                      <Download className="h-4 w-4 shrink-0" />
+                      下载无历史分享副本
+                    </button>
+                  </div>
                 </div>
 
                 {/* Track 2: Lightweight Sync Bundle & WorldLoom BaseMapDocument[] */}
@@ -552,7 +565,7 @@ export function ImportExportModal({ studio }: ImportExportModalProps) {
                       </span>
                     </div>
                     <p className="m-0 text-[12.5px] leading-relaxed text-[var(--wm-text-muted)]">
-                      自动将超大底图压缩为 ≤2048px 轻量 WebP，供酒馆 / WorldLoom 秒开叠绘，也可随时重新导回工作台继续编辑。
+                      用于同步数据，底图压缩至 2048px 以内。可能含有旧章节和已删内容，对外分享请用「下载无历史分享副本」。
                     </p>
 
                     {/* Multi-node selector when child maps have been materialized */}

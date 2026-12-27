@@ -276,6 +276,22 @@ export function renderCityLabelsAndLinksPass(pass: StreetCanvasPassContext): voi
   }
   const { labelSolution, streetLabels } = cachedLabels;
 
+  for (const {name,at,angle,size,water} of labelSolution.linear) {
+    ctx.save();
+    ctx.translate(...at);
+    ctx.rotate(angle);
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.font='600 '+size+'px '+CLASSICAL_SERIF_FONT;
+    ctx.strokeStyle = water && !theme.isDark ? '#c2d8db' : palette.districtLabelHalo;
+    ctx.lineWidth = size * 0.31;
+    ctx.lineJoin = 'round';
+    ctx.strokeText(name,0,0);
+    ctx.fillStyle = water && !theme.isDark ? '#36546a' : palette.districtLabelFill;
+    ctx.fillText(name,0,0);
+    ctx.restore();
+  }
+
   // 9a. Subtle low-saturation Chinese district labels (below landmark badges & titles, guaranteed non-overlapping)
   if (labelSolution.districts.length > 0) {
     drawDistrictLabelsCanvas(ctx, labelSolution.districts, palette, theme, labelScaleComp);

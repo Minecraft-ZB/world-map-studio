@@ -26,6 +26,28 @@ import {
   smoothCentripetalPolyline,
 } from './pathfinding';
 
+
+// The rendered arc and its bounds are shared by all pointer events for an immutable route.
+type Route = RenderScene['routes'][number];
+const curves = new WeakMap<Route, {points: Vec2[]; x0:number; x1:number; y0:number; y1:number}>();
+function routeCurve(route: Route) {
+  const previous = curves.get(route);
+  if (previous) return previous;
+  const curvePoints =
+    route.kind === 'air_lane'
+      ? route.extensions?.['wms.planRef']?.kind === 'air_lane' ? route.waypoints : computeAirLaneArcPolyline(route.waypoints)
+      : route.waypoints.length > 2
+        ? smoothCentripetalPolyline(route.waypoints, 4)
+        : route.waypoints;
+  let x0=Infinity, y0=Infinity, x1=-Infinity, y1=-Infinity;
+  for (const [x,y] of curvePoints) {
+    x0=Math.min(x0,x); x1=Math.max(x1,x); y0=Math.min(y0,y); y1=Math.max(y1,y);
+  }
+  const curve={points:curvePoints,x0,x1,y0,y1};
+  curves.set(route,curve);
+  return curve;
+}
+
 export interface ExtendedHitTestOptions extends HitTestOptions {
   /** Optional current viewport scale so world-tier hidden roads / feeder air lanes never ghost-hit. */
   viewportScale?: number;
@@ -273,7 +295,7 @@ export function hitTest(
           Boolean(options?.highlightedEntityIds?.has(route.id));
         if (!isBoosted) {
           if (route.kind === 'road') continue;
-          if (route.kind === 'air_lane' && hubIds && hubIds.size > 0) {
+          if (route.kind === 'air_lane' && hubIds && hubIds.size > 0 && route.extensions?.['wms.planRef']?.kind!=='air_lane') {
             const hasEndpointRef = Boolean(route.fromId || route.toId);
             if (hasEndpointRef) {
               const fromIsHub = !route.fromId || hubIds.has(route.fromId);
@@ -284,12 +306,8 @@ export function hitTest(
         }
       }
 
-      const curvePoints =
-        route.kind === 'air_lane'
-          ? computeAirLaneArcPolyline(route.waypoints)
-          : route.waypoints.length > 2
-            ? smoothCentripetalPolyline(route.waypoints, 4)
-            : route.waypoints;
+      const {points:curvePoints,x0,x1,y0,y1} = routeCurve(route);
+      if (wx < x0-routeTol || wx > x1+routeTol || wy < y0-routeTol || wy > y1+routeTol) continue;
       const d = distanceToPolyline(pt, curvePoints);
       if (d <= routeTol && d < bestDist) {
         bestDist = d;

@@ -5,6 +5,11 @@
  * Extracted cleanly from `useMapStudio.ts` with zero behavioral change.
  */
 
+import { decodeMapRaster } from '../../adapters/mapRaster';
+import { worldbookPlan } from '../../adapters/worldbook/reconstruction';
+import { createDefaultGeneratorParams } from '../../schema';
+import { reconstructWorld } from './reconstructWorld';
+import { updateTerrainRoutes } from './terrainRoutes';
 import { useCallback } from 'react';
 import { buildGeographySculptPlanFromWorldbook } from '../../adapters';
 import {
@@ -70,6 +75,8 @@ export function useEntityMutations(
 ) {
   const {
     setDocument,
+    undoManagerRef,
+    syncUndoFlags,
     setPolygonDraft,
     setGeoDraft,
     setScalePopoverOpen,
@@ -108,6 +115,22 @@ export function useEntityMutations(
 
   /* ---- Theme, Era Preset & Layer Visibility ---- */
 
+  const { setScene, setRevision, revisionRef } = core;
+  const toggleCityProjection = useCallback(() => {
+    const prev = docRef.current;
+    if (!sceneRef.current.streetLayout) return;
+    const next: MapDocumentV1 = {
+      ...prev, view: { ...prev.view, cityProjection: prev.view.cityProjection === 'birdseye' ? 'plan' : 'birdseye' },
+    };
+    hasUserActedRef.current = true;
+    docRef.current = next;
+    sceneRef.current = buildRenderScene(next);
+    setScene(sceneRef.current);
+    setDocument(next);
+    setRevision(++revisionRef.current);
+    scheduleAutoSave(next);
+  }, [docRef, hasUserActedRef, revisionRef, scheduleAutoSave, sceneRef, setDocument, setRevision, setScene]);
+
   const setTheme = useCallback(
     (themeId: ThemeId) => {
       hasUserActedRef.current = true;
@@ -116,23 +139,6 @@ export function useEntityMutations(
         view: {
           ...docRef.current.view,
           themeId,
-        },
-      };
-      docRef.current = nextDoc;
-      setDocument(nextDoc);
-      scheduleAutoSave(nextDoc);
-    },
-    [docRef, hasUserActedRef, scheduleAutoSave, setDocument],
-  );
-
-  const setEraPreset = useCallback(
-    (preset: EraPresetId) => {
-      hasUserActedRef.current = true;
-      const nextDoc: MapDocumentV1 = {
-        ...docRef.current,
-        view: {
-          ...docRef.current.view,
-          eraPreset: preset,
         },
       };
       docRef.current = nextDoc;
@@ -209,6 +215,30 @@ export function useEntityMutations(
     [mountedWorldbookRef],
   );
 
+  const setEraPreset = useCallback((preset: EraPresetId) => {
+    const cur = docRef.current;
+    if (cur.view.eraPreset === preset) return;
+    hasUserActedRef.current = true;
+    const next = { ...cur, view: { ...cur.view, eraPreset: preset } };
+    if(preset==='modern'&&!cur.generator.params.modernExtent&&!cur.view.backdrop&&(!cur.scaleKind||cur.scaleKind==='world'||cur.scaleKind==='region')){
+      next.generator={...cur.generator,params:{...cur.generator.params,modernExtent:'world'}};
+    }
+    const scene = sceneRef.current;
+    if (scene.streetLayout || (cur.view.backdrop && !scene.hasSculptedTerrain) ||
+        !scene.landmasses.length || cur.layers.settlements.length < 2) {
+      docRef.current = next;
+      setDocument(next);
+      scheduleAutoSave(next);
+      return;
+    }
+    const updated = updateTerrainRoutes(next, scene,
+      resolvePreferredPairsFromWorldbook(next, scene), toolSettingsRef.current.roadDensity);
+    undoManagerRef.current.push(updated.document);
+    syncUndoFlags();
+    replaceDocumentState(updated.document, updated.scene, 'timeline');
+  }, [docRef, hasUserActedRef, replaceDocumentState, resolvePreferredPairsFromWorldbook,
+    sceneRef, scheduleAutoSave, setDocument, syncUndoFlags, toolSettingsRef, undoManagerRef]);
+
   const smartCompleteRoadNetwork = useCallback(
     (options?: {
       density?: RoadDensityTier;
@@ -234,7 +264,8 @@ export function useEntityMutations(
         preferredPairs: preferredPairs.length > 0 ? preferredPairs : undefined,
         eraPreset: curEra,
       });
-      if (plan.routesToCreate.length === 0) {
+      const upgrades = plan.upgradeRouteIds ?? [];
+      if (!plan.routesToCreate.length && !upgrades.length) {
         showToast(
           plan.skippedExistingPairs > 0
             ? `当前「${densityLabel}」档位的邻近城镇已全部连通（跳过 ${plan.skippedExistingPairs} 对已连通城对）`
@@ -248,7 +279,10 @@ export function useEntityMutations(
         type: 'route:create',
         route,
       }));
-      const summary = `按「${densityLabel}」智能补全 ${plan.routesToCreate.length} 条邻城路线`;
+      for (const id of upgrades) {
+        mutations.push({type: 'route:update', id, patch: { kind: 'railway' }});
+      }
+      const summary = `按「${densityLabel}」补全 ${plan.routesToCreate.length} 条路线，升级 ${upgrades.length} 条铁路`;
       runMutation(
         {
           type: 'world:batch',
@@ -258,7 +292,7 @@ export function useEntityMutations(
         { actor: 'user', summary },
       );
       showToast(
-        `已按「${densityLabel}」智能补全 ${plan.routesToCreate.length} 条邻城路线（跳过 ${plan.skippedExistingPairs} 对已连通城对，可 Ctrl+Z 撤销）`,
+        `已${summary}（跳过 ${plan.skippedExistingPairs} 对已连通城对，可 Ctrl+Z 撤销）`,
         'success',
       );
       return {
@@ -562,7 +596,7 @@ export function useEntityMutations(
         themeId: docRef.current.view.themeId,
         eraPreset: activeEra,
       });
-      nextDoc.view.layerVisibility = { ...docRef.current.view.layerVisibility };
+      nextDoc.view.layerVisibility = { ...nextDoc.view.layerVisibility,...docRef.current.view.layerVisibility };
       nextDoc.view.eraPreset = activeEra;
       const nextScene = buildRenderScene(nextDoc);
       highlightsRef.current = new Set();
@@ -643,11 +677,52 @@ export function useEntityMutations(
     [atlasManifestRef, docRef, executeRegenerate, nodesByIdRef, setPendingRegenerate],
   );
 
+  const rebuildWorld = useCallback(async (seed: string, image?: File, hydrologyModel?: GeneratorParams['hydrologyModel']) => {
+    const book = mountedWorldbookRef.current;
+    if (!book) return false;
+    const previous = docRef.current;
+    try {
+      const raster = image ? await decodeMapRaster(image) : undefined;
+      if (docRef.current !== previous || book !== mountedWorldbookRef.current) {
+        throw new Error('读取期间地图或世界书已变更，已保留当前地图，请重新生成');
+      }
+      const theme = previous.view.themeId;
+      const {document, scene, unserved} = reconstructWorld(worldbookPlan(book), {
+        seed: seed.trim() || previous.generator.seed, raster, params: { hydrologyModel },
+        themeId: theme === 'tracing-overlay' ? 'parchment-fantasy' : theme,
+        eraPreset: previous.view.eraPreset ?? 'fantasy',
+      });
+      hasUserActedRef.current = true;
+      setTimelinePlaying(false);
+      aiAutoAbortRef.current?.abort();
+      highlightsRef.current = new Set();
+      highlightColorsRef.current = new Map();
+      setHighlightedEntityIds(new Set());
+      setHighlightColors(new Map());
+      resetAtlasToSingleDoc(document);
+      replaceDocumentState(document, scene, 'generate', {resetUndo: true, fitViewport: true});
+      const pending=document.extensions['wms.reconstruction']?.unresolvedWater;
+      const hydro=Array.isArray(pending)&&pending.length?' · '+pending.length+' 处水岸待核对，含'+pending[0]:'';
+      const first=unserved[0];
+      const warning=first ? ' · '+unserved.length+' 条陆路未连通，'+first.fromName+' 至 '+first.toName+
+        (first.reason==='separated_land'?' 隔水':' 未找到可行路线') : '';
+      showToast('重建完成 · ' + scene.realms.length + ' 个政权 · ' + scene.settlements.length +
+        ' 处聚落与地标 · ' + scene.landmasses.length + ' 块陆地'+warning+hydro, hydro?'warning':'success');
+      return true;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '重建失败，请核对原图和坐标', 'error');
+      return false;
+    }
+  }, [mountedWorldbookRef, docRef, hasUserActedRef, setTimelinePlaying, aiAutoAbortRef, highlightsRef,
+    highlightColorsRef, setHighlightedEntityIds, setHighlightColors, resetAtlasToSingleDoc,
+    replaceDocumentState, showToast]);
+
   const requestRandomWorld = useCallback(() => {
     const newSeed = generateRandomSeed();
     requestRegenerate(
       newSeed,
-      docRef.current.generator.params,
+      docRef.current.meta.tags.some(tag => tag.endsWith('-reconstruction'))
+        ? createDefaultGeneratorParams() : docRef.current.generator.params,
       '当前地图存在手动修改或已保存的演进快照，随机生成新世界将覆盖当前画布内容。',
     );
   }, [docRef, requestRegenerate]);
@@ -666,6 +741,8 @@ export function useEntityMutations(
   }, [setPendingRegenerate]);
 
   return {
+    rebuildWorld,
+    toggleCityProjection,
     setTheme,
     setEraPreset,
     toggleLayerVisibility,

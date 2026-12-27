@@ -1,3 +1,5 @@
+import { renderStreetLayoutToContext as renderPattern } from '../drawPatternLayout';
+import { drawMetroPlan } from './metroPlan';
 /**
  * World Map Studio — City Street Layout — Top-Level Canvas 2D Orchestrator & Z-Layer Onion-Skin Renderer
  *
@@ -46,6 +48,9 @@ import { drawWallRingCanvas } from './wallsAndGates';
  * Renders the full structured settlement / multi-tier citadel / underworld / village
  * street layout onto a Canvas 2D context.
  */
+import { canvasBrush, drawMonument } from './engraving';
+import { drawDeckPlan } from './skyStructure';
+
 export function renderStreetLayoutToContext(
   ctx: CanvasRenderingContext2D,
   layout: StreetLayoutScene,
@@ -53,6 +58,23 @@ export function renderStreetLayoutToContext(
   options: RenderStreetLayoutOptions,
 ): void {
   const palette = getStreetLayoutPalette(theme, layout);
+  if (layout.urbanPattern || layout.interiorPlan) return renderPattern(ctx, layout, theme, options);
+  if(layout.metropolis || (layout.island && layout.structure)){
+    ctx.save();
+    ctx.lineJoin='round';ctx.textAlign='center';ctx.textBaseline='middle';
+    const render=layout.metropolis?drawMetroPlan:drawDeckPlan;
+    if(layout.metropolis)ctx.lineCap='butt';
+    render(canvasBrush(ctx),layout,([x,y],text,size,color,angle=0,halo?:string)=>{
+      ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+      ctx.font=(halo?'600 ':'bold ')+size+'px '+theme.typography.sansFamily;
+      ctx.strokeStyle=halo??(layout.metropolis?'#fffffd':'#fcf2d7');
+      ctx.lineWidth=size*(halo?.28:.3);ctx.strokeText(text,0,0);
+      ctx.fillStyle=color;ctx.fillText(text,0,0);
+      ctx.restore();
+    },options.labelViewportScale??options.viewportScale??1,options.sceneWidth,options.sceneHeight,options.clipBounds,options.background==='transparent',ctx);
+    ctx.restore();
+    return;
+  }
   const scaleComp = options.scaleComp ?? 1;
   const viewportScale =
     typeof options.viewportScale === 'number' &&
@@ -113,14 +135,20 @@ export function renderStreetLayoutToContext(
   renderCityMoatsAndWaterPass(pass);
   renderCityStreetsAndBridgesPass(pass);
   renderCityBuildingsAndPropsPass(pass);
-  renderCityLandmarksPass(pass);
+  const bird=layout.projection==='birdseye' && !isUnderworld && !theme.isDark && theme.id!=='tracing-overlay';
+  if (bird) {
+    ctx.save();
+    ctx.lineJoin='round';
+    for (const lm of [...landmarks].sort((a,b)=>a.position[1]-b.position[1])) drawMonument(canvasBrush(ctx),lm,viewportScale);
+    ctx.restore();
+  } else renderCityLandmarksPass(pass);
 
   // 8. Multi-ring stone fortifications (`walls` outer -> inner -> palace, with graceful `wall` fallback)
   if (wallRings.length > 0) {
     for (let wi = 0; wi < wallRings.length; wi += 1) {
       const ring = wallRings[wi];
       const role = resolveWallRingRole(ring, wi, wallRings.length);
-      drawWallRingCanvas(ctx, ring, role, palette, scaleComp, unitScale);
+      drawWallRingCanvas(ctx, ring, role, palette, scaleComp, unitScale, bird);
     }
   }
 

@@ -1,3 +1,4 @@
+import {aerialSites,type IslandSurveys} from '../../renderer/world/sky';
 /**
  * World Map Studio — Viewport Canvas Render Loop & Layout Lifecycle Hook
  *
@@ -6,6 +7,7 @@
  * sources, synchronous Canvas 2D frame paint, and the synchronized interactive SVG model.
  */
 
+import { portalEndpoints } from '../../engine/world/platforms';
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   MapCanvasRenderer,
@@ -35,10 +37,11 @@ export interface UseViewportRenderLoopResult {
 
 export function useViewportRenderLoop(
   studio: UseMapStudioReturn,
+  scene=studio.scene,
+  surveys?:IslandSurveys,
 ): UseViewportRenderLoopResult {
   const {
     document: doc,
-    scene,
     theme,
     viewport,
     mode,
@@ -243,6 +246,8 @@ export function useViewportRenderLoop(
       highlightedEntityIds,
       highlightColors,
       overlays: allOverlays,
+      skySites:activeZLayer.kind==='surface'?aerialSites(doc):undefined,
+      surveys,
       scaleConfig: doc.coordinateSystem.scale,
       renderInteractiveOnCanvas: false,
       drawScreenDecorations: true,
@@ -253,7 +258,13 @@ export function useViewportRenderLoop(
       activeZLayerKind: activeZLayer.kind,
       activeZLayer,
       onionSkin: onionSkinOption,
-      verticalPortals: doc.verticalPortals,
+      verticalPortals: doc.verticalPortals?.flatMap(portal=>{
+        if(!portal.fromSettlementId && !portal.toSettlementId) return [portal];
+        try{
+          const ends=portalEndpoints(doc,portal);
+          return [{...portal,position:activeZLayer.id===portal.toZLayerId?ends.to:ends.from}];
+        } catch { return []; } // The linked site may have been deleted in this chapter.
+      }),
     });
   }, [
     activeZLayer,
@@ -263,6 +274,8 @@ export function useViewportRenderLoop(
     canvasSafeInsets,
     doc.coordinateSystem.scale,
     doc.verticalPortals,
+    doc.zLayers,
+    surveys,
     doc.view.layerVisibility,
     highlightColors,
     highlightedEntityIds,
@@ -282,6 +295,7 @@ export function useViewportRenderLoop(
         highlightedEntityIds,
         highlightColors,
         overlays: allOverlays,
+        skySites:activeZLayer.kind==='surface'?aerialSites(doc):undefined,
         scaleConfig: doc.coordinateSystem.scale,
         activeZLayerKind: activeZLayer.kind,
         activeZLayer,
@@ -290,6 +304,7 @@ export function useViewportRenderLoop(
     [
       activeZLayer,
       allOverlays,
+      doc.zLayers,
       doc.coordinateSystem.scale,
       doc.view.layerVisibility,
       highlightColors,

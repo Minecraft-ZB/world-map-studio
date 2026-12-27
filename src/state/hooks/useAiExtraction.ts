@@ -1,3 +1,4 @@
+import { updateTerrainRoutes } from './terrainRoutes';
 /**
  * World Map Studio — AI Visual Extraction, 1:1 Drag-Crop & Auto Geography Extraction Hook
  *
@@ -733,7 +734,7 @@ export function useAiExtraction(
           res.sculptInput,
         );
 
-        const finalDoc = deepClone(sculpted.document);
+        const finalDoc = updateTerrainRoutes(sculpted.document, sculpted.scene).document;
         finalDoc.view = {
           ...finalDoc.view,
           layerVisibility: {
@@ -774,7 +775,7 @@ export function useAiExtraction(
           revision: nextRev,
           reason: 'edit',
           dirty: true,
-          changedLayers: ['terrain', 'biomes', 'water'],
+          changedLayers: ['terrain', 'biomes', 'water', 'routes'],
         });
 
         setAiGeoState({

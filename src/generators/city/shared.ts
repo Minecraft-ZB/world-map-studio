@@ -1,3 +1,4 @@
+import type { CitySurvey } from '../../engine/atlas/citySurvey';
 /**
  * World Map Studio — Organic City Engine: Shared Constants, PRNG, Scale Helpers, Config Resolution & Color Palettes
  * (`src/generators/city/shared.ts`)
@@ -129,6 +130,8 @@ export function closeRing(ring: readonly Vec2[]): Vec2[] {
 /* 2. City Config Resolution                                                  */
 /* -------------------------------------------------------------------------- */
 export interface ResolvedCityConfig {
+  survey?: CitySurvey;
+  blueprint?: CityBlueprintSpec;
   settlementKind: SettlementKind;
   morphology: CityMorphology;
   wallRings: CityWallRingCount;
@@ -218,7 +221,7 @@ export function resolveCityConfig(
   blueprint: CityBlueprintSpec | undefined,
   anchors: readonly BoundaryAnchor[],
   metersPerUnit: number,
-  rng: Prng,
+  _rng: Prng,
   width: number = DEFAULT_COORDINATE_WIDTH,
   height: number = DEFAULT_COORDINATE_HEIGHT,
   eraPreset?: EraPresetId,
@@ -226,9 +229,9 @@ export function resolveCityConfig(
   const baseStyle = resolveStreetStyle(settlementKind);
   const rawPrompt = blueprint?.rawPrompt ?? '';
   const hasHarborLandmark =
-    blueprint?.landmarks.some((l) => l.category === 'harbor') ?? false;
-  const promptMentionsWater =
-    /港|码头|河|运河|海湾|水城|江心|河心岛|harbor|dock|river|canal|bay/i.test(rawPrompt);
+    !blueprint?.spatialPlan && !!blueprint?.landmarks.some((l) => l.category === 'harbor');
+  const promptMentionsWater = !blueprint?.spatialPlan &&
+    /穿城河|沿河|运河|河流|河畔|海湾|河心岛|harbor|river|canal|bay/i.test(rawPrompt);
 
   const explicitUrbanOverride =
     blueprint !== undefined &&
@@ -279,7 +282,10 @@ export function resolveCityConfig(
   let waterFeatureMode: CityWaterFeatureMode = blueprint?.waterFeatureMode ?? 'auto';
   let includeMoat = waterFeatureMode === 'moat_ring' || isFortress;
 
-  if (morphology === 'crescent_harbor') {
+  if (waterFeatureMode === 'none') {
+    includeMoat=false;
+    if (['crescent_harbor','canal_venice','river_metropolis'].includes(morphology)) morphology='organic_medieval';
+  } else if (morphology === 'crescent_harbor') {
     waterFeatureMode = 'coastal_harbor';
     includeMoat = false;
   } else if (morphology === 'canal_venice') {
@@ -301,7 +307,7 @@ export function resolveCityConfig(
     } else if (anchors.some((a) => a.kind === 'river')) {
       waterFeatureMode = 'through_river';
     } else if (hasHarborLandmark || promptMentionsWater) {
-      if (/弯月|海湾|海港|港都|临海|harbor|bay/i.test(rawPrompt) || settlementKind === 'port') {
+      if (hasHarborLandmark || /弯月|海湾|海港|港都|临海|harbor|bay/i.test(rawPrompt) || settlementKind === 'port') {
         waterFeatureMode = 'coastal_harbor';
         morphology = 'crescent_harbor';
       } else if (/运河|水城|威尼斯|canal/i.test(rawPrompt)) {
@@ -314,28 +320,16 @@ export function resolveCityConfig(
     } else if (isFortress) {
       waterFeatureMode = 'moat_ring';
       includeMoat = true;
-    } else if (!isRuralVillage) {
-      if (wallRings >= 2 && rng.chance(0.5)) {
-        waterFeatureMode = 'through_river';
-      } else if (wallRings >= 1 && rng.chance(0.45)) {
-        waterFeatureMode = 'moat_ring';
-        includeMoat = true;
-      } else {
-        waterFeatureMode = 'none';
-      }
     } else {
       waterFeatureMode = 'none';
     }
   }
-
-  // Hard Anti-Dry-Dock: harbor landmark must sit by water
-  if (hasHarborLandmark && (waterFeatureMode === 'none' || waterFeatureMode === 'moat_ring')) {
-    waterFeatureMode = 'through_river';
-    includeMoat = false;
+  // A specifically authored harbour requires a shore, never a random river.
+  if(hasHarborLandmark && !blueprint?.spatialPlan && waterFeatureMode==='none'){
+    waterFeatureMode='coastal_harbor';
+    morphology='crescent_harbor';
   }
-  if ((waterFeatureMode === 'moat_ring' || isFortress) && wallRings > 0 && waterFeatureMode !== 'coastal_harbor') {
-    includeMoat = true;
-  }
+  if (waterFeatureMode==='moat_ring' && wallRings>0) includeMoat=true;
 
   const isImp = morphology === 'imperial_grid';
   const rxRatio =
@@ -365,6 +359,7 @@ export function resolveCityConfig(
     prosperity,
     metersPerUnit,
     hasHarborLandmark,
+    blueprint,
     isRuralVillage,
     isFortress,
     eraPreset,
@@ -422,6 +417,10 @@ export const MARKET_AWNING_COLORS = [
 ] as const;
 
 export const DEFAULT_DISTRICTS_BY_MORPH: Record<CityMorphology, readonly string[]> = {
+  haussmann_baroque: ['星形广场','滨河大道','歌剧院区','花园区'],
+  japanese_castletown: ['本丸','武家地','町人街','寺町'],
+  soviet_mikrorayon: ['中央绿地','文化宫','工人新村','运动公园'],
+  modern_metropolis: ['中央商务区','都会公园','市民广场','商业街'],
   organic_medieval: [
     '中心宫廷区',
     '高庭白银苑邸区',

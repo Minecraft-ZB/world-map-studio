@@ -4,6 +4,7 @@
  * Pure JSX glyph helpers for settlements, custom annotations, and dynamic overlay pins.
  */
 
+import { airportSymbol } from '../../renderer/airportSymbol';
 import {
   buildStarPolygon,
   type OverlayAnnotationNode,
@@ -231,6 +232,13 @@ export function renderAnnotationGlyph(ann: OverlayAnnotationNode, haloColor: str
   const [x, y] = ann.screenPosition;
   const r = 6.2;
 
+  if (ann.badgeKind==='airport') {
+    return <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">
+      {airportSymbol(ann.screenPosition,ann.screenPolygon).map(({points,fill,outline},i)=>
+        <polygon key={i} points={pointsToSvgAttr(points)} fill={fill} stroke={outline??'none'} strokeWidth={1.2}/>)}
+      <title>{ann.text}</title>
+    </g>;
+  }
   if (ann.badgeKind === 'area' && ann.screenPolygon && ann.screenPolygon.length >= 3) {
     return (
       <g key={ann.id} data-entity-id={ann.entityId} data-layer="annotations">

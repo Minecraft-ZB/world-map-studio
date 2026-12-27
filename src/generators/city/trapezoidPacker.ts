@@ -1007,7 +1007,9 @@ export function packPerimeterRing(st: PackBlockState, order: readonly RingEdge[]
       if (!isSuburb) {
         const tierRoll = rng.next();
         // Authentic medieval street rhythm: mix narrow shopfronts, townhouses & wide guildhalls/manors
-        curTier = isSlum
+        curTier = st.historicFrontage
+          ? tierRoll < 0.67 ? 0 : tierRoll < 0.86 ? 1 : 2
+          : isSlum
           ? tierRoll < 0.36 ? 0 : tierRoll < 0.74 ? 1 : 2
           : st.zone === 'commercial_bustling' || st.zone === 'workshop_harbor'
             ? tierRoll < 0.34 ? 0 : tierRoll < 0.73 ? 1 : 2

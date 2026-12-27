@@ -29,6 +29,9 @@ export const ALL_Z_LAYER_KINDS = [
 ] as const;
 export type ZLayerKind = (typeof ALL_Z_LAYER_KINDS)[number];
 
+/** The default survey frame fits a building, its courtyard and access paths. */
+export const PREMISES_METERS_PER_UNIT = 0.05;
+
 export const ALL_MAP_SCALE_KINDS = [
   'world',
   'region',
@@ -97,7 +100,22 @@ export interface BackdropImageConfig {
 /* 3. Vertical ZLayer & VerticalPortal                                        */
 /* -------------------------------------------------------------------------- */
 
+/** Equal-time displacements in map units from the authored position. Keyframe
+ * zero is the rest pose. The last frame connects back to zero. */
+export interface MovingPlatform {
+  inferred?: boolean;
+  id: string;
+  settlementIds: string[];
+  annotationIds?: string[];
+  periodSeconds: number;
+  phaseSeconds?: number;
+  offsets: Vec2[];
+}
+
 export interface ZLayer {
+  /** Local carriers. A city and its docks share one transform. */
+  platforms?: MovingPlatform[];
+  medium?: 'air' | 'cloud' | 'ground' | 'water';
   id: string;
   kind: ZLayerKind;
   zIndex: number;
@@ -127,6 +145,8 @@ export interface VerticalPortal {
   toZLayerId: string;
   position: Vec2;
   kind: VerticalPortalKind;
+  fromSettlementId?: string;
+  toSettlementId?: string;
   extensions?: ExtensionMap;
 }
 
@@ -170,6 +190,8 @@ export interface BoundaryAnchor {
 
 export interface MapNodeParentAnchorRef {
   entityId: string;
+  /** A regional sheet centred on a settlement follows its parent when moved. */
+  focusSettlementId?: string;
   layer: 'settlements' | 'regions' | 'realms' | 'annotations';
   position: Vec2;
 }

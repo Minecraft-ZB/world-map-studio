@@ -1,9 +1,18 @@
+import { readShores, surveyedShores } from '../reconstruction/shores';
+import { resolveAllStreetLayoutsByLayer } from '../streetLayoutRef';
+import { alignDisplay } from '../atlas/display';
+import { editedRivers, CHANNEL_KEY } from '../atlas/features';
+import { metersToNormalizedElevation } from '../elevationScale';
+import { reliefAt,refineTerrain } from '../atlas/relief';
+import { getWindow, windowMesh } from '../atlas/terrain';
+import { buildMetroAreas } from './metroAreas';
 /**
  * World Map Studio — Stage 6: Labels, Layered Revision Caching & Immutable RenderScene Assembly
  *
  * Pure TypeScript, zero DOM / React dependencies, 100% deterministic.
  */
 
+import { STREET_LAYOUT_STYLES } from '../../schema/engine-contract';
 import type { BoundaryAnchor } from '../../schema/atlas';
 import type {
   ElevationContourLevel,
@@ -26,6 +35,7 @@ import {
   computeBBox,
   pointInPolygon,
   stripClosingDuplicate,
+  scaleUnitToMeters,
 } from '../geometry';
 import { normalizeContinentTemplate } from '../noise';
 import type { PathfindingTerrain } from '../pathfinding';
@@ -47,7 +57,7 @@ import {
   extractCustomGeographyFromDoc,
   fingerprintCustomGeography,
   buildRenderedCustomRivers,
-  buildRenderedCustomLakes,
+  buildRenderedCustomLakes,getOrBuildMesh,
 } from './meshAndElevation';
 import {
   fingerprintRealmState,
@@ -66,7 +76,7 @@ let politicalRevisionCounter = 0;
 
 let entityRevisionCounter = 0;
 
-function fingerprintEntityLayers(doc: MapDocumentV1): string {
+function fingerprintEntityLayers(doc: MapDocumentV1, streetSignature: string): string {
   const activeZId = doc.view.activeZLayerId ?? 'surface';
   const activeZ = doc.zLayers?.find((z) => z.id === activeZId) ?? null;
   return JSON.stringify({
@@ -82,22 +92,18 @@ function fingerprintEntityLayers(doc: MapDocumentV1): string {
           annotations: activeZ.annotations ?? [],
         }
       : null,
-    streetLayout: doc.extensions?.[STREET_LAYOUT_EXTENSION_KEY] ?? null,
-    streetLayoutsByLayer:
-      doc.extensions?.[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY] ?? null,
+    streetSignature,
   });
 }
 
-function isValidStreetLayoutRecord(raw: unknown): raw is StreetLayoutScene {
+export function isValidStreetLayoutRecord(raw: unknown): raw is StreetLayoutScene {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return false;
   }
   const rec = raw as Record<string, unknown>;
   return (
     typeof rec.settlementKind === 'string' &&
-    (rec.style === 'walled_city' ||
-      rec.style === 'port_city' ||
-      rec.style === 'rural_village') &&
+    STREET_LAYOUT_STYLES.some(style=>style===rec.style) &&
     Array.isArray(rec.waterFeatures) &&
     Array.isArray(rec.streets) &&
     Array.isArray(rec.blocks)
@@ -130,19 +136,9 @@ function extractStreetLayoutFromDoc(
 function extractStreetLayoutsByLayerFromDoc(
   doc: MapDocumentV1,
 ): Record<string, StreetLayoutScene> | undefined {
-  const raw = doc.extensions?.[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY];
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return undefined;
-  }
-  const out: Record<string, StreetLayoutScene> = {};
-  let count = 0;
-  for (const [layerId, candidate] of Object.entries(raw)) {
-    if (isValidStreetLayoutRecord(candidate)) {
-      out[layerId] = normalizeExtractedStreetLayout(candidate);
-      count += 1;
-    }
-  }
-  return count > 0 ? out : undefined;
+  const layers = resolveAllStreetLayoutsByLayer(doc);
+  if (!layers) return;
+  return Object.fromEntries(Object.entries(layers).map(([id,layout]) => [id, normalizeExtractedStreetLayout(layout)]));
 }
 
 function buildRenderedLabels(
@@ -192,7 +188,7 @@ function buildRenderedLabels(
   // Settlements
   for (const s of doc.layers.settlements) {
     const isCapital = s.kind === 'capital';
-    const isCity = s.kind === 'city' || s.kind === 'airport';
+    const isCity = s.kind === 'city' || s.kind === 'airport' || (s.kind === 'port' && s.importance >= 4);
     const style: RenderedLabel['style'] = isCapital
       ? 'capital'
       : isCity
@@ -241,7 +237,8 @@ function buildRenderedLabels(
       layer: 'annotations',
       text: ann.text,
       position: [ann.position[0], ann.position[1]],
-      priority: 72,
+      priority: ann.extensions?.['wms.planRef']?.kind==='station'?85:72,
+      stationLabel: ann.extensions?.['wms.planRef']?.kind==='station',
       fontSize: ann.style?.fontSize ?? 12,
       style: 'annotation',
       color: ann.style?.color,
@@ -304,6 +301,36 @@ export function buildRenderScene(
   doc: MapDocumentV1,
   options?: BuildRenderSceneOptions,
 ): RenderScene {
+  const survey=getWindow(doc);
+  if(survey){
+    const activeZLayerId=doc.view.activeZLayerId??'surface';
+    const streetLayoutsByLayer=extractStreetLayoutsByLayerFromDoc(doc);
+    const layout=streetLayoutsByLayer?.[activeZLayerId]??extractStreetLayoutFromDoc(doc);
+    const cells=survey.cells.map(c=>{
+      const edit=doc.overrides.cells[c.cellId];
+      return {...c,realmId:doc.overrides.realmCells[c.cellId]??c.realmId,
+        biome:edit?.biome??c.biome,elevation:clamp01((edit?.elevation??c.elevation)+(edit?.elevationDelta??0))};
+    });
+    const mesh=windowMesh(survey,doc.generator.seed);
+    const revision=++sceneRevisionCounter;
+    const rivers=editedRivers(doc,survey.rivers);
+    const {landmasses,lakes,seaLevel,shallowWaterPolygons,realms,provinces,
+      featureSymbols,elevationContours,bathymetry,urbanAreas,reconstructed}=survey;
+    const drainage=layout?.waterFeatures.flatMap(w=>w.drainsTo&&w.centerline&&w.riverWidths?
+      [{id:w.id,points:w.centerline,widths:w.riverWidths,flow:0}]:[])??[];
+    const terrain=refineTerrain(survey,mesh,cells,drainage.length?[...rivers,...drainage]:rivers,layout);
+    const streetLayout=layout && {...layout,projection:doc.view.cityProjection??layout.projection,
+      microContours:terrain?.contours??layout.microContours,surveyedRelief:terrain?.grid,surveyedTerrain:survey.airborne?undefined:cells};
+    const areas=alignDisplay(doc,survey,streetLayout,rivers,urbanAreas);
+    if(streetLayout && streetLayoutsByLayer?.[activeZLayerId])streetLayoutsByLayer[activeZLayerId]=streetLayout;
+    const {regions,settlements,routes,annotations}=doc.layers;
+    const labels=buildRenderedLabels(doc,streetLayout?[]:realms,streetLayout?[]:provinces);
+    return {mesh,width:mesh.width,height:mesh.height,seed:mesh.seed,revision,seaLevel,cells,
+      landmasses,lakes,rivers,shallowWaterPolygons,featureSymbols,realms,provinces,elevationContours:terrain?.contours??elevationContours,
+      relief:terrain?.grid,bathymetry,reconstructed,urbanAreas:streetLayout?undefined:areas,activeZLayerId,
+      regions,settlements,routes,annotations,labels,streetLayout,streetLayoutsByLayer,
+      surveyedWindow:true,boundaryAnchors:extractBoundaryAnchorsFromDoc(doc)};
+  }
   const skipHydrology = options?.skipHydrology === true;
   const hydro = getOrBuildHydrologyStage(doc, options);
   const { mesh } = hydro;
@@ -314,8 +341,8 @@ export function buildRenderScene(
   const customGeo = extractCustomGeographyFromDoc(doc);
   const customLakesSig = fingerprintCustomLakes(customGeo?.lakes);
   const customRiversSig = fingerprintCustomRivers(customGeo?.rivers);
-  const baseHydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|none`;
-  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${cellOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
+  const baseHydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${params.hydrologyModel ?? "classic"}|none`;
+  const hydroPrefix = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${params.roughness.toFixed(4)}|${params.seaLevel.toFixed(4)}|${params.moisture.toFixed(4)}|${params.hydrologyModel ?? "classic"}|${cellOvSig}|cl=${customLakesSig}|cr=${customRiversSig}${skipHydrology ? '|fast' : ''}`;
 
   // Anchor procedural realms to un-overridden base hydrology so local terrain brush edits
   // never trigger distant political border reshuffles across untouched regions of the map.
@@ -389,8 +416,12 @@ export function buildRenderScene(
   const streetLayoutsByLayer = extractStreetLayoutsByLayerFromDoc(doc);
   const streetLayout =
     (streetLayoutsByLayer && streetLayoutsByLayer[activeZLayerId]
-      ? deepClone(streetLayoutsByLayer[activeZLayerId])
+      ? streetLayoutsByLayer[activeZLayerId]
       : undefined) ?? extractStreetLayoutFromDoc(doc);
+  if (streetLayout && doc.view.cityProjection) {
+    streetLayout.projection = doc.view.cityProjection;
+    if (streetLayoutsByLayer?.[activeZLayerId]) streetLayoutsByLayer[activeZLayerId] = streetLayout;
+  }
   const labels = buildRenderedLabels(doc, renderedRealms, renderedProvinces);
   const boundaryAnchors = extractBoundaryAnchorsFromDoc(doc);
   const customGeoSig = fingerprintCustomGeography(customGeo);
@@ -399,12 +430,20 @@ export function buildRenderScene(
   const provinceSig = fingerprintProvinceState(doc.layers.provinces);
   const politicalKey = `${resolvedKey}|${provinceSig}`;
 
-  const geoBaseKey = customGeoSig ? `${hydroPrefix}|cg=${customGeoSig}` : hydroPrefix;
+  const reconstructed = doc.extensions['wms.reconstruction']?.version === 1;
+  const detail=readShores(doc);
+  const fitted=surveyedShores(hydro.landmasses,hydro.lakes,detail);
+  const geoBaseKey = (customGeoSig ? `${hydroPrefix}|cg=${customGeoSig}` : hydroPrefix) +
+    (reconstructed ? '|source'+JSON.stringify(detail??null) : '')+JSON.stringify(doc.extensions[CHANNEL_KEY]??null);
+  // Fingerprint once per rebuild. The same data affects both the geography and entity layers.
+  const streetSignature = streetLayout || streetLayoutsByLayer
+    ? digestFingerprint(JSON.stringify([doc.extensions[STREET_LAYOUT_EXTENSION_KEY],
+        doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY],doc.view.cityProjection])) : '';
   const geographyRevision = resolveStageRevision(
     geoRevisionCache,
     digestFingerprint(
       streetLayout || streetLayoutsByLayer
-        ? `${geoBaseKey}|z=${activeZLayerId}|sl=${JSON.stringify(streetLayout ?? null)}|sbl=${JSON.stringify(streetLayoutsByLayer ?? null)}`
+        ? `${geoBaseKey}|z=${activeZLayerId}|sl=${streetSignature}`
         : geoBaseKey,
     ),
     () => {
@@ -423,7 +462,7 @@ export function buildRenderScene(
   const entityRevision = resolveStageRevision(
     entityRevisionCache,
     digestFingerprint(
-      `${politicalKey}|${fingerprintEntityLayers(doc)}|z=${activeZLayerId}|ba=${boundaryAnchors ? boundaryAnchors.length : 0}`,
+      `${politicalKey}|${fingerprintEntityLayers(doc, streetSignature)}|z=${activeZLayerId}|ba=${boundaryAnchors ? boundaryAnchors.length : 0}`,
     ),
     () => {
       entityRevisionCounter += 1;
@@ -435,10 +474,12 @@ export function buildRenderScene(
     ? []
     : hydro.rivers.map((r) => ({
         ...r,
+        // Drainage is synthesized. A generated river name is not part of the source.
+        ...(reconstructed ? { name: undefined } : {}),
         points: r.points.map((p) => [p[0], p[1]] as Vec2),
         widths: [...r.widths],
       }));
-  const proceduralLakes: RenderedCoastline[] = hydro.lakes.map((c) => ({
+  const proceduralLakes: RenderedCoastline[] = fitted.lakes.map((c) => ({
     ...c,
     points: c.points.map((p) => [p[0], p[1]] as Vec2),
     bbox: [...c.bbox] as [number, number, number, number],
@@ -471,7 +512,7 @@ export function buildRenderScene(
             {
               mesh,
               flux: hydro.flux,
-              landmasses: hydro.landmasses,
+              landmasses: fitted.land,
               lakes: mergedLakes,
             },
           ),
@@ -503,6 +544,11 @@ export function buildRenderScene(
       }));
 
   const scene: RenderScene = {
+    ...(!streetLayout && doc.view.eraPreset==='modern' && doc.generator.params.modernExtent?
+      {urbanAreas:buildMetroAreas(doc.layers.settlements,doc.generator.seed,
+        doc.coordinateSystem.scale.unitsPerLogicalUnit*scaleUnitToMeters(doc.coordinateSystem.scale.units),
+        fitted.land,mergedLakes,editedRivers(doc,mergedRivers))}:{}),
+    ...(reconstructed ? { reconstructed } : {}),
     width: mesh.width,
     height: mesh.height,
     seed,
@@ -513,7 +559,7 @@ export function buildRenderScene(
     entityRevision,
     mesh,
     cells,
-    landmasses: hydro.landmasses.map((c) => ({
+    landmasses: fitted.land.map((c) => ({
       ...c,
       points: c.points.map((p) => [p[0], p[1]] as Vec2),
       bbox: [...c.bbox] as [number, number, number, number],
@@ -522,7 +568,7 @@ export function buildRenderScene(
     shallowWaterPolygons: hydro.shallowWaterPolygons.map((ring) =>
       ring.map((p) => [p[0], p[1]] as Vec2),
     ),
-    rivers: mergedRivers,
+    rivers: editedRivers(doc,mergedRivers),
     featureSymbols: streetLayout
       ? []
       : hydro.featureSymbols.map((f) => ({
@@ -591,12 +637,28 @@ export function buildRenderScene(
 export function getPathfindingTerrainForDocument(
   doc: MapDocumentV1,
 ): PathfindingTerrain {
+  if(getWindow(doc)){
+    const s=buildRenderScene(doc);
+    // Route finding needs more than one candidate even inside a single parent cell.
+    // Use a dedicated sampling mesh, keeping all editable cell IDs unchanged.
+    const grid=s.relief;
+    const mesh=grid?getOrBuildMesh(s.width,s.height,Math.max(s.cells.length,3000),s.seed+'::relief'):s.mesh;
+    const samples=mesh.cellCenters.map(([x,y])=>s.cells[Math.max(0,s.mesh.findCell(x,y))]);
+    return {mesh,elevation:Float64Array.from(samples,(c,i)=>c.isLand&&grid?
+        metersToNormalizedElevation(reliefAt(grid,...mesh.cellCenters[i]),s.seaLevel):c.elevation),
+      isLand:Uint8Array.from(samples,c=>+c.isLand),isLake:Uint8Array.from(samples,c=>+c.isLake),
+      isShallow:Uint8Array.from(samples,c=>+(c.bathymetryZone==='shoal')),
+      biomes:samples.map(c=>c.biome),seaLevel:s.seaLevel,rivers:s.rivers,
+      metersPerUnit:doc.coordinateSystem.scale.unitsPerLogicalUnit*scaleUnitToMeters(doc.coordinateSystem.scale.units),
+      landPolygons:s.landmasses.map(c=>c.points),lakePolygons:s.lakes.map(c=>c.points)};
+  }
   const hydro = getOrBuildHydrologyStage(doc);
   const customGeo = extractCustomGeographyFromDoc(doc);
-  const landPolygons = hydro.landmasses
+  const fitted=surveyedShores(hydro.landmasses,hydro.lakes,readShores(doc));
+  const landPolygons = fitted.land
     .filter((lm) => !lm.isLake && lm.points.length >= 3)
     .map((lm) => stripClosingDuplicate(lm.points));
-  const lakePolygons: Vec2[][] = hydro.lakes
+  const lakePolygons: Vec2[][] = fitted.lakes
     .filter((lk) => lk.points.length >= 3)
     .map((lk) => stripClosingDuplicate(lk.points));
 
@@ -660,6 +722,8 @@ export function getPathfindingTerrainForDocument(
     isShallow: hydro.isShallow,
     biomes,
     seaLevel: hydro.seaLevel,
+    rivers: editedRivers(doc,[...hydro.rivers]),
+    metersPerUnit: doc.coordinateSystem.scale.unitsPerLogicalUnit * scaleUnitToMeters(doc.coordinateSystem.scale.units),
     landPolygons,
     lakePolygons,
   };

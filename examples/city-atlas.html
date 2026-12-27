@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>城市形态图集 · World Map Studio</title>
+<style>
+*{box-sizing:border-box}
+:root{font:14px/1.5 system-ui,"Microsoft Yahei",sans-serif;color:#223f39;background:#f7f6ef;--ink:#164d43;--line:#dbded3;--muted:#687870;--paper:#f9f9f3;--gold:#ae7938}
+body{margin:0;height:100dvh;display:grid;grid-template-columns:clamp(198px,17.8vw,260px) minmax(0,1fr);overflow:hidden}
+button,select{color:inherit;font:inherit;background:none;border:0;cursor:pointer}
+button{display:inline-flex;gap:8px;align-items:center;justify-content:center;border-radius:7px;white-space:nowrap;padding:8px 12px;transition:background .13s ease}
+button:hover{background:#e8ece2}
+button:focus-visible,select:focus-visible{outline:3px solid #bf9251;outline-offset:1px}
+button:disabled{opacity:.54;cursor:wait}
+svg{height:18px;width:18px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linejoin:round;stroke-linecap:round;flex:none}
+aside{background:var(--paper);border-right:1px solid var(--line);display:flex;flex-direction:column;overflow:auto;z-index:1}
+.brand{display:flex;align-items:center;gap:11px;margin:23px 18px 22px}
+.brand svg{color:#93662a;width:37px;height:42px;stroke-width:1.2}
+.brand b{font:700 21px/1.45 "Songti SC",SimSun,serif;white-space:nowrap;letter-spacing:.05em}
+.brand small{display:block;letter-spacing:.15em;font:600 9px/1.5 system-ui;color:var(--muted);letter-spacing:.13em}
+.heading{color:var(--muted);font-size:12px;letter-spacing:.07em;margin:18px 20px 9px;display:flex;align-items:center;justify-content:space-between}
+.heading span{font:12px Georgia,serif;letter-spacing:.08em}
+#catalog{padding:0 10px;display:flex;flex-direction:column;gap:2px}
+#catalog button,#terrain{position:relative;font-weight:500;padding:11px 12px;border-radius:8px;gap:11px;justify-content:start;min-height:40px}
+#catalog svg,#terrain svg{width:23px;height:23px;color:#677f74;stroke-width:1.35}
+#catalog button span{margin-left:auto;font:italic 13px Georgia,serif;color:#8b958b;letter-spacing:.05em}
+#catalog button[aria-pressed=true],#terrain[aria-pressed=true]{background:var(--ink);color:white}
+#catalog button[aria-pressed=true] svg,#catalog button[aria-pressed=true] span,#terrain[aria-pressed=true] svg{color:#e9cd90}
+#terrain{margin:0 10px;border:1px solid var(--line);flex:none}
+.aside-foot{margin:auto 18px 0;padding:17px 0 20px}
+.aside-foot div{font-size:12px;color:var(--muted);padding-top:15px;border-top:1px solid var(--line)}
+code{font:12px/2 ui-monospace,Consolas,monospace;color:var(--ink)}
+main{display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-width:0;min-height:0}
+header,footer{display:flex;gap:12px;align-items:center;background:var(--paper);padding:13px 21px;border-bottom:1px solid var(--line);z-index:1}
+h1{font:700 20px/1.4 "Songti SC",SimSun,serif;margin:0;letter-spacing:.03em}
+#subtitle{font-size:12px;color:var(--muted);display:block;margin-top:3px}
+.actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+select,#export{background:#fffefa;border:1px solid #d9dcd1;border-radius:7px;padding:8px 10px}
+#editor{background:var(--ink);color:white}
+#editor:hover{background:#236957}
+#map{position:relative;overflow:hidden;isolation:isolate;background:#e8dfc9}
+canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+#levels,#zoom,output,.scale,#target{position:absolute;display:flex;align-items:center;gap:2px;background:#fffef8f5;border-radius:10px;padding:4px;box-shadow:0 3px 12px #402c1019,0 0 0 1px #5c4f3820}
+#levels{top:17px;left:50%;transform:translateX(-50%)}
+#levels button{font-size:13px;padding:7px 16px}
+#levels button[aria-pressed=true]{background:var(--ink);color:white;font-weight:600}
+#zoom{bottom:18px;right:18px;flex-direction:column}
+#zoom button{padding:9px}
+#zoom button+button{border-top:1px solid var(--line)}
+#target{bottom:18px;left:18px;gap:9px;padding:10px 13px;font-size:13px}
+#target svg:first-child{color:#9a672f}
+#target:hover{background:white}
+output{top:50%;left:50%;transform:translate(-50%,-50%);padding:14px 23px;white-space:nowrap}
+[hidden]{display:none!important}
+footer{gap:17px;font-size:12px;border-top:1px solid var(--line);border-bottom:none;padding:12px 21px;color:var(--muted)}
+#stats{display:flex;flex-wrap:wrap;gap:6px 17px;align-items:center}
+#stats b{font-size:14px;font-weight:600;color:#243f36;font-variant-numeric:tabular-nums}
+footer .tip{margin-left:auto}
+#ruler{display:flex;align-items:center;gap:8px;white-space:nowrap;margin-left:auto}
+#ruler i{display:block;border:solid var(--ink);border-width:0 1px 2px;height:6px}
+dialog{border:0;padding:0;border-radius:10px;width:97vw;height:96dvh;max-width:none;max-height:none;background:var(--paper);color:inherit}
+dialog::backdrop{background:#10272199}
+dialog[open]{display:flex;flex-direction:column}
+dialog div:first-child{display:flex;align-items:center;justify-content:space-between;padding:6px 17px;gap:10px}
+#host{flex:1;min-height:0;display:flex}
+iframe{flex:1;border:0;width:100%;height:100%;min-width:0}
+@media(max-height:760px){.brand{margin:12px 16px}.heading{margin:8px 18px}#catalog button,#terrain{padding:7px 12px}.aside-foot{padding:9px 0}}
+@media(max-width:1080px){.tip{display:none}#subtitle{max-width:32vw}header{padding:10px 13px}#levels button{padding:6px 13px}.actions{gap:5px}#export,#editor{font-size:12px}#stats{gap:4px 10px}}
+@media(max-width:800px){body{display:grid;grid-template-columns:100%;grid-template-rows:auto minmax(0,1fr)}aside{scrollbar-width:none;flex-direction:row;align-items:center;padding:7px 8px;border-bottom:1px solid var(--line);border-right:none}.brand,.heading,.aside-foot,.tip,#subtitle{display:none}#catalog{flex-direction:row;padding:0;gap:4px}#catalog button,#terrain{font-size:13px;min-height:34px;gap:5px;padding:6px 9px}#catalog button span{display:none}#terrain{margin:0 5px 0 0}#catalog svg,#terrain svg{width:18px;height:18px}header{gap:4px;padding:8px 10px}h1{font-size:17px}select{max-width:113px;font-size:12px;padding:7px 5px}#export,#editor{padding:8px}#export span,#editor span{display:none}footer{padding:8px 11px;font-size:11px;gap:4px}#stats b{font-size:12px}#ruler{font-size:10px}#levels{top:12px}#levels button{font-size:12px;padding:6px 11px}#target{bottom:12px;left:12px}#zoom{right:12px;bottom:12px}}
+header{position:relative}
+#levels{position:static;transform:none;margin-inline:auto;background:#eeefe9;box-shadow:inset 0 0 0 1px #284e3510}
+.actions{margin-left:0}
+@media(max-width:1040px){header{flex-wrap:wrap;gap:6px 10px}.actions{margin-left:auto}#levels{order:3;margin-inline:auto}#levels button{padding:6px 11px}}
+@media(max-width:1040px) and (min-width:801px){#subtitle{display:none}#levels{order:0}#levels button{padding:6px 8px}#export span,#editor span{display:none}.actions{margin-left:0}}
+@media(max-width:610px){#levels{width:100%;justify-content:center}#levels button{flex:1}#variant{max-width:94px}}
+@media(max-height:480px){footer{display:none}header{padding:4px 10px}#levels button{padding-block:4px}#zoom{flex-direction:row}#zoom button+button{border-top:none;border-left:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<aside aria-label="图集目录">
+  <div class="brand"><svg viewBox="0 0 40 44"><circle cx="20" cy="22" r="15"/><path d="M20 1l4 17 15 4-15 4-4 17-4-17-15-4 15-4zM20 1v42M1 22h38M7 9l6 6m14 14 6 6M7 35l6-6m14-14 6-6"/><path fill="currentColor" d="M20 2l3 17-3 3zM20 42l-3-17 3-3z"/></svg><div><b>城市形态图集</b><small>WORLD MAP STUDIO</small></div></div>
+  <button id="terrain"><svg viewBox="0 0 24 24"><path d="m2 16 5-9 3 5 4-8 8 12H2Zm0 4q3-2 7 0t7 0 6 0M11 10l3 1 3-2"/></svg>世界地形</button>
+  <div class="heading">城市构型<span>01 — 09</span></div>
+  <nav id="catalog" aria-label="九种城市构型"></nav>
+  <div class="aside-foot"><div>生成种子</div><code>emerald-crown-108</code></div>
+</aside>
+<main>
+  <header>
+    <div><h1 id="name">城市形态图集</h1><span id="subtitle"></span></div>
+    <nav id="levels" aria-label="地图层次"></nav>
+    <div class="actions">
+      <select aria-label="分支样式" id="variant" hidden></select>
+      <button id="export" title="下载当前地图 JSON" aria-label="下载当前地图 JSON"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg><span>导出 JSON</span></button>
+      <button id="editor" title="在编辑器里打开副本" aria-label="在编辑器里打开副本"><svg viewBox="0 0 24 24"><path d="m16 4 4 4L8 20l-5 1 1-5L16 4Zm-2 2 4 4M13 21h8"/></svg><span>编辑副本</span></button>
+    </div>
+  </header>
+  <section id="map" aria-label="地图">
+    <canvas aria-label="地图画布，可拖动和缩放" tabindex="0"></canvas>
+    <div id="zoom">
+      <button aria-label="放大" title="放大"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+      <button aria-label="回到初始视角" title="回到初始视角"><svg viewBox="0 0 24 24"><path d="M9 4H4v5m0 6v5h5m6 0h5v-5m0-6V4h-5"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button aria-label="缩小" title="缩小"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+    </div>
+    <button id="target" hidden></button>
+    <output>正在生成地图…</output>
+  </section>
+  <footer><div id="stats"></div><span class="tip">拖动画布平移，滚轮缩放</span><div id="ruler"><i></i><span></span></div></footer>
+</main>
+<dialog><div><span id="message">地图副本</span><button id="back">返回图集 ×</button></div><div id="host"></div></dialog>
+<script type="module" src="./city-atlas.js"></script>
+</body>
+</html>

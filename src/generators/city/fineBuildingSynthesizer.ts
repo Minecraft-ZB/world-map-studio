@@ -1,3 +1,4 @@
+import { synthesizeFineUrbanBuildings as synthesizePatternBuildings } from '../buildingSynthesizer';
 /**
  * World Map Studio — Organic City Engine: Step 7 — WeakMap-Cached Megacity Fine Urban Building Synthesizer
  * (`src/generators/city/fineBuildingSynthesizer.ts`)
@@ -15,6 +16,7 @@ import type {
 } from '../../schema/engine-contract';
 import { DEFAULT_COORDINATE_HEIGHT, DEFAULT_COORDINATE_WIDTH, type Vec2 } from '../../schema/types';
 import { clamp, dist, polygonCentroid } from '../../engine/geometry';
+import { fitBuildingLimit, shapeFrontage } from './houseTypes';
 import type { Prng } from '../../engine/prng';
 import {
   EMPTY_POLY,
@@ -1281,10 +1283,11 @@ function synthesizeFineUrbanBuildingsImpl(
     wallsList.length >= 2 &&
     (isImperial || (layout.tierMeta?.stackMode === 'tiered_citadel' && layout.tierMeta.zIndex === 0));
   const innerWallDensityCache = useInnerWallDensityRing ? buildPolyCache(wallsList[1].outerRing) : null;
+  const isAuthored=(b:StreetBlockZone)=>b.planId||b.manual||b.locked||b.buildings.some(h=>h.locked||h.manual);
   const fillableBlocks: Array<{ blk: StreetBlockZone; dn: number; raw: number; zone: CityUrbanZoneArchetype }> = [];
   for (let bi = 0; bi < blocks.length; bi += 1) {
     const b = blocks[bi];
-    if (!isFillableKind(b.kind)) continue;
+    if (isAuthored(b) || !isFillableKind(b.kind)) continue;
     const open = stripClosingDuplicate(b.polygon);
     const areaU2 = Math.abs(signedArea(open));
     const c = polygonCentroid(open);
@@ -1329,7 +1332,6 @@ function synthesizeFineUrbanBuildingsImpl(
   fillableBlocks.sort((a, b) => a.dn - b.dn);
 
   for (let fi = 0; fi < fillableBlocks.length; fi += 1) {
-    if (buildings.length >= URBAN_MAX) break;
     const { blk, dn, raw, zone } = fillableBlocks[fi];
     const capHi =
       zone === 'slum_tenement'
@@ -1360,16 +1362,42 @@ function synthesizeFineUrbanBuildingsImpl(
     const cap = clamp(Math.round(raw * capScale), capLo, capHi);
     const role: CityLandmarkRingHint = dn < 0.30 || blk.kind === 'core' ? 'inner' : dn < 0.65 || blk.kind === 'commercial' ? 'middle' : 'outer';
     blockRng.reseedFromPrefix(seedH1, seedH2, seedH3, seedH4, blk.id, '::fine-urban-buildings-v15');
-    let list = packBlockBuildings(blk, role, false, mpu, blockRng, ctx, cap, 'fb', dn, isImperial, Infinity);
-    if (buildings.length + list.length > URBAN_MAX) list = list.slice(0, URBAN_MAX - buildings.length);
-    for (let k = 0; k < list.length; k += 1) buildings.push(list[k]);
+    const list = packBlockBuildings(blk, role, false, mpu, blockRng, ctx, cap, 'fb', dn, isImperial, Infinity);
+    shapeFrontage(blk,list,mpu,layout.eraPreset,ctx);
     byBlock.set(blk.id, list);
     urbanCount += list.length;
   }
 
+  // Large annexes can exhaust the global budget. Distribute reductions over
+  // secondary buildings, keeping a street frontage in every inhabited block.
+  const occupied = urbanCount > URBAN_MAX ? [...byBlock.values()].filter(l=>l.length).length : 0;
+  const reserve = occupied <= URBAN_MAX ? 1 : 0;
+  const ratio = urbanCount <= URBAN_MAX ? 1 : (URBAN_MAX-occupied*reserve)/(urbanCount-occupied*reserve);
+  let carry=0.5;
+  for (const list of byBlock.values()) {
+    if (ratio<1 && list.length) {
+      const share=carry+(list.length-reserve)*ratio;
+      fitBuildingLimit(list,reserve+Math.floor(share),mpu);
+      carry=share-Math.floor(share);
+    }
+    for(const b of list) buildings.push(b);
+  }
+  // Authored footprints are final and must survive the procedural roof budget.
+  for (const block of blocks) if (isAuthored(block)) {
+    byBlock.set(block.id,block.buildings);
+    buildings.push(...block.buildings);
+  }
+  urbanCount=buildings.length;
+
   let suburbCount = 0;
   for (let si = 0; si < suburbZones.length; si += 1) {
     const sz = suburbZones[si];
+    if (isAuthored(sz)) {
+      byBlock.set(sz.id,sz.buildings);
+      buildings.push(...sz.buildings);
+      suburbCount+=sz.buildings.length;
+      continue;
+    }
     if (sz.kind !== 'residential' || buildings.length >= HARD_MAX) continue;
     blockRng.reseedFromPrefix(seedH1, seedH2, seedH3, seedH4, sz.id, '::fine-suburb-buildings-v15');
     let list = packBlockBuildings(sz, 'outer', true, mpu, blockRng, ctx, 3, 'fs', 1.0, false);
@@ -1394,6 +1422,7 @@ export function synthesizeFineUrbanBuildings(
   layout: StreetLayoutScene,
   seed?: string,
 ): FineUrbanBuildingSynthesisResult {
+  if (layout.urbanPattern) return synthesizePatternBuildings(layout, seed);
   const cacheKey = seed ?? layout.fineBuildingSeed ?? '__default__';
   let bySeed = fineUrbanBuildingCache.get(layout);
   if (bySeed) {

@@ -4,10 +4,11 @@
  * Extracted cleanly from `useMapStudio.ts` with zero behavioral change.
  */
 
+import { indexGeographyFile } from '../../adapters/worldbook/reconstruction';
+import { updateTerrainRoutes } from './terrainRoutes';
 import { useCallback } from 'react';
 import {
   buildGeographySculptPlanFromWorldbook,
-  indexWorldbookText,
   ingestBackdropImage,
   type WorldbookGeoIndex,
 } from '../../adapters';
@@ -18,7 +19,6 @@ import {
   applyMutation,
   buildRenderScene,
   deepClone,
-  planSmartRoadNetwork,
   sculptGeographyFromFeatures,
 } from '../../engine';
 import {
@@ -1061,7 +1061,7 @@ export function useBackdropAndAi(
   const mountWorldbookText = useCallback(
     (raw: string, name?: string): WorldbookGeoIndex | null => {
       const sourceName = name?.trim() || 'worldbook.txt';
-      const indexed = indexWorldbookText(raw, sourceName);
+      const indexed = indexGeographyFile(raw, sourceName);
       if (indexed.entryCount === 0 && indexed.knownPlaces.length === 0) {
         showToast(
           `未能在「${sourceName}」中解析出有效世界书条目，请确认文件为 .json 或 .txt 文本`,
@@ -1293,32 +1293,12 @@ export function useBackdropAndAi(
       }
 
       let routesAdded = 0;
-      if (
-        workingDoc.layers.settlements.length >= 2 &&
-        plan.preferredRoutePairs.length > 0
-      ) {
-        const routePlan = planSmartRoadNetwork(workingDoc, workingScene, {
-          density: toolSettingsRef.current.roadDensity ?? 'standard',
-          preferredPairs: plan.preferredRoutePairs,
-          eraPreset: workingDoc.view.eraPreset ?? 'fantasy',
-        });
-        if (routePlan.routesToCreate.length > 0) {
-          const routeMerged = applyMutation(
-            workingDoc,
-            {
-              type: 'world:batch',
-              mutations: routePlan.routesToCreate.map((route): SingleWorldMutation => ({
-                type: 'route:create',
-                route,
-              })),
-              summary: '世界书地形交通网补全',
-            },
-            { actor: 'user', recordLog: false },
-          );
-          workingDoc = routeMerged.document;
-          workingScene = routeMerged.scene;
-          routesAdded = routePlan.routesToCreate.length;
-        }
+      if (!isSafeBackdropEmpower || plan.preferredRoutePairs.length) {
+        const updated = updateTerrainRoutes(workingDoc, workingScene, plan.preferredRoutePairs,
+          toolSettingsRef.current.roadDensity, isSafeBackdropEmpower);
+        workingDoc = updated.document;
+        workingScene = updated.scene;
+        routesAdded = updated.added;
       }
 
       const finalDoc = deepClone(workingDoc);

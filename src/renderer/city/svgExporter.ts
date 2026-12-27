@@ -1,3 +1,5 @@
+import { buildStreetLayoutSvg as renderPattern } from '../drawStreetLayoutSvg';
+import { drawMetroPlan } from './metroPlan';
 /**
  * World Map Studio — City Street Layout — Pure-Vector SVG Layers 6–10 Emitters & Top-Level SVG Exporter
  *
@@ -63,6 +65,8 @@ import {
   polyPointsSvg,
   sanitizeSvgId,
 } from './svgLayers';
+import { drawDeckPlan } from './skyStructure';
+import { svgBrush, drawRaisedCurtain, drawMonument, drawRailYards, drawTownHouses } from './engraving';
 import { resolveWallDrawSegments, selectWallBastionPoints } from './wallsAndGates';
 
 /** SVG Pass 6: 3-Tier LOD-aware buildings, market stalls & layered botanical trees. */
@@ -70,7 +74,13 @@ export function appendCityBuildingsAndPropsSvg(svg: StreetSvgPassContext): void 
   const { layout, theme, fmt, options, palette, unitScale, lod, parts, hasExplicitTrees } = svg;
   // 6. 3-Tier LOD-Aware Buildings (Canvas <-> SVG visual parity, zero dark waffle at overview!)
   const preparedBuildings = getPreparedStreetBuildings(layout);
-  if (preparedBuildings.buildings.length > 0) {
+  const bird = layout.projection==='birdseye' && !palette.isUnderworld && !theme.isDark && theme.id !== 'tracing-overlay';
+  drawRailYards(svgBrush(parts,fmt),layout,bird);
+  if (bird) {
+    parts.push('<g id="street-buildings" data-projection="birdseye" stroke-linejoin="round">');
+    drawTownHouses(svgBrush(parts,fmt),layout,options.lodZoom ?? 1);
+    parts.push('</g>');
+  } else if (preparedBuildings.buildings.length > 0) {
     const { buildings: allBuildings } = preparedBuildings;
     const themeCache = getLod1ThemeBuildingCache(preparedBuildings, palette, theme);
     const { colorTable, colorIdByBldg } = themeCache;
@@ -459,7 +469,9 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
       const wShX = 2.4 * unitScale;
       const wShY = 2.9 * unitScale;
 
-      if (segments.length > 0) {
+      const raised=layout.projection==='birdseye' && !palette.isUnderworld && !theme.isDark && theme.id!=='tracing-overlay';
+      if (raised) drawRaisedCurtain(svgBrush(ringItems,fmt),segments,bastions,thickness,style.isInner);
+      else if (segments.length > 0) {
         const wallD = segments.map((s) => linePathSvg(s, fmt)).filter(Boolean).join('');
         const shadowD = segments
           .map((s) => linePathSvg(s.map((p) => [p[0] + wShX, p[1] + wShY] as Vec2), fmt))
@@ -491,7 +503,7 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
       const crestColor = safeColor(style.crest, '#7b5f42');
       const tSw = fmt(Math.max(0.38, 1.35 * unitScale));
 
-      for (const [bx, by] of bastions) {
+      for (const [bx, by] of raised ? [] : bastions) {
         if (style.isPalace) {
           const sq = bastionR * 1.02;
           ringItems.push(
@@ -643,6 +655,12 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
     scaleComp: 1,
     nameOverrides: options.landmarkNameOverrides,
   });
+
+  for (const {name,at,angle,size,water} of labelSolution.linear) {
+    const halo = water && !theme.isDark ? '#c2d8db' : safeColor(palette.districtLabelHalo, '#f3ead4');
+    const fill = water && !theme.isDark ? '#36546a' : safeColor(palette.districtLabelFill, '#604327');
+    parts.push(`<text transform="translate(${fmt(at[0])} ${fmt(at[1])}) rotate(${fmt(angle*180/Math.PI)})" text-anchor="middle" dominant-baseline="central" font-family="${escapeXmlAttr(CLASSICAL_SERIF_FONT)}" font-size="${fmt(size)}" font-weight="600" fill="${fill}" stroke="${halo}" stroke-width="${fmt(size*0.31)}" stroke-linejoin="round" paint-order="stroke">${escapeXmlAttr(name)}</text>`);
+  }
 
   // 8a. Crisp classical serif district labels with generous soft parchment halo
   if (labelSolution.districts.length > 0) {
@@ -822,6 +840,10 @@ export function appendCityWallsAndTypographySvg(svg: StreetSvgPassContext): void
         );
       }
 
+      if (layout.projection==='birdseye' && !palette.isUnderworld && !theme.isDark && theme.id !== 'tracing-overlay') {
+        pieces.length=0;
+        drawMonument(svgBrush(pieces,fmt),lm,options.lodZoom ?? 1);
+      }
       lmItems.push(
         `<g id="street-landmark-${sanitizeSvgId(lm.id)}" data-landmark-id="${escapeXmlAttr(lm.id)}" data-entity-id="${escapeXmlAttr(lm.entityId)}" data-landmark-category="${escapeXmlAttr(lm.category)}" data-landmark-size="${escapeXmlAttr(lm.size)}">${pieces.join('')}</g>`,
       );
@@ -940,6 +962,16 @@ export function buildStreetLayoutSvg(
   fmt: (n: number) => string,
   options: BuildStreetLayoutSvgOptions = {},
 ): string {
+  if (layout.urbanPattern || layout.interiorPlan) return renderPattern(layout, theme, fmt, options);
+  if(layout.metropolis || (layout.island && layout.structure)){
+    const render=layout.metropolis?drawMetroPlan:drawDeckPlan;
+    const deck=['<g id="'+(layout.metropolis?'metro-plan':'island-plan')+'" stroke-linejoin="round" text-anchor="middle" dominant-baseline="middle" font-weight="bold">'];
+    render(svgBrush(deck,fmt),layout,([x,y],text,size,color,angle=0,halo?:string)=>{
+      const rotation=angle?' transform="rotate('+fmt(angle*180/Math.PI)+' '+fmt(x)+' '+fmt(y)+')"':'';
+      deck.push('<text'+rotation+' x="'+fmt(x)+'" y="'+fmt(y)+'" font-size="'+fmt(size)+'" fill="'+color+'" stroke="'+(halo??(layout.metropolis?'#ffffff':'#fcf2d7'))+'" stroke-width="'+fmt(size*(halo?.28:.3))+'" paint-order="stroke">'+escapeXmlAttr(text)+'</text>');
+    },options.lodZoom??1,options.sceneWidth??layout.coreCenter![0]*2,options.sceneHeight??layout.coreCenter![1]*2);
+    return deck.join('')+'</g>';
+  }
   const palette = getStreetLayoutPalette(theme, layout);
   const unitScale = resolveLayoutUnitScale(layout);
   const lod = resolveStreetZoomLod(options.lodZoom ?? 1);

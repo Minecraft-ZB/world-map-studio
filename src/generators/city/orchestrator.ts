@@ -1,3 +1,7 @@
+import { trimBankLots } from './surveyQuays';
+import { generatePatternCity } from '../patternCityEngine';
+import { planCity } from './cityPlan';
+import { metroScale } from '../../engine/metro';
 /**
  * World Map Studio — Organic City Engine: Step 10 — Top-Level Plugin Entry Point (`generateSettlementStreetMap`)
  * (`src/generators/city/orchestrator.ts`)
@@ -41,6 +45,10 @@ import {
 } from '../../engine/generator';
 import { clamp, dist, polygonCentroid } from '../../engine/geometry';
 import type { MapGeneratorContext, MapGeneratorPlugin } from '../../engine/registry';
+import { PREMISES_METERS_PER_UNIT } from '../../schema/atlas';
+import { floatingCity } from './floating';
+import { modernCity } from './modern';
+import { buildPremises } from './premises';
 import { deepClone } from '../../engine/utils';
 import { computeDefaultTierRadiusRatio, normalizeCityBlueprintSpec } from '../cityBlueprintParser';
 import {
@@ -71,6 +79,7 @@ import {
 } from './polylineOps';
 import { placeTierLandmarksAndClaimParcels } from './landmarksAndPlazas';
 import { bindNamedStreets, buildForecourtPlazasAndBridgeheads } from './namedStreetsAndBridges';
+import { serveTrams } from './railAccess';
 import { enforceWallRoadContract } from './wallRoadContract';
 import { finalizeStreetLayoutBuildings } from './fineBuildingSynthesizer';
 import {
@@ -138,6 +147,17 @@ function clipStreetsOutsidePlinth(
 export function generateSettlementStreetMap(
   ctx: MapGeneratorContext,
 ): MapDocumentV1 {
+  const requested = ctx.cityBlueprint;
+  if (requested && requested.cityModel !== 'floating' && !requested.spatialPlan?.premises &&
+      (!ctx.scaleKind || ctx.scaleKind === 'settlement') && (
+        requested.urbanPattern || requested.morphologySubtype ||
+        ['haussmann_baroque','japanese_castletown','soviet_mikrorayon','modern_metropolis'].includes(requested.morphology ?? '')
+      )) {
+    const city=generatePatternCity(ctx);
+    city.extensions['wms.layoutSource']={version:1};
+    city.extensionsUsed=[...new Set([...city.extensionsUsed,'wms.layoutSource'])].sort();
+    return ctx.cityPlan ? planCity(city,ctx.cityPlan).document : city;
+  }
   const hasBlueprint = ctx.cityBlueprint !== undefined;
   const rawTitle = ctx.title?.trim() || ctx.cityBlueprint?.title?.trim() || '城镇街道详图';
   const normalizedBlueprint: CityBlueprintSpec | undefined = hasBlueprint
@@ -195,6 +215,7 @@ export function generateSettlementStreetMap(
     },
     overrides: createEmptyOverrides(),
     view: {
+      eraPreset: ctx.eraPreset,
       themeId: ctx.themeId ?? (ctx.backdrop ? 'tracing-overlay' : 'parchment-fantasy'),
       layerVisibility: createDefaultLayerVisibility(),
       viewport: { center: [width * 0.5, height * 0.5], zoom: 1 },
@@ -232,21 +253,28 @@ export function generateSettlementStreetMap(
     extensions: {},
   };
 
+  const modernMeters=metroScale(settlementKind,scaleKind,normalizedBlueprint,ctx.eraPreset);
+  if(modernMeters && !ctx.themeId && !ctx.backdrop)doc.view.themeId='modern-atlas';
   const metersPerUnit = Math.max(
     0.01,
-    ctx.metersPerUnit ??
-      getSettlementMetersPerUnit(settlementKind, scaleKind, normalizedBlueprint?.cityScale),
+    ctx.metersPerUnit ?? modernMeters ??
+      (normalizedBlueprint?.spatialPlan?.premises ? PREMISES_METERS_PER_UNIT : getSettlementMetersPerUnit(settlementKind, scaleKind, normalizedBlueprint?.cityScale)),
   );
   doc.scaleKind = scaleKind;
   doc.coordinateSystem.width = width;
   doc.coordinateSystem.height = height;
   doc.coordinateSystem.scale = { units: 'm', unitsPerLogicalUnit: metersPerUnit };
+  // Keep authored plans in their survey projection. Generated and worldbook towns open in relief.
+  if (scaleKind === 'settlement' && (!normalizedBlueprint || normalizedBlueprint.spatialPlan)) {
+    doc.view.cityProjection = 'birdseye';
+  }
   doc.view.viewport = { center: [width * 0.5, height * 0.5], zoom: 1 };
   if (ctx.backdrop !== undefined) {
     doc.view.backdrop = ctx.backdrop ? deepClone(ctx.backdrop) : null;
   }
 
-  const anchors = ctx.boundaryAnchors ?? [];
+  const anchors = (ctx.boundaryAnchors ?? []).filter(a=>
+    !(a.kind==='railway' && normalizedBlueprint?.spatialPlan?.railAccess==='none'));
   const rng = FastXoshiroPrng.fromSeed(ctx.seed).fork('organic-city-v12').fork(settlementKind);
   const config = resolveCityConfig(
     settlementKind,
@@ -258,6 +286,7 @@ export function generateSettlementStreetMap(
     height,
     ctx.eraPreset,
   );
+  if(ctx.survey)config.survey=ctx.survey;
   const placeBaseTitle = rawTitle.replace(/(?:街道详图|街道图|内部详图|详图)$/, '').trim() || rawTitle;
 
   const extUsed = new Set<string>(doc.extensionsUsed);
@@ -266,7 +295,26 @@ export function generateSettlementStreetMap(
     normalizedBlueprint.stackMode !== 'single' &&
     normalizedBlueprint.tiers.length >= 2;
 
-  if (!isMultiTier) {
+  const premises=normalizedBlueprint?.spatialPlan?.premises;
+  const model=normalizedBlueprint?.cityModel ?? (
+    ctx.eraPreset==='modern' && !isMultiTier && !normalizedBlueprint?.presetId &&
+    ['city','capital','town','port'].includes(settlementKind) ? 'modern' : 'historic');
+  const useModel=scaleKind==='settlement' && model!=='historic';
+  if (useModel || (premises && settlementKind==='landmark')) {
+    const bp=normalizedBlueprint ?? normalizeCityBlueprintSpec({title:rawTitle,settlementKind,cityModel:model});
+    const {base,layouts}=!useModel ? buildPremises(doc,premises!,anchors,metersPerUnit)
+      : model==='floating' ? floatingCity(doc,bp,rng)
+      : modernCity(doc,bp,config,anchors,rng);
+    doc.extensions[STREET_LAYOUT_EXTENSION_KEY]=base as unknown as Record<string,unknown>;
+    // Single-surface plans already live in streetLayout. Duplicating one in
+    // JSON would store every parcel and tree twice, even in zipped projects.
+    if (Object.keys(layouts).length !== 1 || layouts.surface !== base) {
+      doc.extensions[STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY]=layouts as unknown as Record<string,unknown>;
+      extUsed.add(STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY);
+    }
+    doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY]=deepClone(bp) as unknown as Record<string,unknown>;
+    for(const k of [STREET_LAYOUT_EXTENSION_KEY,CITY_BLUEPRINT_EXTENSION_KEY]) extUsed.add(k);
+  } else if (!isMultiTier) {
     const isBuildingScale = scaleKind === 'manor' || scaleKind === 'interior';
     doc.zLayers = isBuildingScale ? createDefaultBuildingZLayers() : createDefaultWorldZLayers();
     doc.view.activeZLayerId = isBuildingScale ? 'floor-1f' : 'surface';
@@ -281,6 +329,7 @@ export function generateSettlementStreetMap(
       ctx.seed,
       rng,
     );
+    if (config.survey?.reconstructed) trimBankLots(built.streetLayout);
     built.streetLayout.fineBuildingSeed = ctx.seed;
 
     if (normalizedBlueprint) {
@@ -298,7 +347,7 @@ export function generateSettlementStreetMap(
         ...(singleTier.role ? { role: singleTier.role } : {}),
       };
       const lmRng = FastXoshiroPrng.fromSeed(`${ctx.seed}::city-landmarks::${singleTier.id}`);
-      built.streetLayout.landmarks = placeTierLandmarksAndClaimParcels(
+      built.streetLayout.landmarks ??= placeTierLandmarksAndClaimParcels(
         singleTier,
         normalizedBlueprint.landmarks,
         built.streetLayout,
@@ -310,7 +359,7 @@ export function generateSettlementStreetMap(
         built.ringRolesByBlockId,
         built.zonePlan ?? null,
       );
-      bindNamedStreets(normalizedBlueprint.namedStreets, built.streetLayout, lmRng);
+      bindNamedStreets(normalizedBlueprint.namedStreets.filter(ns => !built.streetLayout.streets.some(st=>st.name===ns.name)), built.streetLayout, lmRng);
       buildForecourtPlazasAndBridgeheads(built.streetLayout);
 
       doc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] =
@@ -357,6 +406,7 @@ export function generateSettlementStreetMap(
       buildForecourtPlazasAndBridgeheads(built.streetLayout);
     }
     enforceWallRoadContract(built.streetLayout);
+    if (normalizedBlueprint?.spatialPlan?.transit) serveTrams(built.streetLayout);
     finalizeStreetLayoutBuildings(
       built.streetLayout,
       width,
@@ -409,6 +459,7 @@ export function generateSettlementStreetMap(
       ctx.seed,
       rng,
     );
+    if (config.survey?.reconstructed) trimBankLots(groundBuilt.streetLayout);
     const baseOuterRing = groundBuilt.streetLayout.wall?.outerRing ?? groundBuilt.urbanBoundaryRing;
     if (blueprint.stackMode === 'stacked_decks') {
       groundBuilt.streetLayout.groundTint = '#D8D5CE';
@@ -423,7 +474,7 @@ export function generateSettlementStreetMap(
       terraceOuterRing: deepClone(baseOuterRing),
       ...(mainTier.role ? { role: mainTier.role } : {}),
     };
-    groundBuilt.streetLayout.landmarks = [];
+    if (!groundBuilt.streetLayout.precincts) groundBuilt.streetLayout.landmarks = [];
     groundBuilt.streetLayout.verticalLinks = [];
 
     const bundleByTierId = new Map<string, BuiltTierBundle>();
@@ -666,7 +717,7 @@ export function generateSettlementStreetMap(
 
     for (const b of orderedAsc) {
       const lmRng = FastXoshiroPrng.fromSeed(`${ctx.seed}::city-landmarks::${b.tier.id}`);
-      b.streetLayout.landmarks = placeTierLandmarksAndClaimParcels(
+      if (!b.streetLayout.precincts) b.streetLayout.landmarks = placeTierLandmarksAndClaimParcels(
         b.tier,
         blueprint.landmarks.filter((l) => l.tierId === b.tier.id),
         b.streetLayout,
@@ -718,7 +769,7 @@ export function generateSettlementStreetMap(
         }
       }
       bindNamedStreets(
-        blueprint.namedStreets.filter((ns) => ns.tierId === b.tier.id),
+        blueprint.namedStreets.filter((ns) => ns.tierId === b.tier.id && !b.streetLayout.streets.some(st=>st.name===ns.name)),
         b.streetLayout,
         lmRng,
       );
@@ -803,12 +854,16 @@ export function generateSettlementStreetMap(
     extUsed.add('wms.atlas');
   }
 
+  // Only a newly built city may vouch for its unmarked procedural lots.
+  // Import, archive migration and re-projection must not grant that permission.
+  doc.extensions['wms.layoutSource']={version:1};
+  extUsed.add('wms.layoutSource');
   doc.extensionsUsed = Array.from(extUsed).sort();
   doc.timeline.base.state = {
     overrides: deepClone(doc.overrides),
     layers: deepClone(doc.layers),
   };
-  return doc;
+  return ctx.cityPlan ? planCity(doc,ctx.cityPlan).document : doc;
 }
 
 export const SETTLEMENT_STREET_PLUGIN: MapGeneratorPlugin = {

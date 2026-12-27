@@ -486,7 +486,10 @@ export async function packWorldMapZip(input: PackWorldMapZipInput): Promise<Blob
   };
 
   // 1. manifest.json
-  const manifestJson = JSON.stringify(manifestCheck.manifest, null, 2);
+  const manifestJson = JSON.stringify(manifestCheck.manifest, null,
+    manifestCheck.manifest.extensions?.['wms.undoHistory'] ? undefined : 2);
+  if (encoder.encode(manifestJson).length > MAX_DOCUMENT_JSON_BYTES)
+    throw new StorageAdapterError('FILE_TOO_LARGE', '图册清单超过 20 MiB，无法重新读取，已停止打包。');
   await appendJsonEntry('manifest.json', manifestJson);
 
   // 2. nodes/<nodeId>.json (sorted for deterministic archives)
@@ -503,7 +506,10 @@ export async function packWorldMapZip(input: PackWorldMapZipInput): Promise<Blob
       );
     }
     const portableDoc = stripEphemeralPreviewUrls(docCheck.document);
-    const nodeJson = serializeDocument(portableDoc, { canonical: true });
+    const nodeJson = serializeDocument(portableDoc, { canonical: true, minified: true });
+    if (new TextEncoder().encode(nodeJson).byteLength > MAX_DOCUMENT_JSON_BYTES) {
+      throw new StorageAdapterError('FILE_TOO_LARGE', '节点 ' + nodeId + ' 超过单图读取上限，请减少建筑或拆分层级');
+    }
     await appendJsonEntry(`nodes/${safeNodeId}.json`, nodeJson);
   }
 

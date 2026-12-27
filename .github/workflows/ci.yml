@@ -30,11 +30,14 @@ jobs:
       - name: ESLint & architectural boundary check
         run: npm run lint
 
-      - name: Run unit tests
-        run: npx vitest run --no-file-parallelism
+      - name: Build the runtime and run unit tests
+        run: npm test -- --no-file-parallelism
 
       - name: Open-source hygiene check
         run: npm run hygiene
 
-      - name: Production build
+      - name: Production build (app, runtime, SDK and extension)
         run: npm run build
+
+      - name: Verify the packaged extension in a simulated host
+        run: npm run test:st-ext

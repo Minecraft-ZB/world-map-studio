@@ -1,3 +1,7 @@
+import { INTERIOR_FLOORPLAN_PLUGIN } from '../generators/interiorPlanGenerator';
+import type { CityPlan } from '../schema/cityPlan';
+import type { CitySurvey } from './atlas/citySurvey';
+import { ATLAS_WINDOW, generateWindow, type Survey } from './atlas/window';
 /**
  * World Map Studio — Pluggable Map Generator Plugin Registry (`src/engine/registry.ts`)
  *
@@ -20,13 +24,14 @@ import {
   type MapScaleKind,
   type ZLayerKind,
 } from '../schema/atlas';
-import type { CityBlueprintSpec } from '../schema/engine-contract';
+import type { CityBlueprintSpec, CityLandmarkCategory } from '../schema/engine-contract';
 import {
   DEFAULT_COORDINATE_HEIGHT,
   DEFAULT_COORDINATE_WIDTH,
   createDefaultGeneratorParams,
   type AnnotationEntity,
   type GeneratorParams,
+  type BiomeId,
   type MapDocumentV1,
   type RegionEntity,
   type RouteEntity,
@@ -42,7 +47,24 @@ import { buildAirLaneArc } from './pathfinding';
 import { createPrng } from './prng';
 import { deepClone } from './utils';
 
+export interface ChildTerrainContext {
+  elevation: number;
+  elevationMeters: number;
+  biome: BiomeId;
+  temperature: number;
+  moisture: number;
+  roughness?: number;
+  coastDirection?: 'north' | 'east' | 'south' | 'west';
+  seaEdge?: 'north' | 'east' | 'south' | 'west';
+  riverDirection?: 'north' | 'east' | 'south' | 'west';
+}
+
 export interface MapGeneratorContext {
+  interiorCategory?: CityLandmarkCategory;
+  terrainContext?: ChildTerrainContext;
+  cityPlan?: CityPlan;
+  atlasWindow?: Survey;
+  survey?: CitySurvey;
   seed: string;
   title?: string;
   themeId?: ThemeId;
@@ -604,3 +626,13 @@ registerMapGenerator(BLANK_OCEAN_PLUGIN);
 registerMapGenerator(IMAGE_BACKDROP_PLUGIN);
 registerMapGenerator(CHILD_SKELETON_PLUGIN);
 registerMapGenerator(SETTLEMENT_STREET_PLUGIN);
+registerMapGenerator(INTERIOR_FLOORPLAN_PLUGIN);
+
+registerMapGenerator({
+  id:ATLAS_WINDOW,label:'上级地图实地截取',supportedScales:['region','district'],
+  supportedZKinds:['surface','sky','floor','subterranean','bathymetry'],defaultParams:{},
+  generate(ctx){
+    if(!ctx.atlasWindow)throw new Error('区域详图和街区详图需要上一级地图');
+    return generateWindow(ctx.atlasWindow);
+  },
+});

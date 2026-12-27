@@ -1331,6 +1331,7 @@ export function packBlockBuildings(
 
   const out: StreetBuildingFootprint[] = [];
   const st = sharedPackState;
+  st.historicFrontage = blk.development === 'historic' && !isSuburb;
   st.blkId = blk.id;
   st.blkKind = blk.kind;
   st.role = role;
@@ -1364,10 +1365,16 @@ export function packBlockBuildings(
   st.effCap = effCap;
   st.cap = cap;
   st.idPrefix = idPrefix;
-  st.minGap = MIN_GAP;
   st.gapLo = gapLo;
   st.gapHi = gapHi;
-  st.depthScale = depthScale;
+  // Party walls and unbroken shopfronts around an open court. Keep service lanes and industrial firebreaks.
+  if (!isSuburb && (blk.development === 'historic' || blk.development === 'extension') &&
+      (zone === 'commercial_bustling' || zone === 'residential_middle' || zone === 'royal_civic')) {
+    st.gapLo = 0.01;
+    st.gapHi = 0.025;
+    st.minGap = Math.min(MIN_GAP, 0.01);
+  } else st.minGap = MIN_GAP;
+  st.depthScale = st.historicFrontage && zone==='residential_middle' ? Math.max(depthScale,0.97) : depthScale;
   st.targetCov = targetCov;
   st.blockMinEdgeRoadD = Infinity;
 
@@ -1391,7 +1398,7 @@ export function packBlockBuildings(
   }
 
   // 1. Corner-wrapped L-shaped compounds interlocking street corners
-  if (effCap > 1 && !isSuburb && cap >= 4 && prof.allowCornerL > 0 && rng.chance(prof.allowCornerL)) {
+  if (effCap > 1 && !isSuburb && cap >= 4 && prof.allowCornerL > 0 && rng.chance(blk.development === 'extension' ? Math.min(0.9,prof.allowCornerL*1.6) : prof.allowCornerL)) {
     packCornerLCompound(st, outerEdges, order);
   }
 

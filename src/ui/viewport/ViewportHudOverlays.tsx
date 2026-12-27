@@ -1,3 +1,4 @@
+import { AtlasWindows } from './AtlasWindows';
 /**
  * World Map Studio — Viewport HUD Overlays
  *
@@ -13,6 +14,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  ChevronDown,
   Dices,
   Image as ImageIcon,
   Landmark,
@@ -44,6 +46,15 @@ import {
   type CityZoneHoverInfo,
   type ScaleBarTriggerRect,
 } from './viewportHelpers';
+
+const metroLegend=[
+  {id:'core',label:'商务核心',swatch:'#65768c'},
+  {id:'commercial',label:'商住混合',swatch:'#ac998a'},
+  {id:'residential',label:'居住街区',swatch:'#97a6a9'},
+  {id:'workshop',label:'仓储产业',swatch:'#7795ac'},
+  {id:'park',label:'城市公园',swatch:'#95c18e'},
+  {id:'water',label:'河道水面',swatch:'#7abbda'},
+];
 
 export interface ViewportHudOverlaysProps {
   studio: UseMapStudioReturn;
@@ -112,6 +123,7 @@ export function ViewportHudOverlays({
   } = studio;
 
   const [cityZoneLegendOpen, setCityZoneLegendOpen] = useState<boolean>(false);
+  const [elevationOpen, setElevationOpen] = useState(false);
   const streetBackdropInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -131,6 +143,16 @@ export function ViewportHudOverlays({
     [isEmbed, mode, requestReplaceCityBackdrop],
   );
 
+  const transit=useMemo(()=>{
+    const l=scene.streetLayout;
+    if(!l?.metropolis)return;
+    const rail=l.streets.some(s=>s.kind==='rail'&&(!s.railService||s.railService==='intercity'));
+    const tram=l.streets.some(s=>s.railService==='tram');
+    const metro=l.streets.some(s=>s.railService==='metro');
+    const commuter=l.streets.some(s=>s.railService==='commuter');
+    const transfer=l.streets.some(s=>s.transfers?.length);
+    return {rail,tram,metro,commuter,transfer};
+  },[scene.streetLayout]);
   const showZoomControls = !(isEmbed && controls === 'none');
   const native1to1Scale = computeNative1to1Scale(scene.width, activeBackdrop, viewportDpr);
   const zoomPercent = computeDisplayZoomPercent(
@@ -208,6 +230,8 @@ export function ViewportHudOverlays({
     (doc.view.layerVisibility.contours === true ||
       doc.view.layerVisibility.hypsometric === true);
 
+  const compactElevation = viewport.viewportWidth < 1152 || generateDrawerOpen;
+  const legendLeft = generateDrawerOpen ? 'left-2 md:left-[396px]' : 'left-2 sm:left-4';
   const elevationLegendStops = useMemo(
     () => getElevationLegendStops(theme.isDark),
     [theme.isDark],
@@ -365,13 +389,29 @@ export function ViewportHudOverlays({
       )}
 
       {/* Street Sub-Map Canvas Quick Entry Pill (Reroll Seed / Reshape City / Replace Image / Scale) */}
-      {showStreetQuickBar && (
+      {mode==='editor' && !isEmbed && !panelsHidden && !showAutoRunningBar && !showEmptyBackdropAiHint &&
+        !twoPointCalibration.active && !activeBackdrop && !studio.aiCropMode &&
+        (doc.scaleKind==='district' || (!scene.streetLayout && (!doc.scaleKind || doc.scaleKind==='world' || doc.scaleKind==='region'))) && (
+        <div role="group" aria-label="地图层级" onPointerDown={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}
+          className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-full border border-[var(--wms-border-strong)] p-1 text-xs text-[var(--wms-text)] shadow-sm ${topBannerOffsetClass}`}>
+          <AtlasWindows studio={studio}/>
+        </div>
+      )}
+      {showStreetQuickBar && doc.scaleKind!=='district' && (
         <div
           role="region"
           aria-label="街道子图快捷操作"
+          onDoubleClick={e=>e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
           className={`wms-glass-elevated pointer-events-auto absolute left-1/2 z-20 flex max-w-[calc(100vw-20px)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border border-[var(--wms-border-strong)] px-2 py-1 text-[12px] text-[var(--wms-text)] shadow-sm ${topBannerOffsetClass}`}
         >
+          <AtlasWindows studio={studio}/>
+          <button type="button" onClick={studio.toggleCityProjection}
+            aria-pressed={doc.view.cityProjection === 'birdseye'} aria-label="鸟瞰图"
+            title="在老地图鸟瞰图与正俯视平面图之间切换，保留缩放和位置"
+            className="inline-flex min-h-[28px] shrink-0 items-center rounded-full border border-[var(--wms-border)] px-2.5 font-semibold aria-pressed:bg-[var(--wms-accent)] aria-pressed:text-white">
+            {doc.view.cityProjection === 'birdseye' ? '鸟瞰图' : '平面图'}
+          </button>
           <button
             type="button"
             onClick={() => rerollStreetLayout()}
@@ -467,18 +507,23 @@ export function ViewportHudOverlays({
         </button>
       )}
 
-      {/* Compact Elevation Color-Band Legend (guaranteed zero-collision top-left below TopBar) */}
-      {showElevationLegend && (
+      {/* Leave the map hierarchy and zoom controls accessible on narrow screens. */}
+      {showElevationLegend && compactElevation && (
+        <button type="button" aria-expanded={elevationOpen}
+          className={`wms-glass pointer-events-auto absolute top-[144px] z-20 inline-flex items-center gap-1 rounded-full px-2.5 py-2 text-xs text-[var(--wms-text)] shadow-sm sm:top-[154px] ${legendLeft}`}
+          onPointerDown={e => e.stopPropagation()} onClick={() => setElevationOpen(open => !open)}>
+          <Mountain size={14}/>海拔图例<ChevronDown size={13} className={elevationOpen ? 'rotate-180' : ''}/>
+        </button>
+      )}
+      {showElevationLegend && (!compactElevation || elevationOpen) && (
         <div
           role="region"
           aria-label="海拔高低色带图例"
           data-testid="elevation-color-legend"
           onPointerDown={(e) => e.stopPropagation()}
-          className={`wms-glass pointer-events-auto absolute z-20 flex w-[256px] max-w-[calc(100vw-164px)] flex-col gap-1.5 rounded-xl border border-[var(--wms-border-strong)] px-2.5 py-2 text-[11px] text-[var(--wms-text)] shadow-sm sm:w-[308px] ${
-            atlasBreadcrumb.length > 1
-              ? 'top-[96px] left-2 sm:left-4 md:top-[64px]'
-              : 'top-[64px] left-2 sm:left-4'
-          } ${generateDrawerOpen ? 'md:left-[396px]' : 'md:left-4'}`}
+          className={`wms-glass pointer-events-auto absolute z-20 flex w-[308px] max-w-[calc(100vw-16px)] flex-col gap-1.5 rounded-xl border border-[var(--wms-border-strong)] px-2.5 py-2 text-[11px] text-[var(--wms-text)] shadow-sm ${
+            compactElevation ? 'top-[184px] sm:top-[194px]' : 'top-[64px]'
+          } ${legendLeft}`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--wms-text)]">
@@ -581,7 +626,7 @@ export function ViewportHudOverlays({
           aria-label="城市功能分区图例"
           data-testid="city-zone-legend-pill"
           onPointerDown={(e) => e.stopPropagation()}
-          className={`pointer-events-auto absolute z-20 hidden flex-col items-end gap-1.5 transition-[right,top] duration-150 sm:flex ${
+          className={`pointer-events-auto absolute z-20 ${transit?'flex':'hidden'} flex-col items-end gap-1.5 transition-[right,top] duration-150 sm:flex ${
             showStreetQuickBar &&
             (viewport.viewportWidth < 1420 || selection !== null || layersSearchOpen)
               ? atlasBreadcrumb.length > 1
@@ -600,10 +645,13 @@ export function ViewportHudOverlays({
             type="button"
             onClick={() => setCityZoneLegendOpen((v) => !v)}
             aria-expanded={cityZoneLegendOpen}
-            title="点击展开 / 收起六类城市功能分区图例"
-            className="wms-glass inline-flex items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11px] font-medium text-[var(--wms-text)] shadow-xs transition-colors hover:bg-[var(--wms-surface-hover)]"
+            title="点击展开或收起分区图例"
+            className="wms-glass hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[var(--wms-border)] px-2.5 py-1 text-[11px] font-medium text-[var(--wms-text)] shadow-xs transition-colors hover:bg-[var(--wms-surface-hover)]"
           >
-            {cityZoneHover && !isPanning && !isDraggingSettlement ? (
+            {transit ? <>
+              {metroLegend.slice(0,3).map(item=><span key={item.id} className="h-2 w-2 rounded-sm" style={{backgroundColor:item.swatch}}/>)}
+              分区图例
+            </> : cityZoneHover && !isPanning && !isDraggingSettlement ? (
               <>
                 <span
                   aria-hidden="true"
@@ -628,7 +676,42 @@ export function ViewportHudOverlays({
             )}
           </button>
 
-          {cityZoneLegendOpen && (
+          {transit && (transit.rail||transit.tram||transit.metro||transit.commuter) && (
+            <div aria-label="轨道交通图例" className="wms-glass flex max-w-[230px] flex-wrap items-center justify-end gap-x-3 gap-y-1.5 rounded-xl border border-[var(--wms-border)] px-2.5 py-1.5 text-[11px] text-[var(--wms-text)] shadow-xs">
+              {transit.rail && <span className="inline-flex items-center gap-1">
+                <svg width="25" height="10" aria-hidden="true">
+                  <path d="M0 5h25" stroke="#455664" strokeWidth="4"/>
+                  <path d="M0 5h25" stroke="white" strokeDasharray="5 4" strokeWidth="2"/>
+                </svg>城际铁路
+              </span>}
+              {transit.commuter && <span className="inline-flex items-center gap-1">
+                <svg width="24" height="10" aria-hidden="true">
+                  <path d="M0 5h24" stroke="#245776" strokeWidth="4"/>
+                  <path d="M0 5h24" stroke="white" strokeDasharray="6 4" strokeWidth="2"/>
+                  <circle cx="12" cy="5" r="3" fill="white" stroke="#245776" strokeWidth="1.4"/>
+                </svg>S 市域铁路
+              </span>}
+              {transit.metro && <span className="inline-flex items-center gap-1" title="不同颜色和编号代表不同地铁线">
+                <svg width="23" height="11" aria-hidden="true">
+                  <path d="M0 3h23" stroke="#b44769" strokeWidth="2.5"/>
+                  <path d="M0 8h23" stroke="#4968b3" strokeWidth="2.5"/>
+                </svg>M 地铁
+              </span>}
+              {transit.tram && <span className="inline-flex items-center gap-1" title="青绿色细线上的空心圆代表电车站">
+                <svg width="25" height="10" aria-hidden="true">
+                  <path d="M0 5h25" stroke="#087e89" strokeWidth="2"/>
+                  <circle cx="12" cy="5" r="3" fill="white" stroke="#087e89" strokeWidth="1.6"/>
+                </svg>T 有轨电车
+              </span>}
+              {transit.transfer && <span className="inline-flex items-center gap-1">
+                <svg width="14" height="14" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5.3" fill="white" stroke="#1f374a" strokeWidth="1.8"/>
+                  <circle cx="7" cy="7" r="2" fill="#1f374a"/>
+                </svg>换乘
+              </span>}
+            </div>
+          )}
+          {cityZoneLegendOpen && viewport.viewportWidth>=640 && (
             <div className="wms-glass-elevated flex w-[174px] flex-col gap-1 rounded-xl border border-[var(--wms-border-strong)] p-2 text-[11px] text-[var(--wms-text)] shadow-md">
               <div className="mb-0.5 flex items-center justify-between text-[10.5px] font-semibold text-[var(--wms-text-muted)]">
                 <span>功能分区色标</span>
@@ -642,7 +725,7 @@ export function ViewportHudOverlays({
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-x-2 gap-y-1">
-                {CITY_URBAN_ZONE_LEGEND_ITEMS.map((item) => (
+                {(transit?metroLegend:CITY_URBAN_ZONE_LEGEND_ITEMS).map((item) => (
                   <div
                     key={item.id}
                     className={`flex items-center gap-1.5 rounded px-1 py-0.5 ${

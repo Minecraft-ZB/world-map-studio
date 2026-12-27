@@ -1,3 +1,7 @@
+import { upgradeWindows } from '../../engine/atlas/legacy';
+import { syncPlanAnchors } from '../../engine/atlas/plan';
+import { historyPeers } from '../../engine/timeline';
+import { hasHistory, openHistory, saveHistory, withoutHistory, type HistoryStatus } from '../../engine/atlas/history';
 /**
  * World Map Studio — Persistence, Autosave, Undo/Redo, Unified Mutation Pipeline & IDB Hydration
  *
@@ -55,6 +59,10 @@ export interface ClassifiedPersistenceError {
   message: string;
   zodIssues: PersistenceValidationIssueSummary[];
   zodIssuePaths: string[];
+}
+
+function tabDraftKey() {
+  return 'wms.activeAtlas.v1:' + window.location.pathname;
 }
 
 export interface PersistWithRecoveryAdapter {
@@ -368,14 +376,17 @@ export async function executePersistenceSaveWithRecovery(
     onLogError = logPersistenceDiagnostic,
   } = input;
 
+  // Generated documents can share a fixed epoch. Sort local drafts by the
+  // actual save without rewriting the deterministic source or the exported ZIP.
+  const savedAt = new Date().toISOString();
   const performSave = async (
     targetManifest: AtlasManifest,
     targetNodes: Record<string, MapDocumentV1>,
     targetDoc: MapDocumentV1,
   ): Promise<void> => {
     const hasMultiNode = Object.keys(targetNodes).length > 1;
-    if (hasMultiNode) {
-      await adapter.saveAtlas(targetManifest, targetNodes);
+    if (hasMultiNode || hasHistory(targetManifest)) {
+      await adapter.saveAtlas({ ...targetManifest, updatedAt: savedAt }, targetNodes);
     } else {
       await adapter.save(targetDoc);
     }
@@ -491,6 +502,7 @@ export function usePersistenceAndUndo(
     atlasManifestRef,
     nodesByIdRef,
     activeNodeIdRef,
+    undoManagersByNodeRef,
     undoManagerRef,
     aiAutoRunningRef,
     bridgeRef,
@@ -563,28 +575,37 @@ export function usePersistenceAndUndo(
       syncActiveDocIntoAtlas(docToSave);
 
       // Strictly never overwrite user's personal drafts in embed or viewer mode
-      if (modeRef.current !== 'editor' || configRef.current.mode === 'embed') {
+      if (modeRef.current !== 'editor' || configRef.current.mode === 'embed' || configRef.current.temporary) {
         return;
       }
       if (saveTimerRef.current !== null) {
         clearTimeout(saveTimerRef.current);
       }
       setSaveState('saving');
+      // Bind the document to its own atlas now. Navigation can change every
+      // ref below before the debounce fires.
+      const atlas = atlasManifestRef.current;
+      const managers = undoManagersByNodeRef.current;
+      const activeId = activeNodeIdRef.current;
+      const allNodes = { ...nodesByIdRef.current, [activeId]: docToSave };
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
         const saveSeq = ++autoSaveSeqRef.current;
         const adapter = getIdbAdapter();
-        const activeId = activeNodeIdRef.current;
-        const allNodes = {
-          ...nodesByIdRef.current,
-          [activeId]: docToSave,
-        };
         const protectedHashes = getProtectedBlobHashes();
+        let manifest: AtlasManifest;
+        try {
+          manifest = saveHistory(atlas, allNodes, managers);
+        } catch (error) {
+          setSaveState('error');
+          showToast(error instanceof Error ? error.message : '撤销记录保存失败，已保留上一次草稿。', 'error');
+          return;
+        }
 
         void executePersistenceSaveWithRecovery({
           adapter,
           docToSave,
-          manifest: atlasManifestRef.current,
+          manifest,
           allNodes,
           activeNodeId: activeId,
           protectedHashes,
@@ -593,6 +614,11 @@ export function usePersistenceAndUndo(
           if (saveSeq !== autoSaveSeqRef.current) return;
 
           if (outcome.ok) {
+            try {
+              const key = tabDraftKey();
+              if (Object.keys(allNodes).length > 1 || hasHistory(manifest)) sessionStorage.setItem(key, manifest.atlasId);
+              else sessionStorage.removeItem(key);
+            } catch { /* Private sessions may disable Web Storage. */ }
             setSaveState('saved');
             setSaveErrorKind(null);
             lastSaveErrorKindRef.current = null;
@@ -644,6 +670,7 @@ export function usePersistenceAndUndo(
       setSaveState,
       showToast,
       syncActiveDocIntoAtlas,
+      undoManagersByNodeRef,
     ],
   );
 
@@ -831,15 +858,44 @@ export function usePersistenceAndUndo(
     [runMutation, showToast],
   );
 
+  // Validate every participant before moving the first cursor.
+  const linkedHistory=useCallback((direction:'undo'|'redo')=>{
+    const step=undoManagerRef.current.linkedStep(direction);
+    if(!step)return true;
+    const peers=historyPeers(step,activeNodeIdRef.current,direction,
+      undoManagersByNodeRef.current,nodesByIdRef.current);
+    if(!peers){
+      showToast('关联地图有后续编辑或历史已变化，已保留全部地图。','warning');
+      return false;
+    }
+    const next={...nodesByIdRef.current};
+    for(const id of peers){
+      const state=undoManagersByNodeRef.current.get(id)![direction]()!;
+      next[id]=preserveViewPreferencesAcrossUndo(state,next[id]);
+    }
+    nodesByIdRef.current=next;
+    setNodesById(next);
+    return true;
+  },[activeNodeIdRef,nodesByIdRef,setNodesById,showToast,undoManagerRef,undoManagersByNodeRef]);
+
+  const restoreAnchors=useCallback((active:MapDocumentV1)=>{
+    const nodes={...nodesByIdRef.current,[activeNodeIdRef.current]:active};
+    const manifest=syncPlanAnchors(atlasManifestRef.current,nodes,Object.keys(nodes));
+    atlasManifestRef.current=manifest;
+    setAtlasManifest(manifest);
+  },[activeNodeIdRef,nodesByIdRef,atlasManifestRef,setAtlasManifest]);
+
   const undo = useCallback(() => {
     if (aiAutoRunningRef.current) {
       showToast('AI 全自动识图进行中，请先点击「停止并保留」后再撤销', 'warning');
       return;
     }
     setTimelinePlaying(false);
+    if(!undoManagerRef.current.canUndo()||!linkedHistory('undo'))return;
     const rawPrevDoc = undoManagerRef.current.undo();
     if (!rawPrevDoc) return;
     const prevDoc = preserveViewPreferencesAcrossUndo(rawPrevDoc, docRef.current);
+    restoreAnchors(prevDoc);
     const rebuilt = buildRenderScene(prevDoc);
     docRef.current = prevDoc;
     sceneRef.current = rebuilt;
@@ -858,6 +914,8 @@ export function usePersistenceAndUndo(
     scheduleAutoSave(prevDoc);
     showToast('已撤销上一步编辑', 'info');
   }, [
+    linkedHistory,
+    restoreAnchors,
     aiAutoRunningRef,
     docRef,
     hydrateBackdropForDoc,
@@ -882,9 +940,11 @@ export function usePersistenceAndUndo(
       return;
     }
     setTimelinePlaying(false);
+    if(!undoManagerRef.current.canRedo()||!linkedHistory('redo'))return;
     const rawNextDoc = undoManagerRef.current.redo();
     if (!rawNextDoc) return;
     const nextDoc = preserveViewPreferencesAcrossUndo(rawNextDoc, docRef.current);
+    restoreAnchors(nextDoc);
     const rebuilt = buildRenderScene(nextDoc);
     docRef.current = nextDoc;
     sceneRef.current = rebuilt;
@@ -903,6 +963,8 @@ export function usePersistenceAndUndo(
     scheduleAutoSave(nextDoc);
     showToast('已重做编辑', 'info');
   }, [
+    linkedHistory,
+    restoreAnchors,
     aiAutoRunningRef,
     docRef,
     hydrateBackdropForDoc,
@@ -940,7 +1002,7 @@ export interface UseDraftsAndHydrationDeps {
     nextNodes: Record<string, MapDocumentV1>,
     targetNodeId?: string,
     reason?: 'generate' | 'import' | 'timeline',
-  ) => void;
+  ) => HistoryStatus | undefined;
   replaceDocumentState: (
     nextDoc: MapDocumentV1,
     nextScene: RenderScene,
@@ -972,6 +1034,7 @@ export function useDraftsAndHydration(
     nodesByIdRef,
     activeNodeIdRef,
     undoManagerRef,
+    undoManagersByNodeRef,
     activeBackdropIngestCountRef,
     hasUserActedRef,
     getIdbAdapter,
@@ -1005,7 +1068,7 @@ export function useDraftsAndHydration(
         const adapter = getIdbAdapter();
         const loadedAtlas = await adapter.loadAtlas(id);
         if (loadedAtlas && Object.keys(loadedAtlas.nodes).length > 0) {
-          replaceAtlasState(
+          const status = replaceAtlasState(
             loadedAtlas.manifest,
             loadedAtlas.nodes,
             loadedAtlas.manifest.activeNodeId,
@@ -1013,8 +1076,9 @@ export function useDraftsAndHydration(
           );
           setImportExportOpen(false);
           showToast(
-            `已载入图谱草稿「${loadedAtlas.manifest.title}」（共 ${Object.keys(loadedAtlas.nodes).length} 张）`,
-            'success',
+            status === 'skipped' ? '已载入地图，撤销记录与当前草稿不符，已跳过历史。' :
+              `已载入图谱草稿「${loadedAtlas.manifest.title}」（共 ${Object.keys(loadedAtlas.nodes).length} 张）`,
+            status === 'skipped' ? 'warning' : 'success',
           );
           return;
         }
@@ -1061,6 +1125,7 @@ export function useDraftsAndHydration(
   useEffect(() => {
     if (
       configRef.current.mode !== 'editor' ||
+      configRef.current.temporary ||
       configRef.current.explicitSeedProvided
     ) {
       return;
@@ -1111,7 +1176,14 @@ export function useDraftsAndHydration(
         if (cancelled || hasUserActedRef.current || items.length === 0) {
           return;
         }
-        const loadedAtlas = await adapter.loadAtlas(items[0].id);
+        // A second tab may have saved another project more recently.
+        let preferred: string | null = null;
+        try {
+          const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+          if (nav?.type === 'reload') preferred = sessionStorage.getItem(tabDraftKey());
+        } catch { /* Fall back to the most recently saved project. */ }
+        const loadedAtlas = (preferred && preferred !== items[0].id
+          ? await adapter.loadAtlas(preferred) : null) ?? await adapter.loadAtlas(items[0].id);
         let nextDoc: MapDocumentV1;
         let hydratedManifest: AtlasManifest | null = null;
         let hydratedNodes: Record<string, MapDocumentV1> | null = null;
@@ -1119,12 +1191,12 @@ export function useDraftsAndHydration(
 
         if (loadedAtlas && Object.keys(loadedAtlas.nodes).length > 0) {
           hydratedManifest = loadedAtlas.manifest;
-          hydratedNodes = loadedAtlas.nodes;
+          hydratedNodes = upgradeWindows(loadedAtlas.manifest,loadedAtlas.nodes);
           hydratedActiveNodeId = loadedAtlas.nodes[loadedAtlas.manifest.activeNodeId]
             ? loadedAtlas.manifest.activeNodeId
             : loadedAtlas.manifest.rootNodeId;
           nextDoc =
-            loadedAtlas.nodes[hydratedActiveNodeId] ??
+            hydratedNodes[hydratedActiveNodeId] ??
             Object.values(loadedAtlas.nodes)[0];
         } else {
           const loaded = await adapter.load(items[0].id);
@@ -1162,8 +1234,12 @@ export function useDraftsAndHydration(
 
         if (hydratedManifest && hydratedNodes) {
           const nextNodesMap = { ...hydratedNodes, [hydratedActiveNodeId]: nextDoc };
+          const { managers, status } = openHistory(hydratedManifest, nextNodesMap);
+          undoManagersByNodeRef.current = managers;
+          undoManagerRef.current = managers.get(hydratedActiveNodeId)!;
+          if (status === 'skipped') showToast('已保留当前地图，跳过不匹配的撤销记录。', 'warning');
           atlasManifestRef.current = {
-            ...hydratedManifest,
+            ...withoutHistory(hydratedManifest),
             activeNodeId: hydratedActiveNodeId,
           };
           nodesByIdRef.current = nextNodesMap;
@@ -1177,7 +1253,6 @@ export function useDraftsAndHydration(
 
         docRef.current = nextDoc;
         sceneRef.current = rebuilt;
-        undoManagerRef.current.reset(nextDoc);
         setDocument(nextDoc);
         setScene(rebuilt);
         syncUndoFlags();
@@ -1235,6 +1310,8 @@ export function useDraftsAndHydration(
     syncRealmBrushDefault,
     syncUndoFlags,
     undoManagerRef,
+    undoManagersByNodeRef,
+    showToast,
     viewportRef,
   ]);
 

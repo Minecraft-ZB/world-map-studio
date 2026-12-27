@@ -215,16 +215,8 @@ export function clearEngineCaches(): void {
   entityRevisionCache.clear();
 }
 
-export const CUSTOM_GEOMETRY_EXTENSION_KEY = 'wms.customGeometry' as const;
-
-export const FREE_CANVAS_EXTENSION_KEY = 'wms.freeCanvas' as const;
-
-export const STREET_LAYOUT_EXTENSION_KEY = 'wms.streetLayout' as const;
-
-export const STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY =
-  'wms.streetLayoutsByLayer' as const;
-
-export const CITY_BLUEPRINT_EXTENSION_KEY = 'wms.cityBlueprint' as const;
+export { CUSTOM_GEOMETRY_EXTENSION_KEY, FREE_CANVAS_EXTENSION_KEY, STREET_LAYOUT_EXTENSION_KEY,
+  STREET_LAYOUTS_BY_LAYER_EXTENSION_KEY, CITY_BLUEPRINT_EXTENSION_KEY } from '../extensionKeys';
 
 export function fingerprintElevationOverrides(cells: Record<string, CellOverride>): string {
   const keys = Object.keys(cells);
@@ -251,7 +243,7 @@ export function fingerprintCellOverrides(cells: Record<string, CellOverride>): s
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     const ov = cells[k];
-    acc += `${k}=${ov.elevation ?? ''},${ov.elevationDelta ?? ''},${ov.biome ?? ''};`;
+    acc += `${k}=${ov.elevation ?? ''},${ov.elevationDelta ?? ''},${ov.biome ?? ''}${ov.regionalIce ? ':ice' : ''};`;
   }
   return acc;
 }
@@ -283,14 +275,15 @@ export function getOrBuildBaseElevation(
   seed: string,
   template: GeneratorParams['template'],
   roughness: number,
+  seaLevel: number,
 ): Float64Array {
   const safeTemplate = normalizeContinentTemplate(template);
-  const key = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${roughness.toFixed(4)}`;
+  const key = `${seed}|${mesh.width}|${mesh.height}|${mesh.cellCount}|${safeTemplate}|${roughness.toFixed(4)}|${seaLevel.toFixed(4)}`;
   const cached = baseElevationCache.get(key);
   if (cached) return cached;
 
   const rng = createPrng(seed).fork('elevation');
-  const field = createElevationField(rng, safeTemplate, roughness);
+  const field = createElevationField(rng, safeTemplate, roughness, seaLevel);
   const base = new Float64Array(mesh.cellCount);
   const invW = 1 / mesh.width;
   const invH = 1 / mesh.height;
@@ -298,7 +291,7 @@ export function getOrBuildBaseElevation(
   for (let i = 0; i < mesh.cellCount; i++) {
     const nx = mesh.points[i * 2] * invW;
     const ny = mesh.points[i * 2 + 1] * invH;
-    base[i] = field.sample(nx, ny);
+    base[i] = field.sample(nx, ny, 0.38 * Math.sqrt(mesh.width * mesh.height / mesh.cellCount) * invH);
   }
 
   baseElevationCache.set(key, base);
@@ -1194,7 +1187,7 @@ export function buildRenderedCustomRivers(
         ? chaikinSmoothOpen(cr.points, 1, width, height)
         : cr.points.map((p): Vec2 => [p[0], p[1]]);
 
-    // 1. Strict Lake Exclusion Clipping: 0 vertices inside any lake (> 1.5u from shoreline!)
+    // 1. Clip against the final merged shoreline, including narrow inlets.
     let pts: Vec2[] = rawPts;
     let endedAtLake = false;
     let endedAtOcean = false;
@@ -1202,11 +1195,9 @@ export function buildRenderedCustomRivers(
     if (lakes.length > 0 && pts.length >= 2) {
       let startIdx = 0;
       let startOverride: Vec2 | null = null;
-      let startedLakeId: string | undefined;
 
       const startLake = findContainingRing(pts[0], lakes);
-      if (startLake && minEdgeDistToRing(pts[0], startLake.points) > 0.6) {
-        startedLakeId = startLake.id;
+      if (startLake && minEdgeDistToRing(pts[0], startLake.points) > 1e-6) {
         // Advance until river exits startLake cleanly at its shoreline rim
         let exited = false;
         for (let k = 1; k < pts.length; k += 1) {
@@ -1214,15 +1205,15 @@ export function buildRenderedCustomRivers(
             const exitHit = segmentRingFirstHit(pts[k - 1], pts[k], startLake.points);
             startIdx = k;
             if (exitHit) {
-              // Nudge 0.1u outward onto land rim
+              // Step just outside the rim to avoid counting the exit as a second entry.
               const dx = pts[k][0] - exitHit.pt[0];
               const dy = pts[k][1] - exitHit.pt[1];
               const dLen = Math.hypot(dx, dy);
               startOverride =
                 dLen > 1e-4
                   ? [
-                      exitHit.pt[0] + (dx / dLen) * Math.min(0.15, dLen * 0.25),
-                      exitHit.pt[1] + (dy / dLen) * Math.min(0.15, dLen * 0.25),
+                      exitHit.pt[0] + (dx / dLen) * Math.min(1e-7, dLen * 0.25),
+                      exitHit.pt[1] + (dy / dLen) * Math.min(1e-7, dLen * 0.25),
                     ]
                   : exitHit.pt;
             }
@@ -1249,11 +1240,7 @@ export function buildRenderedCustomRivers(
         const hitLake = findFirstRingSetHit(prev, cur, lakes);
         const curInLake = findContainingRing(cur, lakes);
         if (hitLake || curInLake) {
-          if (hitLake && dist(prev, hitLake.pt) > 0.15) {
-            clipped.push(hitLake.pt);
-          } else if (!hitLake && curInLake && minEdgeDistToRing(cur, curInLake.points) <= 0.8) {
-            clipped.push(cur);
-          }
+          if (hitLake && dist(prev, hitLake.pt) > 1e-6) clipped.push(hitLake.pt);
           endedAtLake = true;
           break;
         }
@@ -1261,7 +1248,6 @@ export function buildRenderedCustomRivers(
           clipped.push(cur);
         }
       }
-      void startedLakeId;
       if (clipped.length < 2) continue;
       pts = clipped;
     }

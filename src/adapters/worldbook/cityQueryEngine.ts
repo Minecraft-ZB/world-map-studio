@@ -78,6 +78,8 @@ import { buildCityBlueprintPromptAndZones } from './promptFormatter';
  * merges optional `parentSettlementName` scoring, filters out cross-country comparison / price-list /
  * meta-table noise entries, and strips redundant polity/city/district prefixes from landmarks & streets.
  */
+import { collectSpatialPlan, readPremises } from './spatialPlan';
+
 export function queryWorldbookForCity(
   index: WorldbookGeoIndex,
   cityName: string,
@@ -492,8 +494,16 @@ export function queryWorldbookForCity(
   }
 
   scored.sort((a, b) => b.score - a.score || a.entry.order - b.entry.order);
-  const totalMatchedCount = scored.length;
-  const matchedEntries = scored.slice(0, maxEntries).map((s) => s.entry);
+  const ownsTitle = (entry: WorldbookIndexedEntry) => {
+    const heading=entry.cleanTitle.trim().split(/[-—–：:/／|｜]/).at(-1) ?? '';
+    return normalizeNameKey(heading)===normalizeNameKey(strippedCity) ||
+      normalizeNameKey(entry.content.split(/[:：\n]/,1)[0])===normalizeNameKey(strippedCity);
+  };
+  const premises=scored.find(({entry})=>entry.bucket==='landmarks' && ownsTitle(entry))?.entry;
+  const scoped=premises && !scored.some(({entry})=>entry.bucket==='cities' && ownsTitle(entry))
+    ? scored.filter(({entry})=>ownsTitle(entry)) : scored;
+  const totalMatchedCount = scoped.length;
+  const matchedEntries = scoped.slice(0, maxEntries).map((s) => s.entry);
 
   // Pick the most productive display city name (highest matched count; ties preserve earliest clean target)
   let bestTargetIdx = 0;
@@ -534,21 +544,30 @@ export function queryWorldbookForCity(
   const combinedCorpus = matchedEntries
     .map((e) => `${e.cleanTitle}\n${e.content.slice(0, 12_000)}`)
     .join('\n');
-  const { positiveText: positiveCorpus, negatedSpans: corpusNegatedSpans } =
+  const { positiveText: positiveCorpus } =
     maskNegatedClauses(combinedCorpus);
 
+  // Regional references remain searchable, but a river in a province is not
+  // evidence for every place mentioned by that entry. Only passages owned by
+  // this settlement may override its measured boundary on the parent map.
+  const ownerKey=normalizeNameKey(strippedCity);
+  const localEntries=matchedEntries.filter(entry=>ownsTitle(entry) ||
+    (ownerKey && entry.cleanTitle.split(/[-—–：:/／|｜]/).some(part=>{
+      const name=normalizeNameKey(part.replace(/（.*?）|\(.*?\)/g,'').replace(/^(?:王都|帝都|首都|都城)/,''));
+      return name===ownerKey || (name.startsWith(ownerKey) && /^(?:城市|地理|水系|街区|城镇|总览|区划|地图|城区|交通)/.test(name.slice(ownerKey.length)));
+    })));
+  const localText=localEntries.map(e=>e.content.slice(0,12000)).join('\n');
+  const { positiveText:waterCorpus,negatedSpans:corpusNegatedSpans }=maskNegatedClauses(localText);
   const isInlandNoSea =
     /(?:内陆无海|无海|不临海|不靠海|远离海岸|非沿海|深居内陆|内陆腹地|内陆(?:城市|王都|帝都|首都|城池)|no\s+sea|landlocked)/i.test(
-      combinedCorpus,
+      localText,
     );
   const hasTerraceClue =
     /(?:台地|高地|阶梯|层台|台城|坡地|依山而建|高低错落|高差|起伏|丘陵|highland|terrace|hilltop|tiered)/i.test(
       positiveCorpus,
     );
-  const hasAqueductOrBridgeClue =
-    /(?:绕经|引水渠|水渠|拱桥|石桥|跨河|渡口|支流|运河|河道|河畔|河岸|aqueduct|canal|arch\s*bridge)/i.test(
-      positiveCorpus,
-    );
+  const hasRiverClue =
+    /(?:[河江川](?:流|道)?(?:绕经|绕行|穿城|横穿|流经|贯穿|穿过|自.{0,12}贯穿)|穿城(?:而过的)?[大小]?[河江川]|跨河大桥|河道穿城|河畔|河岸|运河|河港码头|\briver\b|\bcanal\b)/i.test(waterCorpus);
 
   const hasOuterRing = /(?:外环|外城|外郭|外圈|第一环|outer\s*(?:ring|wall))/i.test(positiveCorpus);
   const hasMidRing = /(?:中环|中城|中圈|内郭|第二环|middle\s*(?:ring|wall))/i.test(positiveCorpus);
@@ -587,30 +606,18 @@ export function queryWorldbookForCity(
   }
 
   let suggestedWaterMode: CityWaterFeatureMode | undefined;
-  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(positiveCorpus)) {
+  if (/(?:纵横运河|运河网|水城|运河交错|canal\s*network)/i.test(waterCorpus)) {
     suggestedWaterMode = 'canal_network';
-  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(positiveCorpus)) {
+  } else if (/(?:河心岛|江心岛|分流岛|river\s*island)/i.test(waterCorpus)) {
     suggestedWaterMode = 'river_island';
-  } else if (
-    !isInlandNoSea &&
-    /(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(
-      positiveCorpus,
-    )
-  ) {
+  } else if (!isInlandNoSea &&
+    /(?:弯月港|海湾|海港|深水港|商港|远洋码头|防波堤|出海口|海岸线|coastal\s*harbor)/i.test(waterCorpus)) {
     suggestedWaterMode = 'coastal_harbor';
-  } else if (
-    hasAqueductOrBridgeClue ||
-    /(?:穿城河|穿城大河|横贯.*河|流经.*城|跨河大桥|河畔|河岸|运河|码头|river|canal)/i.test(
-      positiveCorpus,
-    )
-  ) {
+  } else if (hasRiverClue) {
     suggestedWaterMode = 'through_river';
-  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(positiveCorpus)) {
+  } else if (/(?:护城河|环城河|环城水渠|moat)/i.test(waterCorpus)) {
     suggestedWaterMode = 'moat_ring';
-  } else if (
-    isInlandNoSea ||
-    corpusNegatedSpans.some((sp) => /(?:运河|河流|大河|河道|水系|护城河|canal|river)/i.test(sp))
-  ) {
+  } else if (corpusNegatedSpans.some(sp=>/(?:运河|河流|大河|河道|水系|护城河|canal|river)/i.test(sp))) {
     suggestedWaterMode = 'none';
   }
 
@@ -632,6 +639,7 @@ export function queryWorldbookForCity(
   const seenDistrictKeys = new Set<string>();
   const districtContextByKey = new Map<string, string>();
   const addDistrict = (raw: string, contextText?: string) => {
+    if (/摘录自|合并自|来源[:：]|混合条目/.test(raw)) return;
     const clean = cleanCityFeatureName(raw, {
       cityNames: allCityPrefixVariants,
       parentPolity: inferredParentPolity,
@@ -1235,6 +1243,29 @@ export function queryWorldbookForCity(
   }
   const aggregatedText = aggregatedParts.join('\n\n');
 
+  const spatialPlan = collectSpatialPlan(matchedEntries, landmarks, namedStreetHints, districts,localText);
+  if (premises && scoped !== scored) {
+    spatialPlan.premises=readPremises(strippedCity,premises,inferLandmarkCategory(strippedCity,''));
+    landmarks.splice(0,landmarks.length,{name:strippedCity,category:spatialPlan.premises.category,
+      sourceEntryUid:premises.uid});
+    namedStreetHints.length=0;
+    districts.length=0;
+    spatialPlan.wards=[];
+    delete spatialPlan.below;
+  }
+  streets.splice(0, streets.length, ...namedStreetHints.map(st => st.name));
+  if (spatialPlan.below) {
+    const i = districts.indexOf(spatialPlan.below);
+    if (i >= 0) districts.splice(i, 1);
+  }
+  if (!explicitWallRingMatch && spatialPlan.extramural && (spatialPlan.walls.length || hasInnerRing)) {
+    suggestedWallRings = hasInnerRing || spatialPlan.walls.length > 1 ? 2 : 1;
+  }
+  if (/(?:运河|水道|河渠).{0,12}(?:纵横|交错|成网|密布)|canal network/i.test(waterCorpus) &&
+      suggestedMorphology !== 'crescent_harbor') {
+    suggestedWaterMode = 'canal_network';
+    if (suggestedMorphology !== 'imperial_grid') suggestedMorphology = 'canal_venice';
+  }
   const { promptForBlueprint, districtZones } = buildCityBlueprintPromptAndZones({
     targetClean,
     suggestedCityScale,
@@ -1254,6 +1285,7 @@ export function queryWorldbookForCity(
     cityName: targetClean,
     matchedEntries,
     totalMatchedCount,
+    spatialPlan,
     aggregatedText,
     promptForBlueprint,
     ...(suggestedWallRings !== undefined ? { suggestedWallRings } : {}),

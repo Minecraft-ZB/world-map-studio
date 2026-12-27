@@ -368,7 +368,7 @@ export function useMapStudio(): UseMapStudioReturn {
 
   const getIdbAdapter = useCallback((): IndexedDbStorageAdapter => {
     if (!idbRef.current) {
-      idbRef.current = new IndexedDbStorageAdapter();
+      idbRef.current = new IndexedDbStorageAdapter(configRef.current.temporary ? { indexedDb: null } : {});
     }
     return idbRef.current;
   }, []);
@@ -956,7 +956,11 @@ export function useMapStudio(): UseMapStudioReturn {
     setTheme: entityMutations.setTheme,
   });
 
-  useHostBridge(core, {
+  const {planCity,planAviation}=useHostBridge(core, {
+    replaceAtlasState: atlasNav.replaceAtlasState,
+    navigateToAtlasNode: atlasNav.navigateToAtlasNode,
+    undo: persistence.undo, redo: persistence.redo,
+    resetAtlasToSingleDoc: atlasNav.resetAtlasToSingleDoc,
     clearOverlayNamespace: brushAndSelection.clearOverlayNamespace,
     focusEntity: brushAndSelection.focusEntity,
     replaceDocumentState: persistence.replaceDocumentState,
@@ -1324,6 +1328,9 @@ export function useMapStudio(): UseMapStudioReturn {
     createAndEnterChildNode: atlasNav.createAndEnterChildNode,
     enterChildNode: atlasNav.enterChildNode,
     navigateToAtlasNode: atlasNav.navigateToAtlasNode,
+    cutAtlasFeature: atlasNav.cutAtlasFeature,
+    editAtlasFeature: atlasNav.editAtlasFeature,
+    syncAtlasParent: atlasNav.syncAtlasParent,
     navigateToParentNode: atlasNav.navigateToParentNode,
     rerollStreetLayout: atlasNav.rerollStreetLayout,
     rerollChildCityNode: atlasNav.rerollChildCityNode,
@@ -1381,6 +1388,7 @@ export function useMapStudio(): UseMapStudioReturn {
     mountWorldbookFile: backdropAndAi.mountWorldbookFile,
     mountWorldbookText: backdropAndAi.mountWorldbookText,
     clearMountedWorldbook: backdropAndAi.clearMountedWorldbook,
+    rebuildWorld: entityMutations.rebuildWorld,
     applyMountedWorldbookToWorld: backdropAndAi.applyMountedWorldbookToWorld,
     aiExtractOpen,
     openAiExtract: backdropAndAi.openAiExtract,
@@ -1452,6 +1460,7 @@ export function useMapStudio(): UseMapStudioReturn {
     deleteSavedDraft: drafts.deleteSavedDraft,
     exportProjectFile: timelineAndExport.exportProjectFile,
     exportBaseMapFile: timelineAndExport.exportBaseMapFile,
+    planCity,planAviation,
     exportZipArchive: timelineAndExport.exportZipArchive,
     exportLightweightSyncBundle: timelineAndExport.exportLightweightSyncBundle,
     exportLightweightWorldLoomBundle: timelineAndExport.exportLightweightWorldLoomBundle,
@@ -1495,6 +1504,7 @@ export function useMapStudio(): UseMapStudioReturn {
     redo: persistence.redo,
     setTheme: entityMutations.setTheme,
     toggleLayerVisibility: entityMutations.toggleLayerVisibility,
+    toggleCityProjection: entityMutations.toggleCityProjection,
     hasUnsavedSnapshotChanges,
     timelinePlaying,
     setTimelinePlaying,

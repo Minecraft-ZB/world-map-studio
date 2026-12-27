@@ -151,10 +151,8 @@ export function useViewportPointer({
   }, [activeZLayer.kind]);
 
   useEffect(() => {
-    if (!shouldShowTerrainHover) {
-      setTerrainHover(null);
-    }
-  }, [shouldShowTerrainHover]);
+    setTerrainHover(null);
+  }, [shouldShowTerrainHover,scene.revision]);
 
   useEffect(() => {
     if (!shouldShowCityZonePill) {

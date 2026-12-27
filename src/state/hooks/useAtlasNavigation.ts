@@ -1,3 +1,8 @@
+import { upgradeWindows } from '../../engine/atlas/legacy';
+import { cutFeature } from '../../engine/atlas/cut';
+import { editFeature, type GeoItem } from '../../engine/atlas/features';
+import { syncUp } from '../../engine/atlas/sync';
+import type { Vec2 } from '../../schema';
 /**
  * World Map Studio — Infinite Atlas Tree Navigation, Lazy Drill-Down,
  * Boundary Anchor Refresh, Parent Viewport Memory & City Blueprint Generation Hook
@@ -22,8 +27,8 @@ import {
   getMapGenerator,
   materializeChildNode,
   normalizeCityBlueprintSpec,
-  type UndoRedoManager,
 } from '../../engine';
+import { openHistory, withoutHistory } from '../../engine/atlas/history';
 import { refreshChildNodeBoundaryAnchors } from '../../engine/atlasTree';
 import {
   clampViewportToScene,
@@ -59,7 +64,7 @@ import {
   computeDynamicMinZoom,
   computeSceneFitViewport,
   decodeBlobToCanvasSource,
-  generateRandomSeed,
+  resolveCityRebuildSeed,
   inferMetersPerUnitFromScale,
   resolveActiveBackdrop,
   resolveActiveZLayer,
@@ -154,6 +159,61 @@ export function useAtlasNavigation(
     replaceDocumentState,
   } = deps;
 
+  function saveSurvey(next:MapDocumentV1,up?:{id:string;previous:MapDocumentV1;document:MapDocumentV1}){
+    const nextScene=buildRenderScene(next);
+    const working={...nodesByIdRef.current,[activeNodeIdRef.current]:next};
+    const step=up?{child:activeNodeIdRef.current,parent:up.id}:undefined;
+    if(up){
+      const undo=undoManagersByNodeRef.current.get(up.id)??createUndoManager(up.previous,50);
+      undo.push(up.document,step);
+      undoManagersByNodeRef.current.set(up.id,undo);
+      working[up.id]=up.document;
+    }
+    hasUserActedRef.current=true;
+    setTimelinePlaying(false);
+    nodesByIdRef.current=working;
+    docRef.current=next;
+    sceneRef.current=nextScene;
+    revisionRef.current+=1;
+    undoManagerRef.current.push(next,step);
+    syncUndoFlags();
+    setNodesById(working);
+    setDocument(next);
+    setScene(nextScene);
+    setRevision(revisionRef.current);
+    setSelection(null);
+    scheduleAutoSave(next);
+  }
+
+  function editAtlasFeature(item:GeoItem,points:Vec2[]){
+    try{saveSurvey(editFeature(docRef.current,item,points));}
+    catch(error){showToast(error instanceof Error?error.message:'未能修改坐标','warning');}
+  }
+
+  function cutAtlasFeature(item:GeoItem,edge:number){
+    try{
+      saveSurvey(cutFeature(docRef.current,item,edge));
+      return item.kind==='town'?'已移除地点，尚未同步。':'只删除了选中段，断点两侧均保留。';
+    }catch(error){return error instanceof Error?error.message:'未能删除';}
+  }
+
+  function syncAtlasParent(){
+    const pid=atlasManifestRef.current.nodes[activeNodeIdRef.current]?.parentNodeId;
+    const parent=pid&&nodesByIdRef.current[pid];
+    if(!pid||!parent)return '缺少上级地图，请打开完整工程包';
+    try{
+      const result=syncUp(parent,docRef.current);
+      if(result.conflicts.length)return '未写入，两边均已保留。'+result.conflicts.slice(0,3).join('、');
+      if(!result.count)return '没有待同步的位置变动';
+      saveSurvey(result.child,{id:pid,previous:parent,document:result.parent});
+      const message='已同步 '+result.count+' 处到「'+parent.meta.title+'」，在任一级都能撤销同步';
+      showToast(message,'success');
+      return message;
+    }catch(error){
+      return error instanceof Error?error.message:'同步未完成，地图已保留';
+    }
+  }
+
   const resetAtlasToSingleDoc = useCallback(
     (nextDoc: MapDocumentV1) => {
       docGenerationRef.current += 1;
@@ -215,6 +275,7 @@ export function useAtlasNavigation(
       targetNodeId?: string,
       reason: 'generate' | 'import' | 'timeline' = 'import',
     ) => {
+      nextNodes=upgradeWindows(nextManifest,nextNodes);
       const resolvedId =
         (targetNodeId && nextNodes[targetNodeId] ? targetNodeId : undefined) ??
         (nextNodes[nextManifest.activeNodeId] ? nextManifest.activeNodeId : undefined) ??
@@ -226,20 +287,19 @@ export function useAtlasNavigation(
       docGenerationRef.current += 1;
       savedViewportsByNodeRef.current.clear();
 
+      const { managers, status } = openHistory(nextManifest, nextNodes);
       const normalizedManifest: AtlasManifest = {
-        ...nextManifest,
+        ...withoutHistory(nextManifest),
         activeNodeId: resolvedId,
       };
       atlasManifestRef.current = normalizedManifest;
       nodesByIdRef.current = { ...nextNodes };
       activeNodeIdRef.current = resolvedId;
 
-      const map = new Map<string, UndoRedoManager>();
-      for (const [nid, ndoc] of Object.entries(nextNodes)) {
-        map.set(nid, createUndoManager(ndoc, 50));
-      }
-      undoManagersByNodeRef.current = map;
-      undoManagerRef.current = map.get(resolvedId)!;
+      undoManagersByNodeRef.current = managers;
+      undoManagerRef.current = managers.get(resolvedId)!;
+      syncUndoFlags();
+      setSelection(null);
 
       setAtlasManifest(normalizedManifest);
       setNodesById({ ...nextNodes });
@@ -251,11 +311,9 @@ export function useAtlasNavigation(
       setAiCropRect(null);
 
       const nextScene = buildRenderScene(activeDoc);
-      replaceDocumentState(activeDoc, nextScene, reason, {
-        resetUndo: true,
-        fitViewport: true,
-      });
+      replaceDocumentState(activeDoc, nextScene, reason, { fitViewport: true });
       hydrateBackdropForDoc(activeDoc);
+      return status;
     },
     [
       activeNodeIdRef,
@@ -273,6 +331,8 @@ export function useAtlasNavigation(
       setGeoDraft,
       setNodesById,
       setPolygonDraft,
+      setSelection,
+      syncUndoFlags,
       undoManagerRef,
       undoManagersByNodeRef,
     ],
@@ -365,6 +425,9 @@ export function useAtlasNavigation(
             nodeId,
             targetDoc,
           );
+          if(refreshed.preservedEdits){
+            showToast('上级地图已变化。这里有本地修改或原位置已移除，已保留这张子图。','warning');
+          }
           if (refreshed.changed) {
             workingManifest = refreshed.manifest;
             effectiveTargetDoc = refreshed.document;
@@ -482,7 +545,9 @@ export function useAtlasNavigation(
       scheduleAutoSave(effectiveTargetDoc);
       if (anchorsSynced && targetStub) {
         showToast(
-          `父级路网/水系已变更，已同步「${targetStub.title}」的 ${refreshedAnchorCount} 处外部路口（点击「重塑城池 / 换种子重摇」可按新路口重排城门）`,
+          effectiveTargetDoc.extensions['wms.atlasWindow']
+            ? '已按上级地图更新地形、水系与交通，可撤销。'
+            : `父级路网/水系已变更，已同步「${targetStub.title}」的 ${refreshedAnchorCount} 处外部路口（点击「重塑城池 / 换种子重摇」可按新路口重排城门）`,
           'info',
         );
       }
@@ -709,6 +774,7 @@ export function useAtlasNavigation(
           options?.generatorId ??
           (ingestedBackdrop
             ? 'image-backdrop'
+            : options?.scaleKind==='interior' ? 'interior-floorplan'
             : anchorRef.layer === 'settlements'
               ? 'settlement-street'
               : 'child-skeleton');
@@ -1018,30 +1084,6 @@ export function useAtlasNavigation(
       const atlasExt = prevTargetDoc.extensions['wms.atlas'] as
         | { boundaryAnchors?: typeof sceneRef.current.boundaryAnchors }
         | undefined;
-      // ALWAYS recompute fresh boundaryAnchors from current parent map on reshape/reroll
-      const childBounds = {
-        width: prevTargetDoc.coordinateSystem.width,
-        height: prevTargetDoc.coordinateSystem.height,
-      };
-      const rawBoundaryAnchors =
-        parentDoc && targetStub?.parentAnchorRef
-          ? computeBoundaryAnchors(
-              parentDoc,
-              targetStub.parentNodeId === activeNodeIdRef.current
-                ? sceneRef.current
-                : buildRenderScene(parentDoc),
-              targetStub.parentAnchorRef,
-              childBounds,
-            )
-          : deepClone(
-              (isActiveTarget ? sceneRef.current.boundaryAnchors : undefined) ??
-                targetStub?.boundaryAnchors ??
-                atlasExt?.boundaryAnchors ??
-                [],
-            );
-      const boundaryAnchors = rawBoundaryAnchors.map((a, idx) =>
-        sanitizeBoundaryAnchor(a, idx),
-      );
 
       const savedBlueprint = prevTargetDoc.extensions[CITY_BLUEPRINT_EXTENSION_KEY] as
         | unknown
@@ -1058,8 +1100,36 @@ export function useAtlasNavigation(
         : savedBlueprint
           ? deepClone(savedBlueprint)
           : undefined;
+      // ALWAYS recompute fresh boundaryAnchors from current parent map on reshape/reroll
+      const childBounds = {
+        width: prevTargetDoc.coordinateSystem.width,
+        height: prevTargetDoc.coordinateSystem.height,
+      };
+      const surveyed=parentDoc?.scaleKind==='region' && parentDoc.extensions['wms.atlasWindow'] &&
+        targetStub?.parentAnchorRef && targetStub.scaleKind==='settlement';
+      const rawBoundaryAnchors = surveyed ? [] :
+        parentDoc && targetStub?.parentAnchorRef
+          ? computeBoundaryAnchors(
+              parentDoc,
+              targetStub.parentNodeId === activeNodeIdRef.current
+                ? sceneRef.current
+                : buildRenderScene(parentDoc),
+              targetStub.parentAnchorRef,
+              childBounds,
+              effectiveBlueprint,
+            )
+          : deepClone(
+              (isActiveTarget ? sceneRef.current.boundaryAnchors : undefined) ??
+                targetStub?.boundaryAnchors ??
+                atlasExt?.boundaryAnchors ??
+                [],
+            );
+      const boundaryAnchors = rawBoundaryAnchors.map((a, idx) =>
+        sanitizeBoundaryAnchor(a, idx),
+      );
 
-      const nextSeed = opts.seed?.trim() || generateRandomSeed();
+
+      const nextSeed = resolveCityRebuildSeed(prevTargetDoc.generator.seed,opts);
       const effectiveEraPreset = parentDoc?.view.eraPreset ?? prevTargetDoc.view.eraPreset;
       const resolvedTheme = resolveProceduralCityTheme(
         prevTargetDoc.view.themeId,
@@ -1071,7 +1141,14 @@ export function useAtlasNavigation(
         MAX_PERSISTED_TITLE_LENGTH,
       );
 
-      const regenerated = streetPlugin.generate({
+      const rebuilt=surveyed && parentDoc && targetStub
+        ? materializeChildNode({...curManifest,nodes:{...curManifest.nodes,
+            [targetNodeId]:{...targetStub,seed:nextSeed}}},parentDoc,buildRenderScene(parentDoc),targetNodeId,{
+            generatorId:'settlement-street',themeId:resolvedTheme,title:resolvedTitle,childBounds,
+            settlementKind,cityBlueprint:effectiveBlueprint})
+        : undefined;
+      if(rebuilt)boundaryAnchors.splice(0,boundaryAnchors.length,...rebuilt.boundaryAnchors);
+      const regenerated = rebuilt?.document ?? streetPlugin.generate({
         seed: nextSeed,
         title: resolvedTitle,
         themeId: resolvedTheme,
@@ -1098,7 +1175,7 @@ export function useAtlasNavigation(
         regenerated.meta.description,
         MAX_PERSISTED_META_DESCRIPTION_LENGTH,
       );
-      if (prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset) {
+      if (effectiveBlueprint?.cityModel!=='modern' && (prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset)) {
         regenerated.view.eraPreset =
           prevTargetDoc.view.eraPreset ?? parentDoc?.view.eraPreset;
       }
@@ -1215,7 +1292,10 @@ export function useAtlasNavigation(
 
       scheduleAutoSave(regenerated);
 
-      if (opts.isReroll) {
+      const warnings = (regenerated.extensions[STREET_LAYOUT_EXTENSION_KEY] as {planningWarnings?:string[]})?.planningWarnings;
+      if (warnings?.length) {
+        showToast(`已生成街道图，有 ${warnings.length} 处地标暂时无法安放。${warnings[0]}`, 'warning');
+      } else if (opts.isReroll) {
         showToast(
           `已换种子（${nextSeed}）重摇「${regenerated.meta.title}」街区布局（支持 Ctrl+Z 一键撤销）`,
           'success',
@@ -1337,7 +1417,8 @@ export function useAtlasNavigation(
       blueprint: wbBlueprint,
       isReroll: false,
     });
-    if (ok) {
+    const layout = nodesByIdRef.current[curNodeId]?.extensions[STREET_LAYOUT_EXTENSION_KEY] as {planningWarnings?:string[]};
+    if (ok && !layout?.planningWarnings?.length) {
       showToast(
         `已按世界书「${wb.sourceName}」${queryRes.totalMatchedCount} 条设定重建「${queryRes.cityName}」（${wbBlueprint.landmarks.length} 处地标 · ${wbBlueprint.namedStreets.length} 条街，按 Ctrl+Z 可一键撤销）`,
         'success',
@@ -1468,6 +1549,7 @@ export function useAtlasNavigation(
   );
 
   return {
+    editAtlasFeature,cutAtlasFeature,syncAtlasParent,
     resetAtlasToSingleDoc,
     replaceAtlasState,
     getNodeDocument,

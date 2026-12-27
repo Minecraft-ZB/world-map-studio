@@ -32,3 +32,6 @@ export * from './themes';
 export * from './renderer';
 export * from './integration';
 export * from './adapters';
+
+export { openHistory, saveHistory, hasHistory, withoutHistory } from './engine/atlas/history';
+export { resolveStreetLayoutForLayer, resolveAllStreetLayoutsByLayer } from './engine/streetLayoutRef';

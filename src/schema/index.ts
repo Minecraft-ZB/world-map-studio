@@ -8,3 +8,5 @@ export * from './atlas';
 export * from './engine-contract';
 export * from './validate';
 export * from './geojson';
+export * from './geography';
+export * from './cityPlan';

@@ -403,6 +403,16 @@ export function layoutVisibleLabels(
     return a.label.id.localeCompare(b.label.id);
   });
 
+  // Realm labels are placed before city labels. Reserve the actual point
+  // symbols first so a realm name cannot mask a harbour at the head of a bay.
+  const majorSymbols: BBox[] = [];
+  for (const {label} of candidates) {
+    if (label.layer !== 'settlements' || (label.style !== 'capital' && label.style !== 'city')) continue;
+    const x = label.position[0]*safeScale, y = label.position[1]*safeScale;
+    const r = getIconClearancePx(label).iconRadius + 1;
+    majorSymbols.push([x-r, y-r, x+r, y+r]);
+  }
+
   const placed: PositionedLabel[] = [];
   const placedBoxes: BBox[] = [];
   const placedPointIcons: Array<{ sx: number; sy: number; box: BBox }> = [];
@@ -418,7 +428,7 @@ export function layoutVisibleLabels(
 
     // Prevent secondary labels whose anchor icon sits almost directly atop an already-placed
     // higher-priority point from spawning confusing detached text.
-    if (isPointAnchored && !isBoosted) {
+    if (isPointAnchored && !isBoosted && !label.stationLabel) {
       let coincident = false;
       for (let i = 0; i < placedPointIcons.length; i += 1) {
         const prev = placedPointIcons[i];
@@ -545,7 +555,13 @@ export function layoutVisibleLabels(
       }
 
       if (!collided) {
-        chosen = { quadrant: cand.quadrant, pos: cand.pos, box };
+        const choice = { quadrant: cand.quadrant, pos: cand.pos, box };
+        if (label.style === 'realm' && majorSymbols.some(glyph => boxesOverlap(box,glyph))) {
+          // Keep the first legal placement if all alternatives hide symbols.
+          chosen ??= choice;
+          continue;
+        }
+        chosen = choice;
         break;
       }
     }

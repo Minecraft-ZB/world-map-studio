@@ -148,6 +148,7 @@ export interface RingEdge {
 }
 
 export interface PackBlockState {
+  historicFrontage?: boolean;
   blkId: string;
   blkKind: StreetBlockKind;
   role: CityLandmarkRingHint;

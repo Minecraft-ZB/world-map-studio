@@ -22,3 +22,6 @@ Desktop.ini
 
 # Local-only private fixtures (NEVER commit, NEVER place in public/ or dist/)
 .local-fixtures/
+
+# Built by npm run build:st-ext
+sillytavern-extension/runtime/

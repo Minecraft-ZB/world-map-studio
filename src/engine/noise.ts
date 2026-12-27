@@ -14,6 +14,7 @@ import {
   ALL_CONTINENT_TEMPLATES,
   type ContinentTemplate,
 } from '../schema/types';
+import { metersToNormalizedElevation } from './elevationScale';
 import type { Prng } from './prng';
 
 /**
@@ -202,7 +203,7 @@ export function ridgedFbm2D(
 }
 
 export interface ElevationFieldEvaluator {
-  sample(nx: number, ny: number): number;
+  sample(nx: number, ny: number, footprint?: number): number;
 }
 
 export interface TectonicLateralSpur {
@@ -238,7 +239,7 @@ export interface TectonicCordilleraSpine {
   /** Optional per-control-point relative height targets along u in [0, 1]. */
   readonly anchorProfile?: ReadonlyArray<{ u: number; weight: number }>;
   /** Saddle pass locations along u in (0.15, 0.85) with dip factor in [0.55, 0.78]. */
-  readonly saddles: ReadonlyArray<{ u: number; width: number; depth: number }>;
+  readonly saddles: ReadonlyArray<{ u: number; width: number; altitude: number }>;
   /** Harmonic summit phase & frequency for natural jagged skyline undulation. */
   readonly summitPhase: number;
   readonly summitFreq: number;
@@ -259,7 +260,7 @@ export interface BuildTectonicSpineOptions {
   steepSide: 1 | -1;
   /** Optional per-control-point relative weight in [0.4..1.2]. */
   controlWeights?: readonly number[];
-  /** Number of saddle passes (1..2). */
+  /** Number of saddle passes. */
   saddleCount?: number;
   /** Number of compact lateral spurs (0..4). */
   spurCount?: number;
@@ -348,8 +349,8 @@ export function buildCurvedCordilleraSpine(
   const { controlPoints, halfWidth, peakHeight, steepSide, rng } = options;
   const { samples, uValues, totalLength } = sampleCatmullRomSpine(controlPoints, 5);
 
-  const steepWidth = Math.max(1e-4, halfWidth * 0.68);
-  const gentleWidth = Math.max(1e-4, halfWidth * 1.44);
+  const steepWidth = Math.max(1e-4, halfWidth * 0.87);
+  const gentleWidth = Math.max(1e-4, halfWidth * 1.12);
 
   // Build optional anchor-weight profile aligned to control points
   let anchorProfile: Array<{ u: number; weight: number }> | undefined;
@@ -365,24 +366,23 @@ export function buildCurvedCordilleraSpine(
     }
   }
 
-  // Place 1-2 mountain saddle passes cleanly along the spine interior
+  // Place multiple mountain saddle passes cleanly along the spine interior
   const saddleCount = options.saddleCount ?? (totalLength > 0.45 ? 2 : 1);
-  const saddles: Array<{ u: number; width: number; depth: number }> = [];
+  const saddles: Array<{ u: number; width: number; altitude: number }> = [];
   for (let s = 0; s < saddleCount; s += 1) {
-    const baseU = saddleCount === 1 ? rng.range(0.38, 0.62) : s === 0 ? rng.range(0.28, 0.42) : rng.range(0.58, 0.74);
+    const baseU = (s + 1 + rng.range(-0.18, 0.18)) / (saddleCount + 1);
     saddles.push({
       u: baseU,
-      width: rng.range(0.06, 0.095),
-      depth: rng.range(0.16, 0.25), // keeps cordillera crest bold & continuous while cutting genuine passes
+      width: rng.range(0.04, 0.065),
+      altitude: rng.range(850, 1500),
     });
   }
 
-  // Generate 2-3 compact oblique lateral spurs branching off the main spine
   const spurCount = options.spurCount ?? 2;
   const spurs: TectonicLateralSpur[] = [];
   for (let sp = 0; sp < spurCount && samples.length >= 4 && totalLength > 1e-4; sp += 1) {
     const frac = (sp + 1) / (spurCount + 1);
-    const uAnchor = clamp01(frac + rng.range(-0.08, 0.08));
+    const uAnchor = clamp01(frac + rng.range(-0.035, 0.035));
     let idx = 1;
     while (idx < samples.length - 2 && uValues[idx] < uAnchor) idx += 1;
     const pPrev = samples[Math.max(0, idx - 1)];
@@ -391,8 +391,8 @@ export function buildCurvedCordilleraSpine(
     const tanAng = Math.atan2(pNext[1] - pPrev[1], pNext[0] - pPrev[0]);
     const side: 1 | -1 = sp % 2 === 0 ? steepSide : (steepSide === 1 ? -1 : 1);
     const branchAngle = tanAng + side * rng.range(0.62, 1.05);
-    // Keep spurs compact (14%-21% of main spine length) so herringbone relief pops without hurting main PCA elongation
-    const spurLen = Math.min(totalLength * rng.range(0.14, 0.21), halfWidth * rng.range(2.2, 3.2));
+    // Keep spurs compact (14%-21% of main spine length) relative to the main ridge
+    const spurLen = Math.min(totalLength * rng.range(0.14, 0.21), halfWidth * rng.range(5.5, 10.5));
     const midBend = side * rng.range(-0.18, 0.24);
     const pMid: readonly [number, number] = [
       pCurr[0] + Math.cos(branchAngle + midBend) * spurLen * 0.52,
@@ -405,9 +405,9 @@ export function buildCurvedCordilleraSpine(
     const spurCurve = sampleCatmullRomSpine([pCurr, pMid, pTip], 3);
     spurs.push({
       samples: spurCurve.samples,
-      steepWidth: halfWidth * 0.44,
-      gentleWidth: halfWidth * 0.78,
-      peakHeight: peakHeight * rng.range(0.42, 0.58),
+      steepWidth: halfWidth * 0.51,
+      gentleWidth: halfWidth * 0.68,
+      peakHeight: peakHeight * rng.range(0.38, 0.57),
       steepSide: side,
     });
   }
@@ -509,6 +509,8 @@ export function sampleTectonicSpineUplift(
   py: number,
   ridgeNoise: SimplexNoise2D,
   foldingFreq: number,
+  footprint = 0,
+  liftToPass?: (altitude: number) => number,
 ): number {
   const [b0, b1, b2, b3] = spine.paddedBBox;
   if (px < b0 || px > b2 || py < b1 || py > b3) return 0;
@@ -517,28 +519,23 @@ export function sampleTectonicSpineUplift(
   const d = Math.sqrt(proj.distSq);
   const isSteepFlank = proj.signedCross * spine.steepSide >= 0;
   const activeHalfW = isSteepFlank ? spine.steepWidth : spine.gentleWidth;
-  const cutoff = activeHalfW * 2.75;
+  // A coarse mesh samples the part of the cell closest to the crest.
+  // Continuous point samples keep the physical profile (footprint = 0).
+  const profile = (distance: number, width: number, fold: number): number => {
+    const offset = Math.min(footprint, width * 0.76, distance * 0.91);
+    const normD = (distance - offset) / width * (1.18 - 0.32 * fold);
+    return Math.pow(Math.max(0, 1 - normD), 1.85) * Math.exp(-normD * 1.4);
+  };
 
   let mainUplift = 0;
-  if (d < cutoff) {
-    // Tectonic thrust-folding ridged noise modulates ridge crest & flanks organically
+  if (d < activeHalfW * 2) {
     const fold = ridgedFbm2D(
       ridgeNoise,
-      px * foldingFreq + spine.noiseSeedOffset,
-      py * foldingFreq - spine.noiseSeedOffset * 0.73,
+      proj.u * spine.totalLength * foldingFreq * 5 + spine.noiseSeedOffset,
+      d * foldingFreq * 1.6 - spine.noiseSeedOffset * 0.73,
       { octaves: 4, lacunarity: 2.1, gain: 0.52 },
     );
-    const warpedD = Math.max(0, d * (0.86 + 0.28 * (1 - fold)));
-    const fadeT = clamp01(1 - d / cutoff);
-    const fade = fadeT * fadeT * (3 - 2 * fadeT);
-
-    // Crisp tectonic ridge crest profile: fuller alpine massif core + rapid piedmont escarpment
-    // so rolling lowlands (50..600m) contrast sharply against dramatic snowy cordillera spines
-    const normD = warpedD / activeHalfW;
-    const crossProfile =
-      (0.76 * Math.exp(-Math.pow(normD, 2.2) * 0.95) + 0.24 * Math.exp(-normD * 1.75)) * fade;
-
-    // Longitudinal taper at the two ends of the cordillera
+    const crossProfile = profile(d, activeHalfW, fold);
     const endTaper =
       smoothstep(0.0, 0.11, proj.u) * smoothstep(0.0, 0.11, 1 - proj.u);
 
@@ -563,18 +560,17 @@ export function sampleTectonicSpineUplift(
       profileWeight = interpW * (0.9 + 0.1 * Math.sin(proj.u * Math.PI * spine.summitFreq + spine.summitPhase));
     }
 
-    // Carve mountain saddle passes gently along the ridge
-    let saddleMult = 1;
-    for (let s = 0; s < spine.saddles.length; s += 1) {
-      const sd = spine.saddles[s];
-      const du = (proj.u - sd.u) / sd.width;
-      const dip = sd.depth * Math.exp(-du * du);
-      saddleMult *= 1 - dip;
+    // A fixed percentage cut leaves a pass too high on an elevated plateau.
+    // Interpolate the actual crest to an absolute saddle altitude, retaining
+    // the narrow cross-section. A low hill must never rise to meet a pass.
+    let crest = spine.peakHeight * (0.32 + 0.68 * endTaper) * profileWeight * (0.80 + 0.32 * fold);
+    for (const saddle of spine.saddles) {
+      const du = (proj.u - saddle.u) / saddle.width;
+      if (Math.abs(du) > 3) continue;
+      const target = liftToPass ? Math.max(0, liftToPass(saddle.altitude)) : crest * 0.35;
+      crest -= Math.max(0, crest - target) * Math.exp(-du * du);
     }
-
-    // Ridged folding adds dramatic alpine peaks along the crest while preserving smooth foothills
-    const crestBoost = 0.84 + 0.32 * fold;
-    mainUplift = spine.peakHeight * crossProfile * (0.32 + 0.68 * endTaper) * profileWeight * saddleMult * crestBoost;
+    mainUplift = crest * crossProfile;
   }
 
   // Evaluate compact oblique lateral spurs and blend smoothly with main ridge
@@ -584,13 +580,7 @@ export function sampleTectonicSpineUplift(
     const spProj = projectOntoPolyline(px, py, sp.samples);
     const sd = Math.sqrt(spProj.distSq);
     const spHalfW = spProj.signedCross * sp.steepSide >= 0 ? sp.steepWidth : sp.gentleWidth;
-    const spCutoff = spHalfW * 2.45;
-    if (sd >= spCutoff) continue;
-
-    const spFadeT = clamp01(1 - sd / spCutoff);
-    const spFade = spFadeT * spFadeT * (3 - 2 * spFadeT);
-    const spNormD = sd / spHalfW;
-    // Taper down smoothly from root (u=0) toward foothill tip (u=1)
+    if (sd >= spHalfW * 2) continue;
     const tipTaper = 1 - smoothstep(0.12, 1.0, spProj.u) * 0.82;
     const spFold = ridgedFbm2D(
       ridgeNoise,
@@ -600,8 +590,7 @@ export function sampleTectonicSpineUplift(
     );
     const contrib =
       sp.peakHeight *
-      Math.exp(-spNormD * spNormD * 1.2) *
-      spFade *
+      profile(sd, spHalfW, spFold) *
       tipTaper *
       (0.82 + 0.28 * spFold);
     if (contrib > spurUplift) spurUplift = contrib;
@@ -640,6 +629,7 @@ export function createElevationField(
   rng: Prng,
   template: ContinentTemplate,
   roughness: number,
+  seaLevel = 0.45,
 ): ElevationFieldEvaluator {
   const safeTemplate = normalizeContinentTemplate(template);
   const baseNoise = createSimplex2D(rng.fork('base'));
@@ -695,8 +685,6 @@ export function createElevationField(
   };
 
   const lobes: Lobe[] = [];
-  let singleMainCx = 0.5;
-  let singleMainCy = 0.5;
   let singleSpineAngle = 0;
 
   if (safeTemplate === 'single-continent') {
@@ -705,8 +693,6 @@ export function createElevationField(
     const mainCx = 0.5 + shapeRng.range(-0.145, 0.145);
     const mainCy = 0.5 + shapeRng.range(-0.115, 0.115);
     const spineAngle = shapeRng.range(0, Math.PI);
-    singleMainCx = mainCx;
-    singleMainCy = mainCy;
     singleSpineAngle = spineAngle;
     const sCos = Math.cos(spineAngle);
     const sSin = Math.sin(spineAngle);
@@ -816,7 +802,7 @@ export function createElevationField(
   const bayRy = shapeRng.range(0.1, 0.17);
   const bayDepth = shapeRng.range(0.14, 0.28);
 
-  // Build 1-3 sweeping continent-spanning Tectonic Orogenic Belts in aspect-corrected [0..1.6]x[0..1.0] space
+  // Build several sweeping continent-spanning Tectonic Orogenic Belts in aspect-corrected [0..1.6]x[0..1.0] space
   // (NEVER for 'blank-ocean'). Each spine has aspect ratio ~6:1-10:1, gentle curvature, asymmetric flanks,
   // saddle passes, and compact lateral spurs so mountain ranges divide continental basins cleanly!
   const ASPECT = 1.6;
@@ -889,167 +875,57 @@ export function createElevationField(
     return pts;
   };
 
-  if (safeTemplate === 'single-continent') {
-    // Primary continent-spanning cordillera aligned with the main landmass tectonic strike
-    const mainAx = singleMainCx * ASPECT;
-    const mainAy = singleMainCy;
-    // Transform normalized strike into aspect-corrected angle
-    const strikeAng = Math.atan2(Math.sin(singleSpineAngle), Math.cos(singleSpineAngle) * ASPECT) + tectonicRng.range(-0.26, 0.26);
-    const perpX = -Math.sin(strikeAng);
-    const perpY = Math.cos(strikeAng);
-    const offsetSign = tectonicRng.next() < 0.5 ? 1 : -1;
-    const lateralOffset = offsetSign * tectonicRng.range(0.04, 0.105);
-
-    const primaryLen = tectonicRng.range(0.56, 0.78);
-    const primarySag = (tectonicRng.next() < 0.5 ? 1 : -1) * primaryLen * tectonicRng.range(0.06, 0.115);
-    const primarySWave = (tectonicRng.next() < 0.5 ? 1 : -1) * primaryLen * tectonicRng.range(0.015, 0.04);
-    const primaryPts = makeArcControlPoints(
-      mainAx + perpX * lateralOffset,
-      mainAy + perpY * lateralOffset,
-      strikeAng,
-      primaryLen,
-      primarySag,
-      primarySWave,
-      6,
-    );
-    tectonicSpines.push(
-      buildCurvedCordilleraSpine({
-        controlPoints: primaryPts,
-        halfWidth: tectonicRng.range(0.038, 0.048),
-        peakHeight: 0.49 + r * 0.11,
-        steepSide: offsetSign === 1 ? 1 : -1,
-        saddleCount: 2,
-        spurCount: 3,
-        rng: tectonicRng,
-      }),
-    );
-
-    // Secondary flanking cordillera across the opposite continental basin (strictly separated >= 0.22!)
-    const secOffset = -offsetSign * tectonicRng.range(0.24, 0.34);
-    const secAng = strikeAng + tectonicRng.range(-0.24, 0.24);
-    const secLen = tectonicRng.range(0.32, 0.46);
-    const secSag = (tectonicRng.next() < 0.5 ? 1 : -1) * secLen * tectonicRng.range(0.05, 0.1);
-    const secPts = makeArcControlPoints(
-      mainAx + perpX * secOffset,
-      mainAy + perpY * secOffset,
-      secAng,
-      secLen,
-      secSag,
-      0,
-      5,
-    );
-    // Keep belt 2 only when well-separated from belt 1 and well-supported by landmass
-    let secSupportCount = 0;
-    for (let k = 0; k < secPts.length; k += 1) {
-      if (evalRoughShapeMask(secPts[k][0] / ASPECT, secPts[k][1]) >= 0.34) {
-        secSupportCount += 1;
-      }
-    }
-    if (
-      secSupportCount >= 3 &&
-      minPolylineDistance(secPts, tectonicSpines[0].samples) >= 0.20
-    ) {
-      tectonicSpines.push(
-        buildCurvedCordilleraSpine({
-          controlPoints: secPts,
-          halfWidth: tectonicRng.range(0.032, 0.041),
-          peakHeight: 0.43 + r * 0.11,
-          steepSide: offsetSign === 1 ? -1 : 1,
-          saddleCount: 1,
-          spurCount: 2,
-          rng: tectonicRng,
-        }),
-      );
-    }
-  } else if (safeTemplate === 'shattered') {
-    // Place 2-3 elongated tectonic ridges across distinct continental shards (zero cross-overlap)
-    const sortedLobes = [...lobes].sort((a, b) => b.weight - a.weight);
-    const maxBelts = Math.min(3, sortedLobes.length);
-    for (let i = 0; i < maxBelts; i += 1) {
-      const lb = sortedLobes[i];
-      const ang = tectonicRng.range(0, Math.PI);
-      const len = tectonicRng.range(0.28, 0.42);
-      const sag = (tectonicRng.next() < 0.5 ? 1 : -1) * len * tectonicRng.range(0.05, 0.1);
-      const pts = makeArcControlPoints(lb.x * ASPECT, lb.y, ang, len, sag, 0, 5);
-      const tooClose = tectonicSpines.some((sp) => minPolylineDistance(pts, sp.samples) < 0.18);
-      if (tooClose) continue;
-      tectonicSpines.push(
-        buildCurvedCordilleraSpine({
-          controlPoints: pts,
-          halfWidth: tectonicRng.range(0.028, 0.037),
-          peakHeight: (i === 0 ? 0.44 : 0.38) + r * 0.11,
-          steepSide: i % 2 === 0 ? 1 : -1,
-          saddleCount: 1,
-          spurCount: 2,
-          rng: tectonicRng,
-        }),
-      );
-    }
-  } else if (safeTemplate === 'inland-sea') {
-    // 2 arcuate rim cordilleras hugging opposite flanks of the inland-sea ring (away from the strait)
-    const arcOffsets = [Math.PI * 0.62, -Math.PI * 0.62];
-    for (let b = 0; b < arcOffsets.length; b += 1) {
-      const centerAng = straitAngle + arcOffsets[b] + tectonicRng.range(-0.18, 0.18);
-      const arcSpan = tectonicRng.range(1.15, 1.55);
-      const pts: Array<readonly [number, number]> = [];
-      for (let k = 0; k < 6; k += 1) {
-        const a = centerAng + ((k / 5) - 0.5) * arcSpan;
-        const harmonic =
-          1 +
-          inlandHarmonicAmp1 * Math.cos(a - inlandHarmonicPhi1) +
-          inlandHarmonicAmp2 * Math.cos(2 * a - inlandHarmonicPhi2);
-        const rad = inlandRingRadius * harmonic * 1.02;
-        const dx = (Math.cos(a) * rad) / inlandScaleX;
-        const dy = (Math.sin(a) * rad) / inlandScaleY;
-        const nx = clamp01(inlandSeaCx + dx * inlandCos + dy * inlandSin);
-        const ny = clamp01(inlandSeaCy - dx * inlandSin + dy * inlandCos);
-        pts.push([nx * ASPECT, ny]);
-      }
-      tectonicSpines.push(
-        buildCurvedCordilleraSpine({
-          controlPoints: pts,
-          halfWidth: tectonicRng.range(0.032, 0.042),
-          peakHeight: (b === 0 ? 0.43 : 0.37) + r * 0.11,
-          steepSide: b === 0 ? 1 : -1,
-          saddleCount: 1,
-          spurCount: 2,
-          rng: tectonicRng,
-        }),
-      );
-    }
-  } else if (safeTemplate === 'archipelago') {
-    // 1-2 narrow volcanic island-arc tectonic spines tracing segments of the island chain
-    if (lobes.length >= 6) {
-      const segA = lobes.slice(1, 5).map((l): readonly [number, number] => [l.x * ASPECT, l.y]);
-      tectonicSpines.push(
-        buildCurvedCordilleraSpine({
-          controlPoints: segA,
-          halfWidth: tectonicRng.range(0.028, 0.036),
-          peakHeight: 0.48 + r * 0.12,
-          steepSide: 1,
-          saddleCount: 2,
-          spurCount: 1,
-          rng: tectonicRng,
-        }),
-      );
-      const segB = lobes.slice(5, 8).map((l): readonly [number, number] => [l.x * ASPECT, l.y]);
-      if (minPolylineDistance(segB, tectonicSpines[0].samples) >= 0.16) {
-        tectonicSpines.push(
-          buildCurvedCordilleraSpine({
-            controlPoints: segB,
-            halfWidth: tectonicRng.range(0.027, 0.035),
-            peakHeight: 0.44 + r * 0.12,
-            steepSide: -1,
-            saddleCount: 1,
-            spurCount: 1,
-            rng: tectonicRng,
-          }),
+  // Distribute the long belts over the continent, then fit shorter folds
+  // along the local coast tangent or the flanks of the collision belts.
+  if (safeTemplate !== 'blank-ocean') {
+    const primaryCount = tectonicRng.nextInt(3, 4);
+    const secondaryCount = tectonicRng.nextInt(8, 14);
+    const strike = Math.atan2(Math.sin(singleSpineAngle), Math.cos(singleSpineAngle) * ASPECT);
+    for (let i = 0; i < primaryCount + secondaryCount + 10; i++) {
+      const main = i < primaryCount;
+      const hill = i >= primaryCount + secondaryCount;
+      const length = main ? tectonicRng.range(0.34, 0.59)
+        : hill ? tectonicRng.range(0.10, 0.21) : tectonicRng.range(0.16, 0.33);
+      let bestScore = -Infinity;
+      let best: Array<readonly [number, number]> = [];
+      for (let k = 0; k < 32; k++) {
+        const cx = tectonicRng.range(0.1, 0.9) * ASPECT;
+        const cy = tectonicRng.range(0.12, 0.88);
+        const mask = evalRoughShapeMask(cx / ASPECT, cy);
+        if (mask < 0.26 && k < 31) continue;
+        const coast = Math.atan2(
+          evalRoughShapeMask(cx / ASPECT + 0.03, cy) - evalRoughShapeMask(cx / ASPECT - 0.03, cy),
+          evalRoughShapeMask(cx / ASPECT, cy - 0.03) - evalRoughShapeMask(cx / ASPECT, cy + 0.03),
         );
+        const angle = (main && safeTemplate === 'single-continent' ? strike : coast)
+          + tectonicRng.range(-0.65, 0.65);
+        const arc = makeArcControlPoints(cx, cy, angle, length,
+          length * tectonicRng.range(-0.14, 0.14), length * tectonicRng.range(-0.06, 0.06), 7);
+        let score = 0;
+        for (const p of arc) {
+          let gap = main ? 0.18 : 0.095;
+          for (const other of tectonicSpines) {
+            gap = Math.min(gap, Math.sqrt(projectOntoPolyline(p[0], p[1], other.samples).distSq));
+          }
+          score += Math.min(0.6, evalRoughShapeMask(p[0] / ASPECT, p[1])) + gap * (main ? 3 : 5);
+        }
+        if (score > bestScore) { bestScore = score; best = arc; }
       }
+      tectonicSpines.push(buildCurvedCordilleraSpine({
+        controlPoints: best,
+        halfWidth: main ? tectonicRng.range(0.008, 0.013) :
+          hill ? tectonicRng.range(0.004, 0.007) : tectonicRng.range(0.005, 0.0085),
+        peakHeight: main ? 0.47 + r * 0.10 :
+          hill ? tectonicRng.range(0.055, 0.11) : tectonicRng.range(0.17, 0.27),
+        steepSide: tectonicRng.next() < 0.5 ? 1 : -1,
+        saddleCount: main ? tectonicRng.nextInt(2, 4) : length > 0.24 ? 2 : 0,
+        spurCount: main ? tectonicRng.nextInt(5, 10) : hill ? 0 : 2,
+        rng: tectonicRng,
+      }));
     }
   }
 
-  const sample = (nx: number, ny: number): number => {
+  const sample = (nx: number, ny: number, footprint = 0): number => {
     if (safeTemplate === 'blank-ocean') {
       const seaFbm = fbm2D(baseNoise, nx * 1.6 * 1.9, ny * 1.9, {
         octaves: 4,
@@ -1181,8 +1057,8 @@ export function createElevationField(
       });
       baseElev =
         0.475 +
-        0.15 * Math.tanh(excess / 0.142) +
-        terraceWave * 0.032 * smoothstep(0.475, 0.535, rawFramed);
+        0.098 * Math.tanh(excess / 0.14) +
+        terraceWave * 0.025 * smoothstep(0.475, 0.535, rawFramed);
     }
 
     // Evaluate Tectonic Orogenic Belts (gated smoothly by continental support so belts rise on land/margins)
@@ -1194,10 +1070,11 @@ export function createElevationField(
           : smoothstep(0.32, 0.46, rawFramed);
       if (landGate > 1e-4) {
         // Mildly warp spine sampling coordinates so ridges weave organically with tectonic flow
-        const spX = (nx + fbm2D(warpNoise, nx * 2.6 + 4.1, ny * 2.6 - 2.3, { octaves: 2 }) * 0.024) * ASPECT;
-        const spY = ny + fbm2D(warpNoise, nx * 2.6 - 6.7, ny * 2.6 + 5.2, { octaves: 2 }) * 0.024;
+        const spX = (nx + fbm2D(warpNoise, nx * 2.6 + 4.1, ny * 2.6 - 2.3, { octaves: 2 }) * 0.009) * ASPECT;
+        const spY = ny + fbm2D(warpNoise, nx * 2.6 - 6.7, ny * 2.6 + 5.2, { octaves: 2 }) * 0.009;
+        const liftToPass = (m: number) => metersToNormalizedElevation(m, seaLevel) - baseElev;
         for (let i = 0; i < tectonicSpines.length; i += 1) {
-          const u = sampleTectonicSpineUplift(tectonicSpines[i], spX, spY, tectonicNoise, 4.4);
+          const u = sampleTectonicSpineUplift(tectonicSpines[i], spX, spY, tectonicNoise, 5.6, footprint, liftToPass);
           if (u > tectonicUplift) {
             tectonicUplift = u + tectonicUplift * 0.08;
           } else if (u > 0) {

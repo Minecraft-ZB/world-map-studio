@@ -1,3 +1,7 @@
+import { airportSymbol } from './airportSymbol';
+import { urbanAreasSvg } from './world/metro';
+import { aerialSites } from './world/sky';
+import { islandOutlines } from '../engine/world/skyIslands';
 /**
  * World Map Studio — 100% Headless True-Vector 10-Layer SVG Exporter
  *
@@ -27,6 +31,7 @@ import {
   type Vec2,
 } from '../schema';
 import { getThemeTokens } from '../themes';
+import { sourceBiomeColor } from './world/terrainPalettes';
 import { resolveBackdropBounds } from './backdropRenderer';
 import {
   extractContourSegments,
@@ -43,6 +48,8 @@ import {
   buildAirLaneGeometry,
   buildOverlandHubDegreeMap,
   collectRailwayStationHubs,
+  uniqueTrunkSections,
+  crossingMarks,
   resolveAirLaneVisualStyle,
   resolveRailwayVisualStyle,
   resolveRoadTierStyle,
@@ -294,12 +301,12 @@ function buildRouteSvg(
   route: RouteEntity,
   theme: ThemeTokens,
   fmt: (n: number) => string,
-  options?: { roadTier?: VisualRoadTier; eraPreset?: string },
+  options?: { roadTier?: VisualRoadTier; eraPreset?: string; section?: number },
 ): string {
   if (!route.waypoints || route.waypoints.length < 2) return '';
   const airGeom =
-    route.kind === 'air_lane' ? buildAirLaneGeometry(route.waypoints) : null;
-  const smoothed = airGeom ? airGeom.airArc : smoothRoutePolyline(route.waypoints, 4);
+    route.kind === 'air_lane' ? buildAirLaneGeometry(route.waypoints, route.extensions?.['wms.planRef']?.kind === 'air_lane') : null;
+  const smoothed = airGeom ? airGeom.airArc : options?.section !== undefined ? route.waypoints : smoothRoutePolyline(route.waypoints, 4);
   const centerPath = polylineToPath(smoothed, fmt);
   const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
 
@@ -308,12 +315,12 @@ function buildRouteSvg(
   const roadTierAttr =
     route.kind === 'road' ? ` data-road-tier="${options?.roadTier ?? 2}"` : '';
 
-  const groupOpen = `<g id="route-${sanitizeId(route.id)}" data-route-id="${escapeXml(route.id)}" data-route-kind="${escapeXml(route.kind)}"${roadTierAttr} data-route-status="${escapeXml(route.status)}"${isBuilding ? ' opacity="0.74"' : ''}>`;
+  const groupOpen = `<g id="route-${sanitizeId(route.id)}${options?.section ? '-part-' + options.section : ''}" data-route-id="${escapeXml(route.id)}" data-route-kind="${escapeXml(route.kind)}"${roadTierAttr} data-route-status="${escapeXml(route.status)}"${isBuilding ? ' opacity="0.74"' : ''}>`;
   const parts: string[] = [];
 
   if (route.kind === 'railway') {
     const railStyle = resolveRailwayVisualStyle(theme);
-    const baseW = Math.max(2.2, theme.routes.railwayWidth * 1.08);
+    const baseW = Math.max(0.96, theme.routes.railwayWidth * 0.46);
     const trackColor = sanitizeColor(
       isDisrupted
         ? theme.routes.disruptedColor
@@ -331,7 +338,7 @@ function buildRouteSvg(
       '#323944',
     );
     const ballastColor = sanitizeColor(railStyle.ballastColor, halo);
-    const segmentColor = sanitizeColor(railStyle.segmentColor, '#f9f5eb');
+
 
     if (railStyle.glowColor && !isBuilding) {
       parts.push(
@@ -339,14 +346,14 @@ function buildRouteSvg(
       );
     }
 
-    // 1. Crisp pale-ivory / white ballast bed halo
+    // Match the world overview.
     parts.push(
-      `<path d="${centerPath}" fill="none" stroke="${ballastColor}" stroke-opacity="${isBuilding ? '0.45' : '0.9'}" stroke-width="${fmt(baseW + 3.0)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<path d="${centerPath}" fill="none" stroke="${ballastColor}" stroke-opacity="${isBuilding ? '0.26' : '0.48'}" stroke-width="${fmt(baseW + 1.1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
 
     // 2. Rhythmic perpendicular iron sleepers (ties)
-    const tieSpacing = Math.max(5.8, baseW * 2.35);
-    const tieHalf = baseW * 0.92;
+    const tieSpacing = 10.5;
+    const tieHalf = 1.55;
     const ties = sampleRouteAlongArc(smoothed, tieSpacing, tieSpacing * 0.5);
     let tiesD = '';
     for (let i = 0; i < ties.length; i += 1) {
@@ -356,7 +363,7 @@ function buildRouteSvg(
     }
     if (tiesD) {
       parts.push(
-        `<path data-route-detail="rail-sleepers" d="${tiesD}" fill="none" stroke="${sleeperColor}" stroke-width="${fmt(Math.max(0.85, baseW * 0.34))}" stroke-linecap="round"/>`,
+        `<path data-route-detail="rail-sleepers" d="${tiesD}" fill="none" stroke="${sleeperColor}" stroke-width="0.79" stroke-linecap="round"/>`,
       );
     }
 
@@ -370,12 +377,6 @@ function buildRouteSvg(
       `<path d="${centerPath}" fill="none" stroke="${trackColor}" stroke-width="${fmt(baseW)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`,
     );
 
-    // 4. Bold alternating light/dark track segments across ALL themes
-    if (route.status === 'active') {
-      parts.push(
-        `<path data-route-detail="rail-segments" d="${centerPath}" fill="none" stroke="${segmentColor}" stroke-width="${fmt(Math.max(1.0, baseW * 0.48))}" stroke-dasharray="6.4 6.4" stroke-linecap="butt" stroke-linejoin="round"/>`,
-      );
-    }
   } else if (route.kind === 'sea_lane') {
     const color = sanitizeColor(
       isDisrupted
@@ -680,6 +681,11 @@ function buildAnnotationSvg(
   fmt: (n: number) => string,
 ): string {
   const badge = resolveAnnotationBadgeKind(ann);
+  if (badge==='airport') {
+    const shapes=airportSymbol(ann.position,ann.polygon,1,Number(ann.extensions?.['wms.planRef']?.runways)).map(({points,fill,outline})=>
+      `<polygon points="${points.map(([u,v])=>fmt(u)+','+fmt(v)).join(' ')}" fill="${fill}" stroke="${outline??'none'}"/>`);
+    return `<g id="annotation-${sanitizeId(ann.id)}" data-annotation-id="${escapeXml(ann.id)}">${shapes.join('')}</g>`;
+  }
   const color = sanitizeColor(ann.style?.color, theme.overlays.questColor);
   const halo = sanitizeColor(theme.typography.haloColor, '#f6ecd7');
   const [x, y] = ann.position;
@@ -1339,7 +1345,7 @@ export function exportToSvg(
       }
       for (const [biomeId, paths] of byBiome.entries()) {
         const fill = sanitizeColor(
-          activeTheme.biomes[biomeId as keyof typeof activeTheme.biomes],
+          sourceBiomeColor(scene, activeTheme, biomeId as keyof typeof activeTheme.biomes),
           activeTheme.land.base,
         );
         biomeParts.push(
@@ -1351,7 +1357,7 @@ export function exportToSvg(
     // Plowed-field furrow stripe textures for `'farmland'` biome cells
     if (showFarmland && !subtleBackdropContourWash) {
       const furrows = collectFarmlandFurrows(scene.cells);
-      const furrowOpacity = hypsometricActive ? '0.55' : '0.92';
+      const furrowOpacity = hypsometricActive ? '0.06' : '0.11';
       if (furrows.wheatLines.length > 0) {
         let wheatD = '';
         for (let i = 0; i < furrows.wheatLines.length; i += 1) {
@@ -1364,7 +1370,7 @@ export function exportToSvg(
             ? 'rgba(154, 130, 52, 0.44)'
             : 'rgba(156, 118, 52, 0.44)';
         biomeParts.push(
-          `<path id="biomes-farmland-wheat" data-farmland-furrows="wheat" d="${wheatD}" fill="none" stroke="${wheatStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.9" stroke-linecap="round"/>`,
+          `<path id="biomes-farmland-wheat" data-farmland-furrows="wheat" d="${wheatD}" fill="none" stroke="${wheatStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.48" stroke-linecap="round"/>`,
         );
       }
       if (furrows.cropLines.length > 0) {
@@ -1379,7 +1385,7 @@ export function exportToSvg(
             ? 'rgba(94, 138, 68, 0.4)'
             : 'rgba(116, 138, 76, 0.4)';
         biomeParts.push(
-          `<path id="biomes-farmland-crop" data-farmland-furrows="crop" d="${cropD}" fill="none" stroke="${cropStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.9" stroke-linecap="round"/>`,
+          `<path id="biomes-farmland-crop" data-farmland-furrows="crop" d="${cropD}" fill="none" stroke="${cropStroke}" stroke-opacity="${furrowOpacity}" stroke-width="0.48" stroke-linecap="round"/>`,
         );
       }
     }
@@ -1798,15 +1804,26 @@ export function exportToSvg(
     const sortedRoutes = [...filteredSvgRoutes].sort(
       (a, b) => orderWeight(a) - orderWeight(b),
     );
+    const sections = uniqueTrunkSections(sortedRoutes);
     for (const route of sortedRoutes) {
-      const rSvg = buildRouteSvg(route, activeTheme, fmt, {
-        roadTier: route.kind === 'road' ? svgRoadTierById.get(route.id) : undefined,
-        eraPreset: doc.view.eraPreset,
-      });
-      if (rSvg) routeParts.push(rSvg);
+      const paths = sections.get(route);
+      for (const [i, waypoints] of (paths ?? [route.waypoints]).entries()) {
+        const rSvg = buildRouteSvg({ ...route, waypoints }, activeTheme, fmt, {
+          roadTier: route.kind === 'road' ? svgRoadTierById.get(route.id) : undefined,
+          eraPreset: doc.view.eraPreset,
+          section: paths ? i : undefined,
+        });
+        if (rSvg) routeParts.push(rSvg);
+      }
     }
 
-    // Hollow ringed railway hub station collars framing rail-served settlements (Canvas == SVG parity)
+    for(const route of sortedRoutes){
+      const marks=crossingMarks(route);
+      if(!marks.length) continue;
+      const path=marks.map(([a,b])=>'M'+fmt(a[0])+' '+fmt(a[1])+'L'+fmt(b[0])+' '+fmt(b[1])).join('');
+      routeParts.push('<path class="survey-crossing" stroke="#594231" stroke-width="0.85" fill="none" d="'+path+'"/>');
+    }
+    // Compact railway hub badges (Canvas == SVG parity)
     const stationHubs = collectRailwayStationHubs(sortedRoutes, effectiveSettlements);
     if (stationHubs.length > 0) {
       const railStyle = resolveRailwayVisualStyle(activeTheme);
@@ -1816,18 +1833,9 @@ export function exportToSvg(
       for (let i = 0; i < stationHubs.length; i += 1) {
         const hub = stationHubs[i];
         const [cx, cy] = hub.position;
-        const r = hub.radius;
-        const tIn = r - 0.5;
-        const tOut = r + 1.65;
-        const ticksD =
-          `M${fmt(cx - tOut)},${fmt(cy)}L${fmt(cx - tIn)},${fmt(cy)}` +
-          `M${fmt(cx + tIn)},${fmt(cy)}L${fmt(cx + tOut)},${fmt(cy)}` +
-          `M${fmt(cx)},${fmt(cy - tOut)}L${fmt(cx)},${fmt(cy - tIn)}` +
-          `M${fmt(cx)},${fmt(cy + tIn)}L${fmt(cx)},${fmt(cy + tOut)}`;
+        const offset = hub.radius * Math.SQRT1_2;
         stationElems.push(
-          `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}" fill="none" stroke="${ringHalo}" stroke-opacity="0.88" stroke-width="3"/>`,
-          `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}" fill="none" stroke="${ringColor}" stroke-opacity="0.94" stroke-width="1.35"/>`,
-          `<path d="${ticksD}" fill="none" stroke="${ringColor}" stroke-opacity="0.94" stroke-width="1.35" stroke-linecap="round"/>`,
+          `<rect x="${fmt(cx-offset-1.96)}" y="${fmt(cy-offset-1.96)}" width="3.92" height="3.92" fill="${ringHalo}" stroke="${ringColor}" stroke-width="1.04"/>`,
         );
       }
       routeParts.push(
@@ -1840,8 +1848,16 @@ export function exportToSvg(
   /* 7. layer-settlements (vector icons + Living World status badges)       */
   /* ---------------------------------------------------------------------- */
   const settlementParts: string[] = [];
+  const skySites=activeZKind==='sky'?effectiveSettlements:activeZKind==='surface'&&!hasStreetLayout?aerialSites(doc):[];
+  if(visibility.terrain)for(const s of skySites){
+    for(const points of islandOutlines(s,doc.coordinateSystem.scale))
+      terrainParts.push('<polygon class="floating-island" points="'+
+        points.map(([x,y])=>fmt(x)+','+fmt(y)).join(' ')+'" stroke="#254e4a" stroke-width="0.035" fill="'+
+        (s.status==='ruined'?'#bc9667':'#7baf8c')+'"/>');
+  }
   if (visibility.settlements && !hasStreetLayout && effectiveSettlements.length > 0) {
     for (const s of effectiveSettlements) {
+      if(visibility.terrain&&activeZKind==='sky'&&s.extensions?.['wms.skySite']?.areaKm2)continue;
       settlementParts.push(buildSettlementSvg(s, activeTheme, fmt));
     }
   }
@@ -2032,7 +2048,7 @@ export function exportToSvg(
     skipSurfaceGeography || isBathymetryZLayer
       ? []
       : filterStreetLayoutBoundaryAnchors(
-          scene.boundaryAnchors,
+          scene.surveyedWindow ? [] : scene.boundaryAnchors,
           activeStreetLayout,
           width,
           height,
@@ -2306,6 +2322,7 @@ export function exportToSvg(
       : []),
     `  <g id="layer-realms"${visibility.realms ? '' : ' display="none"'}${backdropClipAttr}>${realmParts.join('')}</g>`,
     `  <g id="layer-provinces"${visibility.provinces === false ? ' display="none"' : ''}${backdropClipAttr}>${provinceParts.join('')}</g>`,
+    ...(visibility.settlements&&!skipSurfaceGeography&&!isBathymetryZLayer&&scene.urbanAreas?.length?[urbanAreasSvg(scene,fmt)]:[]),
     `  <g id="layer-water"${visibility.water ? '' : ' display="none"'}${backdropClipAttr}>${waterParts.join('')}</g>`,
     ...(reliefStampsSvg ? [`  ${reliefStampsSvg}`] : []),
     `  <g id="layer-routes"${visibility.routes ? '' : ' display="none"'}>${routeParts.join('')}</g>`,

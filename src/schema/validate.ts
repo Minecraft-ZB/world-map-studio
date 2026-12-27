@@ -295,11 +295,13 @@ const generatorParamsSchema = z
     template: continentTemplateSchema.default('single-continent'),
     cellCount: z.number().int().min(16).max(50_000).default(4500),
     seaLevel: finiteNumber.min(0).max(1),
+    hydrologyModel: z.enum(['classic', 'relief']).optional(),
     roughness: finiteNumber.min(0).max(1),
     moisture: finiteNumber.min(0).max(1).default(0.55),
     realmCount: z.number().int().min(0).max(32),
     settlementDensity: finiteNumber.min(0).max(1),
     roadDensity: roadDensityTierSchema.optional(),
+    modernExtent: z.enum(['world','region']).optional(),
   })
   .passthrough();
 
@@ -313,6 +315,7 @@ const generatorConfigSchema = z
   .passthrough();
 
 const cellOverrideSchema = z.object({
+  regionalIce: z.boolean().optional(),
   elevation: finiteNumber.min(0).max(1).optional(),
   elevationDelta: finiteNumber.min(-1).max(1).optional(),
   biome: biomeIdSchema.optional(),
@@ -539,6 +542,7 @@ const onionSkinConfigSchema = z.object({
 const viewStateSchema = z
   .object({
     themeId: themeIdSchema,
+    cityProjection: z.enum(['birdseye', 'plan']).optional(),
     layerVisibility: layerVisibilitySchema,
     viewport: z.object({
       center: vec2Schema,
@@ -574,6 +578,16 @@ const zLayerSchema = z
   .object({
     id: z.string().min(1),
     kind: zLayerKindSchema,
+    medium: z.enum(['air','cloud','ground','water']).optional(),
+    platforms: z.array(z.object({
+      inferred: z.boolean().optional(),
+      id:z.string().min(1),
+      settlementIds:z.array(z.string().min(1)).min(1),
+      annotationIds:z.array(z.string().min(1)).optional(),
+      periodSeconds:finiteNumber.positive(),
+      phaseSeconds:finiteNumber.optional(),
+      offsets:z.array(vec2Schema).min(2).refine(points=>points[0]?.[0]===0 && points[0]?.[1]===0),
+    })).optional(),
     zIndex: finiteNumber,
     label: z.string().min(1).max(120),
     enabled: z.boolean(),
@@ -593,6 +607,8 @@ const verticalPortalSchema = z
     toZLayerId: z.string().min(1),
     position: vec2Schema,
     kind: verticalPortalKindSchema,
+    fromSettlementId:z.string().min(1).optional(),
+    toSettlementId:z.string().min(1).optional(),
     extensions: extensionMapSchema.optional(),
   })
   .passthrough();
@@ -613,6 +629,7 @@ const boundaryAnchorSchema = z
   .passthrough();
 
 const mapNodeParentAnchorRefSchema = z.object({
+  focusSettlementId: z.string().min(1).optional(),
   entityId: z.string().min(1),
   layer: z.enum(['settlements', 'regions', 'realms', 'annotations']),
   position: vec2Schema,
@@ -1025,7 +1042,43 @@ function deepCloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function buildDefaultTimeline(
+/** Standard readers preserve unknown fields for compatibility. A share copy
+ * must not carry an older editor's unrecognised backup alongside live data.
+ * Call only on detached objects, before constructing the new timeline. */
+export function stripUnknownSheetFields(doc: Omit<MapDocumentV1,'timeline'>, node: AtlasManifest['nodes'][string]) {
+  function strip(item:object|null|undefined, schema:{shape:object}){
+    if(item)for(const key of Object.keys(item))if(!Object.hasOwn(schema.shape,key))Reflect.deleteProperty(item,key);
+  }
+  strip(node,mapNodeStubSchema);
+  strip(node.parentAnchorRef,mapNodeParentAnchorRefSchema);
+  for(const anchor of node.boundaryAnchors??[])strip(anchor,boundaryAnchorSchema);
+  strip(doc,mapDocumentV1Schema);
+  strip(doc.meta,mapMetaSchema);
+  strip(doc.coordinateSystem,coordinateSystemSchema);
+  strip(doc.generator,generatorConfigSchema);
+  strip(doc.generator.params,generatorParamsSchema);
+  strip(doc.overrides,mapOverridesSchema);
+  strip(doc.view,viewStateSchema);
+  strip(doc.view.layerVisibility,layerVisibilitySchema);
+  strip(doc.view.backdrop,backdropImageConfigSchema);
+  strip(doc.layers,mapLayersSchema);
+  for(const layer of doc.zLayers??[]){
+    strip(layer,zLayerSchema);
+    strip(layer.backdrop,backdropImageConfigSchema);
+  }
+  for(const layer of [doc.layers,...doc.zLayers??[]]){
+    for(const s of layer.settlements??[])strip(s,settlementEntitySchema);
+    for(const r of layer.routes??[])strip(r,routeEntitySchema);
+    for(const a of layer.annotations??[])strip(a,annotationEntitySchema);
+  }
+  for(const item of doc.layers.realms)strip(item,realmEntitySchema);
+  for(const item of doc.layers.regions)strip(item,regionEntitySchema);
+  for(const item of doc.layers.provinces??[])strip(item,provinceEntitySchema);
+  for(const item of doc.verticalPortals??[])strip(item,verticalPortalSchema);
+  for(const item of Object.values(doc.assets))strip(item,assetRecordSchema);
+}
+
+export function buildDefaultTimeline(
   overrides: MapDocumentV1['overrides'],
   layers: MapDocumentV1['layers'],
   createdAt: string,
@@ -1701,9 +1754,12 @@ export function serializeDocument(
 ): string {
   const canonical = options?.canonical !== false;
   const payload = canonical ? canonicalizeDocument(doc) : doc;
-  return options?.minified
-    ? JSON.stringify(payload)
-    : JSON.stringify(payload, null, 2);
+  if (options?.minified) return JSON.stringify(payload);
+  const pretty = JSON.stringify(payload, null, 2);
+  // Large surveys may exceed the import budget from indentation alone.
+  return pretty.length > MAX_DOCUMENT_JSON_BYTES / 2 &&
+    utf8ByteLength(pretty) > MAX_DOCUMENT_JSON_BYTES
+    ? JSON.stringify(payload) : pretty;
 }
 
 /**

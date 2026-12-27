@@ -1,3 +1,6 @@
+import { openAtlasWindow, enterAtlasTown } from './AtlasWindows';
+import {urbanAreaAt} from '../../engine/world/metroAreas';
+import {aerialSites,plateHit} from '../../renderer/world/sky';
 /**
  * World Map Studio — Viewport Brush & Editor Tool Click Actions
  *
@@ -118,13 +121,15 @@ export function useViewportToolActions({
 
   const findHitZLayerSettlement = useCallback(
     (worldPt: Vec2, tolerance: number) =>
+      (activeZLayer.kind==='sky'&&doc.view.layerVisibility.terrain?
+        plateHit(activeZLayer.settlements??[],doc.coordinateSystem.scale,worldPt,viewportRef.current.scale,'sky'):undefined)??
       findHitZLayerSettlementPure(
         activeZLayer.settlements,
         scene.streetLayout?.landmarks,
         worldPt,
         tolerance,
       ),
-    [activeZLayer.settlements, scene.streetLayout?.landmarks],
+    [activeZLayer.kind,activeZLayer.settlements,doc.view.layerVisibility.terrain,doc.coordinateSystem.scale,viewportRef,scene.streetLayout?.landmarks],
   );
 
   const findHitZLayerRoute = useCallback(
@@ -854,15 +859,24 @@ export function useViewportToolActions({
       const worldPt = screenToWorld(screenPt, viewportRef.current);
       const tol = Math.max(12, 16 / Math.max(0.35, viewportRef.current.scale));
 
+      const openWard=mode==='editor' && !!scene.streetLayout && doc.scaleKind==='settlement';
       if (activeZLayer.kind === 'floor' || activeZLayerId !== 'surface') {
         const zStl = findHitZLayerSettlement(worldPt, tol);
+        if (!zStl && openWard) return openAtlasWindow(studio,worldPt);
         if (zStl) {
           const child = getChildNodeForEntity(zStl.id, 'settlements');
           if (child) {
             enterChildNode(child.nodeId);
             return;
           }
-          if (mode === 'editor' && activeZLayer.kind === 'floor') {
+          if(mode==='editor' && activeZLayer.kind==='sky'){
+            if(!scene.streetLayout && (doc.scaleKind??'world')==='world' && !doc.view.backdrop)
+              return openAtlasWindow(studio,zStl.position,zStl);
+            void createAndEnterChildNode(
+              {entityId:zStl.id,layer:'settlements',position:zStl.position},
+              {title:zStl.name+' · 浮空岛',scaleKind:'settlement',generatorId:'settlement-street'},
+            );
+          } else if (mode === 'editor' && activeZLayer.kind === 'floor') {
             void createAndEnterChildNode(
               {
                 entityId: zStl.id,
@@ -872,7 +886,7 @@ export function useViewportToolActions({
               {
                 title: `${zStl.name}室内平面`,
                 scaleKind: 'interior',
-                generatorId: 'child-skeleton',
+                generatorId: 'interior-floorplan',
               },
             );
           }
@@ -880,19 +894,39 @@ export function useViewportToolActions({
         return;
       }
 
+      if(doc.view.layerVisibility.terrain&&!scene.streetLayout){
+        const plate=plateHit(aerialSites(doc),doc.coordinateSystem.scale,worldPt,viewportRef.current.scale,'surface');
+        const child=plate&&getChildNodeForEntity(plate.id,'settlements');
+        if(child){enterChildNode(child.nodeId);return;}
+        if(plate && mode==='editor'){
+          if(doc.scaleKind==='region')return enterAtlasTown(studio,plate);
+          if((doc.scaleKind??'world')==='world')return openAtlasWindow(studio,plate.position,plate);
+        }
+      }
       const hit = hitTest(scene, worldPt, tol, [], {
         layerVisibility: doc.view.layerVisibility,
         includeRegions: false,
       });
-      if (hit.kind === 'settlement' && hit.entityId) {
-        const child = getChildNodeForEntity(hit.entityId, 'settlements');
+      const settlementId = hit.kind==='settlement'?hit.entityId:
+        doc.view.layerVisibility.settlements ? urbanAreaAt(scene,worldPt) : undefined;
+      if(!settlementId && mode==='editor' && (openWard || (!scene.streetLayout && (doc.scaleKind??'world')==='world' && !doc.view.backdrop))){
+        if(worldPt[0]>=0 && worldPt[1]>=0 && worldPt[0]<=scene.width && worldPt[1]<=scene.height)
+          openAtlasWindow(studio,worldPt);
+        return;
+      }
+      if (settlementId) {
+        const child = getChildNodeForEntity(settlementId, 'settlements');
         if (child) {
           enterChildNode(child.nodeId);
           return;
         }
         if (mode === 'editor') {
-          const stl = doc.layers.settlements.find((s) => s.id === hit.entityId);
+          const stl = doc.layers.settlements.find((s) => s.id === settlementId);
           if (stl) {
+            if(!scene.streetLayout && (doc.scaleKind??'world')==='world' && !doc.view.backdrop){
+              openAtlasWindow(studio,stl.position,stl);
+              return;
+            }
             void createAndEnterChildNode(
               {
                 entityId: stl.id,
@@ -903,7 +937,7 @@ export function useViewportToolActions({
                 ? {
                     title: `${stl.name}室内平面`,
                     scaleKind: 'interior',
-                    generatorId: 'child-skeleton',
+                    generatorId: 'interior-floorplan',
                   }
                 : {
                     title: `${stl.name}街道图`,
@@ -921,9 +955,9 @@ export function useViewportToolActions({
       aiCropMode,
       commitGeoDraft,
       commitPolygonDraft,
+      studio,
       createAndEnterChildNode,
-      doc.layers.settlements,
-      doc.view.layerVisibility,
+      doc,
       enterChildNode,
       findHitZLayerSettlement,
       geoDraft.length,

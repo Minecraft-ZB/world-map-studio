@@ -45,6 +45,7 @@ import { queryWorldbookForCity } from '../adapters';
 import { computeTotalMapMetrics } from '../engine';
 import { shouldRenderReliefStamps } from '../renderer';
 import {
+  createDefaultGeneratorParams,
   ALL_CONTINENT_TEMPLATES,
   ALL_ERA_PRESET_IDS,
   ALL_ROAD_DENSITY_TIERS,
@@ -106,7 +107,41 @@ interface QuickSearchEntry {
   zLayerId?: string;
 }
 
-function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
+type WorldMode = 'random' | 'book' | 'joint';
+
+type HydrologyModel = NonNullable<GeneratorParams['hydrologyModel']>;
+
+function HydrologyPicker({ value = 'classic', disabled, onChange }: {
+  value?: HydrologyModel;
+  disabled: boolean;
+  onChange: (model: HydrologyModel) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="font-medium text-[var(--wms-text-muted)]">水系推演</span>
+      <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="地形与水系">
+        {(['classic', 'relief'] as const).map(model => (
+          <button type="button" key={model} disabled={disabled} aria-pressed={value === model}
+            className={'rounded-lg border px-2 py-2 text-xs ' + (value === model
+              ? 'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]'
+              : 'border-[var(--wms-border)]')}
+            onClick={() => { if (value !== model) onChange(model); }}>
+            {model === 'classic' ? '经典水系' : '地形与融雪'}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function WorldbookGeoEmpowerCard({ studio, mode, seed, hydrologyModel, onHydrologyChange, onDone }: {
+  hydrologyModel?: HydrologyModel;
+  onHydrologyChange?: (model: HydrologyModel) => void;
+  studio: UseMapStudioReturn;
+  mode?: Exclude<WorldMode, 'random'>;
+  seed?: string;
+  onDone?: () => void;
+}) {
   const {
     isReadOnly,
     activeBackdrop,
@@ -117,6 +152,27 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
   } = studio;
   const wbFileInputRef = useRef<HTMLInputElement | null>(null);
   const [forceSculptOnBackdrop, setForceSculptOnBackdrop] = useState(false);
+  const artRef = useRef<HTMLInputElement | null>(null);
+  const [art, setArt] = useState<File>();
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const ready = !loading && !busy && !!mountedWorldbook?.anchors.length && (mode !== 'joint' || !!art);
+  const run = async () => {
+    if (!ready) return;
+    if (!confirm && (studio.hasManualEdits || studio.atlasManifest.nodes[studio.activeNodeId]?.parentNodeId)) {
+      setConfirm(true);
+      return;
+    }
+    setConfirm(false);
+    setBusy(true);
+    try {
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      if (await studio.rebuildWorld(seed ?? '', mode === 'joint' ? art : undefined, hydrologyModel ?? 'classic')) onDone?.();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   if (isReadOnly) return null;
 
@@ -133,7 +189,11 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void mountWorldbookFile(f);
+          if (f) {
+            setConfirm(false);
+            setLoading(true);
+            void mountWorldbookFile(f).finally(() => setLoading(false));
+          }
           e.currentTarget.value = '';
         }}
       />
@@ -142,15 +202,18 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--wms-text)]">
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-            <span>世界书地理赋能（0 费用）</span>
+            <span>{mode === 'joint' ? '从原图和世界书重建' : mode ? '世界书或外部坐标' : '沿用原画与已有内容'}</span>
           </div>
           <p className="mt-0.5 mb-0 text-[11px] leading-snug text-[var(--wms-text-muted)]">
-            一次挂载即可全站复用：按原画保护模式校准比例尺、补齐城镇政权与路线；进入任意城池自动检索专属设定。
+            {mode === 'joint' ? '用原图识别岸线和冰雪，按书中坐标、归属生成可编辑地图。边界由地势推算。'
+              : mode ? '固定地点坐标，拟合海陆和交通。可导入含坐标的世界书或 anchors 坐标 JSON。'
+                : '保留现有底图，校准比例尺并补充地点。'}
           </p>
         </div>
         {mountedWorldbook && (
           <button
             type="button"
+            disabled={busy || loading}
             onClick={clearMountedWorldbook}
             aria-label="卸载已挂载的世界书"
             title="卸载世界书"
@@ -165,19 +228,19 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
         <div className="flex flex-col gap-1 rounded-xl border border-[var(--wms-accent)]/35 bg-[var(--wms-accent-soft)]/55 px-2.5 py-2 text-[11.5px]">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate font-semibold text-[var(--wms-accent)]">
-              已挂载世界书 · {mountedWorldbook.entryCount} 条
+              {mountedWorldbook.structured ? '已读取坐标' : '已挂载世界书'} · {mountedWorldbook.entryCount} 条
             </span>
             <span className="max-w-[110px] shrink-0 truncate font-mono text-[10.5px] text-[var(--wms-text-muted)]">
               {mountedWorldbook.sourceName}
             </span>
           </div>
-          <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
+          {!mountedWorldbook.structured && <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--wms-text-muted)]">
             <span>地形 {bc.terrain}</span>
             <span>政权 {bc.polities}</span>
             <span>城池 {bc.cities}</span>
             <span>地标 {bc.landmarks}</span>
             <span>交通 {bc.transport}</span>
-          </div>
+          </div>}
           {mountedWorldbook.anchors.length > 0 && (
             <div className="font-mono text-[10.5px] text-[var(--wms-text-muted)]">
               已解析 {mountedWorldbook.anchors.length} 处坐标锚点 ·{' '}
@@ -187,7 +250,23 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
         </div>
       )}
 
-      {activeBackdrop && mountedWorldbook && (
+      {mode === 'joint' && (
+        <div className="flex flex-col gap-1">
+          <input hidden ref={artRef} aria-label="选择联合重建原图" type="file" accept="image/png,image/jpeg,image/webp"
+            onChange={e => {
+              const file = e.target.files?.[0];
+              if (file) { setArt(file); setConfirm(false); }
+              e.currentTarget.value = '';
+            }} />
+          <button type="button" disabled={busy} aria-label="导入联合重建原图" onClick={() => artRef.current?.click()}
+            className="flex min-h-10 items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-2 text-xs font-semibold">
+            <ImageIcon className="h-4 w-4 shrink-0" />
+            <span className="truncate">{art ? art.name : '选择地图原图'}</span>
+          </button>
+          <span className="text-[11px] text-[var(--wms-text-muted)]">本机识别 · 海陆色差较大或透明海洋的图效果更好</span>
+        </div>
+      )}
+      {!mode && activeBackdrop && mountedWorldbook && (
         <div className="flex flex-col gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-snug text-[var(--wms-text)]">
           <div className="font-medium">
             检测到当前画布有底图原画，默认启用原画保护模式（不覆写海陆地形，不自动开启绿色晕染）。
@@ -207,15 +286,30 @@ function WorldbookGeoEmpowerCard({ studio }: { studio: UseMapStudioReturn }) {
       <div className="flex flex-col gap-1.5">
         <button
           type="button"
+          disabled={busy || loading}
           onClick={() => wbFileInputRef.current?.click()}
-          aria-label="导入世界书 (.json/.txt)"
+          aria-label={mode ? '导入世界书或坐标' : '导入世界书 (.json/.txt)'}
           className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--wms-border-strong)] bg-[var(--wms-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--wms-text)] transition-colors hover:bg-[var(--wms-surface-hover)]"
         >
           <FileUp className="h-3.5 w-3.5 shrink-0 text-[var(--wms-accent)]" />
-          {mountedWorldbook ? '更换世界书 (.json/.txt)' : '导入世界书 (.json/.txt)'}
+          {loading ? '正在解析…' : mode ? (mountedWorldbook ? '更换世界书或坐标' : '导入世界书或坐标') :
+            mountedWorldbook ? '更换世界书 (.json/.txt)' : '导入世界书 (.json/.txt)'}
         </button>
 
-        {mountedWorldbook && (
+        {mode && (
+          <>
+            {onHydrologyChange && <HydrologyPicker value={hydrologyModel} disabled={busy || loading}
+              onChange={model => { setConfirm(false); onHydrologyChange(model); }} />}
+            {mountedWorldbook && !mountedWorldbook.anchors.length && <span role="status" className="text-xs">未找到坐标。请导入含位置的世界书或坐标文件。</span>}
+            {confirm && <p className="text-xs text-[var(--wms-text)]">重建会替换当前地图、子图和章节。需要保留时，请先导出工程。</p>}
+            <button type="button" onClick={() => void run()} disabled={!ready}
+              className="min-h-10 rounded-xl bg-[var(--wms-accent)] px-3 py-2 text-[13px] font-semibold text-[var(--wms-accent-text)] disabled:opacity-45">
+              {busy ? '正在拟合地形、疆域与路网…' : confirm ? '确认替换并重建' : mode === 'joint' ? '联合重建地图' : '按坐标重建地图'}
+            </button>
+            {confirm && <button type="button" className="text-xs" onClick={() => setConfirm(false)}>取消</button>}
+          </>
+        )}
+        {!mode && mountedWorldbook && (
           <button
             type="button"
             onClick={() =>
@@ -733,6 +827,9 @@ export function GenerateTabContent({
     nodesById,
   ]);
 
+  const [worldMode, setWorldMode] = useState<WorldMode>(() =>
+    doc.meta.tags.includes('map-reconstruction') ? 'joint' :
+      doc.meta.tags.includes('coordinate-reconstruction') ? 'book' : 'random');
   const [entryTab, setEntryTab] = useState<GenerateDrawerTab>(() =>
     activeBackdrop ? 'backdrop' : 'generate',
   );
@@ -766,8 +863,10 @@ export function GenerateTabContent({
 
   useEffect(() => {
     setSeedInput(doc.generator.seed);
-    setParams({ ...doc.generator.params });
-  }, [doc.generator.seed, doc.generator.params]);
+    setParams(doc.meta.tags.some(t => t.endsWith('-reconstruction')) ?
+      { ...createDefaultGeneratorParams(), hydrologyModel: doc.generator.params.hydrologyModel ?? 'classic' } :
+      { ...doc.generator.params });
+  }, [doc.generator.seed, doc.generator.params, doc.meta.tags]);
 
   const isBlankOcean = params.template === 'blank-ocean';
 
@@ -778,8 +877,10 @@ export function GenerateTabContent({
     Math.abs(params.seaLevel - doc.generator.params.seaLevel) > 1e-3 ||
     Math.abs(params.roughness - doc.generator.params.roughness) > 1e-3 ||
     Math.abs(params.moisture - doc.generator.params.moisture) > 1e-3 ||
+    (params.hydrologyModel ?? 'classic') !== (doc.generator.params.hydrologyModel ?? 'classic') ||
     params.realmCount !== doc.generator.params.realmCount ||
     Math.abs(params.settlementDensity - doc.generator.params.settlementDensity) > 1e-3 ||
+    (eraPreset==='modern' && (params.modernExtent??'world')!==(doc.generator.params.modernExtent??'world')) ||
     (params.roadDensity ?? 'standard') !== (doc.generator.params.roadDensity ?? 'standard');
 
   const triggerIfSafeOrDirty = (nextSeed: string, nextParams: GeneratorParams) => {
@@ -814,7 +915,7 @@ export function GenerateTabContent({
     if (isReadOnly) return;
     const nextSeed = generateRandomSeed();
     setSeedInput(nextSeed);
-    requestRegenerate(nextSeed, params);
+    if (worldMode === 'random') requestRegenerate(nextSeed, params);
   };
 
   const handleConfirmGenerate = () => {
@@ -1199,6 +1300,20 @@ export function GenerateTabContent({
         <BackdropImportTabContent studio={studio} />
       ) : (
         <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <span className="font-medium text-[var(--wms-text-muted)]">生成方式</span>
+            <div className="grid grid-cols-3 gap-1" role="group" aria-label="生成方式">
+              {([['random', '随机世界'], ['book', '世界书'], ['joint', '联合重建']] as const).map(([key, label]) => (
+                <button key={key} type="button" disabled={isReadOnly} aria-pressed={worldMode === key}
+                  onClick={() => setWorldMode(key)}
+                  className={`min-h-9 rounded-xl border text-xs font-semibold ${worldMode === key ?
+                    'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]' :
+                    'border-[var(--wms-border)] bg-[var(--wms-surface-elevated)]'}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           {/* Lightweight Era Preset Switcher */}
           <div className="flex flex-col gap-1.5">
             <span className="font-medium text-[var(--wms-text-muted)]">时代预设</span>
@@ -1232,6 +1347,25 @@ export function GenerateTabContent({
             </div>
           </div>
 
+          {eraPreset==='modern' && worldMode==='random' && (
+            <div className="flex flex-col gap-1.5">
+              <span className="font-medium text-[var(--wms-text-muted)]">现代地图范围</span>
+              <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="现代地图范围">
+                {(['world','region'] as const).map(extent=>{
+                  const active=(params.modernExtent??'world')===extent;
+                  return <button type="button" key={extent} disabled={isReadOnly}
+                    aria-pressed={active} className={'rounded-lg border px-2 py-2 text-xs '+(active?
+                      'border-[var(--wms-accent)] bg-[var(--wms-accent-soft)] text-[var(--wms-accent)]':'border-[var(--wms-border)]')}
+                    onClick={()=>{
+                      const next={...params,modernExtent:extent};
+                      setParams(next);
+                      triggerIfSafeOrDirty(seedInput,next);
+                    }}>{extent==='world'?'世界 · 4000 公里':'城市群 · 800 公里'}</button>;
+                })}
+              </div>
+              <span className="text-xs text-[var(--wms-text-muted)]">按实际比例显示连片城区。进入首都可查看 120 公里都市圈。</span>
+            </div>
+          )}
           {/* Seed + Dice */}
           <div className="flex flex-col gap-1.5">
             <label
@@ -1248,7 +1382,7 @@ export function GenerateTabContent({
                 value={seedInput}
                 onChange={(e) => setSeedInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !isReadOnly) {
+                  if (e.key === 'Enter' && !isReadOnly && worldMode === 'random') {
                     handleConfirmGenerate();
                   }
                 }}
@@ -1268,6 +1402,12 @@ export function GenerateTabContent({
             </div>
           </div>
 
+          {worldMode !== 'random' ? (
+            <WorldbookGeoEmpowerCard key={worldMode} studio={studio} mode={worldMode} seed={seedInput}
+              hydrologyModel={params.hydrologyModel}
+              onHydrologyChange={hydrologyModel => setParams(prev => ({ ...prev, hydrologyModel }))}
+              onDone={onAfterGenerate} />
+          ) : <>
           {/* 5 Continent Templates (including Blank Ocean Hand-Sculpting) */}
           <div className="flex flex-col gap-1.5">
             <span className="font-medium text-[var(--wms-text-muted)]">大陆形态</span>
@@ -1354,6 +1494,13 @@ export function GenerateTabContent({
               onChange={(v) => setParams((prev) => ({ ...prev, moisture: v }))}
               onCommit={(v) => triggerIfSafeOrDirty(seedInput, { ...params, moisture: v })}
             />
+
+            <HydrologyPicker value={params.hydrologyModel} disabled={isReadOnly || isBlankOcean}
+              onChange={hydrologyModel => {
+                const next = { ...params, hydrologyModel };
+                setParams(next);
+                triggerIfSafeOrDirty(seedInput, next);
+              }} />
 
             <SliderField
               id="wms-slider-realms"
@@ -1488,11 +1635,10 @@ export function GenerateTabContent({
                   : '重新生成当前世界'}
             </button>
           )}
+          </>}
         </div>
       )}
-
-      {/* Session-Wide Mounted Worldbook & 0-Cost Geography Empower Card */}
-      <WorldbookGeoEmpowerCard studio={studio} />
+      {entryTab === 'backdrop' && activeBackdrop && <WorldbookGeoEmpowerCard studio={studio} />}
     </div>
   );
 }
@@ -1829,7 +1975,7 @@ export function LayersAndSearchContent({
 
     // Also include multi-tier floor landmarks (e.g. 2F/3F/B1) so Ctrl+K quick search finds landmarks across every floor
     for (const zLayer of zLayers) {
-      if (zLayer.kind !== 'floor' || !zLayer.enabled) continue;
+      if ((zLayer.kind !== 'floor' && zLayer.kind !== 'sky') || !zLayer.enabled) continue;
       for (const s of zLayer.settlements ?? []) {
         if (seenSettlementIds.has(s.id)) continue;
         seenSettlementIds.add(s.id);

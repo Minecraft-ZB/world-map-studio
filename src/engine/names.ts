@@ -162,9 +162,11 @@ export function generateRealmName(
   type: RealmType,
   cultureIndex: number,
   used: Set<string>,
+  modernExtent?: 'region'|'world',
 ): string {
   const lex = CULTURES[((cultureIndex % CULTURES.length) + CULTURES.length) % CULTURES.length];
-  const titles = REALM_TYPE_TITLES[type];
+  const titles = modernExtent==='region'?['都市圈','城市群']:
+    modernExtent==='world'?[type==='federation'?'联邦':'共和国']:REALM_TYPE_TITLES[type];
   return pickUnique(
     used,
     () => {
@@ -184,6 +186,7 @@ export function generateSettlementName(
   cultureIndex: number,
   biome: BiomeId,
   used: Set<string>,
+  modern=false,
 ): string {
   // Subtle biome flavor bias while respecting realm culture
   let lexIdx = cultureIndex;
@@ -192,7 +195,8 @@ export function generateSettlementName(
   else if (kind === 'port' && rng.chance(0.5)) lexIdx = 1;
 
   const lex = CULTURES[((lexIdx % CULTURES.length) + CULTURES.length) % CULTURES.length];
-  const suffixes = SETTLEMENT_KIND_SUFFIXES[kind];
+  const suffixes = modern && (kind==='capital'||kind==='city')?['市']:
+    modern && kind==='town'?['镇','新区']:SETTLEMENT_KIND_SUFFIXES[kind];
 
   return pickUnique(
     used,

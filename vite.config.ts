@@ -127,6 +127,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: path.resolve(__dirname, 'index.html'),
+        'city-atlas': path.resolve(__dirname,'examples/city-atlas.html'),
         'embed-host-demo': path.resolve(__dirname, 'examples/embed-host-demo.html'),
         'worldloom-bridge-demo': path.resolve(__dirname, 'examples/worldloom-bridge-demo.html'),
       },

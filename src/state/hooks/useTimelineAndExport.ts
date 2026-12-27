@@ -67,6 +67,9 @@ import {
   resolveActiveZLayer,
 } from './studioHelpers';
 
+import { saveHistory, type HistoryStatus } from '../../engine/atlas/history';
+import { shareAtlas } from '../../engine/atlas/share';
+
 export interface UseTimelineAndExportDeps {
   timelinePlaying: boolean;
   pendingSnapshotSwitch: PendingSnapshotSwitchState | null;
@@ -81,7 +84,7 @@ export interface UseTimelineAndExportDeps {
     nextNodes: Record<string, MapDocumentV1>,
     targetNodeId?: string,
     reason?: 'generate' | 'import' | 'timeline',
-  ) => void;
+  ) => HistoryStatus | undefined;
   resetAtlasToSingleDoc: (nextDoc: MapDocumentV1) => void;
   scheduleAutoSave: (docToSave: MapDocumentV1) => void;
 }
@@ -105,6 +108,7 @@ export function useTimelineAndExport(
     atlasManifestRef,
     nodesByIdRef,
     activeNodeIdRef,
+    undoManagersByNodeRef,
     undoManagerRef,
     backdropOverviewRef,
     liveBackdropSourceRef,
@@ -586,26 +590,29 @@ export function useTimelineAndExport(
     }
   }, [docRef, getLocalFileAdapter, sceneRef, showToast, viewportRef]);
 
-  const exportZipArchive = useCallback(async () => {
+  const exportZipArchive = useCallback(async (mode:'personal'|'share'='personal') => {
     try {
       const { manifest, nodes } = buildCurrentAtlasSnapshot();
       const res = await exportWorldMapZip({
-        manifest,
-        nodes,
+        ...(mode==='share' ? shareAtlas(manifest, nodes)
+          : { manifest: saveHistory(manifest, nodes, undoManagersByNodeRef.current), nodes }),
         blobStore: getIdbAdapter(),
         triggerDownload: true,
       });
-      showToast(
-        `已导出完整工程包 ${res.filename}（${res.nodeCount} 张地图，${res.assetCount} 项无损原图）`,
-        'success',
-      );
+      const size=res.byteSize<1048576 ? Math.ceil(res.byteSize/1024)+' KB' : (res.byteSize/1048576).toFixed(2)+' MB';
+      const label=mode==='share'?'分享副本':'自用工程';
+      const summary=`${label}已导出（${res.nodeCount} 张地图，${size}）`;
+      const inline=new Set(Object.values(nodes).flatMap(d=>Object.values(d.assets).filter(a=>a.dataUrl).map(a=>a.hash)));
+      const missing=res.missingAssetHashes.filter(hash=>!inline.has(hash)).length;
+      if(missing)showToast(`${summary}，缺少 ${missing} 项图片资源，请检查底图原件后再使用。`,'warning',{durationMs:9000});
+      else showToast(summary+(mode==='share'?'，原工程和撤销记录未改动。':`，含 ${res.assetCount} 项外部图片资源。`),'success');
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : '导出 .worldmap.zip 失败',
         'error',
       );
     }
-  }, [buildCurrentAtlasSnapshot, getIdbAdapter, showToast]);
+  }, [buildCurrentAtlasSnapshot, getIdbAdapter, showToast, undoManagersByNodeRef]);
 
   const exportLightweightSyncBundle = useCallback(
     async (selectedNodeIds?: string[]) => {
@@ -817,10 +824,12 @@ export function useTimelineAndExport(
       const warnings = res.warnings.map((w) => w.message);
 
       if (res.format === 'worldmap-zip') {
-        replaceAtlasState(res.manifest, res.nodes, res.manifest.activeNodeId, 'import');
+        const history = replaceAtlasState(res.manifest, res.nodes, res.manifest.activeNodeId, 'import');
+        if (history === 'skipped') warnings.push('撤销记录与当前工程不符，已保留地图并跳过历史。');
         const nodeCount = Object.keys(res.nodes).length;
         const assetCount = res.assets.size;
-        const successText = `已无损导入工程包「${res.manifest.title}」（${nodeCount} 张地图，${assetCount} 项二进制资产）`;
+        const successText = `已导入工程包「${res.manifest.title}」（${nodeCount} 张地图，${assetCount} 项二进制资产）` +
+          (history === 'restored' ? '，已恢复撤销与重做' : history === 'skipped' ? '，不匹配的历史已跳过' : '');
         showToast(
           warnings.length > 0
             ? `${successText}（含 ${warnings.length} 条兼容提示）`

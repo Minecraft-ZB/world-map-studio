@@ -1,3 +1,4 @@
+import type {IslandSurveys} from './sky';
 /**
  * World Map Studio — World Canvas Renderer — Shared Option/Stat Types, Constants & Ring Tracing Utilities
  *
@@ -12,6 +13,7 @@ import {
   type OnionSkinConfig,
   type RenderedCoastline,
   type RenderScene,
+  type SettlementEntity,
   type TransientOverlayPin,
   type Vec2,
   type VerticalPortal,
@@ -39,6 +41,9 @@ export interface CanvasOnionSkinOptions extends Partial<OnionSkinConfig> {
 }
 
 export interface CanvasRenderOptions {
+  /** Optional sky footprints above the surface, independent of ground settlements. */
+  skySites?: readonly SettlementEntity[];
+  surveys?: IslandSurveys;
   visibility?: Partial<LayerVisibility>;
   viewport: ViewportTransform;
   selectedEntityId?: string | null;

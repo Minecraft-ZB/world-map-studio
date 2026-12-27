@@ -228,5 +228,7 @@ export interface StudioRuntimeConfig {
   locale: 'zh-CN' | 'en-US';
   initialFocus?: string;
   initialSnapshot?: string;
+  /** Only in an explicitly temporary editor frame. Do not read or write personal drafts. */
+  temporary?: boolean;
   explicitSeedProvided: boolean;
 }

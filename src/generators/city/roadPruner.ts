@@ -119,6 +119,7 @@ function pruneIsProtectedStreet(st: StreetSegment): boolean {
   const id = st.id;
   if (id.charCodeAt(3) === 115 && id.startsWith('st-sub-')) return false;
   return (
+    id.startsWith('st-court-') ||
     id.startsWith('st-bridge-') ||
     id.startsWith('st-br-apch-') ||
     id.startsWith('st-br-tie-') ||

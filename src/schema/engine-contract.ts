@@ -6,7 +6,9 @@
  * MUST implement and consume these exact interfaces.
  */
 
-import type { BoundaryAnchor } from './atlas';
+import type { PlanCommand, PlanResponse, AviationCommand, AviationResponse } from './cityPlan';
+import type { CoordinateGeography } from './geography';
+import type { BoundaryAnchor, EraPresetId } from './atlas';
 import type {
   AnnotationEntity,
   BBox,
@@ -181,8 +183,50 @@ export const ALL_CITY_MORPHOLOGIES = [
   'river_metropolis',
   'crescent_harbor',
   'canal_venice',
+  'haussmann_baroque',
+  'japanese_castletown',
+  'soviet_mikrorayon',
+  'modern_metropolis',
 ] as const;
 export type CityMorphology = (typeof ALL_CITY_MORPHOLOGIES)[number];
+
+export const ALL_BUILDING_ROOF_STYLES = [
+  'gable',
+  'hip',
+  'mansard',
+  'flat_stepped',
+  'curved_slab',
+  'courtyard_wing',
+  'matouqiang',
+  'pagoda_eave',
+] as const;
+export type BuildingRoofStyle = (typeof ALL_BUILDING_ROOF_STYLES)[number];
+
+export const ALL_BLOCK_VOID_SEMANTICS = [
+  'kitchen_garden',
+  'binnentuinen',
+  'lightwell',
+  'bosquets',
+  'pine_forest_core',
+  'gravel_forecourt',
+  'mikrorayon_park',
+  'central_park',
+  'cellular_square',
+  'athletic_field',
+] as const;
+export type BlockVoidSemantic = (typeof ALL_BLOCK_VOID_SEMANTICS)[number];
+
+export const ALL_CITY_MORPHOLOGY_SUBTYPES = [
+  'default',
+  'manhattan_cliff',
+  'riverbend_cbd',
+  'cellular_squares',
+  'amsterdam_ring',
+  'jiangnan_watertown',
+  'edo_spiral',
+  'kyoto_basin',
+] as const;
+export type CityMorphologySubtype = (typeof ALL_CITY_MORPHOLOGY_SUBTYPES)[number];
 
 export const ALL_CITY_WALL_RING_COUNTS = [0, 1, 2, 3] as const;
 export type CityWallRingCount = (typeof ALL_CITY_WALL_RING_COUNTS)[number];
@@ -228,10 +272,30 @@ export type StreetBlockKind =
   | 'park';
 
 export interface StreetBuildingFootprint {
+  roofStyle?: BuildingRoofStyle;
+  heightFloors?: number;
+  crownPoly?: Vec2[];
+  toneShift?: number;
+  manual?: boolean;
+  locked?: boolean;
+  /** Fraction of the original structure remaining. The surveyed footprint never shears. */
+  integrity?: number;
   id: string;
+  /** Measured geometry, shared across renderers and regenerated from the same plot. */
+  plot?: {
+    blockId: string;
+    development: NonNullable<StreetBlockZone['development']>;
+    use: 'dwelling' | 'shop_house' | 'warehouse' | 'workshop' | 'civic' | 'villa';
+    entrance: Vec2;
+    frontageMeters: number;
+    floors: number;
+    partyWallWith?: string;
+  };
   polygon: Vec2[];
   kind: StreetBlockKind;
   roofColor?: string;
+  /** Determined by the lot, building use and age of its street. */
+  roofForm?: 'mansard' | 'gable' | 'hip' | 'shed' | 'pavilion' | 'terrace';
   heightTier?: 1 | 2 | 3;
   ringRole?: CityLandmarkRingHint;
   ridgeAngle?: number;
@@ -239,6 +303,20 @@ export interface StreetBuildingFootprint {
 }
 
 export interface StreetBlockZone {
+  voidSemantic?: BlockVoidSemantic;
+  intentionalMacroVoid?: boolean;
+  locked?: boolean;
+  planId?: string;
+  manual?: boolean;
+  parkRole?:'central'|'district';
+  riverFront?:string;
+  /** Dry freight yard in polygon. The quay extends from it out over the water. */
+  terminal?: { seaId:string; gateRoad:string; quay:Vec2[]; apron:Vec2[]; stacks:Vec2[][]; breakwater:Vec2[]; fairway?:Vec2[] };
+  /** Deterministic, metre-scale residential infill, evaluated on demand. */
+  fabric?: { angle:number; coverage:number; seed:number; /** Change in demand across the two parcel axes. */ gradient?:Vec2;
+    /** Shared street and lot layout. Omitted for the original uninterrupted grid. */
+    pattern?: 'lanes'|'gardens'|'avenues'|'courts'|'frontage' };
+  partId?: string;
   id: string;
   name?: string;
   kind: StreetBlockKind;
@@ -251,6 +329,7 @@ export interface StreetBlockZone {
   zoneArchetype?: CityUrbanZoneArchetype;
   /** Optional local micro-elevation in meters sampled from the city's underlying terrain noise. */
   microElevationMeters?: number;
+  development?: 'historic' | 'extension' | 'industrial' | 'garden';
 }
 
 export interface StreetWallGate {
@@ -263,6 +342,7 @@ export interface StreetWallGate {
 }
 
 export interface StreetWallRing {
+  gateLimit?: number;
   outerRing: Vec2[];
   gates: StreetWallGate[];
   thickness: number;
@@ -279,6 +359,8 @@ export interface StreetWallRing {
 }
 
 export interface StreetDistrictLabel {
+  planId?: string;
+  partId?: string;
   name: string;
   position: Vec2;
   kind: StreetBlockKind;
@@ -302,6 +384,7 @@ export interface StreetTreeDot {
 }
 
 export interface StreetBridgeSpec {
+  railId?:string;
   position: Vec2;
   angle: number;
   width: number;
@@ -315,6 +398,9 @@ export interface StreetMicroContourLevel {
 }
 
 export interface StreetWaterFeature {
+  /** Local drainage runs upstream to downstream. The last vertex lies in this receiving water. */
+  drainsTo?: string;
+  name?: string;
   id: string;
   kind: 'river' | 'harbor' | 'canal' | 'pond';
   polygon: Vec2[];
@@ -322,6 +408,9 @@ export interface StreetWaterFeature {
   bridges?: StreetBridgeSpec[];
   piers?: Vec2[][];
   sandbars?: Vec2[][];
+  /** Local intertidal detail. The surveyed water boundary remains unchanged. */
+  tide?: { shelf:Vec2[][]; flats:{polygon:Vec2[]; reeds?:Vec2[]; creeks:Vec2[][]}[] };
+  banks?:{kind:'quay'|'wetland'|'meadow';polygon:Vec2[];walk:Vec2[]}[];
   riverWidths?: number[];
 }
 
@@ -392,6 +481,8 @@ export interface CityLandmarkSpec {
   category: CityLandmarkCategory;
   tierId: string;
   size?: CityLandmarkSize;
+  /** Authored width and depth in metres. A strict request, independent of display zoom. */
+  dimensionsMeters?: Vec2;
   districtHint?: CityLandmarkDistrictHint;
   ringHint?: CityLandmarkRingHint;
   compassHint?: CityCompassHint;
@@ -416,7 +507,67 @@ export interface CityNamedStreetSpec {
   summary?: string;
 }
 
+/** Spatial facts, kept separate from inferred drawing styles and from source prose. */
+export interface CityWard {
+  name: string;
+  ring?: CityLandmarkRingHint;
+  direction?: CityCompassHint;
+  zone?: CityUrbanZoneArchetype;
+  street?: boolean;
+}
+
+export interface CitySpatialPlan {
+  /** A self-contained site owns its rooms, never its surrounding town's services. */
+  premises?: { name: string; source: string; category: CityLandmarkCategory; capacity?: number;
+    floors: { level: number; rooms: string[] }[]; garden?: string };
+  railAccess?: 'outer' | 'urban' | 'none';
+  railTerminus?: string;
+  riverBend?: 'ne'|'nw'|'se'|'sw';
+  transit?: boolean;
+  publicGates?: number;
+  extramural: boolean;
+  walls: string[];
+  wards: CityWard[];
+  below?: string;
+  river?: string;
+}
+
+export interface SkySite {
+  /** Outlying bodies in addition to the primary island. The source may describe a group. */
+  satellites?: number;
+  groupSource?: string;
+  disaster?: 'rupture' | 'decay';
+  seal?: boolean;
+  storm?: boolean;
+  /** Overrides for a reconstructed mobile site, in km relative to the reference anchor. */
+  flight?: { periodSeconds:number; offsetsKm: Vec2[] };
+  shapeSeed?:string;
+  alias?:string;
+  areaKm2?:number;
+  altitudeM?:number;
+  drifting?:boolean;
+  ruined?:boolean;
+  source?:string;
+  features?:string[];
+}
+
+export type MetroForm = 'corridor' | 'orbital' | 'avenues' | 'linear';
+export interface MetroPlan {
+  form: MetroForm;
+  angle: number;
+  hubs: Vec2[];
+  /** Joined station-to-station axes, in local chart coordinates. */
+  axes: Vec2[][];
+}
+
 export interface CityBlueprintSpec {
+  /** Explicitly compose a city with the morphology registry. Omitted on existing blueprints. */
+  urbanPattern?: boolean;
+  morphologySubtype?: CityMorphologySubtype;
+  metroForm?: MetroForm;
+  cityModel?: 'historic'|'modern'|'floating';
+  sky?: SkySite;
+  spatialPlan?: CitySpatialPlan;
   title?: string;
   settlementKind?: SettlementKind;
   stackMode: CityStackMode;
@@ -456,6 +607,10 @@ export interface StreetTierMeta {
 }
 
 export interface RenderedCityLandmark {
+  partId?: string;
+  form?: 'tower'|'sanctuary'|'seal'|'hall'|'citadel';
+  integrity?: number;
+  heightM?: number;
   id: string;
   entityId: string;
   name: string;
@@ -481,6 +636,17 @@ export interface StreetVerticalLink {
 }
 
 export interface StreetSegment {
+  treeAllee?: boolean;
+  locked?: boolean;
+  planId?: string;
+  manual?: boolean;
+  parentStreetId?: string;
+  /** Corridor on the immediately enclosing map. Through services have no local terminus. */
+  sourceRouteId?: string;
+  through?: boolean;
+  /** Original primary route, retained on fragments after a collapse. */
+  corridor?: 'belt' | 'avenue' | 'landing' | 'quay';
+  partId?: string;
   id: string;
   kind: 'arterial' | 'street' | 'alley' | 'passage' | 'rail' | 'dirt_path';
   points: Vec2[];
@@ -491,12 +657,243 @@ export interface StreetSegment {
   connectsFrom?: string;
   connectsTo?: string;
   elevated?: boolean;
+  railService?: 'intercity' | 'commuter' | 'tram' | 'metro';
+  serviceCode?:string;
+  /** Initial auto-name; a later change is a local edit even without a separate flag. */
+  generatedName?:string;
+  transfers?:Vec2[];
+  hostStreetId?: string;
+  stops?: Vec2[];
   summary?: string;
 }
 
+export const STREET_LAYOUT_STYLES = ['walled_city','port_city','rural_village','modern_city','sky_island'] as const;
+
+export interface IslandBody {
+  /** Land use of the original precinct before detachment. */
+  precinct?: 'exchange' | 'dock' | 'garden' | 'foundry' | 'citadel' | 'quarter';
+  id: string;
+  rim: Vec2[];
+  /** Horizontal displacement from the undamaged survey, in local units. */
+  shift: Vec2;
+  elevationM: number;
+  thicknessM: number;
+}
+
+export interface CityStructure {
+  /** Matched abutments in the survey frame. Neither end is a live crossing. */
+  abutments?: {partId:string; inner:Vec2; outer:Vec2}[];
+  epicentre?: Vec2;
+  bodies: IslandBody[];
+  heightM: number;
+  supports: Vec2[];
+  breaches: Vec2[][];
+  /** Removed links and spans, stored in original local coordinates. */
+  lost: StreetSegment[];
+  /** Non-reversible count retained when a share copy omits lost geometry. */
+  lostSpanCount?: number;
+  initialBuildings: number;
+  destroyed: number;
+  phase: 'whole'|'broken'|'aloft';
+}
+
+/** Old sheets store only the primary strip. New layouts also carry all strips in order. */
+export interface CityAirport {
+  name: string;
+  planId: string;
+  position: Vec2;
+  accessId?: string;
+  site: Vec2[];
+  runway: Vec2[];
+  runways?: Vec2[][];
+  accessTunnel?: Vec2[];
+  taxiways: Vec2[][];
+  apron: Vec2[];
+  terminal: Vec2[];
+  stands: Vec2[];
+  hangars: Vec2[][];
+  loop: Vec2[];
+}
+
+export interface StreetJunctionHint {
+  id: string;
+  position: Vec2;
+  degree: number;
+  kind: 'turn' | 'tee' | 'cross' | 'multi' | 'cul_de_sac';
+  /** Recommended curb fillet radius in logical scene units. */
+  filletRadius: number;
+  /** Half-width of the widest incident road at this junction. */
+  maxHalfWidth: number;
+  /** Outgoing unit tangent angles (radians) sorted ascending. */
+  branchAngles: number[];
+  /** Optional radius for a cul-de-sac turnaround head when `kind === 'cul_de_sac'`. */
+  turnaroundRadius?: number;
+}
+
+export interface StreetCulDeSacHint {
+  id: string;
+  position: Vec2;
+  radius: number;
+  /** Approach angle (radians) pointing from the dead-end head back along the street. */
+  approachAngle: number;
+}
+
+export type InteriorRoomKind =
+  | 'main_hall'
+  | 'corridor'
+  | 'nave'
+  | 'transept'
+  | 'sanctuary'
+  | 'cloister'
+  | 'throne_room'
+  | 'council'
+  | 'courtyard'
+  | 'garden'
+  | 'dining'
+  | 'bar'
+  | 'kitchen'
+  | 'guest_room'
+  | 'cellar'
+  | 'reading_rotunda'
+  | 'archive'
+  | 'lecture'
+  | 'gatehouse'
+  | 'armory'
+  | 'barracks'
+  | 'training_yard'
+  | 'market_hall'
+  | 'office'
+  | 'storage'
+  | 'shop_front'
+  | 'workshop'
+  | 'chamber'
+  | 'stairwell'
+  | 'restroom';
+
+export type InteriorFloorMaterial =
+  | 'stone'
+  | 'marble'
+  | 'wood'
+  | 'carpet'
+  | 'tile'
+  | 'garden'
+  | 'dirt'
+  | 'slate';
+
+export type InteriorFurnitureKind =
+  | 'throne'
+  | 'altar'
+  | 'long_table'
+  | 'round_table'
+  | 'bar_counter'
+  | 'fireplace'
+  | 'bed'
+  | 'bookshelf'
+  | 'desk'
+  | 'weapon_rack'
+  | 'crate'
+  | 'barrel'
+  | 'anvil'
+  | 'cauldron'
+  | 'fountain'
+  | 'pillar'
+  | 'pew_row'
+  | 'statue'
+  | 'carpet_runner'
+  | 'bed_infirmary';
+
+export interface InteriorRoomSpec {
+  id: string;
+  name: string;
+  kind: InteriorRoomKind;
+  polygon: Vec2[];
+  floorMaterial: InteriorFloorMaterial;
+  labelPosition?: Vec2;
+  areaSqm?: number;
+  elevationLevel?: number;
+  summary?: string;
+}
+
+export interface InteriorWallSpec {
+  id: string;
+  from: Vec2;
+  to: Vec2;
+  thickness: number;
+  isExterior: boolean;
+}
+
+export interface InteriorOpeningSpec {
+  id: string;
+  kind: 'door' | 'double_door' | 'arch' | 'window';
+  position: Vec2;
+  angle: number;
+  width: number;
+  wallThickness?: number;
+  swingSign?: 1 | -1;
+  fromRoomId?: string;
+  toRoomId?: string;
+}
+
+export interface InteriorStairSpec {
+  id: string;
+  polygon: Vec2[];
+  directionAngle: number;
+  steps: number;
+  label?: string;
+  leadsTo?: 'up' | 'down';
+}
+
+export interface InteriorFurnitureSpec {
+  id: string;
+  kind: InteriorFurnitureKind;
+  position: Vec2;
+  width: number;
+  height: number;
+  angle: number;
+  label?: string;
+  roomId?: string;
+}
+
+export interface InteriorFloorplanSpec {
+  buildingName: string;
+  category: string;
+  floorLabel?: string;
+  envelope: Vec2[];
+  widthMeters: number;
+  heightMeters: number;
+  wallThickness: number;
+  rooms: InteriorRoomSpec[];
+  walls: InteriorWallSpec[];
+  openings: InteriorOpeningSpec[];
+  stairs: InteriorStairSpec[];
+  pillars: Array<{ position: Vec2; radius: number }>;
+  furniture: InteriorFurnitureSpec[];
+}
+
 export interface StreetLayoutScene {
+  urbanPattern?: boolean;
+  morphologySubtype?: CityMorphologySubtype;
+  junctions?: StreetJunctionHint[];
+  culDeSacs?: StreetCulDeSacHint[];
+  interiorPlan?: InteriorFloorplanSpec;
+  airports?: CityAirport[];
+  districtFrame?: {origin:Vec2;zoom:number};
+  /** Render-only land samples from the live atlas scene. */
+  surveyedTerrain?: RenderedBiomeCell[];
+  surveyedRelief?: ReliefGrid;
+  metropolis?: MetroPlan;
+  structure?: CityStructure;
+  cityModel?: CityBlueprintSpec['cityModel'];
+  island?: SkySite & {rim:Vec2[]};
+  eraPreset?: EraPresetId;
+  /** Ground areas reserved before subdividing wards. */
+  precincts?: { id: string; polygon: Vec2[]; entrance: Vec2; purpose: CityLandmarkCategory; frontageLot?: boolean }[];
+  planningWarnings?: string[];
+  urbanBoundary?: Vec2[];
+  stationYards?: { partId?:string; planId?: string; name?:string; approachIds?:string[]; junction?:Vec2; railId?: string; accessId?: string; location?: 'urban' | 'outer'; site: Vec2[]; tracks: Vec2[][]; platforms: Vec2[][]; hall: Vec2[]; forecourt: Vec2[] }[];
+  projection?: 'plan' | 'birdseye';
   settlementKind: SettlementKind;
-  style: 'walled_city' | 'port_city' | 'rural_village';
+  style: (typeof STREET_LAYOUT_STYLES)[number];
   groundTint?: string;
   morphology?: CityMorphology;
   metersPerUnit?: number;
@@ -557,6 +954,8 @@ export type LabelStyleKind =
   | 'annotation';
 
 export interface RenderedLabel {
+  /** Keep a station and the enclosing city eligible for opposite label positions. */
+  stationLabel?:boolean;
   id: string;
   entityId: string;
   layer: 'realms' | 'provinces' | 'regions' | 'settlements' | 'annotations';
@@ -571,7 +970,20 @@ export interface RenderedLabel {
   uppercase?: boolean;
 }
 
+/** Regular height samples in metres. Coarse cells remain addressable by their original IDs. */
+export interface ReliefGrid {
+  nx:number;
+  ny:number;
+  width:number;
+  height:number;
+  heights:number[];
+}
 export interface RenderScene {
+  relief?: ReliefGrid;
+  /** Local urban extent in the same projection as street submaps. */
+  urbanAreas?: {id:string; bands:Vec2[][][]; axes:Vec2[][]; hubs:Vec2[]; streets:Vec2[]}[];
+  /** A source-driven world, with inferred geography and only supplied place names. */
+  reconstructed?: boolean;
   width: number;
   height: number;
   seed: string;
@@ -602,6 +1014,7 @@ export interface RenderScene {
   bathymetry?: RenderedBathymetry;
   elevationContours?: ElevationContourLevel[];
   hasSculptedTerrain?: boolean;
+  surveyedWindow?: boolean;
   boundaryAnchors?: BoundaryAnchor[];
   activeZLayerId?: string;
   streetLayout?: StreetLayoutScene;
@@ -976,6 +1389,12 @@ export interface EntityCounts {
 }
 
 export interface WmsCommandMap {
+  'atlas:load': {archive:Blob;nodeId?:string};
+  'atlas:export': {mode?:'personal'|'share'};
+  'atlas:navigate': {nodeId:string};
+  'atlas:history': {planId:string;direction:'undo'|'redo';expectedRevision?:number};
+  'city:plan': PlanCommand;
+  'aviation:plan': AviationCommand;
   'host:init': {
     locale?: 'zh-CN' | 'en-US';
     theme?: ThemeId;
@@ -987,6 +1406,7 @@ export interface WmsCommandMap {
   };
   'map:generate': {
     seed: string;
+    geography?: CoordinateGeography;
     params?: Partial<GeneratorParams>;
   };
   'map:getDocument': {
@@ -1046,6 +1466,12 @@ export interface WmsCommandMap {
 }
 
 export interface WmsResponseDataMap {
+  'atlas:load': {nodeId:string;mapId:string;revision:number;nodes:string[];history?:'restored'|'empty'|'skipped'};
+  'atlas:export': {archive:Blob;nodeId:string;revision:number;mode?:'personal'|'share'};
+  'atlas:navigate': {nodeId:string;mapId:string;revision:number};
+  'atlas:history': {applied:boolean;revision:number};
+  'city:plan': PlanResponse;
+  'aviation:plan': AviationResponse;
   'host:init': {
     protocolVersion: typeof WMS_PROTOCOL_VERSION;
     schemaVersion: string;

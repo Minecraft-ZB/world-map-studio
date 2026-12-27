@@ -8,6 +8,7 @@
  * while enforcing a strict <300 interactive SVG node budget.
  */
 
+import { plateCaption, plateProjection } from './world/sky';
 import {
   createDefaultLayerVisibility,
   type AnnotationEntity,
@@ -146,6 +147,7 @@ export interface OverlayInteractionState {
   highlightColors?: ReadonlyMap<string, string> | Record<string, string>;
   overlays?: readonly TransientOverlayPin[];
   scaleConfig?: MapScaleConfig;
+  skySites?: readonly SettlementEntity[];
   /** Optional override for total node cap (hard-clamped to <= 295). */
   maxNodes?: number;
   /** Optional active vertical Z-layer kind (defaults to `'surface'`). */
@@ -214,7 +216,7 @@ export interface OverlayAnnotationNode {
   id: string;
   entityId: string;
   kind: AnnotationEntity['kind'];
-  badgeKind: 'pin' | 'label' | 'warning' | 'battle' | 'area' | 'note';
+  badgeKind: ReturnType<typeof resolveAnnotationBadgeKind>;
   text: string;
   worldPosition: Vec2;
   screenPosition: Vec2;
@@ -525,7 +527,7 @@ export function buildInteractiveOverlayModel(
     if (selectedRoute && selectedRoute.waypoints && selectedRoute.waypoints.length >= 2) {
       const waypoints = selectedRoute.waypoints;
       const n = waypoints.length;
-      const isAirLane = selectedRoute.kind === 'air_lane';
+      const isAirLane = selectedRoute.kind === 'air_lane' && selectedRoute.extensions?.['wms.planRef']?.kind !== 'air_lane';
       const airLaneGeom = isAirLane && n === 2 ? buildAirLaneGeometry(waypoints) : null;
       const handleBudget = Math.min(
         remainingBudget,
@@ -660,7 +662,7 @@ export function buildInteractiveOverlayModel(
         // world tier: capitals, major cities, and major airport hubs
         return (
           s.kind === 'capital' ||
-          (s.kind === 'city' && s.importance >= 4) ||
+          ((s.kind === 'city' || s.kind === 'port') && s.importance >= 4) ||
           (s.kind === 'airport' && s.importance >= 3)
         );
       })
@@ -757,6 +759,7 @@ export function buildInteractiveOverlayModel(
 
   // 3. Custom annotations (3-tier LOD filtered: warning/battle in world, plain notes in detail)
   const projectedAnnotationIds = new Set<string>();
+  const smallPlanAreas = new Set<string>();
   if (visibility.annotations && effectiveAnnotations.length > 0 && remainingBudget > 0) {
     const annCap = Math.min(remainingBudget, Math.max(20, Math.floor(budgetCap * 0.18)));
     for (const ann of effectiveAnnotations) {
@@ -779,6 +782,11 @@ export function buildInteractiveOverlayModel(
 
       const screenPosition = worldToScreen(ann.position, viewport);
       const hasPoly = Boolean(ann.polygon && ann.polygon.length >= 3);
+      if (!isBoosted && ann.extensions?.['wms.planRef'] && ann.kind==='area' && ann.polygon) {
+        const polygon = ann.polygon.map(p=>worldToScreen(p,viewport));
+        const extent = (i:number)=>Math.max(...polygon.map(p=>p[i]))-Math.min(...polygon.map(p=>p[i]));
+        if (extent(0)<ann.text.length*12+8 || extent(1)<20) smallPlanAreas.add(ann.id);
+      }
       if (!hasPoly && !isInViewportBounds(screenPosition, viewport, 48)) {
         continue;
       }
@@ -905,7 +913,7 @@ export function buildInteractiveOverlayModel(
     const sourceLabels = isSurface
       ? scene.labels
       : [
-          ...effectiveSettlements.map((s) => ({
+          ...effectiveSettlements.filter(s=>!visibility.terrain||!s.extensions?.['wms.skySite']?.areaKm2).map((s) => ({
             id: `z_lbl_stl_${s.id}`,
             entityId: s.id,
             layer: 'settlements' as const,
@@ -926,7 +934,8 @@ export function buildInteractiveOverlayModel(
               layer: 'annotations' as const,
               text: ann.text,
               position: ann.position,
-              priority: 64,
+              priority: ['station','airport'].includes(String(ann.extensions?.['wms.planRef']?.kind))?85:64,
+              stationLabel: ['station','airport'].includes(String(ann.extensions?.['wms.planRef']?.kind)),
               fontSize: ann.style?.fontSize ?? 12,
               style: 'annotation' as const,
               color: ann.style?.color,
@@ -967,6 +976,7 @@ export function buildInteractiveOverlayModel(
         }
       }
       if (lbl.layer === 'annotations') {
+        if (smallPlanAreas.has(lbl.entityId)) return false;
         if (!visibility.annotations) return false;
         if (effectiveAnnotations.length > 0 && !projectedAnnotationIds.has(lbl.entityId)) {
           return false;
@@ -981,7 +991,20 @@ export function buildInteractiveOverlayModel(
             viewport,
             scaleBarPixelWidth: scaleBar.pixelWidth,
           })
-        : undefined;
+        : [];
+    if(visibility.terrain&&!isStreetOrFloor){
+      const above=isSurface?state.skySites:activeZKind==='sky'?effectiveSettlements:undefined;
+      for(const site of above??[]){
+        const z=viewport.scale;
+        const plate=plateProjection(site,state.scaleConfig,z,isSurface?'surface':'sky');
+        if(!plate)continue;
+        // The label engine works in scaled map coordinates before screen translation.
+        const x=site.position[0]*z,y=site.position[1]*z;
+        const {width,row}=plateCaption(site,plate,z,isSurface?scene.settlements:undefined);
+        hudExclusionBoxes.push([x+plate.left-3,y+plate.top,x+plate.right+3,y+plate.bottom+6],
+          [x-width,y+row-11,x+width,y+row+11]);
+      }
+    }
 
     const laidOut = layoutVisibleLabels(
       filteredSourceLabels,

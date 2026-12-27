@@ -31,6 +31,7 @@ import {
   pointInPolygon,
   polygonArea,
   stripClosingDuplicate,
+  scaleUnitToMeters,
 } from '../geometry';
 import {
   generateRegionName,
@@ -38,20 +39,17 @@ import {
   generateSettlementName,
 } from '../names';
 import {
-  LandRoutePlanarGuard,
   buildAirLaneArc,
   classifyOverlandRoadTier,
-  computeConnectedRailBackboneEdgeKeys,
-  computeHubDepartureAngleRad,
   computePortSeaLanePlan,
   computeRoadLoopQuota,
   findTerrainPath,
-  repairMaterializedRailBackboneConnectivity,
-  splitEdgeViaIntermediateHubs,
-  synthesizeNonCrossingLandPath,
+  planTerrainLinks,
   type PathfindingTerrain,
-  type PlanarOverlandEdgeInput,
 } from '../pathfinding';
+import { normalizedElevationToMeters } from './contoursAndBathymetry';
+import { populateModernWorld } from './metroAreas';
+import { assignRegionalFields } from './regionalAirports';
 import { createPrng, cyrb128 } from '../prng';
 import {
   cellHashUint32,
@@ -111,14 +109,18 @@ export function scatterFeatureSymbols(
     let prob = 0;
     let baseScale = 1.0;
 
-    if (biome === 'mountain' || (biome === 'snow' && aboveSea > 0.6)) {
+    const meters = normalizedElevationToMeters(elevation[i], seaLevel);
+    const ridge = meters >= 1350 &&
+      mesh.cellNeighbors[i].some(j => isLand[j] && normalizedElevationToMeters(elevation[j], seaLevel) >= 1350) &&
+      mesh.cellNeighbors[i].some(j => meters - normalizedElevationToMeters(elevation[j], seaLevel) >= 280);
+    if (ridge) {
       kind =
         aboveSea > 0.88 && params.roughness > 0.65 && uVolcano < 0.08
           ? 'volcano'
           : 'mountain';
       prob = 0.52;
       baseScale = 0.85 + aboveSea * 0.55;
-    } else if (aboveSea > 0.42 && aboveSea <= 0.56) {
+    } else if (meters >= 950 && meters < 1350) {
       kind = 'hill';
       prob = 0.34;
       baseScale = 0.85 + uScale * 0.25;
@@ -146,8 +148,8 @@ export function scatterFeatureSymbols(
 
     if (!kind || uProb >= prob) continue;
 
-    const px = clamp(mesh.points[i * 2] + (uJx * 2 - 1) * jitter, 8, width - 8);
-    const py = clamp(mesh.points[i * 2 + 1] + (uJy * 2 - 1) * jitter, 8, height - 8);
+    const px = ridge ? mesh.points[i * 2] : clamp(mesh.points[i * 2] + (uJx * 2 - 1) * jitter, 8, width - 8);
+    const py = ridge ? mesh.points[i * 2 + 1] : clamp(mesh.points[i * 2 + 1] + (uJy * 2 - 1) * jitter, 8, height - 8);
     candidates[i] = {
       kind,
       position: [px, py],
@@ -448,6 +450,7 @@ export function generateProceduralCivilization(
       r,
       biomes[capCell],
       usedNames,
+      doc.view.eraPreset==='modern',
     );
     const population = townRng.nextInt(55_000, 185_000);
 
@@ -531,6 +534,10 @@ export function generateProceduralCivilization(
         (b === 'grassland' || b === 'farmland' || b === 'temperate_forest' || b === 'savanna');
 
       let score = 1.0;
+      const heightM = normalizedElevationToMeters(elevation[i], seaLevel);
+      if (heightM >= 120 && heightM <= 650) score += 1.7;
+      if (mesh.cellNeighbors[i].some(j => normalizedElevationToMeters(elevation[j], seaLevel) >= 1350 &&
+        dist(mesh.cellCenters[i], mesh.cellCenters[j]) < 28)) score -= 3;
       if (b === 'grassland' || b === 'temperate_forest' || b === 'farmland') score += 2.6;
       else if (b === 'savanna' || b === 'taiga') score += 1.6;
       else if (b === 'tropical_forest') score += 1.0;
@@ -638,7 +645,7 @@ export function generateProceduralCivilization(
 
       settlements.push({
         id: `settle_${settlements.length}`,
-        name: generateSettlementName(nameRng, kind, cultureIdx, biome, usedNames),
+        name: generateSettlementName(nameRng, kind, cultureIdx, biome, usedNames, eraPreset==='modern'),
         kind,
         status,
         position: pos,
@@ -704,8 +711,7 @@ export function generateProceduralCivilization(
     }
   }
 
-  // Modern-era guarantee: raise airport pairing reliability (>= 2 airports on populated modern maps)
-  if (doc.view.eraPreset === 'modern' && settlements.length >= 4) {
+  if (!params.modernExtent && doc.view.eraPreset === 'modern' && settlements.length >= 4) {
     const curAirports = settlements.filter((s) => s.kind === 'airport' && s.status !== 'ruined');
     const desiredMinAirports = Math.min(3, Math.max(2, Math.floor(settlements.length / 5)));
     if (curAirports.length < desiredMinAirports) {
@@ -832,6 +838,8 @@ export function generateProceduralCivilization(
     isShallow: hydro.isShallow,
     biomes: civBiomes,
     seaLevel,
+    metersPerUnit: doc.coordinateSystem.scale.unitsPerLogicalUnit * scaleUnitToMeters(doc.coordinateSystem.scale.units),
+    rivers: hydro.rivers,
     landPolygons: civLandPolys,
     lakePolygons: civLakePolys,
   };
@@ -926,6 +934,13 @@ export function generateProceduralCivilization(
       }
     }
     compCounter += 1;
+  }
+
+  let populated = 0;
+  if (params.modernExtent && doc.view.eraPreset==='modern') {
+    populateModernWorld(settlements,seed);
+    populated = settlements.length;
+    assignRegionalFields(doc,settlements,hydro,cellRealmIds,landComponentByCell);
   }
 
   // Snap existing coastal ports to the authentic coastal rim so sea lanes depart cleanly over water
@@ -1047,540 +1062,22 @@ export function generateProceduralCivilization(
       const cid = mesh.findCell(s.position[0], s.position[1]);
       return cid >= 0 ? landComponentByCell[cid] : -1;
     });
-    const nodeIsCoastalHarbor: boolean[] = activeNodes.map((s) => {
-      const cid = mesh.findCell(s.position[0], s.position[1]);
-      return (
-        cid >= 0 &&
-        isCoastalCell(cid) &&
-        distToNearestCoast(s.position).dist <= 14.5
-      );
-    });
-
-    interface WorldRoadCandidate {
-      u: number;
-      v: number;
-      rawDist: number;
-      weightedDist: number;
-      sameLandmass: boolean;
-    }
-
-    const allPairs: WorldRoadCandidate[] = [];
-    for (let i = 0; i < activeNodes.length; i += 1) {
-      for (let j = i + 1; j < activeNodes.length; j += 1) {
-        const rawDist = dist(activeNodes[i].position, activeNodes[j].position);
-        const sameRealm =
-          Boolean(activeNodes[i].realmId) &&
-          activeNodes[i].realmId === activeNodes[j].realmId;
-        const sameLandmass =
-          nodeLandComp[i] >= 0 && nodeLandComp[i] === nodeLandComp[j];
-
-        let weightMult = 1.0;
-        if (sameRealm) weightMult *= 0.84;
-        if (!sameLandmass) {
-          weightMult *= 1.52;
-          // Strongly prefer coastal harbor-to-harbor sea crossings over inland island settlements
-          if (nodeIsCoastalHarbor[i] && nodeIsCoastalHarbor[j]) {
-            weightMult *= 0.58;
-          } else if (!nodeIsCoastalHarbor[i] || !nodeIsCoastalHarbor[j]) {
-            weightMult *= 2.8;
-          }
-        }
-
-        allPairs.push({
-          u: i,
-          v: j,
-          rawDist,
-          weightedDist: rawDist * weightMult,
-          sameLandmass,
-        });
-      }
-    }
-
-    allPairs.sort(
-      (a, b) =>
-        a.weightedDist - b.weightedDist ||
-        a.rawDist - b.rawDist ||
-        a.u - b.u ||
-        a.v - b.v,
-    );
-
-    // Kruskal's MST across ALL non-ruin settlements
-    const dsuParent = new Int32Array(activeNodes.length);
-    const dsuRank = new Uint8Array(activeNodes.length);
-    for (let i = 0; i < activeNodes.length; i += 1) dsuParent[i] = i;
-    const dsuFind = (x: number): number => {
-      let r = x;
-      while (dsuParent[r] !== r) r = dsuParent[r];
-      let c = x;
-      while (c !== r) {
-        const nxt = dsuParent[c];
-        dsuParent[c] = r;
-        c = nxt;
-      }
-      return r;
-    };
-    const dsuUnion = (a: number, b: number): boolean => {
-      const ra = dsuFind(a);
-      const rb = dsuFind(b);
-      if (ra === rb) return false;
-      if (dsuRank[ra] < dsuRank[rb]) dsuParent[ra] = rb;
-      else if (dsuRank[ra] > dsuRank[rb]) dsuParent[rb] = ra;
-      else {
-        dsuParent[rb] = ra;
-        dsuRank[ra] += 1;
-      }
-      return true;
-    };
-
-    const mstEdges: WorldRoadCandidate[] = [];
-    const selectedPairKeys = new Set<string>();
-    const plannedChordGuard = new LandRoutePlanarGuard();
-    const incidentLandNeighbors = new Map<number, Set<number>>();
-    const HUB_FAN_GUARD_RAD = (13.5 * Math.PI) / 180;
-
-    const addIncidentLand = (a: number, b: number): void => {
-      let sa = incidentLandNeighbors.get(a);
-      if (!sa) {
-        sa = new Set<number>();
-        incidentLandNeighbors.set(a, sa);
-      }
-      sa.add(b);
-      let sb = incidentLandNeighbors.get(b);
-      if (!sb) {
-        sb = new Set<number>();
-        incidentLandNeighbors.set(b, sb);
-      }
-      sb.add(a);
-    };
-
-    const hasNarrowHubFanConflict = (a: number, b: number): boolean => {
-      const checkEnd = (hub: number, other: number): boolean => {
-        const nbs = incidentLandNeighbors.get(hub);
-        if (!nbs || nbs.size === 0) return false;
-        const pHub = activeNodes[hub].position;
-        const pOther = activeNodes[other].position;
-        for (const w of nbs) {
-          if (w === other || nodeLandComp[w] !== nodeLandComp[hub]) continue;
-          if (computeHubDepartureAngleRad(pHub, pOther, activeNodes[w].position) < HUB_FAN_GUARD_RAD) {
-            return true;
-          }
-        }
-        return false;
-      };
-      return checkEnd(a, b) || checkEnd(b, a);
-    };
-
-    // Pass 1: Kruskal MST with strict Intermediate Hub Splitting (< 15° cone),
-    // planar crossing guard, AND < 13.5° Hub Departure-Angle Fan Guard
-    for (let i = 0; i < allPairs.length; i += 1) {
-      const edge = allPairs[i];
-      if (dsuFind(edge.u) === dsuFind(edge.v)) continue;
-
-      if (!edge.sameLandmass) {
-        dsuUnion(edge.u, edge.v);
-        const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-        if (!selectedPairKeys.has(pk)) {
-          selectedPairKeys.add(pk);
-          mstEdges.push(edge);
-        }
-        continue;
-      }
-
-      const subPairs = splitEdgeViaIntermediateHubs(
-        edge.u,
-        edge.v,
-        activeNodes,
-        nodeLandComp,
-        true,
-      );
-      for (let s = 0; s < subPairs.length; s += 1) {
-        const [a, b] = subPairs[s];
-        const pk = pairKey(activeNodes[a].id, activeNodes[b].id);
-        if (selectedPairKeys.has(pk)) {
-          dsuUnion(a, b);
-          continue;
-        }
-        if (hasNarrowHubFanConflict(a, b)) continue;
-        if (
-          plannedChordGuard.chordCrossesAny(
-            activeNodes[a].position,
-            activeNodes[b].position,
-          )
-        ) {
-          continue;
-        }
-        selectedPairKeys.add(pk);
-        dsuUnion(a, b);
-        plannedChordGuard.addChord(
-          activeNodes[a].position,
-          activeNodes[b].position,
-        );
-        addIncidentLand(a, b);
-        const subRaw = dist(activeNodes[a].position, activeNodes[b].position);
-        mstEdges.push({
-          u: a,
-          v: b,
-          rawDist: subRaw,
-          weightedDist: subRaw,
-          sameLandmass: true,
-        });
-      }
-    }
-
-    // Pass 2 (Safety Net): connect any remaining disconnected same-landmass components
-    for (let i = 0; i < allPairs.length; i += 1) {
-      const edge = allPairs[i];
-      if (!edge.sameLandmass || dsuFind(edge.u) === dsuFind(edge.v)) continue;
-      const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-      if (selectedPairKeys.has(pk)) {
-        dsuUnion(edge.u, edge.v);
-        continue;
-      }
-      if (
-        plannedChordGuard.chordCrossesAny(
-          activeNodes[edge.u].position,
-          activeNodes[edge.v].position,
-        )
-      ) {
-        continue;
-      }
-      selectedPairKeys.add(pk);
-      dsuUnion(edge.u, edge.v);
-      mstEdges.push(edge);
-      plannedChordGuard.addChord(
-        activeNodes[edge.u].position,
-        activeNodes[edge.v].position,
-      );
-      addIncidentLand(edge.u, edge.v);
-    }
-
-    // Pass 3 (Last-resort connectivity): guarantee zero isolated settlements even on tight peninsulas
-    for (let i = 0; i < allPairs.length; i += 1) {
-      const edge = allPairs[i];
-      if (!edge.sameLandmass || dsuFind(edge.u) === dsuFind(edge.v)) continue;
-      const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-      if (!selectedPairKeys.has(pk)) {
-        selectedPairKeys.add(pk);
-        dsuUnion(edge.u, edge.v);
-        mstEdges.push(edge);
-        plannedChordGuard.addChord(
-          activeNodes[edge.u].position,
-          activeNodes[edge.v].position,
-        );
-        addIncidentLand(edge.u, edge.v);
-      }
-    }
-
-    const crossesAnySelectedLand = (u: number, v: number): boolean =>
-      plannedChordGuard.chordCrossesAny(
-        activeNodes[u].position,
-        activeNodes[v].position,
-      );
-
-    const passesEmptyCircle = (
-      edge: WorldRoadCandidate,
-      radiusSqFactor: number,
-    ): boolean => {
-      const pu = activeNodes[edge.u].position;
-      const pv = activeNodes[edge.v].position;
-      const mx = (pu[0] + pv[0]) * 0.5;
-      const my = (pu[1] + pv[1]) * 0.5;
-      const rSq = edge.rawDist * 0.5 * (edge.rawDist * 0.5) * radiusSqFactor;
-      for (let k = 0; k < activeNodes.length; k += 1) {
-        if (k === edge.u || k === edge.v) continue;
-        const pw = activeNodes[k].position;
-        const dx = pw[0] - mx;
-        const dy = pw[1] - my;
-        if (dx * dx + dy * dy < rSq) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    // Planar-clean Gabriel regional loops scaled by roadDensity (ZERO strict X-crossings & ZERO < 12° parallel rays!)
-    const loopQuota = computeRoadLoopQuota(activeNodes.length, roadDensity);
-    const maxLoopDist =
-      Math.min(mesh.width, mesh.height) *
-      (roadDensity === 'dense' ? 0.6 : roadDensity === 'standard' ? 0.54 : 0.46);
-    const loopEdges: WorldRoadCandidate[] = [];
-
-    if (loopQuota > 0 && activeNodes.length >= 3) {
-      for (let i = 0; i < allPairs.length && loopEdges.length < loopQuota; i += 1) {
-        const edge = allPairs[i];
-        if (!edge.sameLandmass || edge.rawDist > maxLoopDist) continue;
-        const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-        if (selectedPairKeys.has(pk)) continue;
-        if (!passesEmptyCircle(edge, 0.999)) continue;
-        if (crossesAnySelectedLand(edge.u, edge.v)) continue;
-        if (hasNarrowHubFanConflict(edge.u, edge.v)) continue;
-
-        selectedPairKeys.add(pk);
-        plannedChordGuard.addChord(
-          activeNodes[edge.u].position,
-          activeNodes[edge.v].position,
-        );
-        addIncidentLand(edge.u, edge.v);
-        loopEdges.push(edge);
-      }
-
-      // Secondary nearby trade/cross-border links in `'dense'` when strict Gabriel pool runs short
-      if (roadDensity === 'dense' && loopEdges.length < loopQuota) {
-        const secondaryMaxDist = Math.min(mesh.width, mesh.height) * 0.52;
-        const secondaryCandidates: Array<{ edge: WorldRoadCandidate; score: number }> = [];
-        for (let i = 0; i < allPairs.length; i += 1) {
-          const edge = allPairs[i];
-          if (!edge.sameLandmass || edge.rawDist > secondaryMaxDist) continue;
-          const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-          if (selectedPairKeys.has(pk)) continue;
-          if (!passesEmptyCircle(edge, 0.52)) continue;
-          const isCrossBorder =
-            activeNodes[edge.u].realmId !== activeNodes[edge.v].realmId;
-          secondaryCandidates.push({
-            edge,
-            score: edge.rawDist * (isCrossBorder ? 0.88 : 1.0),
-          });
-        }
-        secondaryCandidates.sort(
-          (a, b) =>
-            a.score - b.score ||
-            a.edge.rawDist - b.edge.rawDist ||
-            a.edge.u - b.edge.u ||
-            a.edge.v - b.edge.v,
-        );
-        for (
-          let i = 0;
-          i < secondaryCandidates.length && loopEdges.length < loopQuota;
-          i += 1
-        ) {
-          const { edge } = secondaryCandidates[i];
-          const pk = pairKey(activeNodes[edge.u].id, activeNodes[edge.v].id);
-          if (selectedPairKeys.has(pk)) continue;
-          if (crossesAnySelectedLand(edge.u, edge.v)) continue;
-          if (hasNarrowHubFanConflict(edge.u, edge.v)) continue;
-
-          selectedPairKeys.add(pk);
-          plannedChordGuard.addChord(
-            activeNodes[edge.u].position,
-            activeNodes[edge.v].position,
-          );
-          addIncidentLand(edge.u, edge.v);
-          loopEdges.push(edge);
-        }
-      }
-    }
-
-    // Connected Capital-Core National Railway Backbone Network ONLY in steam/modern/mixed eras
-    // (pure / default 'fantasy' worlds MUST emit strictly 0 railways!)
-    const activeEraPreset = doc.view.eraPreset ?? 'fantasy';
-    const allowOverworldRailways =
-      activeEraPreset === 'steam' ||
-      activeEraPreset === 'modern' ||
-      activeEraPreset === 'mixed';
-
-    const railPairKey = (a: string, b: string): string =>
-      a < b ? `${a}::${b}` : `${b}::${a}`;
-
-    const railBackboneKeys = allowOverworldRailways
-      ? computeConnectedRailBackboneEdgeKeys(
-          activeNodes,
-          nodeLandComp,
-          [
-            ...mstEdges
-              .filter((e) => e.sameLandmass)
-              .map((e): PlanarOverlandEdgeInput => ({ u: e.u, v: e.v })),
-            ...loopEdges
-              .filter((e) => e.sameLandmass)
-              .map((e): PlanarOverlandEdgeInput => ({ u: e.u, v: e.v })),
-          ],
-          terrainForPath,
-          true,
-          { maxRingLoops: 2 },
-        )
-      : new Set<string>();
-
-    const overlandDegreeById = new Map<string, number>();
-    for (const [nIdx, nbs] of incidentLandNeighbors.entries()) {
-      overlandDegreeById.set(activeNodes[nIdx].id, nbs.size);
-    }
-
-    // Full-polyline segment-by-segment anti-crossing guard for procedural road network
-    const routeGuard = new LandRoutePlanarGuard();
-    const activeNodePositions = activeNodes.map((nd) => nd.position);
-
-    interface PlannedProceduralRoute {
-      edge: WorldRoadCandidate;
-      isMst: boolean;
-      wantRail: boolean;
-      origIdx: number;
-    }
-
-    const plannedList: PlannedProceduralRoute[] = [
-      ...mstEdges.map((edge, idx) => ({
-        edge,
-        isMst: true,
-        wantRail:
-          edge.sameLandmass &&
-          railBackboneKeys.has(railPairKey(activeNodes[edge.u].id, activeNodes[edge.v].id)),
-        origIdx: idx,
-      })),
-      ...loopEdges.map((edge, idx) => ({
-        edge,
-        isMst: false,
-        wantRail:
-          edge.sameLandmass &&
-          railBackboneKeys.has(railPairKey(activeNodes[edge.u].id, activeNodes[edge.v].id)),
-        origIdx: mstEdges.length + idx,
-      })),
-    ];
-
-    // Materialize railways FIRST (seeding valley trunks for 0.28x discount), then MST edges, then road loops
-    plannedList.sort((a, b) => {
-      const rank = (it: PlannedProceduralRoute): number =>
-        it.wantRail ? 0 : it.isMst ? 1 : 2;
-      return rank(a) - rank(b) || a.origIdx - b.origIdx;
-    });
-
-    for (let idx = 0; idx < plannedList.length; idx += 1) {
-      const { edge, isMst, wantRail } = plannedList[idx];
-      const from = activeNodes[edge.u];
-      const to = activeNodes[edge.v];
-      const key = pairKey(from.id, to.id);
-      if (routePairs.has(key)) continue;
-
-      if (!edge.sameLandmass) {
-        // Strict water-only sea lane: findTerrainPath already runs pullbackAndValidateSeaLane!
-        const seaPath = findTerrainPath(
-          terrainForPath,
-          from.position,
-          to.position,
-          'sea_lane',
-          { allowFallback: false },
-        );
-        if (seaPath && seaPath.length >= 2) {
-          routePairs.add(key);
-          routeGuard.addRoute({
-            fromId: from.id,
-            toId: to.id,
-            startPos: from.position,
-            endPos: to.position,
-            waypoints: seaPath,
-            kind: 'sea_lane',
-          });
-          routes.push({
-            id: `route_${routes.length}`,
-            name: generateRouteName('sea_lane', from.name, to.name, routes.length + 1),
-            kind: 'sea_lane',
-            status: 'active',
-            fromId: from.id,
-            toId: to.id,
-            waypoints: seaPath,
-            source: 'generated',
-          });
-        }
-        continue;
-      }
-
-      let kind: RouteEntity['kind'] = wantRail ? 'railway' : 'road';
-      const pairHash = (edge.u * 73856093) ^ (edge.v * 19349663);
-      let waypoints = synthesizeNonCrossingLandPath(
-        terrainForPath,
-        true,
-        routeGuard,
-        from.id,
-        to.id,
-        from.position,
-        to.position,
-        kind,
-        mesh.width,
-        mesh.height,
-        pairHash,
-        { allowWaterFallback: false, settlementPositions: activeNodePositions },
-      );
-
-      if ((!waypoints || waypoints.length < 2) && wantRail) {
-        kind = 'road';
-        waypoints = synthesizeNonCrossingLandPath(
-          terrainForPath,
-          true,
-          routeGuard,
-          from.id,
-          to.id,
-          from.position,
-          to.position,
-          'road',
-          mesh.width,
-          mesh.height,
-          pairHash,
-          { allowWaterFallback: false, settlementPositions: activeNodePositions },
-        );
-      }
-
-      if ((!waypoints || waypoints.length < 2) && isMst) {
-        const seaPath = findTerrainPath(
-          terrainForPath,
-          from.position,
-          to.position,
-          'sea_lane',
-          { allowFallback: false },
-        );
-        if (seaPath && seaPath.length >= 2) {
-          kind = 'sea_lane';
-          waypoints = seaPath;
-        }
-      }
-
-      if (!waypoints || waypoints.length < 2) continue;
-      if (
-        !isMst &&
-        !wantRail &&
-        routeGuard.isParallelDuplicate(waypoints, kind, from.position, to.position)
-      ) {
-        continue;
-      }
-
-      routePairs.add(key);
-      routeGuard.addRoute({
-        fromId: from.id,
-        toId: to.id,
-        startPos: from.position,
-        endPos: to.position,
-        waypoints,
-        kind,
-      });
-
-      const roadTier =
-        kind === 'road'
-          ? classifyOverlandRoadTier(from, to, overlandDegreeById)
-          : undefined;
-
+    const railEnabled = doc.view.eraPreset === 'steam' || doc.view.eraPreset === 'modern' || doc.view.eraPreset === 'mixed';
+    const links = planTerrainLinks(terrainForPath, activeNodes, railEnabled, computeRoadLoopQuota(activeNodes.length, roadDensity));
+    for (const link of links) {
+      const from = activeNodes[link.u], to = activeNodes[link.v];
+      const kind = link.rail ? 'railway' : 'road';
+      routePairs.add(pairKey(from.id, to.id));
       routes.push({
         id: `route_${routes.length}`,
         name: generateRouteName(kind, from.name, to.name, routes.length + 1),
-        kind,
-        status: 'active',
-        fromId: from.id,
-        toId: to.id,
-        waypoints,
-        source: 'generated',
-        ...(roadTier !== undefined ? { extensions: { 'wms.routing': { roadTier } } } : {}),
+        kind, status: 'active', source: 'generated',
+        fromId: from.id, toId: to.id, waypoints: link.terrainPoints,
+        ...(!link.rail ? { extensions: { 'wms.routing': { roadTier: classifyOverlandRoadTier(from, to) } } } : {}),
       });
     }
 
-    // Post-materialization Shift-Left rail backbone connectivity guarantee:
-    // Ensures 1 connected rail component per overland-connected landmass + 100% capital/city rail access
-    if (allowOverworldRailways && routes.length > 0) {
-      repairMaterializedRailBackboneConnectivity(
-        activeNodes,
-        nodeLandComp,
-        routes,
-        [],
-        true,
-      );
-    }
-
-    // In 'modern' / 'mixed' era, connect airports via clean great-circle air lanes (high pairing rate)
-    if (doc.view.eraPreset === 'modern' || doc.view.eraPreset === 'mixed') {
+    if (!params.modernExtent && (doc.view.eraPreset === 'modern' || doc.view.eraPreset === 'mixed')) {
       const airports = activeNodes.filter((s) => s.kind === 'airport');
       if (airports.length >= 2) {
         const airEdges: Array<{ a: SettlementEntity; b: SettlementEntity; d: number }> = [];
@@ -1636,13 +1133,16 @@ export function generateProceduralCivilization(
       const maxSpan = Math.max(mesh.width, mesh.height);
       const maxSeaDist =
         maxSpan * (roadDensity === 'dense' ? 0.78 : roadDensity === 'standard' ? 0.68 : 0.58);
+      // A one-port island has no alternative to a ferry. Serve it before
+      // spending the shipping quota on extra connections between larger islands.
+      const islandPorts = new Set(portIndices.filter(i => !links.some(l => l.u === i || l.v === i)));
       const portPairs: Array<{ u: number; v: number; d: number; crossSea: boolean }> = [];
       for (let a = 0; a < portIndices.length; a += 1) {
         for (let b = a + 1; b < portIndices.length; b += 1) {
           const u = portIndices[a];
           const v = portIndices[b];
           const d = dist(activeNodes[u].position, activeNodes[v].position);
-          if (d <= maxSeaDist) {
+          if (d <= maxSeaDist || islandPorts.has(u) || islandPorts.has(v)) {
             const crossSea =
               nodeLandComp[u] < 0 || nodeLandComp[u] !== nodeLandComp[v];
             portPairs.push({ u, v, d, crossSea });
@@ -1651,6 +1151,8 @@ export function generateProceduralCivilization(
       }
       portPairs.sort(
         (a, b) =>
+          Number(islandPorts.has(b.u) || islandPorts.has(b.v)) -
+          Number(islandPorts.has(a.u) || islandPorts.has(a.v)) ||
           Number(b.crossSea) - Number(a.crossSea) ||
           a.d - b.d ||
           a.u - b.u ||
@@ -1703,6 +1205,11 @@ export function generateProceduralCivilization(
 
   // 4. Natural geographic regions
   const regions = extractProceduralRegions(hydro, seed);
+  // Harbours and any unused airfield seeds converted to towns also need
+  // population estimates before the final transport demand pass.
+  if (params.modernExtent) {
+    populateModernWorld(settlements.filter((s, i) => i >= populated || s.kind === 'town'), seed);
+  }
 
   return { settlements, routes, regions };
 }

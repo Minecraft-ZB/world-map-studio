@@ -28,6 +28,7 @@ import {
 import { computeTreeCanopySilhouette } from './geometry/featureGeometry';
 import { resolveStreetZoomLod } from './geometry/lod';
 import { pointInRing } from './geometry/ringMath';
+import { canvasBrush, drawRailYards, drawTownHouses } from './engraving';
 import { computeRoofTileHatchSegments, derivePitchedRoofColors } from './geometry/roofGeometry';
 import {
   CANVAS_PATH_CHUNK,
@@ -298,7 +299,13 @@ export function renderCityBuildingsAndPropsPass(pass: StreetCanvasPassContext): 
   //    - LOD 3 (`zoom >= 3.20` to `24.0`): Full crisp deep-eave craft — dual-slope & 4-slope hipped pitched roofs,
   //      deeper eave-overhang cast + soft contact shadows, hand-drawn ink micro-jitter, tile hatching & doorways!
   const preparedBuildings = getPreparedStreetBuildings(layout);
-  if (preparedBuildings.buildings.length > 0) {
+  const bird = layout.projection==='birdseye' && !isUnderworld && !theme.isDark && theme.id !== 'tracing-overlay';
+  if (bird) {
+    ctx.save();
+    ctx.lineJoin='round';
+    drawTownHouses(canvasBrush(ctx),layout,viewportScale,options.clipBounds);
+    ctx.restore();
+  } else if (preparedBuildings.buildings.length > 0) {
     const clip = options.clipBounds;
     const pad = 6 * unitScale + 2;
     const cMinX = clip ? clip[0] - pad : -Infinity;
@@ -1168,6 +1175,7 @@ export function renderCityBuildingsAndPropsPass(pass: StreetCanvasPassContext): 
     ctx.restore();
   }
 
+  drawRailYards(canvasBrush(ctx),layout,bird);
   // 6c. Restrained warm market stall awnings (`marketStalls`)
   if (layout.marketStalls && layout.marketStalls.length > 0) {
     drawMarketStallsCanvas(

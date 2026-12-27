@@ -166,6 +166,28 @@ export function truncatePolylineAtQuayOrWater(
   return { points: out, hitQuay: false, hitWater: false };
 }
 
+/** Grow from a gate or a pier up to a transverse street that is already there.
+ * Measure along the actual shore, including coasts running diagonally across the map. */
+export function joinHarborStreet(from:Vec2, network:StreetSegment[], fallback:Vec2): Vec2 {
+  let best=fallback, cost=Infinity;
+  for (const st of network) {
+    if (st.kind!=='arterial' || !/^st-(harbor-terrace|art-in-|port-fan-)/.test(st.id) || st.id.includes('railway')) continue;
+    for(let i=1;i<st.points.length;i++) {
+      const a=st.points[i-1],b=st.points[i],dx=b[0]-a[0],dy=b[1]-a[1],length=dist(a,b);
+      if(length<1) continue;
+      const t=clamp(((from[0]-a[0])*dx+(from[1]-a[1])*dy)/(length*length),0,1);
+      const q=roundPt([a[0]+dx*t,a[1]+dy*t]);
+      const d=dist(q,from);
+      if(d<40 || (!st.id.includes('terrace') && dist(q,st.points[0])<55)) continue;
+      const sine=Math.abs((from[0]-q[0])*dy-(from[1]-q[1])*dx)/(d*length);
+      if(sine<0.45 && !st.id.includes('terrace')) continue;
+      const merit=d*(1+1.3*(1-sine)) + (st.id.startsWith('st-port-') ? 35:0);
+      if(merit<cost) { cost=merit; best=q; }
+    }
+  }
+  return best;
+}
+
 export function buildArterialsAndExternalRoads(
   width: number,
   height: number,
@@ -180,6 +202,9 @@ export function buildArterialsAndExternalRoads(
   const mpu = config.metersPerUnit;
   const orthogonal = config.morphology === 'imperial_grid';
   const STUB = 16;
+  // Keep the fixed avenues of authored layouts. Procedural and surveyed
+  // harbours instead follow their coastline and existing junctions.
+  const coastalGrowth = !config.blueprint || Boolean(config.blueprint.spatialPlan);
 
   // 1. Continuous waterfront / riverbank quay streets (trim branch-canal quays strictly inside outerWall so 0 stub pokes into farmland!)
   const outerForQuay = walls[0] ? buildPolyCache(stripClosingDuplicate(walls[0].outerRing)) : null;
@@ -248,6 +273,20 @@ export function buildArterialsAndExternalRoads(
       harborMidW = roundPt([coreCenter[0] - 24, spineY - 2]);
       harborMidE = roundPt([coreCenter[0] + 24, spineY - 3]);
     }
+    // Leave room to distribute arrivals and avoid a star of long, thin wedges.
+    if (coastalGrowth && outerForQuay) {
+      const move=(p:Vec2,q:Vec2) => {
+        const d=dist(p,q);
+        for(let step=Math.min(width,height)*0.2;step>5;step-=16) {
+          const v=roundPt([p[0]+(p[0]-q[0])*step/d,p[1]+(p[1]-q[1])*step/d]);
+          if(pointInPolyCache(...v,outerForQuay) && minDistToOpenRing(...v,outerForQuay.open)>38 &&
+            !pointInAnyWater(...v,water.waterCaches,22)) return v;
+        }
+        return p;
+      };
+      harborHubW=move(harborHubW,harborMidW);
+      harborHubE=move(harborHubE,harborMidE);
+    }
     const spinePts = chaikinSmoothOpen([harborHubW, harborMidW, harborMidE, harborHubE], 1).map(roundPt);
     if (!spinePts.some((p) => pointInAnyWater(p[0], p[1], water.waterCaches, 12))) {
       streets.push({
@@ -302,9 +341,28 @@ export function buildArterialsAndExternalRoads(
       );
     }
 
-    for (const gate of outerWall.gates) {
+    const incoming = outerWall.gates;
+    const limit = config.blueprint?.spatialPlan?.publicGates;
+    if (limit && !orthogonal && incoming.length > limit) {
+      // Merge approaches at the authorised entrances. Railheads stay on the outer apron.
+      const choices=incoming.filter(g=>g.kind==='gate');
+      const chosen: typeof choices=[];
+      for(let k=0;k<limit && choices.length;k++){
+        const angle=-Math.PI/2+k*2*Math.PI/limit;
+        const merit=(p:Vec2)=>(p[0]-ringCenter[0])*Math.cos(angle)+(p[1]-ringCenter[1])*Math.sin(angle);
+        choices.sort((a,b)=>merit(b.position)-merit(a.position));
+        chosen.push(choices.shift()!);
+      }
+      if (chosen.length) {
+        outerWall.gates=chosen;
+        outerWall.gateLimit=limit;
+      }
+    }
+    for (const gate of incoming) {
       const { out, inn } = gateNormals(gate, ringCenter, orthogonal);
-      const gPt = roundPt(gate.position);
+      const terminus = !outerWall.gates.includes(gate);
+      if (terminus && !gate.anchorId) continue;
+      const gPt = terminus ? roundPt([gate.position[0]+out[0]*17,gate.position[1]+out[1]*17]) : roundPt(gate.position);
       const matchedAnchor = gate.anchorId ? anchors.find((a) => a.id === gate.anchorId) : undefined;
 
       // External road / rail: straight perpendicular stub out of the gate, then toward the edge
@@ -372,6 +430,7 @@ export function buildArterialsAndExternalRoads(
                 if (!firstWet || !lastWet) return;
                 wf.bridges = wf.bridges ?? [];
                 wf.bridges.push({
+                  railId:'st-rail-ext-'+gate.id,
                   position: [r2((firstWet[0] + lastWet[0]) * 0.5), r2((firstWet[1] + lastWet[1]) * 0.5)],
                   angle: r2(rAngle),
                   width: 7.4,
@@ -417,6 +476,7 @@ export function buildArterialsAndExternalRoads(
         }
       }
 
+      if (terminus) continue;
       // Inward arterial: perpendicular stub into the city, then curving toward the hub
       const stubIn: Vec2 = roundPt([gPt[0] + inn[0] * STUB, gPt[1] + inn[1] * STUB]);
       if (orthogonal) {
@@ -452,9 +512,9 @@ export function buildArterialsAndExternalRoads(
       // Route each inward arterial cleanly to a staggered T/Y junction or polygonal forecourt corner (0 circular roundabouts, 0 5+ ray star hubs!)
       let targetPt: Vec2;
       if (water.harborPoly && harborHubW && harborHubE && harborMidW && harborMidE) {
-        if (gPt[0] < coreCenter[0] - 90) targetPt = harborHubW;
-        else if (gPt[0] > coreCenter[0] + 90) targetPt = harborHubE;
-        else targetPt = gPt[0] <= coreCenter[0] ? harborMidW : harborMidE;
+        targetPt=gPt[0]<coreCenter[0]-90 ? harborHubW : gPt[0]>coreCenter[0]+90 ? harborHubE :
+          gPt[0]<=coreCenter[0] ? harborMidW : harborMidE;
+        if(coastalGrowth) targetPt=joinHarborStreet(stubIn,streets,targetPt);
       } else {
         let bestIdx = 0;
         let bestCost = Infinity;
@@ -799,7 +859,7 @@ export function buildArterialsAndExternalRoads(
       ];
       let start: Vec2;
       if (starts[fi]) {
-        start = starts[fi];
+        start = coastalGrowth ? joinHarborStreet(quayTarget,streets,starts[fi]) : starts[fi];
       } else if (isObliqueCoast) {
         start = [
           clamp(quayTarget[0] - seaDir[0] * 320, 40, width - 40),

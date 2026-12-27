@@ -1,3 +1,5 @@
+import { renderUrbanAreas } from './metro';
+import { drawIslands } from './sky';
 /**
  * World Map Studio — World Canvas Renderer — Full One-Shot Headless & Export Scene Pipeline (`renderSceneToContext`)
  *
@@ -166,9 +168,12 @@ export function renderSceneToContext(
         disableLodFiltering: true,
       });
     }
+    if(activeZKind==='sky'&&visibility.terrain)
+      drawIslands(ctx,options.activeZLayer?.settlements??[],options.scaleConfig,options.viewport.scale);
     if (options.renderInteractiveOnCanvas) {
       if (visibility.settlements && !scene.streetLayout) {
         for (const s of options.activeZLayer?.settlements ?? []) {
+          if(visibility.terrain&&s.extensions?.['wms.skySite']?.areaKm2)continue;
           drawSettlementIcon(ctx, s, theme, scaleComp);
         }
       }
@@ -177,7 +182,7 @@ export function renderSceneToContext(
       }
     }
     const floorAnchorsCtx = filterStreetLayoutBoundaryAnchors(
-      scene.boundaryAnchors,
+      scene.surveyedWindow ? [] : scene.boundaryAnchors,
       scene.streetLayout,
       scene.width,
       scene.height,
@@ -243,7 +248,7 @@ export function renderSceneToContext(
     if (scene.boundaryAnchors && scene.boundaryAnchors.length > 0) {
       drawBoundaryAnchors(
         ctx,
-        scene.boundaryAnchors,
+        scene.surveyedWindow ? [] : scene.boundaryAnchors,
         scene.width,
         scene.height,
         theme,
@@ -429,6 +434,7 @@ export function renderSceneToContext(
         },
       );
     }
+    if(visibility.settlements)renderUrbanAreas(ctx,scene);
     renderWaterAndCoastlinesToContext(ctx, scene, theme, visibility, scaleComp, {
       drawCoastlines: !scene.streetLayout && (!hasBackdrop || Boolean(scene.hasSculptedTerrain)),
     });
@@ -492,8 +498,10 @@ export function renderSceneToContext(
     });
   }
 
+  if(!scene.streetLayout&&visibility.terrain&&options.skySites?.length)
+    drawIslands(ctx,options.skySites,options.scaleConfig,options.viewport.scale);
   const ctxSurfaceAnchors = filterStreetLayoutBoundaryAnchors(
-    scene.boundaryAnchors,
+    scene.surveyedWindow ? [] : scene.boundaryAnchors,
     scene.streetLayout,
     scene.width,
     scene.height,

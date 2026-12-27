@@ -108,7 +108,15 @@ export interface WorldMapClient {
   generate(
     seed: string,
     params?: Partial<GeneratorParams>,
+    geography?: WmsCommandMap['map:generate']['geography'],
   ): Promise<WmsResponseDataMap['map:generate']>;
+  /** Reserve sites and corridors and regenerate only the affected neighbourhoods. */
+  planCity(request: WmsCommandMap['city:plan']): Promise<WmsResponseDataMap['city:plan']>;
+  planAviation(request: WmsCommandMap['aviation:plan']): Promise<WmsResponseDataMap['aviation:plan']>;
+  loadAtlas(archive:Blob,nodeId?:string):Promise<WmsResponseDataMap['atlas:load']>;
+  exportAtlas(request?:WmsCommandMap['atlas:export']):Promise<WmsResponseDataMap['atlas:export']>;
+  navigateAtlas(nodeId:string):Promise<WmsResponseDataMap['atlas:navigate']>;
+  planHistory(request:WmsCommandMap['atlas:history']):Promise<WmsResponseDataMap['atlas:history']>;
   /** Retrieves the current map document as an object or canonical JSON string. */
   getDocument(format?: 'object' | 'json'): Promise<WmsResponseDataMap['map:getDocument']>;
 
@@ -579,8 +587,19 @@ export function createWorldMapClient(options: CreateWorldMapClientOptions): Worl
     ready,
     init: (initOptions = {}) => sendCommand('host:init', initOptions),
     loadDocument: (document) => sendCommand('map:load', { document }),
-    generate: (seed, params) =>
-      sendCommand('map:generate', params ? { seed, params } : { seed }),
+    generate: (seed, params, geography) =>
+      sendCommand('map:generate', { seed, ...(params && { params }), ...(geography && { geography }) }),
+    planCity: (request) => sendCommand('city:plan',request),
+    planAviation: (request) => sendCommand('aviation:plan',request),
+    loadAtlas: (archive,nodeId) => sendCommand('atlas:load',{archive,nodeId}),
+    exportAtlas: async (request = {}) => {
+      const result = await sendCommand('atlas:export',request);
+      if (request.mode === 'share' && result.mode !== 'share')
+        throw new Error('对端未确认清理历史，已停止分享。');
+      return result;
+    },
+    navigateAtlas: nodeId => sendCommand('atlas:navigate',{nodeId}),
+    planHistory: request => sendCommand('atlas:history',request),
     getDocument: (format) =>
       sendCommand('map:getDocument', format ? { format } : {}),
     focusEntity: (params) => sendCommand('view:focusEntity', params),

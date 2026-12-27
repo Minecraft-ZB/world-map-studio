@@ -89,8 +89,8 @@ function buildOrganicLakePolygon(center: Vec2, radius: number, seed: number): Ve
   const rot = (((seed * 1.61803398875) % 1) + 1) % 1 * Math.PI * 2;
   const cosR = Math.cos(rot);
   const sinR = Math.sin(rot);
-  const aspectX = 1.18 + 0.16 * Math.sin(seed * 2.13);
-  const aspectY = 0.78 + 0.12 * Math.cos(seed * 1.71);
+  const aspectX = 1.0 + 0.06 * Math.sin(seed * 2.13);
+  const aspectY = 0.47 + 0.10 * Math.cos(seed * 1.71);
   const p1 = seed * 1.37;
   const p2 = seed * 2.51 + 0.8;
   const p3 = seed * 3.19 + 1.7;
@@ -122,7 +122,22 @@ function buildOrganicLakePolygon(center: Vec2, radius: number, seed: number): Ve
       [round2(0.25 * a[0] + 0.75 * b[0]), round2(0.25 * a[1] + 0.75 * b[1])],
     );
   }
-  return pts;
+  const extent = Math.max(...pts.map(([x, y]) => Math.hypot(x - center[0], y - center[1])));
+  return pts.map(([x, y]) => [
+    center[0] + (x - center[0]) * radius / extent,
+    center[1] + (y - center[1]) * radius / extent,
+  ]);
+}
+
+function transportPairs(index: WorldbookGeoIndex): PreferredRoadPair[] {
+  return index.routes.map(({fromName,toName,kind,summary=''}):PreferredRoadPair => {
+    const pair: PreferredRoadPair={fromName,toName,kind};
+    if ((kind==='road'||kind==='railway') && !/(?:无|没有|缺少|废弃|断|毁|规划中|禁止).{0,4}(桥|隧道)|\bno (?:bridge|tunnel)/i.test(summary)) {
+      if (/跨海大?桥|桥梁|栈桥|大桥|bridge\b/i.test(summary)) pair.crossing='bridge';
+      else if (/水下隧道|海底隧道|跨海隧道|undersea tunnel/i.test(summary)) pair.crossing='tunnel';
+    }
+    return pair;
+  });
 }
 
 /**
@@ -260,7 +275,7 @@ export function buildGeographySculptPlanFromWorldbook(
       elevationAnchors.push({
         name: a.name,
         position: pos,
-        radius: round2(clamp(diag * 0.062, 42, 112)),
+        radius: round2(clamp(diag * 0.021, 18, 46)),
         kind: 'sea',
         intensity: 0.78,
       });
@@ -286,6 +301,10 @@ export function buildGeographySculptPlanFromWorldbook(
 
     // 2. Biome zones (skip circular 'mountain' biome circles & warm-lowland 'snow' stamps —
     // sculpted cordillera elevation & physical snowline classify mountain/snow along exact ridges!)
+    if (/山|峰|岭|脉|岳|高原/.test(a.name) && a.kind !== 'mountain' && (a.kind !== 'snow' || a.ny < 0.14)) {
+      elevationAnchors.push({ name: a.name, kind: 'mountain', position: pos,
+        radius: clamp(diag * 0.05, 44, 110), intensity: 0.76 });
+    }
     const biome = BIOME_ANCHOR_MAP[a.kind];
     if (biome && a.kind !== 'mountain') {
       if (a.kind === 'snow' && a.ny >= 0.14) {
@@ -302,7 +321,7 @@ export function buildGeographySculptPlanFromWorldbook(
 
     // 3. Lakes & River Seed Anchors (traced strictly downhill on sculpted elevation in generator.ts)
     if (a.kind === 'lake') {
-      const lakeRadius = clamp(diag * 0.022, 16, 46);
+      const lakeRadius = clamp(diag * (0.008 + 0.003 * Math.sin(i * 2.17)), 8, 22);
       lakes.push({
         name: a.name,
         polygon: buildOrganicLakePolygon(pos, lakeRadius, i + 1),
@@ -413,11 +432,7 @@ export function buildGeographySculptPlanFromWorldbook(
       skipSyntheticRivers: true,
       ...(scaleConfig ? { scaleOverride: scaleConfig } : {}),
     };
-    const preferredRoutePairs: PreferredRoadPair[] = index.routes.map((r) => ({
-      fromName: r.fromName,
-      toName: r.toName,
-      kind: r.kind,
-    }));
+    const preferredRoutePairs = transportPairs(index);
     return {
       sculptInput,
       settlementsToCreate,
@@ -456,6 +471,7 @@ export function buildGeographySculptPlanFromWorldbook(
 
   const sculptInput: GeographySculptInput = {
     baseLandFill: hasLandFeatures,
+    settlementSites: settlementsToCreate.map(({ kind, position }) => ({ kind, position })),
     ...(macroSlope ? { macroSlope } : {}),
     ...(elevationAnchors.length > 0 ? { elevationAnchors } : {}),
     ...(biomeZones.length > 0 ? { biomeZones } : {}),
@@ -465,12 +481,7 @@ export function buildGeographySculptPlanFromWorldbook(
     ...(scaleConfig ? { scaleOverride: scaleConfig } : {}),
   };
 
-  const preferredRoutePairs: PreferredRoadPair[] = index.routes.map((r) => ({
-    fromName: r.fromName,
-    toName: r.toName,
-    kind: r.kind,
-  }));
-
+  const preferredRoutePairs = transportPairs(index);
   return {
     sculptInput,
     settlementsToCreate,

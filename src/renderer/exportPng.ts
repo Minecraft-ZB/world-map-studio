@@ -1,3 +1,4 @@
+import { aerialSites } from './world/sky';
 /**
  * World Map Studio — High-Resolution Offscreen PNG Exporter
  *
@@ -213,6 +214,7 @@ export async function exportToPng(
     viewport: sourceViewport,
     overlays: options.includeOverlays ? overlays : [],
     scaleConfig: doc.coordinateSystem.scale,
+      skySites: aerialSites(doc),
     background,
     devicePixelRatio: effectiveScale,
     streetLayoutLodZoom,

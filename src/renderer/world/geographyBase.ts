@@ -30,6 +30,7 @@ import {
   getDerivedTerrainCache,
   resolveCellBathymetryZone,
   resolveContinuousHypsometricColor,
+  sourceBiomeColor,
   resolveHypsometricLandColor,
 } from './terrainPalettes';
 
@@ -690,7 +691,7 @@ function drawFarmlandFurrowStripes(
 
   ctx.save();
   ctx.lineCap = 'round';
-  ctx.lineWidth = theme.id === 'dark-tactical' ? 0.85 : 0.95;
+  ctx.lineWidth = 0.48;
 
   if (furrows.wheatLines.length > 0) {
     ctx.strokeStyle =
@@ -701,7 +702,7 @@ function drawFarmlandFurrowStripes(
           : theme.id === 'tracing-overlay'
             ? 'rgba(161, 135, 62, 0.34)'
             : 'rgba(156, 118, 52, 0.44)';
-    ctx.globalAlpha = clamp(alphaScale, 0, 1);
+    ctx.globalAlpha = clamp(alphaScale * 0.26, 0, 1);
     ctx.beginPath();
     for (let i = 0; i < furrows.wheatLines.length; i += 1) {
       const [a, b] = furrows.wheatLines[i];
@@ -720,7 +721,7 @@ function drawFarmlandFurrowStripes(
           : theme.id === 'tracing-overlay'
             ? 'rgba(104, 146, 86, 0.3)'
             : 'rgba(116, 138, 76, 0.38)';
-    ctx.globalAlpha = clamp(alphaScale, 0, 1);
+    ctx.globalAlpha = clamp(alphaScale * 0.26, 0, 1);
     ctx.beginPath();
     for (let i = 0; i < furrows.cropLines.length; i += 1) {
       const [a, b] = furrows.cropLines[i];
@@ -783,7 +784,7 @@ function drawLandAndBiomes(
     const baseColor =
       cell.biome === 'farmland' && !showFarmland
         ? theme.biomes.grassland
-        : (theme.biomes[cell.biome] ?? theme.land.base);
+        : sourceBiomeColor(scene, theme, cell.biome);
     if (standardHypsoBlend <= 0.01) return baseColor;
     const hypsoTint = resolveContinuousHypsometricColor(cell.elevation, sea, theme);
     // Keep snow peaks luminous and desert/farmland hues distinctive while gently warming/shading elevation
@@ -942,18 +943,6 @@ function drawLandAndBiomes(
           hypsometricOn ? 0.68 : 0.6,
         );
         ctx.fill();
-      } else {
-        // Gentle hypsometric uplift for broad high plateaus with near-zero local slope
-        const rel = clamp((cell.elevation - sea) / elevRange, 0, 1);
-        if (rel > 0.65) {
-          ctx.beginPath();
-          tracePolygonRing(ctx, cell.polygon);
-          ctx.fillStyle = theme.isDark
-            ? 'rgba(148, 163, 184, 0.18)'
-            : 'rgba(92, 68, 42, 0.12)';
-          ctx.globalAlpha = effectiveHillshadeOpacity * (rel - 0.55);
-          ctx.fill();
-        }
       }
     }
     ctx.globalAlpha = 1;

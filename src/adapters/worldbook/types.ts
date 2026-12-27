@@ -1,9 +1,11 @@
+import type { Waterfront } from '../../schema/geography';
 /**
  * World Map Studio — Worldbook Geo & City Indexer Contracts, Constants & Leaf Utilities
  *
  * Pure TypeScript, zero DOM / React dependencies.
  */
 
+import type { AnchorKind } from '../../schema/geography';
 import type { GeographySculptInput, PreferredRoadPair } from '../../engine';
 import type {
   CityCompassHint,
@@ -44,37 +46,7 @@ export const ALL_WORLDBOOK_BUCKETS: readonly WorldbookCategoryBucket[] = [
   'other',
 ];
 
-export type WorldbookAnchorKind =
-  | 'continent'
-  | 'polity'
-  | 'province'
-  | 'capital'
-  | 'city'
-  | 'town'
-  | 'village'
-  | 'fortress'
-  | 'port'
-  | 'airport'
-  | 'ruin'
-  | 'landmark'
-  | 'mountain'
-  | 'plateau'
-  | 'hill'
-  | 'forest'
-  | 'taiga'
-  | 'tropical_forest'
-  | 'desert'
-  | 'wetland'
-  | 'tundra'
-  | 'snow'
-  | 'farmland'
-  | 'plains'
-  | 'basin'
-  | 'sea'
-  | 'lake'
-  | 'river'
-  | 'island'
-  | 'other';
+export type WorldbookAnchorKind = AnchorKind;
 
 export interface WorldbookIndexedEntry {
   uid: string;
@@ -100,6 +72,10 @@ export interface WorldbookNormalizedAnchor {
   ny: number;
   parentName?: string;
   summary?: string;
+  waterfront?: Waterfront;
+  /** Preserve the whole section even when the immediate parent is a province. */
+  sectionName?: string;
+  realm?: string;
   sourceEntryUid?: string;
 }
 
@@ -159,7 +135,9 @@ export interface WorldbookCityStreetHint {
   sourceEntryUid?: string;
 }
 
+import type { CitySpatialPlan } from '../../schema';
 export interface WorldbookCityQueryResult {
+  spatialPlan?: CitySpatialPlan;
   cityName: string;
   matchedEntries: WorldbookIndexedEntry[];
   totalMatchedCount: number;
@@ -184,6 +162,7 @@ export interface WorldbookCityQueryResult {
 export interface WorldbookGeoIndex {
   sourceName: string;
   sourceFormat: 'sillytavern-json' | 'json-array' | 'markdown' | 'plain-text';
+  structured?: boolean;
   totalRawEntries: number;
   filteredOutCount: number;
   /** Count of active indexed entries (`entries.length`). */

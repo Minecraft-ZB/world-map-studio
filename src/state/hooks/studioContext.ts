@@ -1,3 +1,5 @@
+import type {GeoItem} from '../../engine/atlas/features';
+import type {PlanCommand, PlanResponse,AviationCommand,AviationResponse} from '../../schema';
 /**
  * World Map Studio — Public `UseMapStudioReturn` Contract & Internal Stable Core Context
  *
@@ -82,6 +84,9 @@ import type {
 } from '../types';
 
 export interface UseMapStudioReturn {
+  editAtlasFeature: (item:GeoItem,points:Vec2[])=>void;
+  cutAtlasFeature: (item:GeoItem,edge:number)=>string;
+  syncAtlasParent: ()=>string;
   // Core document & scene
   document: MapDocumentV1;
   scene: RenderScene;
@@ -225,6 +230,7 @@ export interface UseMapStudioReturn {
   mountWorldbookFile: (file: File) => Promise<WorldbookGeoIndex | null>;
   mountWorldbookText: (raw: string, name?: string) => WorldbookGeoIndex | null;
   clearMountedWorldbook: () => void;
+  rebuildWorld: (seed: string, image?: File, hydrologyModel?: GeneratorParams['hydrologyModel']) => Promise<boolean>;
   applyMountedWorldbookToWorld: (options?: { forceSculptOnBackdrop?: boolean }) => {
     modifiedCells: number;
     settlementsAdded: number;
@@ -331,7 +337,9 @@ export interface UseMapStudioReturn {
   deleteSavedDraft: (id: string) => Promise<void>;
   exportProjectFile: () => Promise<void>;
   exportBaseMapFile: () => void;
-  exportZipArchive: () => Promise<void>;
+  planCity: (payload: PlanCommand) => PlanResponse;
+  planAviation: (payload:AviationCommand)=>AviationResponse;
+  exportZipArchive: (mode?:'personal'|'share') => Promise<void>;
   exportLightweightSyncBundle: (selectedNodeIds?: string[]) => Promise<void>;
   exportLightweightWorldLoomBundle: (selectedNodeIds?: string[]) => Promise<void>;
   estimateAtlasExportSizes: (selectedNodeIds?: string[]) => Promise<{
@@ -403,6 +411,7 @@ export interface UseMapStudioReturn {
   undo: () => void;
   redo: () => void;
   setTheme: (themeId: ThemeId) => void;
+  toggleCityProjection: () => void;
   toggleLayerVisibility: (layerId: LayerToggleId, value?: boolean) => void;
   hasUnsavedSnapshotChanges: boolean;
   timelinePlaying: boolean;

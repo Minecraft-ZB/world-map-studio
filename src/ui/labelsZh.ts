@@ -83,9 +83,11 @@ export const SCALE_UNIT_SHORT_LABELS: Record<MapScaleUnit, string> = {
 };
 
 export const STREET_STYLE_LABELS: Record<
-  'walled_city' | 'port_city' | 'rural_village',
+  'walled_city' | 'port_city' | 'rural_village' | 'modern_city' | 'sky_island',
   string
 > = {
+  modern_city: '现代都市街区',
+  sky_island: '云海浮空岛',
   walled_city: '城墙都市街区',
   port_city: '海港商埠街区',
   rural_village: '乡村聚落与农田',

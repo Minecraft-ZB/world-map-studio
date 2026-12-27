@@ -271,7 +271,7 @@ export function hasUnsavedChangesComparedToActiveSnapshot(
 /* Lightweight 50-Step Immutable Undo / Redo Manager (Memory-Safe)            */
 /* -------------------------------------------------------------------------- */
 
-interface ActiveEditableState {
+export interface ActiveEditableState {
   $schema?: string;
   format: MapDocumentV1['format'];
   schemaVersion: string;
@@ -302,7 +302,7 @@ function shallowCloneBackdropRef(
 
 function cloneViewLight(view: ViewState): ViewState {
   const cloned: ViewState = {
-    themeId: view.themeId,
+    ...view,
     layerVisibility: { ...view.layerVisibility },
     viewport: {
       center: [view.viewport.center[0], view.viewport.center[1]],
@@ -342,6 +342,8 @@ function cloneZLayersLight(
       label: layer.label,
       enabled: layer.enabled,
     };
+    if (layer.medium !== undefined) next.medium=layer.medium;
+    if (layer.platforms !== undefined) next.platforms=deepClone(layer.platforms);
     if (layer.annotations !== undefined) next.annotations = deepClone(layer.annotations);
     if (layer.settlements !== undefined) next.settlements = deepClone(layer.settlements);
     if (layer.routes !== undefined) next.routes = deepClone(layer.routes);
@@ -353,7 +355,7 @@ function cloneZLayersLight(
   });
 }
 
-function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
+export function extractActiveEditableState(doc: MapDocumentV1): ActiveEditableState {
   const state: ActiveEditableState = {
     format: doc.format,
     schemaVersion: doc.schemaVersion,
@@ -447,9 +449,36 @@ function assembleDocument(
   return assembled;
 }
 
+export interface LinkedAtlasStep {child:string;parent:string; members?:string[]; planId?:string}
+
+/** Nearest transition first. The link belongs to the edge, not its destination. */
+export interface HistoryEdge {
+  state: ActiveEditableState;
+  link?: LinkedAtlasStep;
+}
+export interface HistorySnapshot {
+  undo: HistoryEdge[];
+  redo: HistoryEdge[];
+}
+
+/** Preflight all stacks before advancing any of them. Identity matters:
+ * two independent requests can legitimately use the same batch id. */
+export function historyPeers(step:LinkedAtlasStep,active:string,direction:'undo'|'redo',
+  managers:Map<string,UndoRedoManager>,nodes:Record<string,MapDocumentV1>){
+  const ids=step.members??[step.child,step.parent];
+  if(!ids.includes(active)||new Set(ids).size!==ids.length)return;
+  for(const id of ids){
+    const m=managers.get(id);
+    if(!nodes[id]||!m||m.linkedStep(direction)!==step||
+      !(direction==='undo'?m.canUndo():m.canRedo()))return;
+  }
+  return ids.filter(id=>id!==active);
+}
 export interface UndoRedoManager {
+  snapshot(): HistorySnapshot;
   getCurrent(): MapDocumentV1;
-  push(nextDoc: MapDocumentV1): void;
+  push(nextDoc: MapDocumentV1,pair?:LinkedAtlasStep): void;
+  linkedStep(direction:'undo'|'redo'):LinkedAtlasStep|undefined;
   canUndo(): boolean;
   canRedo(): boolean;
   undo(): MapDocumentV1 | null;
@@ -467,14 +496,29 @@ export interface UndoRedoManager {
 export function createUndoManager(
   initialDoc: MapDocumentV1,
   maxDepth = 50,
+  restored?: HistorySnapshot,
 ): UndoRedoManager {
   const safeMax = Math.max(1, Math.round(maxDepth));
+  const steps=new WeakMap<ActiveEditableState,LinkedAtlasStep>();
   let past: ActiveEditableState[] = [];
   let present: ActiveEditableState = extractActiveEditableState(initialDoc);
   let future: ActiveEditableState[] = [];
   let latestTimeline: WorldTimeline = captureTimelineReference(initialDoc.timeline);
   let latestAssets: Record<string, AssetRecord> = captureAssetsReference(initialDoc.assets);
   let cachedCurrent: MapDocumentV1 | null = null;
+
+  if (restored) {
+    let from = present;
+    for (const { state, link } of restored.undo.slice(0, safeMax)) {
+      if (link) steps.set(from, link);
+      past.unshift(state);
+      from = state;
+    }
+    for (const { state, link } of restored.redo.slice(0, safeMax)) {
+      if (link) steps.set(state, link);
+      future.unshift(state);
+    }
+  }
 
   const resolveCurrent = (): MapDocumentV1 => {
     if (!cachedCurrent) {
@@ -484,16 +528,27 @@ export function createUndoManager(
   };
 
   return {
+    snapshot() {
+      return {
+        undo: past.map((state, i) => ({ state, link: steps.get(past[i + 1] ?? present) })).reverse(),
+        redo: future.map(state => ({ state, link: steps.get(state) })).reverse(),
+      };
+    },
     getCurrent(): MapDocumentV1 {
       return resolveCurrent();
     },
 
-    push(nextDoc: MapDocumentV1): void {
+    linkedStep(direction){
+      const state=direction==='undo'?present:future.at(-1);
+      return state&&steps.get(state);
+    },
+    push(nextDoc: MapDocumentV1,pair?:LinkedAtlasStep): void {
       past.push(present);
       if (past.length > safeMax) {
         past.shift();
       }
       present = extractActiveEditableState(nextDoc);
+      if(pair)steps.set(present,pair);
       latestTimeline = captureTimelineReference(nextDoc.timeline);
       latestAssets = captureAssetsReference(nextDoc.assets);
       future = [];

@@ -1,3 +1,6 @@
+import {cityAtPhase,type CityPhase} from '../engine/world/structure';
+import {isValidStreetLayoutRecord} from '../engine/world/sceneBuilder';
+import type {StreetLayoutScene} from '../schema';
 /**
  * World Map Studio — Dual-Layer Canvas 2D + Synchronized Lightweight SVG Viewport
  *
@@ -7,7 +10,8 @@
  * mobile single-finger pan + two-finger pinch-to-zoom via unified Pointer Events.
  */
 
-import { useMemo } from 'react';
+import { SpatialTools } from './viewport/SpatialTools';
+import { useMemo, useState } from 'react';
 import type { UseMapStudioReturn } from '../state';
 import { ViewportHudOverlays } from './viewport/ViewportHudOverlays';
 import { ViewportInteractiveOverlays } from './viewport/ViewportInteractiveOverlays';
@@ -47,14 +51,30 @@ export function MapViewport({ studio }: MapViewportProps) {
   const shouldShowTerrainHover =
     !isEmbed &&
     !panelsHidden &&
-    activeZLayerId === 'surface' &&
-    !scene.streetLayout &&
+    ((activeZLayerId === 'surface' && !scene.streetLayout) || !!scene.relief) &&
     (doc.view.layerVisibility.contours === true ||
       doc.view.layerVisibility.hypsometric === true ||
       Boolean(scene.hasSculptedTerrain) ||
       !activeBackdrop);
 
-  const renderLoop = useViewportRenderLoop(studio);
+  const [comparison,setComparison]=useState<{node:string;phase:CityPhase}>();
+  const phase=comparison?.node===studio.activeNodeId?comparison.phase:'aloft';
+  const plan=scene.streetLayout;
+  const preview=useMemo(()=>plan?.structure&&plan.island?.ruined&&phase!=='aloft'
+    ? {...scene,streetLayout:cityAtPhase(plan,phase)}:scene,[scene,plan,phase]);
+  const {activeNodeId,atlasManifest,nodesById}=studio;
+  const parentId=plan?atlasManifest.nodes[activeNodeId]?.parentNodeId:activeNodeId;
+  const surveys=useMemo(()=>{
+    const result=new Map<string,StreetLayoutScene>();
+    for(const n of Object.values(atlasManifest.nodes)){
+      if(n.parentNodeId!==parentId||!n.parentAnchorRef)continue;
+      const base=nodesById[n.nodeId]?.extensions?.['wms.streetLayout'];
+      if(isValidStreetLayoutRecord(base)&&base.structure&&base.island)
+        result.set(n.parentAnchorRef.entityId,base);
+    }
+    return result;
+  },[parentId,atlasManifest.nodes,nodesById]);
+  const renderLoop = useViewportRenderLoop(studio,preview,surveys);
   const pointer = useViewportPointer({
     studio,
     containerRef: renderLoop.containerRef,
@@ -119,8 +139,9 @@ export function MapViewport({ studio }: MapViewportProps) {
     ],
   );
 
-  return (
+  return (<>
     <div
+      data-map-viewport=""
       ref={renderLoop.containerRef}
       className={`relative h-full w-full overflow-hidden select-none touch-none ${pointer.cursorClass}`}
       onPointerDown={pointer.onPointerDown}
@@ -175,5 +196,6 @@ export function MapViewport({ studio }: MapViewportProps) {
         bathymetryHover={pointer.bathymetryHover}
       />
     </div>
-  );
+    {!isEmbed&&!panelsHidden&&!aiCropMode&&!twoPointCalibration.active&&<SpatialTools studio={studio} surveys={surveys} phase={phase} compare={value=>setComparison({node:activeNodeId,phase:value})}/>}
+  </>);
 }

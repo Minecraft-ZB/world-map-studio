@@ -5,7 +5,7 @@
  *   centered along the right edge; smoothly shifts left (`right-[304px]` / `right-[336px]`)
  *   when `InspectorDrawer` or `LayersSearchDrawer` opens.
  * - World/Region scale: displays only enabled layers by default (`⛰ 地表`), with a `+`
- *   popover to one-click enable & enter `🌊 海深/海床`, `🕳 地下层`, or `☁ 空岛层（预留）`.
+ *   popover to one-click enable & enter `🌊 海深/海床`, `🕳 地下层`, or `☁ 浮空群岛`.
  * - Building/Manor/Interior scale: automatically renders architectural floors (`2F / 1F / B1`).
  * - Bottom Onion Skin ("透视参照") toggle + 0–60% opacity slider (reference layer locked).
  * - Mobile (`<768px`): collapses into a single circular current-layer button that opens a
@@ -50,6 +50,11 @@ interface OptionalWorldLayerMeta {
 }
 
 const WORLD_ADDABLE_LAYERS: readonly OptionalWorldLayerMeta[] = [
+  {
+    kind: 'sky',
+    label: '浮空群岛',
+    desc: '进入空岛层，空白时按世界种子生成岛屿与空中航线',
+  },
   {
     kind: 'bathymetry',
     label: '海深 / 海床',

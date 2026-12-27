@@ -481,7 +481,23 @@ export function describeLocationAtTick(
       : '';
 
   const sentences: string[] = [];
-  if (locale === 'en') {
+  // Local plans need not have a sovereign region. Only an actual control record
+  // can assert that such a location is unclaimed. Keep hidden names out of the fallback.
+  const layout = !control && isWmsBaseMapGeometry(baseMap?.geometry)
+    ? baseMap?.geometry.runtimeScene?.streetLayout : undefined;
+  if (layout) {
+    const waters = Array.isArray(layout.waterFeatures) ? layout.waterFeatures : [];
+    const area = layout.interiorPlan ? ['室内平面图', 'floor plan']
+      : layout.island ? ['浮空岛地图', 'floating island map']
+      : layout.districtFrame ? ['街区地图', 'district map']
+      : waters.some(w => w?.kind === 'harbor') ? ['港湾街道图', 'harbor street map']
+      : waters.some(w => w?.kind === 'canal') ? ['运河街道图', 'canal street map']
+      : waters.some(w => w?.kind === 'river') ? ['滨河街道图', 'riverside street map']
+      : ['聚落街道图', 'settlement street map'];
+    sentences.push(locale === 'en'
+      ? `${clockPrefix}${locationLabel} appears on the ${area[1]}.`
+      : `${clockPrefix}${locationLabel}（${area[0]}）。`);
+  } else if (locale === 'en') {
     sentences.push(`${clockPrefix}${locationLabel} ${formatControlClauseEn(control)}.`);
   } else {
     sentences.push(`${clockPrefix}${locationLabel}${formatControlClauseZh(control)}。`);

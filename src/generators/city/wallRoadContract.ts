@@ -841,6 +841,7 @@ function enforceWallGatePass(
               continue;
             }
             if (wTowers.some((t) => dist(t, x) < minGateGap)) continue;
+            if (w.gateLimit && w.gates.length >= w.gateLimit) continue;
             const gp = roundPt(x);
             w.gates.push({
               id: `gate-x-${wsRi}-${added}`,
@@ -1362,8 +1363,8 @@ function enforceWallPostPass(
  */
 function pruneOrphanBridgesAndIsolatedPiers(layout: StreetLayoutScene): void {
   const walls = layout.walls && layout.walls.length > 0 ? layout.walls : layout.wall ? [layout.wall] : [];
-  const outerWallCache =
-    walls.length > 0 && walls[0].outerRing.length >= 3 ? buildPolyCache(walls[0].outerRing) : null;
+  const boundary = layout.urbanBoundary ?? walls[0]?.outerRing;
+  const outerWallCache = boundary && boundary.length>=3 ? buildPolyCache(boundary) : null;
 
   const groundRoads: Array<{ st: StreetSegment; box: BBox4; isNonQuay: boolean; isUrban: boolean }> = [];
   for (let si = 0; si < layout.streets.length; si += 1) {

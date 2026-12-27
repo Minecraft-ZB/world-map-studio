@@ -1,3 +1,5 @@
+import { renderUrbanAreas } from './metro';
+import { drawIslands } from './sky';
 /**
  * World Map Studio — World Canvas Renderer — Interactive Offscreen-Cached `MapCanvasRenderer` Engine
  *
@@ -734,11 +736,15 @@ export class MapCanvasRenderer {
         }
       }
 
+      if(activeZKind==='sky'&&visibility.terrain)
+        drawIslands(ctx,options.activeZLayer?.settlements??[],options.scaleConfig,options.viewport.scale,
+          'sky',options.surveys,visibility.labels);
       if (options.renderInteractiveOnCanvas) {
         const layerSettlements = options.activeZLayer?.settlements ?? [];
         const layerAnnotations = options.activeZLayer?.annotations ?? [];
         if (visibility.settlements && !scene.streetLayout) {
           for (const s of layerSettlements) {
+            if(activeZKind==='sky'&&visibility.terrain&&s.extensions?.['wms.skySite']?.areaKm2)continue;
             drawSettlementIcon(ctx, s, theme, vectorScaleComp);
           }
         }
@@ -750,7 +756,7 @@ export class MapCanvasRenderer {
       }
 
       const floorAnchors = filterStreetLayoutBoundaryAnchors(
-        scene.boundaryAnchors,
+        scene.surveyedWindow ? [] : scene.boundaryAnchors,
         scene.streetLayout,
         scene.width,
         scene.height,
@@ -906,7 +912,7 @@ export class MapCanvasRenderer {
       }
 
       const tracingAnchors = filterStreetLayoutBoundaryAnchors(
-        scene.boundaryAnchors,
+        scene.surveyedWindow ? [] : scene.boundaryAnchors,
         scene.streetLayout,
         scene.width,
         scene.height,
@@ -1084,7 +1090,7 @@ export class MapCanvasRenderer {
       }
 
       const tracingAnchors = filterStreetLayoutBoundaryAnchors(
-        scene.boundaryAnchors,
+        scene.surveyedWindow ? [] : scene.boundaryAnchors,
         scene.streetLayout,
         scene.width,
         scene.height,
@@ -1356,6 +1362,7 @@ export class MapCanvasRenderer {
         );
       }
 
+      if(visibility.settlements)renderUrbanAreas(ctx,scene);
       // Crisp vector water (lakes + rivers) & coastlines (with dark coastal micro-glow) ABOVE realms & contours
       renderWaterAndCoastlinesToContext(
         ctx,
@@ -1464,8 +1471,11 @@ export class MapCanvasRenderer {
         }
       }
 
+      if(!scene.streetLayout&&visibility.terrain&&options.skySites?.length)
+        drawIslands(ctx,options.skySites,options.scaleConfig,options.viewport.scale,
+          'surface',options.surveys,visibility.labels,scene.settlements);
       const surfaceAnchors = filterStreetLayoutBoundaryAnchors(
-        scene.boundaryAnchors,
+        scene.surveyedWindow ? [] : scene.boundaryAnchors,
         scene.streetLayout,
         scene.width,
         scene.height,

@@ -793,11 +793,14 @@ function extractAnchorsFromEntry(
         } else if (!parentName && inner.length >= 2 && !/^\d+$/.test(inner)) {
           parentName = inner;
         }
-        workingPrefix = workingPrefix.replace(extraParen[0], ' ').trim();
+        // Directional qualifiers distinguish separate ends of a feature.
+        if (!/^(?:东|南|西|北|中|东北|西北|东南|西南|上游|下游|南段|北段)$/.test(inner)) {
+          workingPrefix = workingPrefix.replace(extraParen[0], ' ').trim();
+        }
       }
 
       // Extract optional `[Category]` & summary from suffix
-      let cleanSuffix = suffixRaw.replace(/\*\*/g, '').trim();
+      let cleanSuffix = suffixRaw.replace(/\*\*/g, '').trim().replace(/^\[px\s*[:：][^\]]*\]/i, '').trim();
       if (!rawCategory) {
         const bracketTagSuffix = /^[[【]\s*([^\]】]{1,20})\s*[\]】]/.exec(cleanSuffix);
         if (bracketTagSuffix?.[1]) {
@@ -840,7 +843,7 @@ function extractAnchorsFromEntry(
     }
 
     const resolvedParent = parentName ?? currentSectionParent;
-    const kind = classifyAnchorKind(rawCategory, name, summary, currentSectionKindHint);
+    const kind = classifyAnchorKind(rawCategory, name.replace(/[（(](?:[东南西北中]{1,2}|上游|下游|南段|北段)[）)]$/, ''), summary, currentSectionKindHint);
 
     out.push({
       name,
@@ -852,6 +855,7 @@ function extractAnchorsFromEntry(
         ? { parentName: resolvedParent }
         : {}),
       ...(summary ? { summary } : {}),
+      ...(currentSectionParent ? { sectionName: currentSectionParent } : {}),
       sourceEntryUid: entry.uid,
     });
   }
@@ -973,6 +977,7 @@ function extractMacroReliefFromText(
 }
 
 function classifyRouteKindFromText(segment: string): RouteKind | null {
+  if (/(?:浮海|海上|水上)列车/.test(segment)) return 'sea_lane';
   if (
     /(?:空运|飞空艇|浮空艇|飞艇|空艇|航飞|航空|空路|空航|空中|飞舟|飞船|龙骑|飞行|飞机|flight|airship|zeppelin|air\s*lane|aviation|aerial)/i.test(
       segment,
@@ -1179,7 +1184,8 @@ function extractRoutesAndSpeedHints(
 
     // Recognize multi-mode splits (`陆路 15天 ／ 海运 6天` or `铁路 / 公路`)
     const modeSegments = metaText
-      .split(/[／/]+/)
+      // A slash inside the terrain field describes one journey (plain/bridge).
+      .split(/[／/]+(?!\s*(?:桥梁|跨海桥|隧道|山地|山脉|平原|草原|沙漠|沼泽|峡谷|森林|丘陵|海峡|高原|冰原)(?:[／/｜|，\s]|$))/)
       .map((s) => s.trim())
       .filter(Boolean);
 
@@ -1201,7 +1207,7 @@ function extractRoutesAndSpeedHints(
       });
     }
 
-    if (emittedKinds.size === 0) {
+    if (emittedKinds.size === 0 && !/传送|跃迁|teleport/i.test(metaText)) {
       const inferredKind = classifyRouteKindFromText(metaText) ?? 'road';
       routesOut.push({
         fromName,

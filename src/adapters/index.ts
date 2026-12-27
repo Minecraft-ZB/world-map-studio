@@ -7,6 +7,7 @@ export * from './errors';
 export * from './memoryStorage';
 export * from './indexedDbStorage';
 export * from './zipArchive';
+export { shareWorldMapZip } from './shareArchive';
 export * from './imageTilePyramid';
 export * from './localFileStorage';
 export * from './memoryAsset';

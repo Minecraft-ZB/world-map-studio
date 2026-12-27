@@ -408,7 +408,7 @@ function classifyCellStamp(
     (cell.biome === 'snow' && aboveSea >= 0.34) ||
     (cell.biome === 'farmland' && aboveSea >= 0.38);
 
-  if (isFoothillBiome && aboveSea >= 0.28 && aboveSea < 0.54 && cell.elevation >= seaLevel + 0.11) {
+  if (isFoothillBiome && aboveSea >= Math.pow(950 / 4200, 1 / 1.28) && aboveSea < 0.54 && cell.elevation >= seaLevel + 0.11) {
     return {
       kind: 'hill',
       prob: aboveSea >= 0.4 ? 0.32 : 0.2 + (uVariant % 2) * 0.04,
@@ -704,11 +704,18 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
   const isMountainCell = (cell: RenderedBiomeCell | undefined): boolean => {
     if (!cell || isWaterCell(cell)) return false;
     const aboveSea = Math.max(0, (cell.elevation - seaLevel) / elevRangeGlobal);
-    return (
-      cell.biome === 'mountain' ||
-      (cell.biome === 'snow' && aboveSea >= 0.52) ||
-      aboveSea > 0.56
-    );
+    const meters = (rel: number) => 4200 * Math.pow(Math.max(0, rel), 1.28);
+    const h = meters(aboveSea);
+    if (h < 1350) return false;
+    let flank = false, neighbor = false;
+    for (const id of scene.mesh.cellNeighbors[cell.cellId] ?? []) {
+      const other = scene.cells[id];
+      if (!other || isWaterCell(other)) continue;
+      const m = meters((other.elevation - seaLevel) / elevRangeGlobal);
+      if (m >= 1350) neighbor = true;
+      if (h - m >= 280) flank = true;
+    }
+    return flank && neighbor;
   };
 
   const mountainCellIds: number[] = [];
@@ -910,6 +917,7 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     let ridgeAngle: number | undefined;
 
     if (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') {
+      if (!mountainCellSet.has(hitCid)) continue;
       if (ridgeMeta) {
         ridgeRole = ridgeMeta.role;
         ridgeAngle = ridgeMeta.angle;
@@ -933,6 +941,8 @@ export function buildReliefStampLayout(scene: RenderScene): ReliefStampLayout {
     }
 
     // Clip stamp base footprint strictly to smoothed land coastlines & keep opaque stamps off rivers/passes
+    // Keep the ridgeline visible under the engraving, including at detail zoom.
+    if (spec.kind === 'alpine_peak' || spec.kind === 'mountain_ridge') adjustedScale *= 0.68;
     const roundedScale = Math.round(adjustedScale * 100) / 100;
     if (spec.kind !== 'wetland_reeds' && hitsMajorRiver(px, py, spec.kind, roundedScale)) continue;
     if (
